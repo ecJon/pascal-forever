@@ -30,20 +30,23 @@ ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 ret__ABS	RET	nothing on sm_70 for Ra
 ret__ABS_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 rtt_	RTT	nothing on sm_70 for Pg
-f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
-f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f32_upconvert__RCR_RCR	Const_F2F_1	type of rnd
+f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	type of rnd
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	type of rnd
 f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	type of rnd
+f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	type of rnd
+f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	type of rnd
+f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	type of rnd
 f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	type of rnd
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	type of rnd
+f2f_f32_downconvert__RCR_RCR	Const_F2F_1	type of rnd
+f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	type of rnd
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	type of rnd
+f2f_f64_downconvert__RCR_RCR	Const_F2F_1	type of rnd
+f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	type of rnd
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	type of rnd
 f2i__Ib_16b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__CXb_16b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__IU_32b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -72,13 +75,10 @@ i2f_Rd64__CX_32b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit 
 i2f_Rd64__IU_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__IS_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__CX_64b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-hadd2__RR	hadd2__v1	width of ofmt
-hadd2__RU	hadd2__v1	width of ofmt
-hfma2__RUR	HFMA2_CCST	width of ofmt
-hfma2__RRR	HFMA2_CCST	width of ofmt
-hfma2__RRU	HFMA2_CCST	width of ofmt
-hmul2__RR	hmul2__v1	width of ofmt
-hmul2__RU	hmul2__v1	width of ofmt
+hadd2__RR	hadd2__v1	nothing on sm_70 for Rc
+hfma2__RUR	HFMA2_CCST	nothing on sm_70 for Rc
+hfma2__RRR	HFMA2_CCST	nothing on sm_70 for Rc
+hmul2__RR	hmul2__v1	nothing on sm_70 for Rb
 hset2__RR	hset2__v0	nothing on sm_70 for Rc
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
 hsetp2__RCx	Const_HSETP2	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

@@ -138,10 +138,13 @@ class Rule:
                     # A signed number in a wider field (the offset of a generic load or store has
                     # 24 bits beside a uniform register, 32 without one): the same number.
                     conv = 'signed'
-                elif oa_e is not None and len(fields) == 1 and len(target[0]) == 1:
+                elif (o is not None and md75.enums.get(o.type) is not None
+                        and len(fields) == 1 and len(target[0]) == 1):
                     # The wider-target enum (the Maxwell ofmt 2 bits against the Turing 1): the
                     # same values in a wider field - the raw move lands the value correctly in
-                    # the wide field's low bits, no conversion.
+                    # the wide field's low bits, no conversion. The enum check the branch above
+                    # runs does not see this case: the source's own enum matches the target's
+                    # members by value.
                     pass
                 else:
                     # The shifted encoding (the Maxwell rounding values are the Turing ones + 4:
