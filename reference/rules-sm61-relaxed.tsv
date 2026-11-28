@@ -15,8 +15,8 @@ ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero plac
 lds_uniform_	I_LDS	nothing on sm_70 for stride
 lds_zd_uniform_	I_LDS	nothing on sm_70 for stride
 st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset
-st_uniform__Ra32	I_ST	type of Ra
-st_uniform__Ra64	I_ST	type of Ra
+st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
+st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 sts_uniform_	I_STS	nothing on sm_70 for stride
 bra_	BRA	nothing on sm_70 for sImm SCALE 4
 brx_	BRX	nothing on sm_70 for Ra_offset SCALE 4
@@ -200,7 +200,7 @@ cctll__Ra_nonRz_UR	CCTLL	sm_70 has sImm SCALE 4
 cctll__Ra_RZ_UR	CCTLL	sm_70 has sImm SCALE 4
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ldc__RaNonRZ	I_LDC	type of Ra
+ldc__RaNonRZ	I_LDC	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_uniform__Ra32	I_LDG	type of Ra
 ldg_uniform__Ra64	I_LDG	type of Ra
 ldg_zd_uniform__Ra32	I_LDG	type of Ra
