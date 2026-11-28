@@ -50,22 +50,26 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 // the wrap path: the body is the uniform variant's own rule translation (the
                 // rules-sm61.tsv row, applied without the Pu operand), wrapped by the
                 // bra pair the prototype's contract carries.
+                // the body: the source class's own rule_of target (the rules-sm61.tsv row),
+                // applied through the pre-computed mapping if one exists
                 let target = vf_tables::pascal::SM61_RULE_OF
                     .iter()
-                    .find(|&&(_, t)| {
-                        d.name.ends_with("atom_uniform__RaRZ") && t == "ATOM"
-                            || d.name.starts_with("ld_uniform") && (t == "I_LD" || t == "LDG")
+                    .find(|&&(id, _)| {
+                        vf_tables::classes::SM75_CLASSES
+                            .get(id as usize)
+                            .map(|c| c.0 == d.name)
+                            .unwrap_or(false)
                     })
                     .map(|t| t.1);
                 if let Some(target) = target {
-                    // the body: the non-uniform sibling's rule applied (the ATOM/I_LD rows
-                    // carry the pre-computed mappings; the uniform variant's Pu field drops
-                    // per the rule's allowed constraints)
+                    // the body: the target's rule applied (the pre-computed mappings carry
+                    // the moves; the uniform variant's Pu field drops per the rule's allowed
+                    // constraints)
                     let body_word = {
-                        // the sibling rule index (the plain family's rule for this mnemonic)
+                        // the rule index (the source class's own rule for this mnemonic)
                         let idx = vf_tables::pascal::SM61_RULES
                             .iter()
-                            .position(|r| r.1 == target);
+                            .position(|r| r.0 == d.name && r.1 == target);
                         match idx {
                             Some(idx) => match crate::rule::apply(
                                 idx,
