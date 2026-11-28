@@ -422,6 +422,26 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     drop = drop + (key,)
                     notes.append('drop-' + key)
                     continue
+                # The attribute modifiers with no Maxwell counterpart (Rc@negate, Ra@absolute...):
+                # the rule applies only to the words with the modifier absent (the field value 0),
+                # the modified words refuse at application time.
+                if key and '@' in key and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('attr0-' + key)
+                    continue
+                # The high-half selectors: the Maxwell SHF/IMAD translate the low half only (the
+                # high-half words refuse at application time; the high mapping is stage two).
+                if key == 'hilo' and key in sa:
+                    sf, kind, sop = sa[key]
+                    o = remap.operand_of(a, sop) if sop else None
+                    e = mc.md75.enums.get(o.type) if o else None
+                    lo = [x for n, x in (e or {}).items() if n.lower() == 'lo']
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), lo or [0]))
+                    notes.append('hilo-LO')
+                    continue
                 break
         return None, why or 'no rule'
     finally:
