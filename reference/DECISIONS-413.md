@@ -41,3 +41,4 @@
 - `nothing for Pu` 57 对（uniform 变体族）：**探查结论（定稿）**——Pu 是普通 Predicate；sm_75 产物实测 Pu 有具体值（P0 等，非恒 PT）——ptxas 确实使用第二谓词，drop 不安全：**57 对拒绝**（双谓词语义需保留，谓词合成的翻译属阶段二控制流工程）
 - `width of hsel` 8 对（f2f 转换族）：**探查结论**——hsel/halfsel 的枚举值完全一致（H0=0/H1=1 两侧），Rule 的宽度分支拒绝源于字段级宽度统计差异（Python 侧 span 合并统计 48 位为多字段合并的误导），需字段级调试定位 Rule.width 分支的拒绝输入——人工调试项
 - `type of Ra` 13 对（ld_uniform 家族）：**探查结论**——源 NonZeroRegister（R0-R255）vs 目标 ZeroRegister（R0-R254 + RZ=255）：目标是源的父集但 R255/RZ 的名字不同导致名字级子集失败——需要数字级匹配（值 255 的名字归一）扩展子集语义——机械可修（下一迭代）
+- **wrap relocation 行为验证完成**：stock finish 遍消费 item.fix（put_operand_by_class 将目标写入 BRA 的 Sb 域）——wrap 的 guard/landing fix（base+3×8 / base+4×8）被同一机制正确改写，Pascal wrap 的重定位完整接线 ✓
