@@ -1,0 +1,22 @@
+.version 6.3
+.target sm_61
+.visible .entry k4_fp64(.param .u64 pout, .param .u64 pin)
+{
+    .reg .f64 %fd<8>;
+    .reg .f32 %f1;
+    .reg .b64 %rd<3>;
+    ld.param.u64 %rd1, [pout];
+    ld.param.u64 %rd2, [pin];
+    ld.global.f64 %fd1, [%rd2];
+    ld.global.f64 %fd2, [%rd2+8];
+    add.f64    %fd3, %fd1, %fd2;
+    mul.f64    %fd4, %fd1, %fd2;
+    fma.rn.f64 %fd5, %fd1, %fd2, %fd3;
+    div.rn.f64 %fd6, %fd3, %fd4;
+    cvt.rn.f32.f64 %f1, %fd5;
+    add.f64 %fd5, %fd5, %fd6;
+    mul.f64 %fd5, %fd5, %fd1;
+    st.global.f64 [%rd1], %fd5;
+    st.global.f32 [%rd1+16], %f1;
+    ret;
+}

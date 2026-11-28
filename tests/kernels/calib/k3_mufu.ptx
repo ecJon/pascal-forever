@@ -1,0 +1,26 @@
+.version 6.3
+.target sm_61
+.visible .entry k3_mufu(.param .u64 pout, .param .u64 pin)
+{
+    .reg .f32 %f<10>;
+    .reg .b64 %rd<3>;
+    ld.param.u64 %rd1, [pout];
+    ld.param.u64 %rd2, [pin];
+    ld.global.f32 %f1, [%rd2];
+    rcp.approx.f32   %f2, %f1;
+    sqrt.approx.f32  %f3, %f1;
+    rsqrt.approx.f32 %f4, %f1;
+    lg2.approx.f32   %f5, %f1;
+    ex2.approx.f32   %f6, %f1;
+    sin.approx.f32   %f7, %f1;
+    cos.approx.f32   %f8, %f1;
+    div.approx.f32   %f9, %f1, %f2;
+    add.f32 %f9, %f9, %f3;
+    add.f32 %f9, %f9, %f4;
+    add.f32 %f9, %f9, %f5;
+    add.f32 %f9, %f9, %f6;
+    add.f32 %f9, %f9, %f7;
+    add.f32 %f9, %f9, %f8;
+    st.global.f32 [%rd1], %f9;
+    ret;
+}

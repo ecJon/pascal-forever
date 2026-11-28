@@ -1,0 +1,44 @@
+.version 6.3
+.target sm_61
+.visible .entry k8_int(.param .u64 pout, .param .u32 pa, .param .u32 pb)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [pout];
+    ld.param.u32 %r1, [pa];
+    ld.param.u32 %r2, [pb];
+    mad.lo.s32  %r3, %r1, %r2, 7;
+    mad.hi.s32  %r4, %r1, %r2, 7;
+    mul.wide.u32 %rd2, %r1, %r2;
+    mul.hi.u32  %r5, %r1, %r2;
+    mul.wide.s32 %rd3, %r1, %r2;
+    sub.s32     %r6, %r1, %r2;
+    abs.s32     %r7, %r1;
+    neg.s32     %r8, %r2;
+    min.s32     %r9, %r1, %r2;
+    max.u32     %r10, %r1, %r2;
+    setp.eq.s32 %p1, %r1, %r2;
+    setp.lt.u32 %p2, %r1, %r2;
+    selp.b32    %r11, %r1, %r2, %p1;
+    slct.b32.s32 %r12, %r1, %r2, %r2;
+    cvt.rzi.s32.f32 %r13, 0f3F800000;
+    setp.eq.s32 %p3, %r3, 0;
+@%p3 bra L_END;
+    and.b32 %r3, %r11, %r12;
+    or.b32  %r3, %r3, %r13;
+L_END:
+    add.u32 %r3, %r3, %r4;
+    add.u32 %r3, %r3, %r5;
+    add.u32 %r3, %r3, %r6;
+    add.u32 %r3, %r3, %r7;
+    add.u32 %r3, %r3, %r8;
+    add.u32 %r3, %r3, %r9;
+    add.u32 %r3, %r3, %r10;
+    mov.b64 {%r13, %r14}, %rd2;
+    add.u32 %r3, %r3, %r13;
+    add.u32 %r3, %r3, %r14;
+    mov.b64 %rd2, {%r13, %r14};
+    st.global.u32 [%rd1], %r3;
+    ret;
+}
