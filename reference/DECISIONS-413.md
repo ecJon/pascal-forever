@@ -28,7 +28,7 @@
 
 ## 机械推进中的剩余组（非决策项，按已定义模式继续）
 
-- `nothing for Sb` 22 + `Sb_offset SCALE 4` 19：Sb 立即数与 uImm13 组合字段拆分（探测中）
+- `nothing for Sb` 22 + `Sb_offset SCALE 4` 19：**探测结论**——Sb 是 32 位源操作数（非立即数拆分场景），Maxwell 侧 Imm_F2I 的源建模完全不同（`*( )`/`B1B0` 结构）；这些对需逐对人工分析，属决策清单的扩展项
 - `type of srcfmt/dstfmt` 40：枚举子集复核（rnd 系已解，srcfmt/dstfmt 的成员集差异待逐对分析）
 - `width of rnd` 15：rnd 字段宽度不匹配（源宽于目标——值域截断不可接受，拒绝）
 - `type of fmz` 14：HFMA2 的 fmz 枚举（子集语义适用性待查）
