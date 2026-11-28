@@ -30,10 +30,10 @@ ret__REL_UR	RET	nothing on sm_70 for Pp
 ret__ABS	RET	nothing on sm_70 for Pp
 ret__ABS_UR	RET	nothing on sm_70 for Pp
 rtt_	RTT	nothing on sm_70 for Pg
-f2f_f32_upconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for hsel
+f2f_f32_upconvert__RRR_RRR	F2F_2_16	width of hsel
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_upconvert__RUR_RUR	F2F_2_16	nothing on sm_70 for hsel
+f2f_f32_upconvert__RUR_RUR	F2F_2_16	width of hsel
 f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	nothing on sm_70 for hsel
 f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	nothing on sm_70 for hsel
@@ -46,19 +46,19 @@ f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against
 f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i__Rb_16b	F2I	nothing on sm_70 for hsel
-f2i__Cb_16b	Const_F2I	nothing on sm_70 for hsel
+f2i__Rb_16b	F2I	width of hsel
+f2i__Cb_16b	Const_F2I	width of hsel
 f2i__Ib_16b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i__URb_16b	F2I	nothing on sm_70 for hsel
+f2i__URb_16b	F2I	width of hsel
 f2i__CXb_16b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__IU_32b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__CXb_32b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__Ib_64b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i__CXb_64b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i_Rd64__Rb_16b	F2I	nothing on sm_70 for hsel
-f2i_Rd64__Cb_16b	Const_F2I	nothing on sm_70 for hsel
+f2i_Rd64__Rb_16b	F2I	width of hsel
+f2i_Rd64__Cb_16b	Const_F2I	width of hsel
 f2i_Rd64__Ib_16b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i_Rd64__URb_16b	F2I	nothing on sm_70 for hsel
+f2i_Rd64__URb_16b	F2I	width of hsel
 f2i_Rd64__CXb_16b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i_Rd64__IU_32b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2i_Rd64__CXb_32b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
