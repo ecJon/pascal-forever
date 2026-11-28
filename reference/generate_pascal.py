@@ -386,6 +386,9 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # The isetp predicate frame: the same two-predicate write mapping (Pr -> Pd, Pr@not -> nPd).
     if a.mnemonic.upper() == 'ISETP':
         extra_alias = {'Pr': 'Pd', 'Pr@not': 'nPd'}
+    # The bar reduction frame: the barrier operator and the participant registers rename.
+    if a.mnemonic.upper() == 'BAR':
+        extra_alias = {'op': 'Red', 'barmode': 'BarRED'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
