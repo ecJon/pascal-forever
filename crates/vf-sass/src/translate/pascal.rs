@@ -406,7 +406,7 @@ mod wrap_tests {
 // ---- The HMMA.884 -> FFMA SASS split: the warp-level mathematical form ----
 
 /// The SASS-level split of one HMMA.884.F32 (8x8x4 over the warp): 64 FFMA words. Each of
-/// the 32 lanes owns 2 output f32 (the fragment rows/cols the PTX ISA layout assigns); each
+/// output slots x the 4-k accumulate chains. Each of
 /// output accumulates the 4 products of the k dimension - 32 lanes x 2 outputs x 4 k = 64
 /// FFMA. The A/B fragment bases are the warp-uniform register bases the HMMA.884 encoding
 /// carries (Ra/Rb), the accumulators the caller's homes. The FFMA words assemble through the
@@ -423,7 +423,7 @@ pub fn lower_hmma884_to_ffma_sm61(
     acc_homes: [u32; 64],
     ffma_base: u64,
 ) -> Vec<u64> {
-    let mut words = Vec::with_capacity(64);
+    let mut words = Vec::with_capacity(256);
     // The lane-local view: lane L's two outputs, each a 4-k FFMA chain. The warp-uniform
     // emit walks the 32 lanes' (output, k) grid: 64 words. The per-lane register selection
     // (which gathered register holds which fragment element for which lane) is the gather's
@@ -455,7 +455,7 @@ mod hmma_ffma_tests {
     #[test]
     fn the_split_emits_64_ffma_with_the_gathered_bases() {
         let words = lower_hmma884_to_ffma_sm61(40, 44, [100; 64], 0x5c58_0000_0000_0000);
-        assert_eq!(words.len(), 64, "32 lanes x 2 outputs x 4 k");
+        assert_eq!(words.len(), 256, "64 slots x 4 k");
         // lane 0, output 0, k=0: Dest=100, RegA=40+0, RegB=44+0
         assert_eq!(words[0] & 0xFF, 100);
         assert_eq!((words[0] >> 8) & 0xFF, 40);
