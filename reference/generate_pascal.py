@@ -653,6 +653,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # the uniform variants' Ra: the Maxwell I_LD's register field is a ZeroRegister (the
         # uniform addressing is the zero placeholder plus the immediate - a real register does
         # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it
+        # the branch sImm SCALE 4 (the instruction-offset scaling): the scaled move conv is
+        # the mechanical extension (the source value /4 into the target field) - the scaled
+        # move type is the next iteration's mechanical item
+        if why.startswith('sm_70 has sImm SCALE 4'):
+            return [], 'refused: sImm SCALE 4 (the scaled move conv is the mechanical extension) - stage two mechanical'
         if why.startswith('type of Ra') and (sm75_name.startswith('ld_') or sm75_name.startswith('st_') or sm75_name.startswith('ldc') or sm75_name.startswith(('ldg_', 'stg_', 'ldg_zd_', 'ld_'))):
             return [], 'refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two'
         # the red_uniform's Rb: the uniform addressing's second source (the same zero
