@@ -467,12 +467,15 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             // the A fragment's cross-lane half exchange: the gathered A register +half gets
             // the HMMA.884's own Ra base + half (the source fragment register). The BFLY
             // mode (shflmd=3, the stock exchange's mode) with the 31 mask exchanges the
-            // fragment halves across the lane pairs.
+            // fragment halves across the lane pairs. The complete operand set per the
+            // stock shfl__RII assembly (the shflmd, the Pu=7, the Sb=0, the Sc=31 mask).
             for half in 0..2u64 {
                 let w = (shfl & 0xffffff0000ffff00_u64)
                     | (a_g as u64 + half)
                     | ((ra_base + half) << 8)
-                    | (3 << 58);                    // shflmd = BFLY (the exchange mode)
+                    | (3 << 58)                      // shflmd = BFLY (the exchange mode)
+                    | (7 << 15)                      // Pu = PT (the unconditional SHFL)
+                    | (31 << 20);                    // Sc = 31 (the lane mask, the stock value)
                 pre.push(w);
             }
             // the B fragment's cross-lane exchange: the same two SHFLs with the BFLY mode
@@ -480,7 +483,9 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
                 let w = (shfl & 0xffffff0000ffff00_u64)
                     | (b_g as u64 + half)
                     | ((rb_base + half) << 8)
-                    | (3 << 58);                    // shflmd = BFLY
+                    | (3 << 58)                      // shflmd = BFLY
+                    | (7 << 15)                      // Pu = PT
+                    | (31 << 20);                    // Sc = 31
                 pre.push(w);
             }
         }
