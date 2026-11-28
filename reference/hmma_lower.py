@@ -15,3 +15,10 @@ fragments are warp-uniform register bases with 8-bit register-number fields).
 import sys
 
 
+
+
+if __name__ == '__main__':
+    import sys
+    args = [int(x) for x in sys.argv[1:5]] if len(sys.argv) >= 5 else []
+    lane_layout(*args) if args else lane_layout()
+    ffma_sequence(*args) if args else ffma_sequence()
