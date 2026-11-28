@@ -98,8 +98,7 @@ fset__RCxR_RCxR	Const_FSET	refused: Sb (the 32-bit immediate against the 20-bit 
 fsetp__RIR_RIR	Imm_FSETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fsetp__RCxR_RCxR	Const_FSETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
-mufu__RRR_RR	MUFU	nothing on sm_70 for Rb
-mufu_fp16__RR	MUFU	nothing on sm_70 for Rb
+mufu_fp16__RR	MUFU	nothing on sm_70 for extract
 mufu_fp16__RU	MUFU	nothing on sm_70 for extract
 dadd__RRR_RR	DADD	nothing on sm_70 for Rc
 dadd__RRsI_RI	Imm_DADD	nothing on sm_70 for Sc

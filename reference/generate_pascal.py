@@ -472,6 +472,14 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # The wider-source selector (width of hsel: the source 2 bits against the
                 # target 1): the enums match exactly (H0 0, H1 1 both) - the rule constrains
                 # itself to the valid values, the INVALID encodings refuse at application time.
+                # The mufu's second source: the Maxwell MUFU is single-source (the lowering
+                # lower_mufu carries) - the rule drops the Rb hint operand.
+                if key == 'Rb' and a.mnemonic.upper() == 'MUFU' and 'Rb' in sa:
+                    sf, kind, sop = sa['Rb']
+                    drop = drop + ('Rb',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('mufu-Rb-drop')
+                    continue
                 # The vabsdiff4 reduction field: the denvdis table settles the values
                 # (VRed2 SIMD_MRG 0, ACC 1 - the same as the source red enum): the rule
                 # constrains itself to the valid values, the INVALID encodings refuse.
@@ -624,6 +632,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # uniform addressing is the zero placeholder plus the immediate - a real register does
         # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it
         if why.startswith('type of Ra') and (sm75_name.startswith('ld_') or sm75_name.startswith('st_') or sm75_name.startswith('ldc') or sm75_name.startswith(('ldg_', 'stg_', 'ldg_zd_', 'ld_'))):
+            return [], 'refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two'
+        # the red_uniform's Rb: the uniform addressing's second source (the same zero
+        # placeholder plus the immediate - DECISIONS-413 two)
+        if why.startswith('nothing on sm_70 for Rb') and sm75_name.startswith('red_uniform'):
+            return [], 'refused: Rb (the uniform addressing takes the zero placeholder) - DECISIONS-413 two'
             return [], 'refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two'
         if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('Imm_'):
             return [], 'refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
