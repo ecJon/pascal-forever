@@ -2,13 +2,9 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom__RaRZ	ATOM	nothing on sm_70 for sz
-atom__RaNonRZ	ATOM	nothing on sm_70 for sz
 atom_uniform__RaRZ	ATOM	nothing on sm_70 for sz
 atom_uniform__Ra32	ATOM	nothing on sm_70 for sz
 atom_uniform__Ra64	ATOM	nothing on sm_70 for sz
-atoms__RaRZ	ATOMS	nothing on sm_70 for sz
-atoms__RaNonRZ	ATOMS	nothing on sm_70 for sz
 atoms_uniform_	ATOMS	nothing on sm_70 for sz
 ld_uniform__RaRZ	I_LD	type of cop
 ld_uniform__Ra32	I_LD	type of cop
@@ -342,14 +338,6 @@ getlmembase_	GETLMEMBASE	nothing on sm_70 for Pg
 r2b_	R2B	nothing on sm_70 for mode
 s2r_	S2R	nothing on sm_70 for SRa
 setlmembase_	SETLMEMBASE	nothing on sm_70 for Pg
-suatom_imm_	SUATOM_D_CAS_IMM	type of dim
-suatom_tid_	SUATOM_D_CAS_IMM	type of dim
-suatom_reg_	SUATOM_D_CAS_IMM	type of dim
-suatom_urc_	SUATOM_D_CAS_IMM	type of dim
-suatom_cas_imm_	SUATOM_D_CAS_IMM	type of dim
-suatom_cas_tid_	SUATOM_D_CAS_IMM	type of dim
-suatom_cas_reg_	SUATOM_D_CAS_IMM	type of dim
-suatom_cas_urc_	SUATOM_D_CAS_IMM	type of dim
 suld_d_imm_	SULD_D_IMM	type of dim
 suld_d_tid_	SULD_D_IMM	type of dim
 suld_d_reg_	SULD_D_IMM	type of dim

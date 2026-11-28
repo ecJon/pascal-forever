@@ -31137,14 +31137,10 @@ pub static SM61_OPCODE_170_CANDIDATES: [u16; 3] = [
     631, 607, 608,
 ];
 /// rule_of: (sm75_class_id, sm61_class_name) for each rule in rules-sm61.tsv.
-pub static SM61_RULE_OF: [(u16, &str); 480] = [
-    (0, "ATOM"),
-    (1, "ATOM"),
+pub static SM61_RULE_OF: [(u16, &str); 468] = [
     (2, "ATOM"),
     (3, "ATOM"),
     (4, "ATOM"),
-    (18, "ATOMS"),
-    (19, "ATOMS"),
     (20, "ATOMS"),
     (33, "I_LD"),
     (34, "I_LD"),
@@ -31545,14 +31541,6 @@ pub static SM61_RULE_OF: [(u16, &str); 480] = [
     (1001, "R2B"),
     (1002, "S2R"),
     (1004, "SETLMEMBASE"),
-    (1005, "SUATOM_D_CAS_IMM"),
-    (1006, "SUATOM_D_CAS_IMM"),
-    (1007, "SUATOM_D_CAS_IMM"),
-    (1008, "SUATOM_D_CAS_IMM"),
-    (1013, "SUATOM_D_CAS_IMM"),
-    (1014, "SUATOM_D_CAS_IMM"),
-    (1015, "SUATOM_D_CAS_IMM"),
-    (1016, "SUATOM_D_CAS_IMM"),
     (1021, "SULD_D_IMM"),
     (1022, "SULD_D_IMM"),
     (1023, "SULD_D_IMM"),

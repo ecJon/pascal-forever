@@ -3,13 +3,9 @@
 # existence-checked and, where the decode corpus covers the mnemonic, anchored to the
 # words nvdisasm reads. The encodings themselves are the translator's work (nvdisasm
 # checks of produced words), not of this table.
-atom__RaRZ	ATOM	corpus 2/2
-atom__RaNonRZ	ATOM	corpus 2/2
 atom_uniform__RaRZ	ATOM	corpus 2/2
 atom_uniform__Ra32	ATOM	corpus 2/2
 atom_uniform__Ra64	ATOM	corpus 2/2
-atoms__RaRZ	ATOMS	0
-atoms__RaNonRZ	ATOMS	0
 atoms_uniform_	ATOMS	0
 ld_uniform__RaRZ	I_LD	0
 ld_uniform__Ra32	I_LD	0
@@ -410,14 +406,6 @@ nop_	NOP	corpus 30/30
 r2b_	R2B	0
 s2r_	S2R	corpus 3/3
 setlmembase_	SETLMEMBASE	0
-suatom_imm_	SUATOM_D_CAS_IMM	0
-suatom_tid_	SUATOM_D_CAS_IMM	0
-suatom_reg_	SUATOM_D_CAS_IMM	0
-suatom_urc_	SUATOM_D_CAS_IMM	0
-suatom_cas_imm_	SUATOM_D_CAS_IMM	0
-suatom_cas_tid_	SUATOM_D_CAS_IMM	0
-suatom_cas_reg_	SUATOM_D_CAS_IMM	0
-suatom_cas_urc_	SUATOM_D_CAS_IMM	0
 suld_d_imm_	SULD_D_IMM	0
 suld_d_tid_	SULD_D_IMM	0
 suld_d_reg_	SULD_D_IMM	0

@@ -1,13 +1,17 @@
 # sm_75 classes with no mechanical sm_61 target: the translator's manual work list.
 # (the alternate classes of sm_75 are not mapped, as the stock rules do not map them)
-atom_cas__RaRZ_CAS	no sm_61 class of this form
-atom_cas__RaNonRZ_CAS	no sm_61 class of this form
-atom_cas__RaRZ_CAST	no sm_61 class of this form
-atom_cas__RaNonRZ_CAST	no sm_61 class of this form
-atoms_cas__RaRZ_CAS	no sm_61 class of this form
-atoms_cas__RaNonRZ_CAS	no sm_61 class of this form
-atoms_cas__RaRZ_CAST	no sm_61 class of this form
-atoms_cas__RaNonRZ_CAST	no sm_61 class of this form
+atom__RaRZ	refused: Ra_offset (24 against 20 bits) - DECISIONS-413 two
+atom__RaNonRZ	refused: Ra_offset (24 against 20 bits) - DECISIONS-413 two
+atom_cas__RaRZ_CAS	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atom_cas__RaNonRZ_CAS	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atom_cas__RaRZ_CAST	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atom_cas__RaNonRZ_CAST	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atoms__RaRZ	refused: Ra_offset (24 against 20 bits) - DECISIONS-413 two
+atoms__RaNonRZ	refused: Ra_offset (24 against 20 bits) - DECISIONS-413 two
+atoms_cas__RaRZ_CAS	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atoms_cas__RaNonRZ_CAS	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atoms_cas__RaRZ_CAST	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atoms_cas__RaNonRZ_CAST	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
 ld__sImmOffset	no sm_61 class of this form
 ld__uImmOffset	no sm_61 class of this form
 ld_zd__sImmOffset	no sm_61 class of this form
@@ -276,8 +280,8 @@ atomg__RaNonRZ	no sm_61 mnemonic
 atomg_uniform__RaRZ	no sm_61 mnemonic
 atomg_uniform__Ra32	no sm_61 mnemonic
 atomg_uniform__Ra64	no sm_61 mnemonic
-atomg_cas__RaRZ	no sm_61 mnemonic
-atomg_cas__RaNonRZ	no sm_61 mnemonic
+atomg_cas__RaRZ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+atomg_cas__RaNonRZ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
 cctl__sImmOffset	no sm_61 class of this form
 cctl__uImmOffset	no sm_61 class of this form
 cctl__IVALL_WBALL_D_U_noSrc	no sm_61 class of this form
@@ -326,6 +330,14 @@ bar__SYNCALL_dfrBlk_noSrc_II	no sm_61 class of this form
 csmtest_bop_	no sm_61 mnemonic
 pmtrig_	no sm_61 mnemonic
 setctaid_	no sm_61 mnemonic
+suatom_imm_	refused: dim (the modeling differs) - DECISIONS-413 three
+suatom_tid_	refused: dim (the modeling differs) - DECISIONS-413 three
+suatom_reg_	refused: dim (the modeling differs) - DECISIONS-413 three
+suatom_urc_	refused: dim (the modeling differs) - DECISIONS-413 three
+suatom_cas_imm_	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+suatom_cas_tid_	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+suatom_cas_reg_	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+suatom_cas_urc_	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
 footprint_	no sm_61 mnemonic
 footprint_scr_	no sm_61 mnemonic
 footprint_b_	no sm_61 mnemonic

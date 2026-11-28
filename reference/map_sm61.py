@@ -141,10 +141,28 @@ def main():
     # the sm_75 signature letters (R register, I immediate) map onto it directly.
     shfl_forms = {'shfl__rrr': 'SHFL', 'shfl__rir': 'b_SHFL', 'shfl__rri': 'c_SHFL', 'shfl__rii': 'c_b_SHFL'}
 
+    # The decisions of DECISIONS-413.md (the ruling: option B - refuse):
+    #  the CAS family (Rd2: the compare destination would break),
+    #  the atom offset (Ra_offset: 24 bits against the 20-bit Maxwell immediate),
+    #  the suatom dimension (the modeling differs).
+    def refusal(c75_name):
+        low = c75_name.lower()
+        if 'cas' in low:
+            return 'refused: Rd2 (the CAS compare destination) - DECISIONS-413 one'
+        if low.startswith(('atom__', 'atoms__')):
+            return 'refused: Ra_offset (24 against 20 bits) - DECISIONS-413 two'
+        if low.startswith('suatom'):
+            return 'refused: dim (the modeling differs) - DECISIONS-413 three'
+        return None
+
     rows, unmapped, direct_name = [], [], 0
     checked_against_corpus = 0
     for c in m75.classes:
         if c.alternate:
+            continue
+        dec_note = refusal(c.name)
+        if dec_note:
+            unmapped.append((c.name, dec_note))
             continue
         if c.name in m61.by_name:
             direct_name += 1                      # a same-name pair would need no rule
