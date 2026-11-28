@@ -526,6 +526,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_r = {**alias_r, 'Pp': 'Pg'}
                     notes.append('Pp-Pg')
                     continue
+                # The register fields: Maxwell names them by position (RegA/RegB/RegC) where
+                # Turing names them Ra/Rb/Rc - the same fields, the same positions.
+                if key in ('Ra', 'Rb', 'Rc') and ('Reg' + key[-1]) in sb_keys:
+                    alias_s = {**alias_s, key: 'Reg' + key[-1]}
+                    alias_r = {**alias_r, key: 'Reg' + key[-1]}
+                    notes.append(key + '-Reg' + key[-1])
+                    continue
                 # The half selector: Maxwell names it halfsel (the f2f conversions' H0/H1).
                 if key == 'hsel' and 'halfsel' in sb_keys:
                     alias_s = {**alias_s, 'hsel': 'halfsel'}
