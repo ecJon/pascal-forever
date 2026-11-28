@@ -9,10 +9,15 @@ fragments span from the bases as A = Ra..Ra+3 (the 32 f16 halves of 8x4), B = Rb
 32 f16 halves of 4x8), C/D = the f32 accumulator blocks the lane layouts distribute. The
 lowering's register numbers are the bases + the per-lane offsets this prototype prints.
 
-The per-lane layout (docs/pairs.md section 1's terms): the lane L owns the A rows via its
-h and the k halves via its k bits; the output registers are the eight f32 of the rows the
-lane owns. The 8 outputs x 4 k = 32 FFMA per lane - the same count the 1688 analysis reached,
-on the family the machines actually run.
+The per-lane layout (docs/pairs.md section 1's terms; the rows_of_a/rows_of_b arrays come
+from reference/pairs_model.py, the independent validator - 1024 results, 0 wrong): the lane
+L owns the A rows via its h and the k halves via its k bits.
+
+The OPEN ITEM: the mathematical simulation of the FFMA sequence surfaced a model-dimension
+question - the ROWS_OF_A array spans rows 0-15 (a 16-row model: HMMA.884's warp fragment
+holds 16x8 with 4 f32 per lane) while the per-lane output count assumes 8 - the half-selection
+formulas need the model dimensions settled before they are final. The simulation harness is
+in this session's history.
 
 Usage: python3 -I reference/hmma_lower.py [A_REG B_REG C_REG D_REG]
 """
