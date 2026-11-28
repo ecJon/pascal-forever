@@ -25,9 +25,9 @@ ide_	IDE_DI	nothing on sm_70 for Pg
 jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
 jmp_const_	JMP	nothing on sm_70 for ConstBankAddress0(Sa_bank,Sa_addr)
 jmx_	JMX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-ret__REL	RET	nothing on sm_70 for Ra
+ret__REL	RET	refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one
 ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
-ret__ABS	RET	nothing on sm_70 for Ra
+ret__ABS	RET	refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one
 ret__ABS_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 rtt_	RTT	nothing on sm_70 for Pg
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
@@ -72,11 +72,11 @@ i2f_Rd64__CX_32b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit 
 i2f_Rd64__IU_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__IS_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__CX_64b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-hadd2__RR	hadd2__v1	nothing on sm_70 for Rc
-hfma2__RUR	HFMA2_CCST	nothing on sm_70 for Rc
-hfma2__RRR	HFMA2_CCST	nothing on sm_70 for Rc
+hadd2__RR	hadd2__v1	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
+hfma2__RUR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
+hfma2__RRR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hmul2__RR	hmul2__v1	nothing on sm_70 for Rb
-hset2__RR	hset2__v0	nothing on sm_70 for Rc
+hset2__RR	hset2__v0	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
 hsetp2__RCx	Const_HSETP2	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fadd__RRR_RR	FADD	nothing on sm_70 for Rc
@@ -162,8 +162,8 @@ isetp__RsIR_RIR	Imm_ISETP	refused: Sb (the 32-bit immediate against the 20-bit u
 isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for Pr
 isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 isetp__RUR_RUR	ISETP	nothing on sm_70 for Pr
-lea_lo_noimm__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
-lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
+lea_lo_noimm__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
+lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
 lop3_lut__RRR_RRR	LOP3_LUT_BConst	nothing on sm_70 for pop
 lop3_lut__RUR_RUR	LOP3_LUT_BConst	nothing on sm_70 for pop
 mov__RI	Imm_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

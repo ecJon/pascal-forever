@@ -649,6 +649,18 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # one ruling - the LLM workloads do not use CAS; the refusal stands).
         if why.startswith('nothing on sm_70 for Rd2'):
             return [], 'refused: Rd2 (the CAS compare destination) - DECISIONS-413 one'
+        # The return address: the Maxwell RET takes no register - the address semantics are
+        # key (the stock return_addr machinery is the stage-two frame).
+        if why.startswith('nothing on sm_70 for Ra') and sm75_name.startswith('ret'):
+            return [], 'refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one'
+        # The half-arithmetic third source (hadd2/hfma2/hmul2's Rc): a+b+c and a*b+c cannot
+        # drop the c without breaking the arithmetic - the two-step lowering is the
+        # instruction-sequence work.
+        if why.startswith('nothing on sm_70 for Rc') and sm75_name.startswith(('hadd2', 'hfma2', 'hmul2', 'hset2')):
+            return [], 'refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)'
+        # The LEA const variant: the const-bank immediate (the DECISIONS-413 two reasoning)
+        if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('LEA'):
+            return [], 'refused: Rb (the const-bank immediate) - DECISIONS-413 two'
         if (why.startswith('nothing on sm_70 for Rb') or why.startswith('nothing on sm_70 for Rc')) and sm61_name.startswith('Const'):
             return [], 'refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two'
         return [], why or 'no rule'
