@@ -307,10 +307,10 @@ vabsdiff__RuIR_RIR	Imm_VABSDIFF	nothing on sm_70 for Pu
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	nothing on sm_70 for Pu
 vabsdiff__RUR_RUR	SImm_VABSDIFF	nothing on sm_70 for Pu
 vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Pu
-cctl__sUROffset	CCTL	nothing on sm_70 for cop
-cctl__uUROffset	CCTL	nothing on sm_70 for cop
-cctll__Ra_nonRz_UR	CCTLL	nothing on sm_70 for cop
-cctll__Ra_RZ_UR	CCTLL	nothing on sm_70 for cop
+cctl__sUROffset	CCTL	sm_70 has sImm SCALE 4
+cctl__uUROffset	CCTL	type of Ra
+cctll__Ra_nonRz_UR	CCTLL	sm_70 has sImm SCALE 4
+cctll__Ra_RZ_UR	CCTLL	type of Ra
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	nothing on sm_70 for Sb_bank
 ldc__RaNonRZ	I_LDC	type of Ra
@@ -321,7 +321,7 @@ ldg_zd_uniform__RaRZ	I_LDG	type of cop
 ldg_zd_uniform__Ra32	I_LDG	type of cop
 ldg_zd_uniform__Ra64	I_LDG	type of cop
 ldl_uniform_	I_LDL	type of cop
-membar_	MEMBAR	nothing on sm_70 for sco
+membar_	MEMBAR	nothing on sm_70 for mmio
 red__RaRZ	I_RED	nothing on sm_70 for sz
 red__RaNonRZ	I_RED	nothing on sm_70 for sz
 red_uniform__RaRZ	I_RED	nothing on sm_70 for sz
@@ -370,16 +370,16 @@ sust_p_imm_	SUST_D_IMM	type of dim
 sust_p_tid_	SUST_D_IMM	type of dim
 sust_p_reg_	SUST_D_IMM	type of dim
 sust_p_urc_	SUST_D_IMM	type of dim
-tex_	TEX	nothing on sm_70 for cop
-tex_scr_	TEX	nothing on sm_70 for cop
-tex_b_	TEX	nothing on sm_70 for cop
+tex_	TEX	nothing on sm_70 for Rd2
+tex_scr_	TEX	nothing on sm_70 for Rd2
+tex_b_	TEX	nothing on sm_70 for Rd2
 tex_scr_b_	TEX	nothing on sm_70 for aoffi
-tex_b_noConst_	TEX	nothing on sm_70 for cop
+tex_b_noConst_	TEX	nothing on sm_70 for Rd2
 tex_scr_b_noConst_	TEX	nothing on sm_70 for aoffi
-tex_b_tid_	TEX	nothing on sm_70 for cop
+tex_b_tid_	TEX	nothing on sm_70 for Rd2
 tex_scr_b_tid_	TEX	nothing on sm_70 for aoffi
-tex_urc_	TEX	nothing on sm_70 for cop
-tex_scr_urc_	TEX	nothing on sm_70 for cop
+tex_urc_	TEX	nothing on sm_70 for Rd2
+tex_scr_urc_	TEX	nothing on sm_70 for Rd2
 tld4_	TLD4	nothing on sm_70 for toff
 tld4_scr_	TLD4	nothing on sm_70 for toff
 tld4_b_	TLD4	nothing on sm_70 for toff
@@ -390,26 +390,26 @@ tld4_b_tid_	TLD4	nothing on sm_70 for toff
 tld4_scr_b_tid_	TLD4	nothing on sm_70 for toff
 tld4_urc_	TLD4	nothing on sm_70 for toff
 tld4_scr_urc_	TLD4	nothing on sm_70 for toff
-tld_	TLD	nothing on sm_70 for cop
-tld_scr_	TLD	nothing on sm_70 for cop
-tld_b_	TLD	nothing on sm_70 for cop
-tld_scr_b_	TLD	nothing on sm_70 for cop
-tld_b_noConst_	TLD	nothing on sm_70 for cop
-tld_scr_b_noConst_	TLD	nothing on sm_70 for cop
-tld_b_tid_	TLD	nothing on sm_70 for cop
-tld_scr_b_tid_	TLD	nothing on sm_70 for cop
-tld_urc_	TLD	nothing on sm_70 for cop
-tld_scr_urc_	TLD	nothing on sm_70 for cop
+tld_	TLD	nothing on sm_70 for Rd2
+tld_scr_	TLD	nothing on sm_70 for Rd2
+tld_b_	TLD	nothing on sm_70 for Rd2
+tld_scr_b_	TLD	nothing on sm_70 for Rd2
+tld_b_noConst_	TLD	nothing on sm_70 for Rd2
+tld_scr_b_noConst_	TLD	nothing on sm_70 for Rd2
+tld_b_tid_	TLD	nothing on sm_70 for Rd2
+tld_scr_b_tid_	TLD	nothing on sm_70 for Rd2
+tld_urc_	TLD	nothing on sm_70 for Rd2
+tld_scr_urc_	TLD	nothing on sm_70 for Rd2
 tmml_	TMML	nothing on sm_70 for Rd2
 tmml_b_	TMML	nothing on sm_70 for Rd2
 tmml_b_noConst_	TMML	nothing on sm_70 for Rd2
 tmml_b_tid_	TMML	nothing on sm_70 for Rd2
 tmml_urc_	TMML	nothing on sm_70 for Rd2
-txd_	TXD	nothing on sm_70 for cop
-txd_b_	TXD	nothing on sm_70 for cop
-txd_b_noConst_	TXD	nothing on sm_70 for cop
-txd_b_tid_	TXD	nothing on sm_70 for cop
-txd_urc_	TXD	nothing on sm_70 for cop
+txd_	TXD	nothing on sm_70 for Rd2
+txd_b_	TXD	nothing on sm_70 for Rd2
+txd_b_noConst_	TXD	nothing on sm_70 for Rd2
+txd_b_tid_	TXD	nothing on sm_70 for Rd2
+txd_urc_	TXD	nothing on sm_70 for Rd2
 txq_	TXQ	nothing on sm_70 for Rd2
 txq_b_	TXQ	nothing on sm_70 for Rd2
 txq_b_noConst_	TXQ	nothing on sm_70 for Rd2

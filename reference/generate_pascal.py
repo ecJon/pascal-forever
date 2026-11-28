@@ -358,7 +358,8 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
 # itself (F2F_2_16 IS the f32->f16 class - the rule's target carries it), so the sm_75
 # format field is redundant. lodlc: the load/store level-of-detail class split, same.
 AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
-             'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc'}
+             'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc',
+             'cop', 'sem', 'sco', 'private'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
@@ -369,9 +370,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     dropped. Returns (rule, strategy) or (None, why)."""
     import remap
     a = mc.md75.by_name[sm75_name]
+    up_types = M.UNIFORM_TYPES + ('UniformPredicate',)
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and a.operands.get(op) is not None
-                and a.operands[op].type in M.UNIFORM_TYPES)
+                and a.operands[op].type in up_types)
     sa = remap.steps(mc.md75, mc.d75, a)
     alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
     alias_r = pair_alias(mc, sm75_name, sm61_name, relax=True)
