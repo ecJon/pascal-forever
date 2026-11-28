@@ -146,6 +146,12 @@ class Rule:
                     # runs does not see this case: the source's own enum matches the target's
                     # members by value.
                     pass
+                elif (kind == 'function' and 'SCALE 4' in key and len(fields) == 1
+                        and len(target[0]) == 1):
+                    # The instruction-offset scaling (the branch's sImm SCALE 4: the source
+                    # value counts instructions, the target field counts them the same way
+                    # with its own placement - the value moves divided by 4): conv scale4.
+                    conv = 'scale4'
                 else:
                     # The shifted encoding (the Maxwell rounding values are the Turing ones + 4:
                     # RN 0->4, RM 1->5, RP 2->6, RZ 3->7): a value-translating move the layer

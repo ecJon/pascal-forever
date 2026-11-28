@@ -243,7 +243,7 @@ def analyze_rule(mc, fc, onc, sm75_name, sm70_name, drop=(), relax=False):
     for src_fields, dst_fields, conv in rule.moves:
         src_fids = [fc.add(f) for f in src_fields]
         dst_fids = [fc.add(f) for f in dst_fields]
-        conv_id = {'raw': 0, 'register': 1, 'predicate': 2, 'signed': 3, 'shift4': 4}[conv]
+        conv_id = {'raw': 0, 'register': 1, 'predicate': 2, 'signed': 3, 'shift4': 4, 'scale4': 5}[conv]
         moves.append((src_fids, dst_fids, conv_id))
 
     allowed = []
