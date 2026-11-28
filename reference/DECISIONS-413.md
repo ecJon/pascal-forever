@@ -39,3 +39,4 @@
 - `type of Ra` 9、`width of hsel` 8、`width of ofmt` 7、`Ra_offset` 6、`Sc_offset SCALE 4` 8：宽度/类型系，按同型机制逐族推进
 - `nothing for Rb/Rc`（fadd/ffma-Const/mufu/hset2 族）：**定性**——元数差异（Maxwell FADD 二元、MUFU 单源、HSET2 二元比较 vs Turing 的多输入）：需要指令序列拆解（a+b+c → 两条），超出规则表，属翻译器运行时
 - `nothing for Pu` 57 对（uniform 变体族）：**探查结论（定稿）**——Pu 是普通 Predicate；sm_75 产物实测 Pu 有具体值（P0 等，非恒 PT）——ptxas 确实使用第二谓词，drop 不安全：**57 对拒绝**（双谓词语义需保留，谓词合成的翻译属阶段二控制流工程）
+- `width of hsel` 8 对（f2f 转换族）：**探查结论**——hsel/halfsel 的枚举值完全一致（H0=0/H1=1 两侧），Rule 的宽度分支拒绝源于字段级宽度统计差异（Python 侧 span 合并统计 48 位为多字段合并的误导），需字段级调试定位 Rule.width 分支的拒绝输入——人工调试项
