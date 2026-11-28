@@ -593,6 +593,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # truncation - DECISIONS-413 two covers it
         if why.startswith('nothing on sm_70 for Sc_offset'):
             return [], 'refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
+        # the uniform variants' Ra: the Maxwell I_LD's register field is a ZeroRegister (the
+        # uniform addressing is the zero placeholder plus the immediate - a real register does
+        # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it
+        if why.startswith('type of Ra') and sm75_name.startswith('ld_'):
+            return [], 'refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two'
         if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('Imm_'):
             return [], 'refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
         # The second predicate of the uniform variants: the sm_75 products carry real Pu values

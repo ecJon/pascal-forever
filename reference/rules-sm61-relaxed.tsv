@@ -7,11 +7,11 @@ atom_uniform__Ra32	ATOM	nothing on sm_70 for Ra_offset
 atom_uniform__Ra64	ATOM	nothing on sm_70 for Ra_offset
 atoms_uniform_	ATOMS	nothing on sm_70 for stride
 ld_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
-ld_uniform__Ra32	I_LD	type of Ra
-ld_uniform__Ra64	I_LD	type of Ra
+ld_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
+ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
-ld_zd_uniform__Ra32	I_LD	type of Ra
-ld_zd_uniform__Ra64	I_LD	type of Ra
+ld_zd_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
+ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 lds_uniform_	I_LDS	nothing on sm_70 for stride
 lds_zd_uniform_	I_LDS	nothing on sm_70 for stride
 st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset

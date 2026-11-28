@@ -168,8 +168,12 @@ class Rule:
                 if ea is not None and eb is not None and ea != eb:
                     # Two enumerations: the values that have the same names in both.
                     def names(e, v):
-                        # the member names compare case-insensitively (Maxwell RN, Turing rn)
-                        return frozenset(n.lower() for n, x in e.items() if x == v and not n.startswith('INVALID'))
+                        # the member names compare case-insensitively (Maxwell RN, Turing rn),
+                        # with the register aliases normalized (RZ is R255: the target
+                        # ZeroRegister names the value 255 RZ where the source names it R255)
+                        return frozenset(
+                            ('r255' if n.upper() == 'RZ' else n.lower())
+                            for n, x in e.items() if x == v and not n.startswith('INVALID'))
                     # subset, not equality: the target may carry alias members (F2FRound2's
                     # PASS/ROUND are RN) - the same number with the source's name among them is
                     # the same rounding.
