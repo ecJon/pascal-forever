@@ -115,6 +115,15 @@ def main():
     # analyze_rule61 applies them through the ALIAS mechanism.
     PRED_ALIASES = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd'}
 
+    # The bar family's target variants: the RED source variants target the BAR_Red forms
+    # (the reduction barrier), the ARV source the BAR_Arv forms (the arrival barrier).
+    def bar_target(c75_name):
+        if c75_name.startswith('bar__RED'):
+            return 'BAR_Red_a_b'
+        if c75_name.startswith('bar__ARV'):
+            return 'BAR_Arv_imm_a'
+        return None
+
     def pick(mn, form, src_name):
         cands = sorted(targets.get(mn, {}).get(form, []), key=lambda c: c.name)
         if not cands:
@@ -172,7 +181,7 @@ def main():
         if c.name in m61.by_name:
             direct_name += 1                      # a same-name pair would need no rule
             continue
-        tgt_name = shfl_forms.get(c.name.lower())
+        tgt_name = bar_target(c.name) or shfl_forms.get(c.name.lower())
         tgt = m61.by_name.get(tgt_name) if tgt_name else None
         if tgt is None:
             tgt = pick(c.mnemonic.lower(), form75(c.name), c.name)

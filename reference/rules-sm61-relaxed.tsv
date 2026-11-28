@@ -199,8 +199,14 @@ stg_uniform__Ra32	I_STG	refused: Ra (the uniform addressing takes the zero place
 stg_uniform__Ra64	I_STG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
-bar__RED_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op
-bar__RED_dfrBlk_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op
+bar__RED_RR_RR	BAR_Red_a_b	nothing on sm_70 for IDENTICAL(Rb,Rc)
+bar__RED_dfrBlk_RR_RR	BAR_Red_a_b	nothing on sm_70 for IDENTICAL(Rb,Rc)
+bar__RED_IR_optionalCount_IR	BAR_Red_a_b	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+bar__RED_dfrBlk_IR_optionalCount_IR	BAR_Red_a_b	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+bar__ARV_IR_IR	BAR_Arv_imm_a	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+bar__RED_II_optionalCount_II	BAR_Red_a_b	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+bar__RED_dfrBlk_II_optionalCount_II	BAR_Red_a_b	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+bar__ARV_II_II	BAR_Arv_imm_a	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 cs2r_	CS2R	nothing on sm_70 for SRa
 getlmembase_	GETLMEMBASE	nothing on sm_70 for Pg
 r2b_	R2B	nothing on sm_70 for mode
