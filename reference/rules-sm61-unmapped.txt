@@ -1,0 +1,423 @@
+# sm_75 classes with no mechanical sm_61 target: the translator's manual work list.
+# (the alternate classes of sm_75 are not mapped, as the stock rules do not map them)
+atom_cas__RaRZ_CAS	no sm_61 class of this form
+atom_cas__RaNonRZ_CAS	no sm_61 class of this form
+atom_cas__RaRZ_CAST	no sm_61 class of this form
+atom_cas__RaNonRZ_CAST	no sm_61 class of this form
+atoms_cas__RaRZ_CAS	no sm_61 class of this form
+atoms_cas__RaNonRZ_CAS	no sm_61 class of this form
+atoms_cas__RaRZ_CAST	no sm_61 class of this form
+atoms_cas__RaNonRZ_CAST	no sm_61 class of this form
+ld__sImmOffset	no sm_61 class of this form
+ld__uImmOffset	no sm_61 class of this form
+ld_zd__sImmOffset	no sm_61 class of this form
+ld_zd__uImmOffset	no sm_61 class of this form
+lds__sImmOffset	no sm_61 class of this form
+lds__uImmOffset	no sm_61 class of this form
+lds_zd__sImmOffset	no sm_61 class of this form
+lds_zd__uImmOffset	no sm_61 class of this form
+ldsm__uImmOffset	no sm_61 mnemonic
+ldsm__sImmOffset	no sm_61 mnemonic
+ldsm__URuIR	no sm_61 mnemonic
+ldsm__URsIR	no sm_61 mnemonic
+match__ANY	no sm_61 mnemonic
+match__ALL	no sm_61 mnemonic
+qspc__RaRZ	no sm_61 mnemonic
+qspc__RaNonRZ	no sm_61 mnemonic
+qspc_urb__RaRZ	no sm_61 mnemonic
+qspc_urb__Ra32	no sm_61 mnemonic
+qspc_urb__Ra64	no sm_61 mnemonic
+st__sImmOffset	no sm_61 class of this form
+st__uImmOffset	no sm_61 class of this form
+sts__sImmOffset	no sm_61 class of this form
+sts__uImmOffset	no sm_61 class of this form
+bmov_clear__Rd	no sm_61 mnemonic
+bmov_clear_bd__Bd	no sm_61 mnemonic
+bmov_clear_barrier_	no sm_61 mnemonic
+bmov_pquad__RRR	no sm_61 mnemonic
+bmov_pquad__RIR	no sm_61 mnemonic
+bmov_pquad__RCR	no sm_61 mnemonic
+bmov_pquad__RUR	no sm_61 mnemonic
+bmov_pquad__RCXR	no sm_61 mnemonic
+bmov_pquad_bar__RBR	no sm_61 mnemonic
+bmov_dst64__I	no sm_61 mnemonic
+bmov_dst64__R	no sm_61 mnemonic
+bmov_dst64__C	no sm_61 mnemonic
+bmov_dst64__UR	no sm_61 mnemonic
+bmov_dst64__CX	no sm_61 mnemonic
+bpt__noWAIT	no sm_61 class of this form
+bpt__WAIT	no sm_61 class of this form
+break_inst_	no sm_61 mnemonic
+brxu_	no sm_61 mnemonic
+bssy_	no sm_61 mnemonic
+bsync_	no sm_61 mnemonic
+call_abs__RCR	no sm_61 mnemonic
+call_abs__RIR	no sm_61 mnemonic
+call_abs__RRR	no sm_61 mnemonic
+call_abs__URIR	no sm_61 mnemonic
+call_rel__RIR	no sm_61 mnemonic
+call_rel__RRR	no sm_61 mnemonic
+call_rel__URIR	no sm_61 mnemonic
+jmxu_	no sm_61 mnemonic
+kill_	no sm_61 mnemonic
+nanosleep__R	no sm_61 mnemonic
+nanosleep__I	no sm_61 mnemonic
+nanosleep__C	no sm_61 mnemonic
+nanosleep__U	no sm_61 mnemonic
+nanosleep__CX	no sm_61 mnemonic
+nanotrap__R	no sm_61 mnemonic
+nanotrap__I	no sm_61 mnemonic
+nanotrap__C	no sm_61 mnemonic
+nanotrap__U	no sm_61 mnemonic
+nanotrap__CX	no sm_61 mnemonic
+rpcmov_dstPc_	no sm_61 mnemonic
+rpcmov_dstPc_imm_	no sm_61 mnemonic
+rpcmov_dstPc_const_	no sm_61 mnemonic
+rpcmov_dstPc_CXb_	no sm_61 mnemonic
+rpcmov_dstPc_URb_	no sm_61 mnemonic
+rpcmov_srcPc_	no sm_61 mnemonic
+rpcmov_dstPc64__Imm	no sm_61 mnemonic
+rpcmov_dstPc64__Const	no sm_61 mnemonic
+rpcmov_dstPc64__CXb	no sm_61 mnemonic
+rpcmov_dstPc64__URb	no sm_61 mnemonic
+warpsync__RRR	no sm_61 mnemonic
+warpsync__RIR	no sm_61 mnemonic
+warpsync__RCR	no sm_61 mnemonic
+warpsync__RUR	no sm_61 mnemonic
+warpsync__RCXR	no sm_61 mnemonic
+yield_inst_	no sm_61 mnemonic
+frnd__f16_R	no sm_61 mnemonic
+frnd__f16_C	no sm_61 mnemonic
+frnd__f16_I	no sm_61 mnemonic
+frnd__f32_R	no sm_61 mnemonic
+frnd__f32_C	no sm_61 mnemonic
+frnd__f32_I	no sm_61 mnemonic
+frnd__f64_R	no sm_61 mnemonic
+frnd__f64_C	no sm_61 mnemonic
+frnd__f64_I	no sm_61 mnemonic
+frnd__f16_URb	no sm_61 mnemonic
+frnd__f32_URb	no sm_61 mnemonic
+frnd__f64_URb	no sm_61 mnemonic
+frnd__f16_CXb	no sm_61 mnemonic
+frnd__f32_CXb	no sm_61 mnemonic
+frnd__f64_CXb	no sm_61 mnemonic
+hadd2__RI	no sm_61 class of this form
+hadd2__RC	no sm_61 class of this form
+hadd2__RCx	no sm_61 class of this form
+hfma2__RIR	no sm_61 class of this form
+hfma2__RCR	no sm_61 class of this form
+hfma2__RCxR	no sm_61 class of this form
+hfma2__RRI	no sm_61 class of this form
+hfma2__RRC	no sm_61 class of this form
+hfma2__RRCx	no sm_61 class of this form
+hmma__884_f16_f16	no sm_61 mnemonic
+hmma__884_f32	no sm_61 mnemonic
+hmma_x8_	no sm_61 mnemonic
+hmul2__RI	no sm_61 class of this form
+hmul2__RC	no sm_61 class of this form
+hmul2__RCx	no sm_61 class of this form
+hset2__RI	no sm_61 class of this form
+hset2__RC	no sm_61 class of this form
+hset2__RCx	no sm_61 class of this form
+f2fp__RRR	no sm_61 mnemonic
+f2fp__RCR	no sm_61 mnemonic
+f2fp__RIR	no sm_61 mnemonic
+f2fp__RUR	no sm_61 mnemonic
+f2fp__RCxR	no sm_61 mnemonic
+f2fp_merge_c__RRR	no sm_61 mnemonic
+f2fp_merge_c__RCR	no sm_61 mnemonic
+f2fp_merge_c__RIR	no sm_61 mnemonic
+f2fp_merge_c__RUR	no sm_61 mnemonic
+f2fp_merge_c__RCxR	no sm_61 mnemonic
+f2fp_merge_c__RRC	no sm_61 mnemonic
+f2fp_merge_c__RRI	no sm_61 mnemonic
+f2fp_merge_c__RRU	no sm_61 mnemonic
+f2fp_merge_c__RRCx	no sm_61 mnemonic
+f2fp_rs__RRR	no sm_61 mnemonic
+f2fp_rs__RCR	no sm_61 mnemonic
+f2fp_rs__RIR	no sm_61 mnemonic
+f2fp_rs__RUR	no sm_61 mnemonic
+f2fp_rs__RCxR	no sm_61 mnemonic
+f2fp_rs__RRC	no sm_61 mnemonic
+f2fp_rs__RRI	no sm_61 mnemonic
+f2fp_rs__RRU	no sm_61 mnemonic
+f2fp_rs__RRCx	no sm_61 mnemonic
+fsel__RRR_RRR	no sm_61 mnemonic
+fsel__RIR_RIR	no sm_61 mnemonic
+fsel__RCR_RCR	no sm_61 mnemonic
+fsel__RUR_RUR	no sm_61 mnemonic
+fsel__RCxR_RCxR	no sm_61 mnemonic
+mufu__RIR_RI	no sm_61 class of this form
+mufu__RCR_RC	no sm_61 class of this form
+mufu__RCxR_RCx	no sm_61 class of this form
+mufu_fp16__RI	no sm_61 class of this form
+mufu_fp16__RC	no sm_61 class of this form
+mufu_fp16__RCx	no sm_61 class of this form
+ald__LOGICAL_RaRZ_default	no sm_61 class of this form
+ald__PATCH_RaRZ_P_RbRZ	no sm_61 class of this form
+ald__PATCH_RaNonRZOffset_P_RbRZ	no sm_61 class of this form
+ald_UR__LOGICAL_URa_default	no sm_61 class of this form
+ald_UR__PATCH_URa_P_RbRZ	no sm_61 class of this form
+ast__LOGICAL_RaRZ	no sm_61 class of this form
+ast__PATCH_RaRZ	no sm_61 class of this form
+ast__PATCH_RaNonRZOffset	no sm_61 class of this form
+ast_UR__LOGICAL_URa	no sm_61 class of this form
+ast_UR__PATCH_RaRZ_URa	no sm_61 class of this form
+ipa_offset__IPA_Rb	no sm_61 class of this form
+ipa_offset__IPA_Ib	no sm_61 class of this form
+ipa_offset__IPA_C	no sm_61 class of this form
+ipa_ur_offset__IPA_URa_Rb	no sm_61 class of this form
+ipa_ur_offset__IPA_URa_Ib	no sm_61 class of this form
+isbewr_	no sm_61 mnemonic
+ldtram_	no sm_61 mnemonic
+bmma_88128_	no sm_61 mnemonic
+bmsk__RRR_RRR	no sm_61 mnemonic
+bmsk__RuIR_RIR	no sm_61 mnemonic
+bmsk__RCR_RCR	no sm_61 mnemonic
+bmsk__RUR_RUR	no sm_61 mnemonic
+bmsk__RCxR_RCxR	no sm_61 mnemonic
+brev__RRR_RRR	no sm_61 mnemonic
+brev__RCR_RCR	no sm_61 mnemonic
+brev__RuIR_RIR	no sm_61 mnemonic
+brev__RUR_RUR	no sm_61 mnemonic
+brev__RCxR_RCxR	no sm_61 mnemonic
+i2ip__RRR_RRR	no sm_61 mnemonic
+i2ip__RCR_RCR	no sm_61 mnemonic
+i2ip__RsIR_RIR	no sm_61 mnemonic
+i2ip__RUR_RUR	no sm_61 mnemonic
+i2ip__RCxR_RCxR	no sm_61 mnemonic
+i2ip_24__RRR_RRR	no sm_61 mnemonic
+i2ip_24__RCR_RCR	no sm_61 mnemonic
+i2ip_24__RsIR_RIR	no sm_61 mnemonic
+i2ip_24__RUR_RUR	no sm_61 mnemonic
+i2ip_24__RCxR_RCxR	no sm_61 mnemonic
+i2ip_28__RRR_RRR	no sm_61 mnemonic
+i2ip_28__RCR_RCR	no sm_61 mnemonic
+i2ip_28__RsIR_RIR	no sm_61 mnemonic
+i2ip_28__RUR_RUR	no sm_61 mnemonic
+i2ip_28__RCxR_RCxR	no sm_61 mnemonic
+iabs__RRR_R	no sm_61 mnemonic
+iabs__RsIR_I	no sm_61 mnemonic
+iabs__RCR_C	no sm_61 mnemonic
+iabs__RCxR_Cx	no sm_61 mnemonic
+iabs__RUR_UR	no sm_61 mnemonic
+iadd3_noimm__RCR_RCR	no sm_61 class of this form
+iadd3_noimm__RCxR_RCxR	no sm_61 class of this form
+iadd3_imm__RsIR_RIR	no sm_61 class of this form
+iadd3_x_noimm__RCR_RCR	no sm_61 class of this form
+iadd3_x_noimm__RCxR_RCxR	no sm_61 class of this form
+iadd3_x_imm__RIR_RIR	no sm_61 class of this form
+idp_4a__C	no sm_61 class of this form
+idp_4a__CXb	no sm_61 class of this form
+idp_2a__C	no sm_61 class of this form
+idp_2a__CXb	no sm_61 class of this form
+imma_8816_8_8_	no sm_61 mnemonic
+imma_8832_4_4_	no sm_61 mnemonic
+lea_lo_noimm__RCR_RCR	no sm_61 class of this form
+lea_lo_noimm__RCxR_RCxR	no sm_61 class of this form
+lea_lo_imm__RuIR_RIR	no sm_61 class of this form
+lea_lo_noimm_x__RCR_RCR	no sm_61 class of this form
+lea_lo_noimm_x__RCxR_RCxR	no sm_61 class of this form
+lea_lo_imm_x__RuIR_RIR	no sm_61 class of this form
+lea_hi_noimm__RCR_RCR	no sm_61 class of this form
+lea_hi_noimm__RCxR_RCxR	no sm_61 class of this form
+lea_hi_imm__RuIR_RIR	no sm_61 class of this form
+lea_hi_imm__RRuI_RRI	no sm_61 class of this form
+lea_hi_noimm_x__RCR_RCR	no sm_61 class of this form
+lea_hi_noimm_x__RCxR_RCxR	no sm_61 class of this form
+lea_hi_imm_x__RuIR_RIR	no sm_61 class of this form
+lea_hi_imm_x__RRuI_RRI	no sm_61 class of this form
+lea_hi_noimm_sx32__RCR_RCR	no sm_61 class of this form
+lea_hi_noimm_sx32__RCxR_RCxR	no sm_61 class of this form
+lea_hi_imm_sx32__RuIR_RIR	no sm_61 class of this form
+lea_hi_noimm_sx32_x__RCR_RCR	no sm_61 class of this form
+lea_hi_noimm_sx32_x__RCxR_RCxR	no sm_61 class of this form
+lea_hi_imm_sx32_x__RuIR_RIR	no sm_61 class of this form
+lop3_lut__RuIR_RIR	no sm_61 class of this form
+lop3_lut__RCR_RCR	no sm_61 class of this form
+lop3_lut__RCxR_RCxR	no sm_61 class of this form
+movm_	no sm_61 mnemonic
+plop3_lut_2out_	no sm_61 mnemonic
+plop3_lut_2out_2reg__RRR	no sm_61 mnemonic
+plop3_lut_2out_2reg__RCR	no sm_61 mnemonic
+plop3_lut_2out_2reg__RUR	no sm_61 mnemonic
+plop3_lut_2out_2reg__RCxR	no sm_61 mnemonic
+plop3_lut_2out_1reg__RRR	no sm_61 mnemonic
+plop3_lut_2out_1reg__RCR	no sm_61 mnemonic
+plop3_lut_2out_1reg__RUR	no sm_61 mnemonic
+plop3_lut_2out_1reg__RCxR	no sm_61 mnemonic
+plop3_lut_2out_uniform_	no sm_61 mnemonic
+plop3_lut_2out_3reg__RRR	no sm_61 mnemonic
+plop3_lut_2out_3reg__RCR	no sm_61 mnemonic
+plop3_lut_2out_3reg__RUR	no sm_61 mnemonic
+plop3_lut_2out_3reg__RCxR	no sm_61 mnemonic
+sgxt__RRR_RRR	no sm_61 mnemonic
+sgxt__RuIR_RIR	no sm_61 mnemonic
+sgxt__RCR_RCR	no sm_61 mnemonic
+sgxt__RUR_RUR	no sm_61 mnemonic
+sgxt__RCxR_RCxR	no sm_61 mnemonic
+shf__RuIR_RIR	no sm_61 class of this form
+shf__RRuI_RRI	no sm_61 class of this form
+shf__RCR_RCR	no sm_61 class of this form
+shf__RRC_RRC	no sm_61 class of this form
+shf__RCxR_RCxR	no sm_61 class of this form
+shf__RRCx_RRCx	no sm_61 class of this form
+scatter_	no sm_61 mnemonic
+vabsdiff4__RCR_RCR	no sm_61 class of this form
+vabsdiff4__RRC_RRC	no sm_61 class of this form
+vabsdiff4__RCxR_RCxR	no sm_61 class of this form
+vabsdiff4__RRCx_RRCx	no sm_61 class of this form
+vabsdiff__RCR_RCR	no sm_61 class of this form
+vabsdiff__RRC_RRC	no sm_61 class of this form
+vabsdiff__RCxR_RCxR	no sm_61 class of this form
+vabsdiff__RRCx_RRCx	no sm_61 class of this form
+atomg__RaRZ	no sm_61 mnemonic
+atomg__RaNonRZ	no sm_61 mnemonic
+atomg_uniform__RaRZ	no sm_61 mnemonic
+atomg_uniform__Ra32	no sm_61 mnemonic
+atomg_uniform__Ra64	no sm_61 mnemonic
+atomg_cas__RaRZ	no sm_61 mnemonic
+atomg_cas__RaNonRZ	no sm_61 mnemonic
+cctl__sImmOffset	no sm_61 class of this form
+cctl__uImmOffset	no sm_61 class of this form
+cctl__IVALL_WBALL_D_U_noSrc	no sm_61 class of this form
+cctl__IVALL_WBALL_C_noSrc	no sm_61 class of this form
+cctl__IVALL_WBALL_I_noSrc	no sm_61 class of this form
+cctll__sImmOffset	no sm_61 class of this form
+cctll__uImmOffset	no sm_61 class of this form
+cctll__IVALL_WBALL_D_U_noSrc	no sm_61 class of this form
+cctlt__IVALL	no sm_61 class of this form
+errbar_	no sm_61 mnemonic
+ldc_ur__URRzI	no sm_61 class of this form
+ldc_ur__URnonRzI	no sm_61 class of this form
+ldg__sImmOffset	no sm_61 class of this form
+ldg__uImmOffset	no sm_61 class of this form
+ldg_zd__sImmOffset	no sm_61 class of this form
+ldg_zd__uImmOffset	no sm_61 class of this form
+ldl__sImmOffset	no sm_61 class of this form
+ldl__uImmOffset	no sm_61 class of this form
+shfl__RIR	no sm_61 class of this form
+shfl__RRI	no sm_61 class of this form
+shfl__RII	no sm_61 class of this form
+stg__sImmOffset	no sm_61 class of this form
+stg__uImmOffset	no sm_61 class of this form
+stl__sImmOffset	no sm_61 class of this form
+stl__uImmOffset	no sm_61 class of this form
+bar__SYNC_RR_RR	no sm_61 class of this form
+bar__SYNC_dfrBlk_RR_RR	no sm_61 class of this form
+bar__SCAN_RR_RR	no sm_61 class of this form
+bar__SYNC_RI_optionalCount_RI	no sm_61 class of this form
+bar__SYNC_dfrBlk_RI_optionalCount_RI	no sm_61 class of this form
+bar__RED_RI_optionalCount_RI	no sm_61 class of this form
+bar__RED_dfrBlk_RI_optionalCount_RI	no sm_61 class of this form
+bar__ARV_RI_RI	no sm_61 class of this form
+bar__SCAN_RI_RI	no sm_61 class of this form
+bar__SYNC_IR_optionalCount_IR	no sm_61 class of this form
+bar__SYNC_dfrBlk_IR_optionalCount_IR	no sm_61 class of this form
+bar__RED_IR_optionalCount_IR	no sm_61 class of this form
+bar__RED_dfrBlk_IR_optionalCount_IR	no sm_61 class of this form
+bar__ARV_IR_IR	no sm_61 class of this form
+bar__SCAN_IR_IR	no sm_61 class of this form
+bar__SYNC_II_optionalCount_II	no sm_61 class of this form
+bar__SYNC_dfrBlk_II_optionalCount_II	no sm_61 class of this form
+bar__RED_II_optionalCount_II	no sm_61 class of this form
+bar__RED_dfrBlk_II_optionalCount_II	no sm_61 class of this form
+bar__ARV_II_II	no sm_61 class of this form
+bar__SCAN_II_II	no sm_61 class of this form
+bar__SYNCALL_noSrc_II	no sm_61 class of this form
+bar__SYNCALL_dfrBlk_noSrc_II	no sm_61 class of this form
+csmtest_bop_	no sm_61 mnemonic
+pmtrig_	no sm_61 mnemonic
+setctaid_	no sm_61 mnemonic
+footprint_	no sm_61 mnemonic
+footprint_scr_	no sm_61 mnemonic
+footprint_b_	no sm_61 mnemonic
+footprint_scr_b_	no sm_61 mnemonic
+footprint_b_noConst_	no sm_61 mnemonic
+footprint_scr_b_noConst_	no sm_61 mnemonic
+footprint_b_tid_	no sm_61 mnemonic
+footprint_scr_b_tid_	no sm_61 mnemonic
+footprint_uniform_	no sm_61 mnemonic
+footprint_scr_uniform_	no sm_61 mnemonic
+ttucctl_	no sm_61 mnemonic
+ttugo_	no sm_61 mnemonic
+ttuld_	no sm_61 mnemonic
+ttumacrofuse_	no sm_61 mnemonic
+ttuopen_	no sm_61 mnemonic
+ttust_	no sm_61 mnemonic
+r2ur__noOR	no sm_61 mnemonic
+r2ur__OR	no sm_61 mnemonic
+s2ur_	no sm_61 mnemonic
+ubmsk__URURUR_URUR	no sm_61 mnemonic
+ubmsk__URuIUR_URI	no sm_61 mnemonic
+ubrev__URURUR_URUR	no sm_61 mnemonic
+ubrev__URuIUR_URI	no sm_61 mnemonic
+uclea__Imm	no sm_61 mnemonic
+uclea__URb	no sm_61 mnemonic
+uflo__URURUR_URURUR	no sm_61 mnemonic
+uflo__URuIUR_URuIR	no sm_61 mnemonic
+uiadd3__URURUR_URURUR	no sm_61 mnemonic
+uiadd3__URsIUR_RIR	no sm_61 mnemonic
+uiadd3_x__URURUR_URURUR	no sm_61 mnemonic
+uiadd3_x__URsIUR_RIR	no sm_61 mnemonic
+uiadd3_64__URURUR_URURUR	no sm_61 mnemonic
+uiadd3_64__URsIUR_RIR	no sm_61 mnemonic
+uiadd3_64_x__URURUR_URURUR	no sm_61 mnemonic
+uiadd3_64_x__URsIUR_RIR	no sm_61 mnemonic
+uimad__URURUR_URURUR	no sm_61 mnemonic
+uimad__URsIUR_URIUR	no sm_61 mnemonic
+uimad__URURsI_URURI	no sm_61 mnemonic
+uimad_x__URURUR_URURUR	no sm_61 mnemonic
+uimad_x__URsIUR_URIUR	no sm_61 mnemonic
+uimad_x__URURsI_URURI	no sm_61 mnemonic
+uimad_wide__URURUR_URURUR	no sm_61 mnemonic
+uimad_wide__URsIUR_URIUR	no sm_61 mnemonic
+uimad_wide_x__URURUR_URURUR	no sm_61 mnemonic
+uimad_wide_x__URsIUR_URIUR	no sm_61 mnemonic
+uisetp__URURUR_URURUR	no sm_61 mnemonic
+uisetp__URsIUR_URIR	no sm_61 mnemonic
+uisetp_optional_upr__URURUR_URURUR	no sm_61 mnemonic
+uisetp_optional_upr__URsIUR_URIR	no sm_61 mnemonic
+uldc_imm_	no sm_61 mnemonic
+uldc_ur_offs_	no sm_61 mnemonic
+uldc_const__RCxR	no sm_61 mnemonic
+uldc_const__RCR	no sm_61 mnemonic
+uldc_ur_offset_	no sm_61 mnemonic
+ulea_lo_noimm__URURUR_URURUR	no sm_61 mnemonic
+ulea_lo_imm__URuIUR_URIUR	no sm_61 mnemonic
+ulea_lo_noimm_x__URURUR_URURUR	no sm_61 mnemonic
+ulea_lo_imm_x__URuIUR_URIUR	no sm_61 mnemonic
+ulea_hi_noimm__URURUR_URURUR	no sm_61 mnemonic
+ulea_hi_imm__RuIR_URIR	no sm_61 mnemonic
+ulea_hi_imm__RRuI_RRI	no sm_61 mnemonic
+ulea_hi_noimm_x__URURUR_URURUR	no sm_61 mnemonic
+ulea_hi_imm_x__RuIR_URIR	no sm_61 mnemonic
+ulea_hi_imm_x__RRuI_RRI	no sm_61 mnemonic
+ulea_hi_noimm_sx32__URURUR_URURUR	no sm_61 mnemonic
+ulea_hi_imm_sx32__RuIR_URIUR	no sm_61 mnemonic
+ulea_hi_noimm_sx32_x__URURUR_URURUR	no sm_61 mnemonic
+ulea_hi_imm_sx32_x__RuIR_URIUR	no sm_61 mnemonic
+ulop3_lut__URURUR_URURUR	no sm_61 mnemonic
+ulop3_lut__URuIUR_URIR	no sm_61 mnemonic
+umov__UR	no sm_61 mnemonic
+umov__UI	no sm_61 mnemonic
+up2ur__Imm	no sm_61 mnemonic
+up2ur__URb	no sm_61 mnemonic
+uplop3_lut_2out_	no sm_61 mnemonic
+uplop3_lut_2out_1reg__URURUR	no sm_61 mnemonic
+uplop3_lut_2out_2reg__URURUR	no sm_61 mnemonic
+uplop3_lut_2out_3reg__URURUR	no sm_61 mnemonic
+upopc__URURUR_URUUR	no sm_61 mnemonic
+upopc__URuIUR_URIR	no sm_61 mnemonic
+uprmt__URURUR	no sm_61 mnemonic
+uprmt__URIUR	no sm_61 mnemonic
+ur2up__Imm	no sm_61 mnemonic
+ur2up__URb	no sm_61 mnemonic
+usel__URURUR_UUU	no sm_61 mnemonic
+usel__URuIUR_URIR	no sm_61 mnemonic
+usgxt__URURUR_UUU	no sm_61 mnemonic
+usgxt__URuIUR_URIR	no sm_61 mnemonic
+ushf__URURUR_URURUR	no sm_61 mnemonic
+ushf__URuIUR_URIR	no sm_61 mnemonic
+ushf__URURuI_URRI	no sm_61 mnemonic
+voteu_	no sm_61 mnemonic

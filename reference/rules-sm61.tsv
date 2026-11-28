@@ -1,0 +1,482 @@
+# sm_75 class, sm_61 class, corpus words the target class decodes: the mechanical
+# sm_75 -> sm_61 correspondence of map_sm61.py (same mnemonic, same form), every pair
+# existence-checked and, where the decode corpus covers the mnemonic, anchored to the
+# words nvdisasm reads. The encodings themselves are the translator's work (nvdisasm
+# checks of produced words), not of this table.
+atom__RaRZ	ATOM	corpus 2/2
+atom__RaNonRZ	ATOM	corpus 2/2
+atom_uniform__RaRZ	ATOM	corpus 2/2
+atom_uniform__Ra32	ATOM	corpus 2/2
+atom_uniform__Ra64	ATOM	corpus 2/2
+atoms__RaRZ	ATOMS	0
+atoms__RaNonRZ	ATOMS	0
+atoms_uniform_	ATOMS	0
+ld_uniform__RaRZ	I_LD	0
+ld_uniform__Ra32	I_LD	0
+ld_uniform__Ra64	I_LD	0
+ld_zd_uniform__RaRZ	I_LD	0
+ld_zd_uniform__Ra32	I_LD	0
+ld_zd_uniform__Ra64	I_LD	0
+lds_uniform_	LDS	corpus 1/1
+lds_zd_uniform_	LDS	corpus 1/1
+st_uniform__RaRZ	I_ST	0
+st_uniform__Ra32	I_ST	0
+st_uniform__Ra64	I_ST	0
+sts_uniform_	STS	corpus 1/1
+bra_	BRA	corpus 13/13
+brx_	BRX	0
+exit_	EXIT	corpus 10/10
+ide_	IDE_DI	0
+jmp_imm_	JMP	0
+jmp_const_	JMP	0
+jmx_	JMX	0
+ret__REL	RET	0
+ret__REL_UR	RET	0
+ret__ABS	RET	0
+ret__ABS_UR	RET	0
+rtt_	RTT	0
+f2f_f32_upconvert__RRR_RRR	F2F_2_16	corpus 1/2
+f2f_f32_upconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
+f2f_f32_upconvert__RUR_RUR	F2F_2_16	corpus 1/2
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_R16_R_RRR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_R32_R_RRR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	corpus 0/2
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	corpus 0/2
+f2f_f32_downconvert__RRR_RRR	F2F_2_16	corpus 1/2
+f2f_f32_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
+f2f_f32_downconvert__RUR_RUR	F2F_2_16	corpus 1/2
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
+f2f_f64_downconvert__RRR_RRR	F2F_2_16	corpus 1/2
+f2f_f64_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
+f2f_f64_downconvert__RUR_RUR	F2F_2_16	corpus 1/2
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
+f2i__Rb_16b	F2I	0
+f2i__Cb_16b	Const_F2I	0
+f2i__Ib_16b	Imm_F2I	0
+f2i__URb_16b	F2I	0
+f2i__CXb_16b	Const_F2I	0
+f2i__Rb_32b	F2I	0
+f2i__Cb_32b	Const_F2I	0
+f2i__IU_32b	Imm_F2I	0
+f2i__URb_32b	F2I	0
+f2i__CXb_32b	Const_F2I	0
+f2i__Rb_64b	F2I	0
+f2i__Cb_64b	Const_F2I	0
+f2i__Ib_64b	Imm_F2I	0
+f2i__URb_64b	F2I	0
+f2i__CXb_64b	Const_F2I	0
+f2i_Rd64__Rb_16b	F2I	0
+f2i_Rd64__Cb_16b	Const_F2I	0
+f2i_Rd64__Ib_16b	Imm_F2I	0
+f2i_Rd64__URb_16b	F2I	0
+f2i_Rd64__CXb_16b	Const_F2I	0
+f2i_Rd64__Rb_32b	F2I	0
+f2i_Rd64__Cb_32b	Const_F2I	0
+f2i_Rd64__IU_32b	Imm_F2I	0
+f2i_Rd64__URb_32b	F2I	0
+f2i_Rd64__CXb_32b	Const_F2I	0
+f2i_Rd64__Rb_64b	F2I	0
+f2i_Rd64__Cb_64b	Const_F2I	0
+f2i_Rd64__Ib_64b	Imm_F2I	0
+f2i_Rd64__URb_64b	F2I	0
+f2i_Rd64__CXb_64b	Const_F2I	0
+i2f__Rb_8b	I2F	0
+i2f__Cb_8b	Const_I2F	0
+i2f__CX_8b	Const_I2F	0
+i2f__UR_8b	I2F	0
+i2f__Rb_16b	I2F	0
+i2f__Cb_16b	Const_I2F	0
+i2f__CX_16b	Const_I2F	0
+i2f__UR_16b	I2F	0
+i2f__Rb_32b	I2F	0
+i2f__Cb_32b	Const_I2F	0
+i2f__IU_32b	Imm_I2F	0
+i2f__IS_32b	Imm_I2F	0
+i2f__CX_32b	Const_I2F	0
+i2f__UR_32b	I2F	0
+i2f__Rb_64b	I2F	0
+i2f__Cb_64b	Const_I2F	0
+i2f__IU_64b	Imm_I2F	0
+i2f__IS_64b	Imm_I2F	0
+i2f__CX_64b	Const_I2F	0
+i2f__UR_64b	I2F	0
+i2f_Rd64__Rb_8b	I2F	0
+i2f_Rd64__Cb_8b	Const_I2F	0
+i2f_Rd64__CX_8b	Const_I2F	0
+i2f_Rd64__UR_8b	I2F	0
+i2f_Rd64__Rb_16b	I2F	0
+i2f_Rd64__Cb_16b	Const_I2F	0
+i2f_Rd64__CX_16b	Const_I2F	0
+i2f_Rd64__UR_16b	I2F	0
+i2f_Rd64__Rb_32b	I2F	0
+i2f_Rd64__Cb_32b	Const_I2F	0
+i2f_Rd64__IU_32b	Imm_I2F	0
+i2f_Rd64__IS_32b	Imm_I2F	0
+i2f_Rd64__CX_32b	Const_I2F	0
+i2f_Rd64__UR_32b	I2F	0
+i2f_Rd64__Rb_64b	I2F	0
+i2f_Rd64__Cb_64b	Const_I2F	0
+i2f_Rd64__IU_64b	Imm_I2F	0
+i2f_Rd64__IS_64b	Imm_I2F	0
+i2f_Rd64__CX_64b	Const_I2F	0
+i2f_Rd64__UR_64b	I2F	0
+hadd2__RR	hadd2__v1	corpus 2/2
+hadd2__RU	hadd2__v1	corpus 2/2
+hfma2__RUR	HFMA2_CCST	corpus 1/1
+hfma2__RRR	HFMA2_CCST	corpus 1/1
+hfma2__RRU	HFMA2_CCST	corpus 1/1
+hmul2__RR	hmul2__v1	corpus 1/1
+hmul2__RU	hmul2__v1	corpus 1/1
+hset2__RR	hset2__v0	0
+hset2__RU	hset2__v0	0
+hsetp2__RR	HSETP2	0
+hsetp2__RI	Imm_HSETP2	0
+hsetp2__RC	Const_HSETP2	0
+hsetp2__RU	HSETP2	0
+hsetp2__RCx	Const_HSETP2	0
+fadd__RRR_RR	FADD	corpus 6/7
+fadd__RRI_RI	Imm_FADD	corpus 1/7
+fadd__RRC_RC	Const_FADD	corpus 0/7
+fadd__RRCx_RCx	Const_FADD	corpus 0/7
+fadd__RRU_RU	FADD	corpus 6/7
+fchk__RRR_RR	FCHK	0
+fchk__RIR_RI	Imm_FCHK	0
+fchk__RCR_RC	Const_FCHK	0
+fchk__RUR_RU	FCHK	0
+fchk__RCxR_RCx	Const_FCHK	0
+ffma__RIR_RIR	Imm_FFMA	corpus 0/3
+ffma__RCR_RCR	Const1_FFMA	corpus 0/3
+ffma__RUR_RUR	FFMA	corpus 3/3
+ffma__RCxR_RCxR	Const1_FFMA	corpus 0/3
+ffma__RRR_RRR	FFMA	corpus 3/3
+ffma__RRI_RRI	Imm_FFMA	corpus 0/3
+ffma__RRC_RRC	Const1_FFMA	corpus 0/3
+ffma__RRU_RRU	FFMA	corpus 3/3
+ffma__RRCx_RRCx	Const1_FFMA	corpus 0/3
+fmnmx__RRR_RRR	FMNMX	corpus 0/2
+fmnmx__RIR_RIR	Imm_FMNMX	corpus 2/2
+fmnmx__RCR_RCR	Const_FMNMX	corpus 0/2
+fmnmx__RUR_RUR	FMNMX	corpus 0/2
+fmnmx__RCxR_RCxR	Const_FMNMX	corpus 0/2
+fmul__RRR_RR	FMUL	corpus 3/8
+fmul__RIR_RI	Imm_FMUL	corpus 5/8
+fmul__RCR_RC	Const_FMUL	corpus 0/8
+fmul__RCxR_RCx	Const_FMUL	corpus 0/8
+fmul__RUR_RU	FMUL	corpus 3/8
+fset__RRR_RRR	FSET	corpus 0/2
+fset__RIR_RIR	Imm_FSET	corpus 2/2
+fset__RCR_RCR	Const_FSET	corpus 0/2
+fset__RUR_RUR	FSET	corpus 0/2
+fset__RCxR_RCxR	Const_FSET	corpus 0/2
+fsetp__RRR_RRR	FSETP	corpus 2/9
+fsetp__RIR_RIR	Imm_FSETP	corpus 7/9
+fsetp__RCR_RCR	Const_FSETP	corpus 0/9
+fsetp__RUR_RUR	FSETP	corpus 2/9
+fsetp__RCxR_RCxR	Const_FSETP	corpus 0/9
+fswzadd_	FSWZADD	0
+mufu__RRR_RR	MUFU	corpus 4/4
+mufu__RUR_RU	MUFU	corpus 4/4
+mufu_fp16__RR	MUFU	corpus 4/4
+mufu_fp16__RU	MUFU	corpus 4/4
+dadd__RRR_RR	DADD	corpus 2/2
+dadd__RRsI_RI	Imm_DADD	corpus 0/2
+dadd__RRC_RC	Const_DADD	corpus 0/2
+dadd__RRCx_RCx	Const_DADD	corpus 0/2
+dadd__RRU_RU	DADD	corpus 2/2
+dfma__RsIR_RIR	Imm_DFMA	corpus 1/18
+dfma__RCR_RCR	Const1_DFMA	corpus 4/18
+dfma__RUR_RUR	DFMA	corpus 13/18
+dfma__RCxR_RCxR	Const1_DFMA	corpus 4/18
+dfma__RRR_RRR	DFMA	corpus 13/18
+dfma__RRsI_RRI	Imm_DFMA	corpus 1/18
+dfma__RRC_RRC	Const1_DFMA	corpus 4/18
+dfma__RRU_RRU	DFMA	corpus 13/18
+dfma__RRCx_RRCx	Const1_DFMA	corpus 4/18
+dmul__RRR_RR	DMUL	corpus 6/7
+dmul__RsIR_RI	Imm_DMUL	corpus 1/7
+dmul__RCR_RC	Const_DMUL	corpus 0/7
+dmul__RCxR_RCx	Const_DMUL	corpus 0/7
+dmul__RUR_RU	DMUL	corpus 6/7
+dsetp__RRR_RR	DSETP	corpus 2/2
+dsetp__RRsI_RI	Imm_DSETP	corpus 0/2
+dsetp__RRC_RC	Const_DSETP	corpus 0/2
+dsetp__RRCx_RCx	Const_DSETP	corpus 0/2
+dsetp__RRU_RU	DSETP	corpus 2/2
+al2p__RaRZ	AL2P	0
+al2p__RaNonRZ	AL2P	0
+ald_PHYS_	ALD	0
+ast_PHYS_	AST	0
+ipa_	IPA_1	0
+ipa_ur_	IPA_1	0
+isberd_	ISBERD	0
+out__EMIT_Rb	Imm_OUT	0
+out__EMIT_Imm	Imm_OUT	0
+out__EMIT_URb	Imm_OUT	0
+out__CUT	Const_OUT	0
+out__FINAL	Imm_OUT	0
+pixld_	I_PIXLD	0
+flo__RRR_RRR	FLO	corpus 1/1
+flo__RuIR_RIR	Imm_FLO	corpus 0/1
+flo__RCR_RCR	Const_FLO	corpus 0/1
+flo__RUR_RUR	FLO	corpus 1/1
+flo__RCxR_RCxR	Const_FLO	corpus 0/1
+i2i__RRR_RRR	I2I	corpus 0/1
+i2i__RCR_RCR	Const_I2I	corpus 1/1
+i2i__RsIR_RIR	Imm_I2I	corpus 0/1
+i2i__RUR_RUR	I2I	corpus 0/1
+i2i__RCxR_RCxR	Const_I2I	corpus 1/1
+iadd3_noimm__RRR_RRR	IADD3	corpus 8/10
+iadd3_noimm__RUR_RUR	IADD3	corpus 8/10
+iadd3_x_noimm__RRR_RRR	IADD3	corpus 8/10
+iadd3_x_noimm__RUR_RUR	IADD3	corpus 8/10
+idp_4a__R	IDP_4A	corpus 3/3
+idp_4a__URb	IDP_4A	corpus 3/3
+idp_2a__R	IDP_4A	corpus 3/3
+idp_2a__URb	IDP_4A	corpus 3/3
+imad__RRR_RRR	IMAD	0
+imad__RsIR_RIR	Imm_IMAD	0
+imad__RCR_RCR	Const1_IMAD	0
+imad__RUR_RUR	IMAD	0
+imad__RCxR_RCxR	Const1_IMAD	0
+imad__RRsI_RRI	Imm_IMAD	0
+imad__RRC_RRC	Const1_IMAD	0
+imad__RRU_RRU	IMAD	0
+imad__RRCx_RRCx	Const1_IMAD	0
+imad_x__RRR_RRR	IMAD	0
+imad_x__RsIR_RIR	Imm_IMAD	0
+imad_x__RCR_RCR	Const1_IMAD	0
+imad_x__RUR_RUR	IMAD	0
+imad_x__RCxR_RCxR	Const1_IMAD	0
+imad_x__RRsI_RRI	Imm_IMAD	0
+imad_x__RRC_RRC	Const1_IMAD	0
+imad_x__RRU_RRU	IMAD	0
+imad_x__RRCx_RRCx	Const1_IMAD	0
+imad_wide__RRR_RRR	IMAD	0
+imad_wide__RsIR_RIR	Imm_IMAD	0
+imad_wide__RUR_RUR	IMAD	0
+imad_wide__RCxR_RCxR	Const1_IMAD	0
+imad_wide__RCR_RCR	Const1_IMAD	0
+imad_wide__RRC_RRC	Const1_IMAD	0
+imad_wide__RRU_RRU	IMAD	0
+imad_wide__RRCx_RRCx	Const1_IMAD	0
+imad_wide_x__RRR_RRR	IMAD	0
+imad_wide_x__RsIR_RIR	Imm_IMAD	0
+imad_wide_x__RUR_RUR	IMAD	0
+imad_wide_x__RCxR_RCxR	Const1_IMAD	0
+imad_wide_x__RCR_RCR	Const1_IMAD	0
+imad_wide_x__RRC_RRC	Const1_IMAD	0
+imad_wide_x__RRU_RRU	IMAD	0
+imad_wide_x__RRCx_RRCx	Const1_IMAD	0
+imad_hi__RRR_RRR	IMAD	0
+imad_hi__RsIR_RIR	Imm_IMAD	0
+imad_hi__RUR_RUR	IMAD	0
+imad_hi__RCxR_RCxR	Const1_IMAD	0
+imad_hi__RCR_RCR	Const1_IMAD	0
+imad_hi__RRC_RRC	Const1_IMAD	0
+imad_hi__RRU_RRU	IMAD	0
+imad_hi__RRCx_RRCx	Const1_IMAD	0
+imad_hi_x__RRR_RRR	IMAD	0
+imad_hi_x__RsIR_RIR	Imm_IMAD	0
+imad_hi_x__RUR_RUR	IMAD	0
+imad_hi_x__RCxR_RCxR	Const1_IMAD	0
+imad_hi_x__RCR_RCR	Const1_IMAD	0
+imad_hi_x__RRC_RRC	Const1_IMAD	0
+imad_hi_x__RRU_RRU	IMAD	0
+imad_hi_x__RRCx_RRCx	Const1_IMAD	0
+imnmx__RRR_RRR	IMNMX	corpus 0/4
+imnmx__RCR_RCR	Const_IMNMX	corpus 4/4
+imnmx__RsIR_RIR	Imm_IMNMX	corpus 0/4
+imnmx__RUR_RUR	IMNMX	corpus 0/4
+imnmx__RCxR_RCxR	Const_IMNMX	corpus 4/4
+isetp__RRR_RRR	ISETP	corpus 7/14
+isetp__RsIR_RIR	Imm_ISETP	corpus 3/14
+isetp__RCR_RCR	Const_ISETP	corpus 4/14
+isetp__RCxR_RCxR	Const_ISETP	corpus 4/14
+isetp__RUR_RUR	ISETP	corpus 7/14
+lea_lo_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_lo_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_lo_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_lo_noimm_x__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_x__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_sx32__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_sx32__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_sx32_x__RRR_RRR	LEA_HI_REG	corpus 2/2
+lea_hi_noimm_sx32_x__RUR_RUR	LEA_HI_REG	corpus 2/2
+lop3_lut__RRR_RRR	LOP3_LUT_BConst	corpus 4/4
+lop3_lut__RUR_RUR	LOP3_LUT_BConst	corpus 4/4
+mov__RR	MOV	corpus 24/64
+mov__RI	Imm_MOV	corpus 0/64
+mov__RC	Const_MOV	corpus 40/64
+mov__RU	MOV	corpus 24/64
+mov__RCx	Const_MOV	corpus 40/64
+p2r__RRR_RRR	P2R	0
+p2r__RsIR_RIR	Imm_P2R	0
+p2r__RCR_RCR	Const_P2R	0
+p2r__RCxR_RCxR	Const_P2R	0
+p2r__RUR_RUR	P2R	0
+popc__RRR_RRR	POPC	corpus 1/1
+popc__RuIR_RIR	Imm_POPC	corpus 0/1
+popc__RCR_RCR	Const_POPC	corpus 0/1
+popc__RUR_RUR	POPC	corpus 1/1
+popc__RCxR_RCxR	Const_POPC	corpus 0/1
+prmt__RRR_RRR	PRMT	corpus 0/1
+prmt__RuIR_RIR	Imm_PRMT	corpus 1/1
+prmt__RCR_RCR	Const1_PRMT	corpus 0/1
+prmt__RCxR_RCxR	Const1_PRMT	corpus 0/1
+prmt__RUR_RUR	PRMT	corpus 0/1
+prmt__RRuI_RRI	Imm_PRMT	corpus 1/1
+prmt__RRC_RRC	Const1_PRMT	corpus 0/1
+prmt__RRCx_RRCx	Const1_PRMT	corpus 0/1
+prmt__RRU_RRU	PRMT	corpus 0/1
+r2p__RRR	R2P	0
+r2p__RIR	Imm_R2P	0
+r2p__RCR	Const_R2P	0
+r2p__RUR	R2P	0
+r2p__RCxR	Const_R2P	0
+sel__RRR_RRR	SEL	corpus 5/10
+sel__RuIR_RIR	Imm_SEL	corpus 0/10
+sel__RCR_RCR	Const_SEL	corpus 5/10
+sel__RUR_RUR	SEL	corpus 5/10
+sel__RCxR_RCxR	Const_SEL	corpus 5/10
+shf__RRR_RRR	SHF_L_reg	corpus 1/2
+shf__RUR_RUR	SHF_L_reg	corpus 1/2
+shf__RRU_RRU	SHF_L_reg	corpus 1/2
+vabsdiff4__RRR_RRR	SImm_VABSDIFF4	0
+vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	0
+vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	0
+vabsdiff4__RUR_RUR	SImm_VABSDIFF4	0
+vabsdiff4__RRU_RRU	SImm_VABSDIFF4	0
+vabsdiff__RRR_RRR	SImm_VABSDIFF	0
+vabsdiff__RuIR_RIR	Imm_VABSDIFF	0
+vabsdiff__RRuI_RRI	Imm_VABSDIFF	0
+vabsdiff__RUR_RUR	SImm_VABSDIFF	0
+vabsdiff__RRU_RRU	SImm_VABSDIFF	0
+vote_	VOTE	corpus 3/3
+cctl__sUROffset	CCTL	0
+cctl__uUROffset	CCTL	0
+cctll__Ra_nonRz_UR	CCTLL	0
+cctll__Ra_RZ_UR	CCTLL	0
+cctlt__Rb	CCTLT_IDX	0
+cctlt__const	CCTLT_IDX	0
+cctlt__URb	CCTLT_IDX	0
+ldc__RaRZ	I_LDC	0
+ldc__RaNonRZ	I_LDC	0
+ldg_uniform__RaRZ	LDG	corpus 7/7
+ldg_uniform__Ra32	LDG	corpus 7/7
+ldg_uniform__Ra64	LDG	corpus 7/7
+ldg_zd_uniform__RaRZ	LDG	corpus 7/7
+ldg_zd_uniform__Ra32	LDG	corpus 7/7
+ldg_zd_uniform__Ra64	LDG	corpus 7/7
+ldl_uniform_	I_LDL	0
+membar_	MEMBAR	corpus 2/2
+red__RaRZ	I_RED	0
+red__RaNonRZ	I_RED	0
+red_uniform__RaRZ	I_RED	0
+red_uniform__Ra32	I_RED	0
+red_uniform__Ra64	I_RED	0
+shfl__RRR	b_SHFL	corpus 5/10
+stg_uniform__RaRZ	STG	corpus 14/14
+stg_uniform__Ra32	STG	corpus 14/14
+stg_uniform__Ra64	STG	corpus 14/14
+stl_uniform_	I_STL	0
+b2r__BAR	B2R_BAR	0
+b2r__WARP	B2R_BAR	0
+b2r__RESULT	B2R_BAR	0
+bar__ARV_RR_RR	BAR_Arv_imm_a	corpus 1/1
+bar__RED_RR_RR	BAR_Arv_imm_a	corpus 1/1
+bar__RED_dfrBlk_RR_RR	BAR_Arv_imm_a	corpus 1/1
+cs2r_	CS2R	0
+depbar__noLE	DEPBAR_LE	corpus 1/1
+depbar__LE	DEPBAR_LE	corpus 1/1
+getlmembase_	GETLMEMBASE	0
+lepc_	LEPC	0
+nop_	NOP	corpus 30/30
+r2b_	R2B	0
+s2r_	S2R	corpus 3/3
+setlmembase_	SETLMEMBASE	0
+suatom_imm_	SUATOM_D_CAS_IMM	0
+suatom_tid_	SUATOM_D_CAS_IMM	0
+suatom_reg_	SUATOM_D_CAS_IMM	0
+suatom_urc_	SUATOM_D_CAS_IMM	0
+suatom_cas_imm_	SUATOM_D_CAS_IMM	0
+suatom_cas_tid_	SUATOM_D_CAS_IMM	0
+suatom_cas_reg_	SUATOM_D_CAS_IMM	0
+suatom_cas_urc_	SUATOM_D_CAS_IMM	0
+suld_d_imm_	SULD_D_IMM	0
+suld_d_tid_	SULD_D_IMM	0
+suld_d_reg_	SULD_D_IMM	0
+suld_d_urc_	SULD_D_IMM	0
+suld_p_imm_	SULD_D_IMM	0
+suld_p_tid_	SULD_D_IMM	0
+suld_p_reg_	SULD_D_IMM	0
+suld_p_urc_	SULD_D_IMM	0
+sured_imm_	SURED_D_IMM	0
+sured_tid_	SURED_D_IMM	0
+sured_reg_	SURED_D_IMM	0
+sured_urc_	SURED_D_IMM	0
+sust_d_imm_	SUST_D_IMM	0
+sust_d_tid_	SUST_D_IMM	0
+sust_d_reg_	SUST_D_IMM	0
+sust_d_urc_	SUST_D_IMM	0
+sust_p_imm_	SUST_D_IMM	0
+sust_p_tid_	SUST_D_IMM	0
+sust_p_reg_	SUST_D_IMM	0
+sust_p_urc_	SUST_D_IMM	0
+tex_	TEX	0
+tex_scr_	TEX	0
+tex_b_	TEX	0
+tex_scr_b_	TEX	0
+tex_b_noConst_	TEX	0
+tex_scr_b_noConst_	TEX	0
+tex_b_tid_	TEX	0
+tex_scr_b_tid_	TEX	0
+tex_urc_	TEX	0
+tex_scr_urc_	TEX	0
+tld4_	TLD4	0
+tld4_scr_	TLD4	0
+tld4_b_	TLD4	0
+tld4_scr_b_	TLD4	0
+tld4_b_noConst_	TLD4	0
+tld4_scr_b_noConst_	TLD4	0
+tld4_b_tid_	TLD4	0
+tld4_scr_b_tid_	TLD4	0
+tld4_urc_	TLD4	0
+tld4_scr_urc_	TLD4	0
+tld_	TLD	0
+tld_scr_	TLD	0
+tld_b_	TLD	0
+tld_scr_b_	TLD	0
+tld_b_noConst_	TLD	0
+tld_scr_b_noConst_	TLD	0
+tld_b_tid_	TLD	0
+tld_scr_b_tid_	TLD	0
+tld_urc_	TLD	0
+tld_scr_urc_	TLD	0
+tmml_	TMML	0
+tmml_b_	TMML	0
+tmml_b_noConst_	TMML	0
+tmml_b_tid_	TMML	0
+tmml_urc_	TMML	0
+txd_	TXD	0
+txd_b_	TXD	0
+txd_b_noConst_	TXD	0
+txd_b_tid_	TXD	0
+txd_urc_	TXD	0
+txq_	TXQ	0
+txq_b_	TXQ	0
+txq_b_noConst_	TXQ	0
+txq_b_tid_	TXQ	0
+txq_urc_	TXQ	0
