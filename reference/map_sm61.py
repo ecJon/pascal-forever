@@ -136,6 +136,11 @@ def main():
         # ties go to the alphabetically first class (cands are sorted by name)
         return max(cands, key=hits)
 
+    # The SHFL family: the sm_57 prefixes name the immediate operands (b_SHFL = the b operand
+    # immediate, c_SHFL = the c operand immediate, c_b_SHFL = both), so the form is two-dimensional:
+    # the sm_75 signature letters (R register, I immediate) map onto it directly.
+    shfl_forms = {'shfl__rrr': 'SHFL', 'shfl__rir': 'b_SHFL', 'shfl__rri': 'c_SHFL', 'shfl__rii': 'c_b_SHFL'}
+
     rows, unmapped, direct_name = [], [], 0
     checked_against_corpus = 0
     for c in m75.classes:
@@ -144,7 +149,10 @@ def main():
         if c.name in m61.by_name:
             direct_name += 1                      # a same-name pair would need no rule
             continue
-        tgt = pick(c.mnemonic.lower(), form75(c.name), c.name)
+        tgt_name = shfl_forms.get(c.name.lower())
+        tgt = m61.by_name.get(tgt_name) if tgt_name else None
+        if tgt is None:
+            tgt = pick(c.mnemonic.lower(), form75(c.name), c.name)
         reason = None
         if tgt is None:
             if c.mnemonic.lower() not in targets:

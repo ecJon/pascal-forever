@@ -37,3 +37,13 @@ class Machine61(MC.Machine):
         self._cache = {75: {}, 70: {}}
         self._rules = {}
         self._uses = {}
+
+    def rule(self, a, b, drop=(), relax=False):
+        """The rule from sm_75 class `a` to sm_61 class `b` (names), or None when their fields do
+        not correspond. `drop`: fields of `a` left to the caller. `relax`: the target operand
+        types the Maxwell descriptions leave undeclared stand in by kind and width."""
+        key = (a, b, drop, relax)
+        if key not in self._rules:
+            r = remap.Rule(self.md75, self.d75, self.md75.by_name[a], self.md70, self.d70, self.md70.by_name[b], drop, relax) if b in self.md70.by_name else None
+            self._rules[key] = r if r is not None and r.ok else None
+        return self._rules[key]

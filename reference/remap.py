@@ -76,8 +76,21 @@ def default_raw(md, c, name):
     return 0
 
 
+def operand_of(c, name):
+    """The operand `name` of a class, by exact name or, failing that, case-insensitively: the
+    Maxwell-family descriptions write the same operand as `CWMode` in the ENCODING and `cwmode`
+    in the FORMAT (the sm_70/sm_75 ones are consistent, so nothing changes for them)."""
+    o = c.operands.get(name)
+    if o is None:
+        low = name.lower()
+        for n, o2 in c.operands.items():
+            if n.lower() == low:
+                return o2
+    return o
+
+
 class Rule:
-    def __init__(self, md75, d75, a, md70, d70, b, drop=()):
+    def __init__(self, md75, d75, a, md70, d70, b, drop=(), relax=False):
         """`drop`: fields of the sm_75 class that the caller deals with itself (they are in
         `self.dropped`, by what they hold)."""
         self.a, self.b, self.ok, self.why, self.allowed = a, b, True, '', []
@@ -97,7 +110,7 @@ class Rule:
             if kind == 'operand' and o is not None and md75.enums.get(o.type) is not None and len(set(md75.enums[o.type].values())) == 1:
                 # A modifier with one value. Where sm_70 has no such field, or one with a single value
                 # too, sm_70's own default stands for it; where sm_70's has several, it is carried over.
-                other = b.operands.get(ordinary(operand))
+                other = operand_of(b, ordinary(operand))
                 if target is None or other is None or md70.enums.get(other.type) is None or len(set(md70.enums[other.type].values())) == 1:
                     continue
             if target is None and ALIAS.get(key) in sb:
@@ -107,7 +120,7 @@ class Rule:
                 self.ok, self.why = False, 'nothing on sm_70 for %s' % key
                 return
             if conv == 'raw' and [len(f) for f in fields] != [len(f) for f in target[0]]:
-                other = b.operands.get(ordinary(operand)) if operand else None
+                other = operand_of(b, ordinary(operand)) if operand else None
                 if (kind == 'operand' and o is not None and other is not None and o.type == other.type == 'SImm'
                         and len(fields) == len(target[0]) == 1 and len(fields[0]) < len(target[0][0])
                         and (o.args or '').partition('/')[2] == (other.args or '').partition('/')[2]):
@@ -119,7 +132,11 @@ class Rule:
                     return
             if conv == 'raw' and kind == 'operand':
                 # The same type, or enumerations with the same values.
-                ta, tb = a.operands[operand], b.operands[ALIAS.get(operand, ordinary(operand)) if ordinary(operand) not in b.operands else ordinary(operand)]
+                tb_name = ALIAS.get(operand, ordinary(operand)) if ordinary(operand) not in b.operands else ordinary(operand)
+                ta, tb = a.operands[operand], operand_of(b, tb_name)
+                if tb is None:
+                    self.ok, self.why = False, 'no operand %s on sm_70' % tb_name
+                    return
                 ea, eb = md75.enums.get(ta.type), md70.enums.get(tb.type)
                 if ea is not None and eb is not None and ea != eb:
                     # Two enumerations: the values that have the same names in both.
@@ -130,6 +147,10 @@ class Rule:
                         self.ok, self.why = False, 'type of %s' % key
                         return
                     self.allowed.append((fields[0], same))
+                elif relax and eb is None:
+                    # The Maxwell descriptions declare no type for this operand: the kinds and the
+                    # width checked above stand in for the type check.
+                    pass
                 elif (ea, ta.args if ea is None else None) != (eb, tb.args if eb is None else None):
                     self.ok, self.why = False, 'type of %s' % key
                     return

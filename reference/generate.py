@@ -227,7 +227,7 @@ def analyze_class(md, dec, sets, c, fc, onc):
 
 # ---- Rule analysis ------------------------------------------------------------------------------------
 
-def analyze_rule(mc, fc, onc, sm75_name, sm70_name, drop=()):
+def analyze_rule(mc, fc, onc, sm75_name, sm70_name, drop=(), relax=False):
     """Pre-compute a Rule for the Rust tables."""
     md75, d75 = mc.md75, mc.d75
     md70, d70 = mc.md70, mc.d70
@@ -235,7 +235,7 @@ def analyze_rule(mc, fc, onc, sm75_name, sm70_name, drop=()):
         return None
     a = md75.by_name[sm75_name]
     b = md70.by_name[sm70_name]
-    rule = remap.Rule(md75, d75, a, md70, d70, b, drop)
+    rule = remap.Rule(md75, d75, a, md70, d70, b, drop, relax)
     if not rule.ok:
         return None
 

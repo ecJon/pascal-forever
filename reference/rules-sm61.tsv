@@ -387,7 +387,10 @@ red__RaNonRZ	I_RED	0
 red_uniform__RaRZ	I_RED	0
 red_uniform__Ra32	I_RED	0
 red_uniform__Ra64	I_RED	0
-shfl__RRR	b_SHFL	corpus 5/10
+shfl__RRR	SHFL	corpus 0/10
+shfl__RIR	b_SHFL	corpus 5/10
+shfl__RRI	c_SHFL	corpus 1/10
+shfl__RII	c_b_SHFL	corpus 4/10
 stg_uniform__RaRZ	I_STG	corpus 0/14
 stg_uniform__Ra32	I_STG	corpus 0/14
 stg_uniform__Ra64	I_STG	corpus 0/14

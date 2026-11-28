@@ -299,7 +299,7 @@ def emit_classes(f, classes_61, fc, onc):
     f.write('\n'.join(lines))
 
 
-def pair_alias(mc, sm75_name, sm61_name):
+def pair_alias(mc, sm75_name, sm61_name, relax=False):
     """The operand-key aliases of a pair that the name matching leaves over: the remaining source
     and target fields pair up by kind, width and enum member names (the descriptions name the same
     field differently on Maxwell: op against AtomOp, sz against SQInteger...). Greedy first fit."""
@@ -309,7 +309,7 @@ def pair_alias(mc, sm75_name, sm61_name):
     sb = remap.steps(mc.md70, mc.d70, b)
 
     def enum_names(md, c, operand):
-        o = c.operands.get(operand)
+        o = remap.operand_of(c, operand)
         if o is None:
             return None
         e = md.enums.get(o.type)
@@ -339,9 +339,9 @@ def pair_alias(mc, sm75_name, sm61_name):
             if kind == 'operand':
                 es = enum_names(mc.md75, a, sop)
                 et = enum_names(mc.md70, b, top)
-                if (es is None) != (et is None):
+                if es is not None and et is not None and es != et:
                     continue
-                if es is not None and es != et:
+                if not relax and (es is None) != (et is None):
                     continue
             alias[sk] = tk
             taken.add(tk)
@@ -351,36 +351,36 @@ def pair_alias(mc, sm75_name, sm61_name):
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     """A rule for the Rust tables, with the Maxwell correspondence layered on the stock one:
-    the name matching first, then the structural aliases of pair_alias, and, when the only
-    failures are uniform-predicate writes (Pascal has none), those fields dropped."""
+    the name matching first, then the structural aliases of pair_alias, then the relaxed
+    matching (the target operand types Maxwell leaves undeclared stand in by kind and width),
+    and, when the only failures are uniform-predicate writes (Pascal has none), those fields
+    dropped. Returns (rule, strategy) or (None, why)."""
     import remap
-    r = analyze_rule(mc, fc, onc, sm75_name, sm61_name)
-    if r is not None:
-        return r
+    a = mc.md75.by_name[sm75_name]
+    ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
+                if kind == 'operand' and a.operands.get(op) is not None
+                and a.operands[op].type in M.UNIFORM_TYPES)
 
     saved_alias = dict(remap.ALIAS)
     try:
-        alias = pair_alias(mc, sm75_name, sm61_name)
-        if alias:
-            remap.ALIAS = {**saved_alias, **alias}
-            r = analyze_rule(mc, fc, onc, sm75_name, sm61_name)
-        if r is None:
-            # A uniform-predicate write has no Pascal counterpart: the caller deals with it.
-            a = mc.md75.by_name[sm75_name]
-            ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
-                        if kind == 'operand' and a.operands.get(op) is not None
-                        and a.operands[op].type in M.UNIFORM_TYPES)
-            if ups:
-                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=ups)
-            elif alias:
-                alias2 = dict(alias)
-                alias2.update({k: v for k, v in alias.items()})
-                remap.ALIAS = {**saved_alias, **alias2}
-                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=ups if ups else ())
-        if r is None:
-            return None
-        # The rule_of of the stock machinery keys by source name; the emitter reads r['sm70_name'].
-        return r
+        strategies = [
+            ('stock', dict(remap.ALIAS), (), False),
+            ('alias', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name)}, (), False),
+            ('alias+updrop', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name)}, ups, False),
+            ('relaxed', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name, relax=True)}, (), True),
+            ('relaxed+updrop', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name, relax=True)}, ups, True),
+        ]
+        for strategy, alias, drop, relax in strategies:
+            remap.ALIAS = alias
+            r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
+            if r is not None:
+                return r, strategy
+        why = ''
+        remap.ALIAS = strategies[-1][1]
+        probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name.get(sm61_name), strategies[-1][2], True) if sm61_name in mc.md70.by_name else None
+        if probe is not None:
+            why = probe.why
+        return None, why or 'no rule'
     finally:
         remap.ALIAS = saved_alias
 
@@ -406,12 +406,14 @@ def emit_rules_pascal(f, mc, fc, onc):
 
     all_rules = []
     failed = []
+    strategies = collections.Counter()
     for sm75_name, sm61_name in mc.rule_of.items():
-        r = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
+        r, strategy = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
+        strategies[strategy] += 1
         if r is not None:
             all_rules.append(r)
         else:
-            failed.append((sm75_name, sm61_name))
+            failed.append((sm75_name, sm61_name, strategy))
     for prefix, plain in M.__dict__.get('x', []) or []:
         pass
 
@@ -512,10 +514,23 @@ def emit_rules_pascal(f, mc, fc, onc):
     lines.append('')
 
     f.write('\n'.join(lines))
+
+    # The pairs without a pre-computed field mapping, with the strategy that failed and its
+    # reason: the manual work list of the translator (review, then hand mappings, then they move
+    # into rules-sm61.tsv).
+    relaxed = os.path.join(REPO, 'reference', 'rules-sm61-relaxed.tsv')
+    with open(relaxed, 'w') as rf:
+        rf.write('# sm_75 class, sm_61 class, the matching strategy that failed and why: the manual\n')
+        rf.write('# work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the\n')
+        rf.write('# Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches\n')
+        rf.write('# (type of X) and the width mismatches (width of X).\n')
+        for sm75_name, sm61_name, strategy in failed:
+            rf.write('%s\t%s\t%s\n' % (sm75_name, sm61_name, strategy))
+
     print('rules: %d rule_of rows, %d pre-computed (%d without a field mapping), field ids now %d' % (
         n, len(rule_structs), len(failed), len(fc.fields)))
-    if failed:
-        print('no field mapping for %d pairs (examples): %s' % (len(failed), failed[:5]))
+    print('by strategy: %s' % dict(strategies))
+    print('wrote %s (%d pairs to review)' % (os.path.relpath(relaxed, REPO), len(failed)))
 
 
 def main():

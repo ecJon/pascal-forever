@@ -296,9 +296,6 @@ ldg_zd__sImmOffset	no sm_61 class of this form
 ldg_zd__uImmOffset	no sm_61 class of this form
 ldl__sImmOffset	no sm_61 class of this form
 ldl__uImmOffset	no sm_61 class of this form
-shfl__RIR	no sm_61 class of this form
-shfl__RRI	no sm_61 class of this form
-shfl__RII	no sm_61 class of this form
 stg__sImmOffset	no sm_61 class of this form
 stg__uImmOffset	no sm_61 class of this form
 stl__sImmOffset	no sm_61 class of this form
