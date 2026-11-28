@@ -434,6 +434,18 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                                 extra_allowed.append((fc.add(fld), nomember))
                                 notes.append('nomod-' + key)
                                 continue
+                # The Maxwell nAB (PSignFFMA(Ra@negate,Rb@negate)): its truth table is the XOR
+                # of the two negate bits - computable, but the rule moves cannot express a
+                # derivation. The no-negate words translate correctly (nAB=0); the negated ones
+                # refuse at application time. The derivation belongs to the translator.
+                if why.startswith('sm_70 has PSignFFMA'):
+                    nab = 'PSignFFMA(Ra@negate,Rb@negate)'
+                    drop = drop + (nab,)
+                    for ak in ('Ra@negate', 'Rb@negate'):
+                        if ak in sa:
+                            extra_allowed.append((fc.add(sa[ak][0][0]), [0]))
+                    notes.append('nab-xor')
+                    continue
                 if key and key in AUTO_DROP and key not in drop:
                     drop = drop + (key,)
                     notes.append('drop-' + key)
