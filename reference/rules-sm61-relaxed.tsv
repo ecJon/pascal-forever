@@ -241,48 +241,48 @@ sust_p_imm_	SUST_D_IMM	type of dim
 sust_p_tid_	SUST_D_IMM	type of dim
 sust_p_reg_	SUST_D_IMM	type of dim
 sust_p_urc_	SUST_D_IMM	type of dim
-tex_	TEX	nothing on sm_70 for Rd2
-tex_scr_	TEX	nothing on sm_70 for Rd2
-tex_b_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_	TEX	nothing on sm_70 for Rd2
-tex_b_noConst_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_noConst_	TEX	nothing on sm_70 for Rd2
-tex_b_tid_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_tid_	TEX	nothing on sm_70 for Rd2
-tex_urc_	TEX	nothing on sm_70 for Rd2
-tex_scr_urc_	TEX	nothing on sm_70 for Rd2
-tld4_	TLD4	nothing on sm_70 for Rd2
-tld4_scr_	TLD4	nothing on sm_70 for Rd2
-tld4_b_	TLD4	nothing on sm_70 for Rd2
-tld4_scr_b_	TLD4	nothing on sm_70 for Rd2
-tld4_b_noConst_	TLD4	nothing on sm_70 for Rd2
-tld4_scr_b_noConst_	TLD4	nothing on sm_70 for Rd2
-tld4_b_tid_	TLD4	nothing on sm_70 for Rd2
-tld4_scr_b_tid_	TLD4	nothing on sm_70 for Rd2
-tld4_urc_	TLD4	nothing on sm_70 for Rd2
-tld4_scr_urc_	TLD4	nothing on sm_70 for Rd2
-tld_	TLD	nothing on sm_70 for Rd2
-tld_scr_	TLD	nothing on sm_70 for Rd2
-tld_b_	TLD	nothing on sm_70 for Rd2
-tld_scr_b_	TLD	nothing on sm_70 for Rd2
-tld_b_noConst_	TLD	nothing on sm_70 for Rd2
-tld_scr_b_noConst_	TLD	nothing on sm_70 for Rd2
-tld_b_tid_	TLD	nothing on sm_70 for Rd2
-tld_scr_b_tid_	TLD	nothing on sm_70 for Rd2
-tld_urc_	TLD	nothing on sm_70 for Rd2
-tld_scr_urc_	TLD	nothing on sm_70 for Rd2
-tmml_	TMML	nothing on sm_70 for Rd2
-tmml_b_	TMML	nothing on sm_70 for Rd2
-tmml_b_noConst_	TMML	nothing on sm_70 for Rd2
-tmml_b_tid_	TMML	nothing on sm_70 for Rd2
-tmml_urc_	TMML	nothing on sm_70 for Rd2
-txd_	TXD	nothing on sm_70 for Rd2
-txd_b_	TXD	nothing on sm_70 for Rd2
-txd_b_noConst_	TXD	nothing on sm_70 for Rd2
-txd_b_tid_	TXD	nothing on sm_70 for Rd2
-txd_urc_	TXD	nothing on sm_70 for Rd2
-txq_	TXQ	nothing on sm_70 for Rd2
-txq_b_	TXQ	nothing on sm_70 for Rd2
-txq_b_noConst_	TXQ	nothing on sm_70 for Rd2
-txq_b_tid_	TXQ	nothing on sm_70 for Rd2
-txq_urc_	TXQ	nothing on sm_70 for Rd2
+tex_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_scr_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_b_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_scr_b_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_b_noConst_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_scr_b_noConst_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_b_tid_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_scr_b_tid_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_urc_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tex_scr_urc_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_scr_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_b_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_scr_b_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_b_noConst_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_scr_b_noConst_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_b_tid_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_scr_b_tid_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_urc_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld4_scr_urc_	TLD4	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_scr_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_b_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_scr_b_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_b_noConst_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_scr_b_noConst_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_b_tid_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_scr_b_tid_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_urc_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tld_scr_urc_	TLD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tmml_	TMML	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tmml_b_	TMML	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tmml_b_noConst_	TMML	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tmml_b_tid_	TMML	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+tmml_urc_	TMML	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txd_	TXD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txd_b_	TXD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txd_b_noConst_	TXD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txd_b_tid_	TXD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txd_urc_	TXD	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txq_	TXQ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txq_b_	TXQ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txq_b_noConst_	TXQ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txq_b_tid_	TXQ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
+txq_urc_	TXQ	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one

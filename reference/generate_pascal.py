@@ -605,6 +605,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # The predicate synthesis belongs to the stage-two control-flow work.
         if why.startswith('nothing on sm_70 for Pu'):
             return [], 'refused: Pu (the second predicate carries real values - measured) - DECISIONS-413'
+        # The CAS compare destination: dropping it changes the semantics (the DECISIONS-413
+        # one ruling - the LLM workloads do not use CAS; the refusal stands).
+        if why.startswith('nothing on sm_70 for Rd2'):
+            return [], 'refused: Rd2 (the CAS compare destination) - DECISIONS-413 one'
         if (why.startswith('nothing on sm_70 for Rb') or why.startswith('nothing on sm_70 for Rc')) and sm61_name.startswith('Const'):
             return [], 'refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two'
         return [], why or 'no rule'
