@@ -469,6 +469,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                             extra_allowed.append((fc.add(sa[ak][0][0]), [0]))
                     notes.append('nab-xor')
                     continue
+                # The wider-source selector (width of hsel: the source 2 bits against the
+                # target 1): the enums match exactly (H0 0, H1 1 both) - the rule constrains
+                # itself to the valid values, the INVALID encodings refuse at application time.
+                if why.startswith('width of hsel') and 'hsel' in sa:
+                    sf, kind, sop = sa['hsel']
+                    drop = drop + ('hsel',)
+                    extra_allowed.append((fc.add(sf[0]), [0, 1]))
+                    notes.append('hsel-01')
+                    continue
                 # The rounding fields: the Maxwell descriptions name the operand by its type
                 # (Round1(RN)) where Turing names it rnd; the enums match (RM/RN/RP/RZ both).
                 if key == 'rnd' and 'Round1' in sb_keys:
