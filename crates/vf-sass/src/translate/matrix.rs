@@ -441,10 +441,12 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
     // below assembles HMMA.884 steps - Volta has the tensor core; Pascal does not). The
     // FFMA sequences live in vf-ptx's program-text lowering (lower.rs); their SASS-level
     // port is the stage-two work docs/stage-two-design.md carries. Until then the Pascal
-    // The Pascal target: the SHFL gather (the stock form, below) collects the fragments,
-    // then the SASS-level FFMA split (translate/pascal.rs) emits the 256-FFMA accumulate
-    // chain over the gathered bases (docs/stage-two-design.md). The accumulators borrow
-    // the pool; the fragment bases take the gathered registers the stock take() allocates.
+    // The Pascal target (the production form commit 28ee729 confirmed): the SHFL gather
+    // registers (the stock take() allocation, the gather instructions the translate flow's
+    // Items carry) collect the fragments, then lower_hmma884_to_ffma_sm61 emits the
+    // 256-FFMA accumulate chain over the gathered bases (the math-confirmed warp form,
+    // 64 slots x 4 k) - the SM61 FFMA template assembly replaces the Volta HMMA.884 the
+    // stock step below assembles. The accumulators borrow the pool.
     if ctx.target_sm == 61 {
         let a_g = ctx.take(4, Some("pascal gathered A"))?;
         let b_g = ctx.take(4, Some("pascal gathered B"))?;
