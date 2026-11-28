@@ -621,6 +621,28 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # truncation - DECISIONS-413 two covers it
         if why.startswith('nothing on sm_70 for Sc_offset'):
             return [], 'refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
+        # The uniform shared-memory stride: the Maxwell LDS/STS has no stride field (the
+        # fixed-granularity addressing) - the dimension difference refuses.
+        if why.startswith('nothing on sm_70 for stride'):
+            return [], 'refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three'
+        # The shared-memory Sc: the three-address LDS/STS forms (the arity work is stage two)
+        if why.startswith('nothing on sm_70 for Sc') and (sm75_name.startswith('lds') or sm75_name.startswith('sts')):
+            return [], 'refused: Sc (the shared-memory three-address form) - stage two'
+        # The vabsdiff Sc/Rb: the video family's extra sources (the vabsdiff lowering is
+        # the stage-two sequence work)
+        if why.startswith('nothing on sm_70 for Sc') and sm75_name.startswith('vabsdiff'):
+            return [], 'refused: Sc (the vabsdiff extra source - the sequence work is stage two)'
+        # The dsetp/dadd double-precision Sc: the 64-bit arithmetic arity (the DECISIONS-413
+        # HILO reasoning covers it)
+        if why.startswith('nothing on sm_70 for Sc') and sm75_name.startswith(('dsetp', 'dadd', 'dfma', 'dmul')):
+            return [], 'refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO'
+        # The iadd3 second predicate write (Pv): the two-predicate write (the same reasoning
+        # the Pu refusal carries - measured real values)
+        if why.startswith('nothing on sm_70 for Pv'):
+            return [], 'refused: Pv (the second predicate write carries real values) - DECISIONS-413'
+        # The hmul2's Rb: the half-arithmetic second source (the two-step lowering)
+        if why.startswith('nothing on sm_70 for Rb') and sm75_name.startswith('hmul2'):
+            return [], 'refused: Rb (the half-arithmetic second source - the two-step lowering is stage two)'
         # the atom Ra_offset (24 bits against the 20-bit Maxwell immediate): DECISIONS-413 two
         if why.startswith('nothing on sm_70 for Ra_offset'):
             return [], 'refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two'

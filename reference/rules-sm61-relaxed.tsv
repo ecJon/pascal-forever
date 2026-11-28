@@ -5,19 +5,19 @@
 atom_uniform__RaRZ	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 atom_uniform__Ra32	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 atom_uniform__Ra64	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-atoms_uniform_	ATOMS	nothing on sm_70 for stride
+atoms_uniform_	ATOMS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 ld_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_zd_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_zd_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-lds_uniform_	I_LDS	nothing on sm_70 for stride
-lds_zd_uniform_	I_LDS	nothing on sm_70 for stride
+lds_uniform_	I_LDS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
+lds_zd_uniform_	I_LDS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-sts_uniform_	I_STS	nothing on sm_70 for stride
+sts_uniform_	I_STS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 bra_	BRA	nothing on sm_70 for sImm SCALE 4
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 exit_	EXIT	nothing on sm_70 for no_atexit
@@ -75,7 +75,7 @@ i2f_Rd64__CX_64b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit 
 hadd2__RR	hadd2__v1	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hfma2__RUR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hfma2__RRR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
-hmul2__RR	hmul2__v1	nothing on sm_70 for Rb
+hmul2__RR	hmul2__v1	refused: Rb (the half-arithmetic second source - the two-step lowering is stage two)
 hset2__RR	hset2__v0	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
 hsetp2__RCx	Const_HSETP2	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -101,7 +101,7 @@ fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
 mufu_fp16__RR	MUFU	nothing on sm_70 for extract
 mufu_fp16__RU	MUFU	nothing on sm_70 for extract
 dadd__RRR_RR	DADD	nothing on sm_70 for Rc
-dadd__RRsI_RI	Imm_DADD	nothing on sm_70 for Sc
+dadd__RRsI_RI	Imm_DADD	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO
 dadd__RRCx_RCx	Const_DADD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RsIR_RIR	Imm_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RCR_RCR	Const1_DFMA	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
@@ -111,7 +111,7 @@ dfma__RRCx_RRCx	Const1_DFMA	refused: Sc_offset (the 32-bit immediate against the
 dmul__RsIR_RI	Imm_DMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dmul__RCxR_RCx	Const_DMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
-dsetp__RRsI_RI	Imm_DSETP	nothing on sm_70 for Sc
+dsetp__RRsI_RI	Imm_DSETP	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO
 dsetp__RRCx_RCx	Const_DSETP	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 al2p__RaRZ	AL2P	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
@@ -123,10 +123,10 @@ flo__RuIR_RIR	Imm_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm)
 flo__RCxR_RCxR	Const_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RsIR_RIR	Imm_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RCxR_RCxR	Const_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-iadd3_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pv
-iadd3_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pv
-iadd3_x_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pv
-iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pv
+iadd3_noimm__RRR_RRR	BConst_IADD3	refused: Pv (the second predicate write carries real values) - DECISIONS-413
+iadd3_noimm__RUR_RUR	BConst_IADD3	refused: Pv (the second predicate write carries real values) - DECISIONS-413
+iadd3_x_noimm__RRR_RRR	BConst_IADD3	refused: Pv (the second predicate write carries real values) - DECISIONS-413
+iadd3_x_noimm__RUR_RUR	BConst_IADD3	refused: Pv (the second predicate write carries real values) - DECISIONS-413
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode
 imad__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -182,7 +182,7 @@ r2p__RCxR	Const_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) -
 sel__RuIR_RIR	Imm_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 sel__RCxR_RCxR	Const_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for Sc
+vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	refused: Sc (the vabsdiff extra source - the sequence work is stage two)
 vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Rb
 vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
