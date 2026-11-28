@@ -3,9 +3,11 @@
 Turing ptxas products actually carry: hmma__884_f16_f16 / hmma__884_f32 - the '1688' form is
 two of these, there is no hmma__1688 class in the descriptions).
 
-HMMA.884.F32: the 8x8x4 tensor product. D = 8 registers of one f32 per lane (8x8 = 64 floats
-over 32 lanes = 2 floats per lane... the descriptions' Rd carries 8 register numbers: the
-warp-level fragment holds 8 f32 per lane per docs/pairs.md's eight result registers).
+HMMA.884.F32: the 8x8x4 tensor product. The denvdis encoding of hmma__884_f32 gives Ra/Rb/Rc/Rd
+as 8-bit register-BASE fields (verified: each carries 8 bits at its own word position): the
+fragments span from the bases as A = Ra..Ra+3 (the 32 f16 halves of 8x4), B = Rb..Rb+3 (the
+32 f16 halves of 4x8), C/D = the f32 accumulator blocks the lane layouts distribute. The
+lowering's register numbers are the bases + the per-lane offsets this prototype prints.
 
 The per-lane layout (docs/pairs.md section 1's terms): the lane L owns the A rows via its
 h and the k halves via its k bits; the output registers are the eight f32 of the rows the
