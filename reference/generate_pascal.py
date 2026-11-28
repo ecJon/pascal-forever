@@ -486,6 +486,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), [0]))
                     notes.append('mufu-Rb-drop')
                     continue
+                # The prmt mode (the 3-bit field against the 4-bit Maxwell one): the member
+                # values are IDENTICAL (IDX 0..RC16 6 both sides, the extra bit is padding) -
+                # the field drops, allowed pins IDX (the sm_75 classes are single-value here),
+                # the target default fills the same value.
+                if why.startswith('width of pmode') and 'pmode' in sa:
+                    sf, kind, sop = sa['pmode']
+                    drop = drop + ('pmode',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('pmode-IDX2')
+                    continue
                 # The vabsdiff4 reduction field: the denvdis table settles the values
                 # (VRed2 SIMD_MRG 0, ACC 1 - the same as the source red enum): the rule
                 # constrains itself to the valid values, the INVALID encodings refuse.
