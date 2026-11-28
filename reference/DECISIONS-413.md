@@ -37,3 +37,4 @@
 - `type of fmz` 14：HFMA2 的 fmz 枚举（子集语义适用性待查）
 - `width of pmode` 9（prmt 家族）：**探查结论**——目标 PMode 是 4 位纯编码字段（无声明操作数，同 HILO 形态）；值映射需查 denvdis 的 PRMT PMode 表格后建 shift conv（shift4 机制已就绪，映射表待定）
 - `type of Ra` 9、`width of hsel` 8、`width of ofmt` 7、`Ra_offset` 6、`Sc_offset SCALE 4` 8：宽度/类型系，按同型机制逐族推进
+- `nothing for Rb/Rc`（fadd/ffma-Const/mufu/hset2 族）：**定性**——元数差异（Maxwell FADD 二元、MUFU 单源、HSET2 二元比较 vs Turing 的多输入）：需要指令序列拆解（a+b+c → 两条），超出规则表，属翻译器运行时
