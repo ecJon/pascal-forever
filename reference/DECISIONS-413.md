@@ -2,10 +2,10 @@
 
 三类：**A. 建议立即拒绝**（语义不可保）、**B. 建议人工映射**（机械可证但需逐对照）、**C. 建议阶段二**（需要翻译器运行时能力）。每组列出对数、原因、选项与推荐。
 
-## 决策一：Rd2（32 对，atom/CAS 家族）——建议拒绝（选项 B）
+## 决策一：Rd2（45 对，TEX 纹理族——身份修正）——拒绝落地 ✓（227125d）
 
-- 现状：Turing 的 atom/CAS 写第二个目标（CAS 的旧值返回）；Maxwell ATOM 无此位
-- 丢弃 Rd2 = CAS 的旧值结果丢失 = **依赖它的代码产生错误行为**
+- **身份修正**：45 对的 tex_ 前缀证实是 TEX 纹理族（此前误判 atom/CAS）；Turing 的 TEX 写采样结果目标 Rd2，Maxwell TEX 建模不同
+- 丢弃 Rd2 = 采样结果丢失 = **依赖它的代码产生错误行为**（推理不变：拒绝语义安全）
 - 选项：A) 丢弃（破坏 CAS 语义）／B) 拒绝这些规则（CAS 在 Pascal 上不翻译）／C) 指令序列恢复旧值（超出规则表能力，属翻译器运行时）
 - **推荐 B**：CAS 家族（`atom_cas_*`/`atoms_cas_*`/`red_cas_*`）拒绝翻译；LLM 推理工作负载不使用 CAS
 
@@ -42,3 +42,4 @@
 - `width of hsel` 8 对（f2f 转换族）：**探查结论**——hsel/halfsel 的枚举值完全一致（H0=0/H1=1 两侧），Rule 的宽度分支拒绝源于字段级宽度统计差异（Python 侧 span 合并统计 48 位为多字段合并的误导），需字段级调试定位 Rule.width 分支的拒绝输入——人工调试项
 - `type of Ra` 13 对（ld_uniform 家族）：**探查结论**——源 NonZeroRegister（R0-R255）vs 目标 ZeroRegister（R0-R254 + RZ=255）：目标是源的父集但 R255/RZ 的名字不同导致名字级子集失败——需要数字级匹配（值 255 的名字归一）扩展子集语义——机械可修（下一迭代）
 - **wrap relocation 行为验证完成**：stock finish 遍消费 item.fix（put_operand_by_class 将目标写入 BRA 的 Sb 域）——wrap 的 guard/landing fix（base+3×8 / base+4×8）被同一机制正确改写，Pascal wrap 的重定位完整接线 ✓
+- `nothing for Rd2` 45 对落地：TEX 纹理族拒绝标注（227125d）——atom/CAS 部分此前已在 refusal() 落地
