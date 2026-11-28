@@ -481,7 +481,7 @@ mod pt_gate_tests {
         // rules-sm61-relaxed.tsv work - the body generation consumes them as they land.
         let row = SM61_RULE_OF
             .iter()
-            .find(|&&(_, ref t)| t == "ATOM" || t == "I_LD");
+            .find(|&&(_, t)| t == "ATOM" || t == "I_LD");
         assert!(row.is_some(), "the uniform variants' targets are in SM61_RULE_OF");
     }
 }
