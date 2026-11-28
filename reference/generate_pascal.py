@@ -354,7 +354,11 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
 # f16rm - the Maxwell f16 rounding is fixed (RN). Anything else stays for a human: dropping it
 # would change what the instruction computes (hilo selects the high half; the suatom modifiers
 # are surface instructions Pascal does not have).
-AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV'}
+# The format keys: the Maxwell classes specialize the conversion format in the class
+# itself (F2F_2_16 IS the f32->f16 class - the rule's target carries it), so the sm_75
+# format field is redundant. lodlc: the load/store level-of-detail class split, same.
+AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
+             'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):

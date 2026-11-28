@@ -154,7 +154,10 @@ class Rule:
                     def names(e, v):
                         # the member names compare case-insensitively (Maxwell RN, Turing rn)
                         return frozenset(n.lower() for n, x in e.items() if x == v and not n.startswith('INVALID'))
-                    same = frozenset(v for v in set(ea.values()) if names(ea, v) and names(ea, v) == names(eb, v))
+                    # subset, not equality: the target may carry alias members (F2FRound2's
+                    # PASS/ROUND are RN) - the same number with the source's name among them is
+                    # the same rounding.
+                    same = frozenset(v for v in set(ea.values()) if names(ea, v) and names(ea, v) <= names(eb, v))
                     if not same:
                         self.ok, self.why = False, 'type of %s' % key
                         return
