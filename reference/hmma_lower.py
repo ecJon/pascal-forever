@@ -39,23 +39,25 @@ def lane_layout(a_reg=8, b_reg=12, d_reg=20):
 
 
 def ffma_sequence(a_reg=8, b_reg=12, d_reg=20):
-    """The per-lane FFMA sequence: 4 outputs x 8 k = 32 FFMA. Output register i covers row
-    g+(i>>1)*8, columns c*2+(i&1) ... the column dimension runs over the B fragment's pairs,
-    so the warp-level lowering needs the column shuffles before the FFMA chain - printed is
-    the per-lane arithmetic with the column lane-crossing marked."""
-    print('== per-lane FFMA sequence (32 FFMA: 4 outputs x 8 k) ==')
+    """The per-lane FFMA sequence: 4 outputs x 8 k = 32 FFMA. The calibrated layout makes the
+    lowering FULLY LANE-LOCAL: the D register i's column (c*2 + (i&1)) sits inside the lane's
+    own column pair, the B fragment's columns are the same pair, the A rows are the lane's own
+    g/g+8 - no SHFL preamble is needed (the earlier column-crossing note was a misreading of
+    the simplified layout; the calibrated one needs none)."""
+    print('== per-lane FFMA sequence (32 FFMA: 4 outputs x 8 k, fully lane-local) ==')
     n = 0
     for i in range(4):                    # the D register (row g+(i>>1)*8, column c*2+(i&1))
         a_r = a_reg + (i >> 1)            # the A row group this output shares
         for k in range(8):                # K = 8
-            a_half = k % 2                # the k pair halves live in one register's 16-bit halves
-            a_krow = a_r + (k // 2) % 2   # ... register pair (r, r+1) carries k pairs 0-1/2-3
-            b_r = b_reg + k // 4
+            a_r_k = a_reg + (k % 2) + (i >> 1) * 2   # the A register holding k pair (k%2 choice)
+            half_a = (k // 2) % 2                     # the half within it
+            b_r = b_reg + k // 4                      # the B register holding this k row
+            half_b = (k % 4) // 2
             n += 1
-            print('  FFMA R%d.h, R%d, R%d, R%d.h   ; k=%d (the column crossing: the lane holds'
-                  ' only its c*2+(i&1) column - the other columns come from the SHFL preamble)'
-                  % (d_reg + i, a_krow * 32 + 0, b_r * 32 + 0, d_reg + i, k))
-    print('; %d FFMA total per lane (the warp: 32 x 4 x 8 = 1024 FMA = 16x8x8)' % n)
+            print('  FFMA R%d, R%d.h%d, R%d.h%d, R%d   ; out col c*2+%d k=%d'
+                  % (d_reg + i, a_r_k, half_a, b_r, half_b, d_reg + i, i & 1, k))
+    print('; %d FFMA total per lane (the warp: 32 x 4 x 8 = 1024 FMA = 16x8x8); no SHFL preamble'
+          ' - the fragment layout is lane-local' % n)
 
 
 if __name__ == '__main__':
