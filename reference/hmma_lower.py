@@ -61,9 +61,8 @@ def verify():
             col = col_lo + (out_i % 2) + (4 if (out_i // 2) % 2 == 1 else 0)
             for kh in range(2):
                 k = col_lo + kh
-                acc.setdefault((row, col), 0.0)
-                if k < 8:
-                    acc[(row, col)] += A[row][k] * B[k][col]
+                    if row < 8 and k < 8:
+                            acc[(row, col)] += A[row][k] * B[k][col]
     covered = len(acc)
     partial = sum(1 for (r, c) in acc if abs(acc[(r, c)] - ref[r][c]) > 1e-9)
     print('the lane-local accumulation: %d/64 slots covered, %d differ from the full product'
