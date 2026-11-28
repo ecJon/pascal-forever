@@ -2,9 +2,9 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom_uniform__RaRZ	ATOM	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-atom_uniform__Ra32	ATOM	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-atom_uniform__Ra64	ATOM	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+atom_uniform__RaRZ	ATOM	nothing on sm_70 for Ra_offset
+atom_uniform__Ra32	ATOM	nothing on sm_70 for Ra_offset
+atom_uniform__Ra64	ATOM	nothing on sm_70 for Ra_offset
 atoms_uniform_	ATOMS	nothing on sm_70 for stride
 ld_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
 ld_uniform__Ra32	I_LD	type of Ra
@@ -13,7 +13,7 @@ ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
 ld_zd_uniform__Ra32	I_LD	type of Ra
 ld_zd_uniform__Ra64	I_LD	type of Ra
 lds_uniform_	I_LDS	nothing on sm_70 for stride
-lds_zd_uniform_	I_LDS	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+lds_zd_uniform_	I_LDS	nothing on sm_70 for stride
 st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset
 st_uniform__Ra32	I_ST	type of Ra
 st_uniform__Ra64	I_ST	type of Ra
@@ -131,17 +131,14 @@ ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
 out__EMIT_Rb	Imm_OUT	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 out__EMIT_Imm	Imm_OUT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 pixld_	I_PIXLD	nothing on sm_70 for mode
-flo__RRR_RRR	FLO	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-flo__RuIR_RIR	Imm_FLO	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-flo__RCR_RCR	Const_FLO	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-flo__RUR_RUR	FLO	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-flo__RCxR_RCxR	Const_FLO	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+flo__RuIR_RIR	Imm_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+flo__RCxR_RCxR	Const_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RsIR_RIR	Imm_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RCxR_RCxR	Const_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-iadd3_noimm__RRR_RRR	BConst_IADD3	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-iadd3_noimm__RUR_RUR	BConst_IADD3	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-iadd3_x_noimm__RRR_RRR	BConst_IADD3	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-iadd3_x_noimm__RUR_RUR	BConst_IADD3	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+iadd3_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pv
+iadd3_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pv
+iadd3_x_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pv
+iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pv
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode
 imad__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -154,38 +151,22 @@ imad_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-
 imad_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RRsI_RRI	Imm_IMAD	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
-imad_wide__RRR_RRR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RsIR_RIR	Imm_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RUR_RUR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RCxR_RCxR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RCR_RCR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RRC_RRC	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RRU_RRU	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide__RRCx_RRCx	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RRR_RRR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RsIR_RIR	Imm_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RUR_RUR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RCxR_RCxR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RCR_RCR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RRC_RRC	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RRU_RRU	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_wide_x__RRCx_RRCx	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RRR_RRR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RsIR_RIR	Imm_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RUR_RUR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RCxR_RCxR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RCR_RCR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RRC_RRC	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RRU_RRU	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi__RRCx_RRCx	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RRR_RRR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RsIR_RIR	Imm_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RUR_RUR	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RCxR_RCxR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RCR_RCR	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RRC_RRC	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RRU_RRU	IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-imad_hi_x__RRCx_RRCx	Const1_IMAD	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+imad_wide__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
+imad_wide__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
+imad_wide_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
+imad_wide_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
+imad_hi__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
+imad_hi__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
+imad_hi_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
+imad_hi_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
 imnmx__RsIR_RIR	Imm_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imnmx__RCxR_RCxR	Const_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 isetp__RRR_RRR	ISETP	nothing on sm_70 for Pr
@@ -217,11 +198,10 @@ vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	nothing on sm_70 for red
 vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for red
 vabsdiff4__RUR_RUR	SImm_VABSDIFF4	nothing on sm_70 for red
 vabsdiff4__RRU_RRU	SImm_VABSDIFF4	nothing on sm_70 for red
-vabsdiff__RRR_RRR	SImm_VABSDIFF	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-vabsdiff__RUR_RUR	SImm_VABSDIFF	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-vabsdiff__RRU_RRU	SImm_VABSDIFF	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Rb
+vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Rb
 cctl__sUROffset	CCTL	sm_70 has sImm SCALE 4
 cctl__uUROffset	CCTL	sm_70 has sImm SCALE 4
 cctll__Ra_nonRz_UR	CCTLL	sm_70 has sImm SCALE 4
@@ -229,12 +209,10 @@ cctll__Ra_RZ_UR	CCTLL	sm_70 has sImm SCALE 4
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ldc__RaNonRZ	I_LDC	type of Ra
-ldg_uniform__RaRZ	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-ldg_uniform__Ra32	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-ldg_uniform__Ra64	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-ldg_zd_uniform__RaRZ	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-ldg_zd_uniform__Ra32	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
-ldg_zd_uniform__Ra64	I_LDG	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
+ldg_uniform__Ra32	I_LDG	type of Ra
+ldg_uniform__Ra64	I_LDG	type of Ra
+ldg_zd_uniform__Ra32	I_LDG	type of Ra
+ldg_zd_uniform__Ra64	I_LDG	type of Ra
 red__RaRZ	I_RED	nothing on sm_70 for Ra_offset
 red__RaNonRZ	I_RED	nothing on sm_70 for Ra
 red_uniform__RaRZ	I_RED	nothing on sm_70 for Ra_offset
@@ -243,7 +221,6 @@ red_uniform__Ra64	I_RED	nothing on sm_70 for Ra
 stg_uniform__Ra32	I_STG	type of Ra
 stg_uniform__Ra64	I_STG	type of Ra
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
-b2r__RESULT	B2R_BAR	refused: Pu (the second predicate carries real values - measured) - DECISIONS-413
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
 bar__RED_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op
 bar__RED_dfrBlk_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op

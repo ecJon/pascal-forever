@@ -439,6 +439,17 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         # is the modifier-absent default (fmz: nofmz=0 - the FTZ/FMZ encodings
                         # swap between the families, the no-modifier words translate correctly,
                         # the modified words refuse at application time).
+                        # The uniform variants' second predicate: the PT-gated callers
+                        # (instruction.rs's uniform entry) translate the Pu==PT words through
+                        # the ordinary rules - the rule constrains itself to PT (7), the
+                        # non-PT words take the wrap path.
+                        if e is not None and key == 'Pu':
+                            pt = [x for n, x in e.items() if n.upper() in ('PT',) and not n.startswith('INVALID')]
+                            if pt:
+                                drop = drop + (key,)
+                                extra_allowed.append((fc.add(fld), pt))
+                                notes.append('pu-PT')
+                                continue
                         if e is not None:
                             nomember = [x for n, x in e.items() if n.lower().startswith('no') and not n.startswith('INVALID')]
                             if len(nomember) == 1:
