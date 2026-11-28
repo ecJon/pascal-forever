@@ -564,6 +564,8 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
             return [], 'refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
         if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('Imm_'):
             return [], 'refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
+        if (why.startswith('nothing on sm_70 for Rb') or why.startswith('nothing on sm_70 for Rc')) and sm61_name.startswith('Const'):
+            return [], 'refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two'
         return [], why or 'no rule'
     finally:
         remap.ALIAS = saved_alias
