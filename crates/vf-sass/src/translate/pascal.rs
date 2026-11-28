@@ -271,8 +271,9 @@ mod hmma_tests {
         assert_eq!(words[0] & 0xFF, 60, "output 0's accumulator home");
         assert_eq!((words[0] >> 8) & 0xFF, 8, "the A pair register of k=0");
         assert_eq!((words[0] >> 32) & 0xFF, 12, "the B pair register of k=0");
-        // the second output's chain uses the next accumulator home and the next A pair
+        // the second output's chain uses the next accumulator home; the A pair of k=0 is the
+        // same register (the outputs share the k register pairs, the halves differ)
         assert_eq!(words[4] & 0xFF, 61, "output 1's accumulator home");
-        assert_eq!((words[4] >> 8) & 0xFF, 9, "the A pair register of k=0 for output 1");
+        assert_eq!((words[4] >> 8) & 0xFF, 8, "the A pair register of k=0 (shared)");
     }
 }
