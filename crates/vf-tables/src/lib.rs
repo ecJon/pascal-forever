@@ -18,10 +18,10 @@
 //   cd REPO_ROOT && python3 -I reference/generate.py && cargo fmt -p vf-tables
 #![allow(clippy::unreadable_literal, clippy::type_complexity)]
 
-pub mod fields;
-pub mod classes;
-pub mod rules;
-pub mod assembly;
 pub mod ampere;
+pub mod assembly;
+pub mod classes;
 pub mod distances;
+pub mod fields;
+pub mod rules;
 pub mod special;

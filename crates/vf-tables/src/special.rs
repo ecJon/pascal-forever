@@ -9535,12 +9535,28 @@ pub const SCHEDULING: u128 = 0x03fffe0000000000_0000000000000000_u128;
 
 /// Memory instructions of sm_75 whose address has a uniform part, by the start of the name of
 /// their class, and the sm_70 class of the plain instruction.
-pub const UNIFORM_ADDRESS: &[(&str, &str)] = &[("ldg_uniform__", "ldg__sImmOffset"), ("stg_uniform__", "stg__sImmOffset"), ("ld_uniform__", "ld__sImmOffset"), ("st_uniform__", "st__sImmOffset"), ("atomg_uniform__", "atomg__RaNonRZ"), ("red_uniform__", "red__RaNonRZ"), ("sts_uniform_", "sts__sImmOffset"), ("lds_uniform_", "lds__sImmOffset")];
+pub const UNIFORM_ADDRESS: &[(&str, &str)] = &[
+    ("ldg_uniform__", "ldg__sImmOffset"),
+    ("stg_uniform__", "stg__sImmOffset"),
+    ("ld_uniform__", "ld__sImmOffset"),
+    ("st_uniform__", "st__sImmOffset"),
+    ("atomg_uniform__", "atomg__RaNonRZ"),
+    ("red_uniform__", "red__RaNonRZ"),
+    ("sts_uniform_", "sts__sImmOffset"),
+    ("lds_uniform_", "lds__sImmOffset"),
+];
 /// Of those plain classes, the ones in shared memory: an address of 32 bits, whose register may
 /// have a stride.
 pub const SHARED: &[&str] = &["sts__sImmOffset", "lds__sImmOffset"];
 /// The classes whose address register may have a stride on sm_75 and has none on sm_70.
-pub const STRIDED: &[&str] = &["sts__sImmOffset", "lds__sImmOffset", "lds_zd__sImmOffset", "atoms__RaNonRZ", "atoms_cas__RaNonRZ_CAS", "atoms_cas__RaNonRZ_CAST"];
+pub const STRIDED: &[&str] = &[
+    "sts__sImmOffset",
+    "lds__sImmOffset",
+    "lds_zd__sImmOffset",
+    "atoms__RaNonRZ",
+    "atoms_cas__RaNonRZ_CAS",
+    "atoms_cas__RaNonRZ_CAST",
+];
 
 pub const ZERO_R: u32 = 255;
 pub const ZERO_U: u32 = 63;
