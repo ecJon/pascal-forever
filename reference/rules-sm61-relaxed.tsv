@@ -156,11 +156,8 @@ imad_hi_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 
 imad_hi_x__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imnmx__RsIR_RIR	Imm_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imnmx__RCxR_RCxR	Const_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-isetp__RRR_RRR	ISETP	nothing on sm_70 for Pr
 isetp__RsIR_RIR	Imm_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for Pr
 isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-isetp__RUR_RUR	ISETP	nothing on sm_70 for Pr
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
 lop3_lut__RRR_RRR	LOP3_LUT_BConst	nothing on sm_70 for pop
