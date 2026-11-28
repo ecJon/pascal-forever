@@ -149,7 +149,7 @@ class Rule:
                     # runs does not see this case: the source's own enum matches the target's
                     # members by value.
                     pass
-                elif (kind == 'function' and 'SCALE 4' in key and len(fields) == 1
+                elif (kind in ('function', 'scaled') and 'SCALE 4' in key and len(fields) == 1
                         and len(target[0]) == 1):
                     # The instruction-offset scaling (the branch's sImm SCALE 4: the source
                     # value counts instructions, the target field counts them the same way
