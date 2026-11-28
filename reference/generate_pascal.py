@@ -562,6 +562,88 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         remap.ALIAS = saved_alias
 
 
+def emit_assembly_pascal(f, mc, fc, onc):
+    """The assembly templates of the sm_61 target classes the pre-computed rules point at, in
+    the shape of the stock assembly.rs: the base word (the opcode and the constant fields from
+    the descriptions) and the setters (one per operand the translator may fill). The stock
+    analyze_assembly runs unchanged on the Machine61 (its md70 is the sm_57 description)."""
+    from generate import analyze_assembly
+
+    lines = []
+    target_names = sorted(set(getattr(emit_assembly_pascal, '_rule_targets', ())))
+
+    templates = []
+    all_setters = []
+    all_enum_entries = []
+    all_attr_setters = []
+    enum_map = {}
+    failed = []
+
+    for class_name in target_names:
+        asm = analyze_assembly(mc, fc, onc, class_name)
+        if asm is None:
+            failed.append(class_name)
+            continue
+        setter_offset = len(all_setters)
+        for nid, fid, scale, enum_values, default, orig_name in asm['setters']:
+            if enum_values:
+                key = tuple(sorted(enum_values.items()))
+                if key not in enum_map:
+                    enum_map[key] = len(all_enum_entries)
+                    for s, v in sorted(enum_values.items()):
+                        all_enum_entries.append((s, v))
+                    all_enum_entries.append(('', 0xFFFFFFFF))
+                ee_offset = enum_map[key]
+            else:
+                ee_offset = 0xFFFFFFFF
+            all_setters.append((nid, fid, scale, default, ee_offset))
+        setter_len = len(all_setters) - setter_offset
+        attr_offset = len(all_attr_setters)
+        for k, fid in asm['attr_setters']:
+            all_attr_setters.append((k, fid))
+        attr_len = len(all_attr_setters) - attr_offset
+        templates.append({
+            'name': class_name,
+            'base_word': asm['base_word'],
+            'setter_offset': setter_offset, 'setter_len': setter_len,
+            'attr_offset': attr_offset, 'attr_len': attr_len,
+        })
+
+    lines.append('/// Assembly setters: (name_id, field_id, scale, default_value, enum_entries_offset).')
+    lines.append('/// The field ids index SM61_FIELD_BITS; the enum entries offset is 0xFFFFFFFF when')
+    lines.append('/// the operand is not an enumeration.')
+    lines.append('pub static SM61_ASM_SETTERS: [(u16, u16, u16, u32, u32); %d] = [' % len(all_setters))
+    for nid, fid, scale, default, ee_offset in all_setters:
+        lines.append('    (%d, %d, %d, %d, 0x%x),' % (nid, fid, scale, default, ee_offset))
+    lines.append('];')
+    lines.append('')
+    lines.append('pub static SM61_ASM_ENUM_ENTRIES: [(&str, u32); %d] = [' % len(all_enum_entries))
+    for s, v in all_enum_entries:
+        lines.append('    (%s, 0x%x),' % (rust_str(s), v & 0xFFFFFFFF))
+    lines.append('];')
+    lines.append('')
+    lines.append('pub static SM61_ASM_ATTR_SETTERS: [(&str, u16); %d] = [' % len(all_attr_setters))
+    for k, fid in all_attr_setters:
+        lines.append('    (%s, %d),' % (rust_str(k), fid))
+    lines.append('];')
+    lines.append('')
+    lines.append('/// Assembly templates: (name, base_lo, base_hi, setter_off, setter_len, attr_off, attr_len).')
+    lines.append('#[allow(clippy::type_complexity)]')
+    lines.append('pub static SM61_ASM_TEMPLATES: [(&str, u64, u64, u16, u16, u16, u16); %d] = [' % len(templates))
+    for t in templates:
+        lo = t['base_word'] & ((1 << 64) - 1)
+        hi = (t['base_word'] >> 64) & ((1 << 64) - 1)
+        lines.append('    (%s, 0x%016x, 0x%016x, %d, %d, %d, %d),' % (
+            rust_str(t['name']), lo, hi, t['setter_offset'], t['setter_len'],
+            t['attr_offset'], t['attr_len']))
+    lines.append('];')
+    lines.append('')
+    f.write('\n'.join(lines))
+    print('assembly: %d templates of %d rule targets (%d without an assembly)' % (
+        len(templates), len(target_names), len(failed)))
+    emit_assembly_pascal._failed = failed
+
+
 def emit_rules_pascal(f, mc, fc, onc):
     """The rules of rules-sm61.tsv as Rust data, in the shape of the stock rules.rs: the
     rule_of map and the pre-computed field mappings (remap.Rule of every pair, computed by
@@ -691,6 +773,7 @@ def emit_rules_pascal(f, mc, fc, onc):
     lines.append('')
 
     f.write('\n'.join(lines))
+    emit_assembly_pascal._rule_targets = [r['sm61_name'] for r in rule_structs]
 
     # The pairs without a pre-computed field mapping, with the strategy that failed and its
     # reason: the manual work list of the translator (review, then hand mappings, then they move
@@ -733,6 +816,7 @@ def main():
         emit_field_data(f, fc, onc)
         emit_classes(f, classes_61, fc, onc)
         emit_rules_pascal(f, mc, fc, onc)
+        emit_assembly_pascal(f, mc, fc, onc)
 
     lib_path = os.path.join(OUT, 'lib.rs')
     lib = open(lib_path).read()
