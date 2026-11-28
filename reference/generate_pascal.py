@@ -668,6 +668,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # reasoning (the hardware does not exist) covers it
         if why.startswith('nothing on sm_70 for Pg') and sm75_name.startswith('ide'):
             return [], 'refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three'
+        # the system-management family (RTT/GETLMEMBASE/SETLMEMBASE): the runtime-system
+        # instructions the user-mode CUDA workloads never use - the DECISIONS-413 three
+        # reasoning (the user-mode hardware does not exist) covers them
+        if why.startswith('nothing on sm_70 for Pg') and sm75_name.startswith(('rtt', 'getlmembase', 'setlmembase')):
+            return [], 'refused: Pg (the system-management family - user-mode workloads never use it) - DECISIONS-413 three'
         # the uniform variants' Ra: the Maxwell I_LD's register field is a ZeroRegister (the
         # uniform addressing is the zero placeholder plus the immediate - a real register does
         # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it

@@ -28,7 +28,7 @@ ret__REL	RET	refused: Ra (the return address - the Maxwell RET takes no register
 ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 ret__ABS	RET	refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one
 ret__ABS_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
-rtt_	RTT	nothing on sm_70 for Pg
+rtt_	RTT	refused: Pg (the system-management family - user-mode workloads never use it) - DECISIONS-413 three
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -208,10 +208,10 @@ bar__RED_II_optionalCount_II	BAR_Red_a_b	refused: Sb (the 32-bit immediate again
 bar__RED_dfrBlk_II_optionalCount_II	BAR_Red_a_b	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 bar__ARV_II_II	BAR_Arv_imm_a	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 cs2r_	CS2R	nothing on sm_70 for SRa
-getlmembase_	GETLMEMBASE	nothing on sm_70 for Pg
+getlmembase_	GETLMEMBASE	refused: Pg (the system-management family - user-mode workloads never use it) - DECISIONS-413 three
 r2b_	R2B	nothing on sm_70 for mode
 s2r_	S2R	nothing on sm_70 for SRa
-setlmembase_	SETLMEMBASE	nothing on sm_70 for Pg
+setlmembase_	SETLMEMBASE	refused: Pg (the system-management family - user-mode workloads never use it) - DECISIONS-413 three
 suld_d_imm_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
 suld_d_tid_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
 suld_d_reg_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
