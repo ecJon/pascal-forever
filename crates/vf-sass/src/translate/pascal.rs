@@ -460,7 +460,7 @@ mod hmma_ffma_tests {
         assert_eq!(words[0] & 0xFF, 100);
         assert_eq!((words[0] >> 8) & 0xFF, 40);
         assert_eq!((words[0] >> 32) & 0xFF, 44);
-        // lane 1, output 0: the gathered offsets shift by the lane's row/col assignment
-        assert_eq!((words[8] >> 8) & 0xFF, 42, "lane 1's a offset (L/4*2 + L%4 = 2)");
+        // lane 1, output 0: the gathered offsets shift by the lane's assignment
+        assert_eq!((words[8] >> 8) & 0xFF, 41, "lane 1's a offset (L/4*2 + L%4 = 1)");
     }
 }
