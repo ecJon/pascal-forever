@@ -465,18 +465,22 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
         let mut pre = Vec::new();
         if let Some(shfl) = shfl_base {
             // the A fragment's cross-lane half exchange: the gathered A register +half gets
-            // the HMMA.884's own Ra base + half (the source fragment register)
+            // the HMMA.884's own Ra base + half (the source fragment register). The BFLY
+            // mode (shflmd=3, the stock exchange's mode) with the 31 mask exchanges the
+            // fragment halves across the lane pairs.
             for half in 0..2u64 {
                 let w = (shfl & 0xffffff0000ffff00_u64)
                     | (a_g as u64 + half)
-                    | ((ra_base + half) << 8);
+                    | ((ra_base + half) << 8)
+                    | (3 << 58);                    // shflmd = BFLY (the exchange mode)
                 pre.push(w);
             }
-            // the B fragment's cross-lane exchange: the same two SHFLs
+            // the B fragment's cross-lane exchange: the same two SHFLs with the BFLY mode
             for half in 0..2u64 {
                 let w = (shfl & 0xffffff0000ffff00_u64)
                     | (b_g as u64 + half)
-                    | ((rb_base + half) << 8);
+                    | ((rb_base + half) << 8)
+                    | (3 << 58);                    // shflmd = BFLY
                 pre.push(w);
             }
         }
