@@ -86,10 +86,18 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                             .map(|t| t.1 as u64)
                             .unwrap_or(0xe240_0000_0000_0000);
                         let words = super::pascal::wrap_predicated(&[body], pu, bra_base);
-                        return Ok(words
+                        // the relocation contract: the guard (index 0) branches to the landing
+                        // (index 2), the landing branches to the fall-through (past the wrap) -
+                        // the stock Items' fix fields carry the targets the relocation pass
+                        // rewrites (return_addr.rs's fixups pattern).
+                        let mut items: Vec<Item> = words
                             .into_iter()
                             .map(|word| Item::new(word as u128, i, "uniform->wrap", true))
-                            .collect());
+                            .collect();
+                        let base = 16 * i as u64;
+                        items[0].fix = Some(base + 3 * 8); // the guard -> the landing
+                        items[2].fix = Some(base + 4 * 8); // the landing -> the fall-through
+                        return Ok(items);
                     }
                 }
                 return Err(Refused(format!(
