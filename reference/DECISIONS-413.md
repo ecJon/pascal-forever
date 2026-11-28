@@ -56,3 +56,9 @@
 - **refused 注解组 ~228 对**：DECISIONS-413 全推理落地（规则表层）
 - 数据侧四表 + vf-sass 生产汇入（94 测试全绿）持续验证 ✓
 - bar 族探查：目标变体选择需修正（RED 源变体的目标应为 BAR_Red_a_b 而非 BAR_Arv_imm_a——map_sm61 的目标选择按助记符匹配到了错误变体；op→Red、barmode→BarRED 别名已确认正确）——下一迭代的机械修正项
+## 杂项余量族的最终定性确认
+
+- **bar 族目标变体修正已落地** ✓（commit 3917c77：bar__RED→BAR_Red_a_b、bar__ARV→BAR_Arv_imm_a——语料 1/1 锚定确认）
+- **f2f hsel Const 变体 4 对**：人工确认项维持（f32/f64 源无半字选择概念——hmmaller 源类有 hsel 但 Const 目标无 halfsel——需要逐对确认转换语义）
+- **fadd/dadd 的 Rc 3 对**：三元算术元数（fadd 拆解原型已就绪——规则层面待 borrow 机制接入规则表）
+- **bar 组已在 rules-sm61.tsv 落地** ✓（bar__ARV/BAR__RED/BAR__RED_dfrBlk 3 行目标变体修正确认）
