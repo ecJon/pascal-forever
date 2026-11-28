@@ -39,6 +39,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     };
     let wait = w & (63u128 << WAIT);
 
+    // The Pascal target's arities: the explicit refusals DECISIONS-413 prescribes (the
+    // mufu two-source and the hset2 three-input forms - the caller reports, the function
+    // traps; no silent mis-translation).
+    if ctx.target_sm == 61 {
+        if let Some(r) = super::pascal::refuse_arity(d) {
+            return Err(r);
+        }
+    }
+
     // Matrix instructions: Turing's LDSM and HMMA.1688.
     if matches!(name, "ldsm__sImmOffset" | "ldsm__URsIR") {
         if ctx.q.is_some() && ctx.q.unwrap().loads.contains_key(&i) {
