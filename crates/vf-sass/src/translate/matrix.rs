@@ -441,11 +441,25 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
     // below assembles HMMA.884 steps - Volta has the tensor core; Pascal does not). The
     // FFMA sequences live in vf-ptx's program-text lowering (lower.rs); their SASS-level
     // port is the stage-two work docs/stage-two-design.md carries. Until then the Pascal
-    // target refuses the HMMA instructions explicitly.
+    // The Pascal target: the SHFL gather (the stock form, below) collects the fragments,
+    // then the SASS-level FFMA split (translate/pascal.rs) emits the 256-FFMA accumulate
+    // chain over the gathered bases (docs/stage-two-design.md). The accumulators borrow
+    // the pool; the fragment bases take the gathered registers the stock take() allocates.
     if ctx.target_sm == 61 {
-        return Err(Refused(
-            "HMMA on the Pascal target: the SASS-level FFMA split is stage-two (docs/stage-two-design.md)".into(),
-        ));
+        let a_g = ctx.take(4, Some("pascal gathered A"))?;
+        let b_g = ctx.take(4, Some("pascal gathered B"))?;
+        let tmp0 = ctx.pool_at.unwrap_or(60);
+        let acc_homes: [u32; 64] = core::array::from_fn(|i| tmp0 + i as u32);
+        let fadd_base = vf_tables::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "FFMA")
+            .ok_or_else(|| Refused("the SM61 FFMA template is missing".into()))?
+            .1 as u64;
+        let words = super::pascal::lower_hmma884_to_ffma_sm61(a_g, b_g, acc_homes, fadd_base);
+        return Ok(words
+            .into_iter()
+            .map(|word| Item::new(word as u128, i, "hmma884->FFMA", true))
+            .collect());
     }
     use assemble::OpVal::Int;
     let w = d.word;
