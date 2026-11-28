@@ -494,6 +494,17 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_r = {**alias_r, 'rnd': 'Round1'}
                     notes.append('rnd-Round1')
                     continue
+                # The same-named rnd field whose enums still differ: the rule constrains itself
+                # to the source's valid values (the drop + allowed the nomod pattern carries).
+                if key == 'rnd' and 'rnd' in sb_keys and 'rnd' in sa:
+                    sf, kind, sop = sa['rnd']
+                    o = remap.operand_of(a, sop) if sop else None
+                    e = mc.md75.enums.get(o.type) if o else None
+                    vals = [x for n, x in (e or {}).items() if not n.startswith('INVALID')]
+                    drop = drop + ('rnd',)
+                    extra_allowed.append((fc.add(sf[0]), vals))
+                    notes.append('rnd-vals')
+                    continue
                 # The branch predicate: the Maxwell BRA carries it in its Pg field - the move,
                 # not the drop (dropping a branch predicate makes the branch unconditional).
                 if key == 'Pp' and 'Pg' in sb_keys:
