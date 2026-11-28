@@ -110,6 +110,11 @@ def main():
             if w not in decoded:
                 decoded[w] = {x.name for x in d61.decode(w) if d61.unused_clear(x, w)}
 
+    # The hsetp2/hset2 predicate frame: the two predicate writes map to the Maxwell's Pd/nPd
+    # pair, the comparison operators rename (cmp->Test, bop->bopopt) - the generator's
+    # analyze_rule61 applies them through the ALIAS mechanism.
+    PRED_ALIASES = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd'}
+
     def pick(mn, form, src_name):
         cands = sorted(targets.get(mn, {}).get(form, []), key=lambda c: c.name)
         if not cands:

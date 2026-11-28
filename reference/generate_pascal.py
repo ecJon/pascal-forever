@@ -376,8 +376,14 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 and remap.operand_of(a, op).type in up_types)
     sa = remap.steps(mc.md75, mc.d75, a)
     sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
-    alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
-    alias_r = pair_alias(mc, sm75_name, sm61_name, relax=True)
+    # The hsetp2/hset2 predicate frame: the two predicate writes map to the Maxwell's Pd/nPd
+    # pair, the comparison operators rename - the mechanical correspondence the descriptions
+    # support (the enums and the widths match).
+    extra_alias = {}
+    if a.mnemonic.upper() in ('HSETP2', 'HSET2'):
+        extra_alias = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd'}
+    alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
+    alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
     try:
         strict_drops = ()
