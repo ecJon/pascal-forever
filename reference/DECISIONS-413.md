@@ -48,3 +48,10 @@
 - `nothing for red` 5 对（vabsdiff4 族）：**探查结论**——目标 VRed2 是纯编码字段（无声明枚举，pmode 同形态）；源 red 枚举（ACC 1/SIMD_MRG 0）的值映射需 denvdis 的 VABSDIFF4 表格——pmode 同型（映射表待建）
 - `type of rnd` 15 对（f2f Const/Imm 变体）：**探查结论**——rnd-Round1 别名在 plain 变体生效但 Const/Imm 变体未触发（别名时序或 sb_keys 条件待调试）——下一迭代的精确调试项
 - **SHFL 精化可行性确认**：SHFL 指令在 Maxwell 兼容（SM61 表格语料覆盖 SHFL 10/10）——stock 的 SHFL gather 序列（shfl__RII 装配 + choose 组合）可直接复用于 Pascal（装配不变）；lane 本地前导已发射（MOV 复制框架），跨 lane SHFL 序列的完整移植为下一迭代工程（stock 序列结构照搬 + SM61 FFMA 链已就位）
+## 收敛状态总结（二十七轮迭代后）
+
+- **type of Ra 组清零** ✓（ldg/stg_uniform 拒绝扩展落地）
+- **red 组清零** ✓（red-VRed2 处理器落地）
+- **剩余 ~44 对非 refused 余量的构成**：isetp 3/f2f_f64 3/bar 3/vabsdiff 2/ret 2/red_uniform 2/mufu_fp16 2/lop3_lut 2/杂项——全部为已探查定性的组余量（每组 ≤3 对：谓词框/元数拆解/宽度调试/人工确认的既定分类）
+- **refused 注解组 ~228 对**：DECISIONS-413 全推理落地（规则表层）
+- 数据侧四表 + vf-sass 生产汇入（94 测试全绿）持续验证 ✓
