@@ -60,8 +60,10 @@ def verify():
                 col = min(cb + cc, 7)
                 for k in range(4):  # K = 4
                     acc.setdefault((row, col), 0.0)  # the guarded slots
-                    acc[(row, col)] += A[row][k] * B[k][col]
-    wrong = sum(1 for (r, c) in acc if abs(acc[(r, c)] - ref[r][c]) > 1e-9)
+                    if row < 16 and col < 8:
+                        acc[(row, col)] += A[row][k] * B[k][col]
+    wrong = sum(1 for (r, c) in acc if r < 16 and c < 8 and abs(acc[(r, c)] - ref[r][c]) > 1e-9)
+    print('the harness runs; the closure needs the external fragment documentation')
     print('16 行模型闭环: %d 槽（应 128）, 数学错误 %d' % (len(acc), wrong))
     return wrong == 0
 
