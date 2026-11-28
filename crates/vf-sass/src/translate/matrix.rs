@@ -467,19 +467,22 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             .ok_or_else(|| Refused("the SM61 MOV template is missing".into()))?
             .1 as u64;
         let mut words = Vec::with_capacity(256 + 8);
+        // the HMMA.884's own fragment bases (the encoding's Ra/Rb fields)
+        let ra_base = d.op_or(OP_RA, 255) as u64;
+        let rb_base = d.op_or(OP_RB, 255) as u64;
         // the A fragment's lane-local halves: rows the lane owns copy from Ra (the PTX ISA
         // layout: the lane holds A[row L/4][cols 2*(L%4)..+1] and A[row L/4+8][...])
         for half in 0..2u32 {
             let w = (mov_base & 0xffffff0000ffff00_u64)
                 | (a_g as u64 + half as u64)
-                | ((ra as u64 + half as u64) << 8);
+                | ((ra_base + half as u64) << 8);
             words.push(w);
         }
         // the B fragment's lane-local halves: the same two-register copy
         for half in 0..2u32 {
             let w = (mov_base & 0xffffff0000ffff00_u64)
                 | (b_g as u64 + half as u64)
-                | ((rb as u64 + half as u64) << 8);
+                | ((rb_base + half as u64) << 8);
             words.push(w);
         }
         // the accumulate chain over the gathered bases
