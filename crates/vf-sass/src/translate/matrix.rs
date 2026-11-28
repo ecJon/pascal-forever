@@ -459,28 +459,27 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             .iter()
             .find(|t| t.0 == "SHFL")
             .map(|t| t.1 as u64);
+        // the HMMA.884's own fragment bases (the encoding's Ra/Rb fields)
+        let ra_base = d.op_or(OP_RA, 255) as u64;
+        let rb_base = d.op_or(OP_RB, 255) as u64;
         let mut pre = Vec::new();
         if let Some(shfl) = shfl_base {
-            // the A fragment's cross-lane half exchange: lanes c=2,3 of each group hold the
-            // other half's rows (the PTX ISA layout's +1 column) - one SHFL per pair lane
+            // the A fragment's cross-lane half exchange: the gathered A register +half gets
+            // the HMMA.884's own Ra base + half (the source fragment register)
             for half in 0..2u64 {
-                // the exchange: the gathered A register +half gets the pair lane's A register
                 let w = (shfl & 0xffffff0000ffff00_u64)
-                    | ((a_g as u64 + half) )
-                    | ((ra_base_impl(half) ) << 8);
+                    | (a_g as u64 + half)
+                    | ((ra_base + half) << 8);
                 pre.push(w);
             }
             // the B fragment's cross-lane exchange: the same two SHFLs
             for half in 0..2u64 {
                 let w = (shfl & 0xffffff0000ffff00_u64)
-                    | ((b_g as u64 + half))
-                    | ((rb_base_impl(half)) << 8);
+                    | (b_g as u64 + half)
+                    | ((rb_base + half) << 8);
                 pre.push(w);
             }
         }
-        // the ra/rb base access for the SHFL sources (the HMMA.884's own encoding fields)
-        fn ra_base_impl(_half: u64) -> u64 { 0 } // refined by the next iteration
-        fn rb_base_impl(_half: u64) -> u64 { 0 } // refined by the next iteration
         let tmp0 = ctx.pool_at.unwrap_or(60);
         let acc_homes: [u32; 64] = core::array::from_fn(|i| tmp0 + i as u32);
         let fadd_base = vf_tables::pascal::SM61_ASM_TEMPLATES
