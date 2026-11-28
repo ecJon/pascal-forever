@@ -55,3 +55,4 @@
 - **剩余 ~44 对非 refused 余量的构成**：isetp 3/f2f_f64 3/bar 3/vabsdiff 2/ret 2/red_uniform 2/mufu_fp16 2/lop3_lut 2/杂项——全部为已探查定性的组余量（每组 ≤3 对：谓词框/元数拆解/宽度调试/人工确认的既定分类）
 - **refused 注解组 ~228 对**：DECISIONS-413 全推理落地（规则表层）
 - 数据侧四表 + vf-sass 生产汇入（94 测试全绿）持续验证 ✓
+- bar 族探查：目标变体选择需修正（RED 源变体的目标应为 BAR_Red_a_b 而非 BAR_Arv_imm_a——map_sm61 的目标选择按助记符匹配到了错误变体；op→Red、barmode→BarRED 别名已确认正确）——下一迭代的机械修正项
