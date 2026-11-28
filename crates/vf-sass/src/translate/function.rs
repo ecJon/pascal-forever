@@ -23,6 +23,7 @@ use super::{
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn translate_function(
+    target_sm: u32,
     dec70: &mut Decoder,
     fd: &FuncData,
     predicates: &Predicates,
@@ -49,6 +50,7 @@ pub(super) fn translate_function(
     }
     let rows_n = q.map_or_else(Default::default, |p| p.rows());
     let mut ctx = Ctx {
+        target_sm,
         dec70,
         place,
         pool_at: pool,

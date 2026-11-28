@@ -22,6 +22,7 @@ use super::{
 };
 
 pub(super) struct Ctx<'a> {
+    pub(super) target_sm: u32,
     pub(super) dec70: &'a mut Decoder,
     pub(super) place: &'a HashMap<u32, u32>,
     /// The first of the two registers of the pool (`Ctx::pool`), if the function has them.

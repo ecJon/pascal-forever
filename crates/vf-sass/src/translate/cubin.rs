@@ -436,6 +436,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         let si = indices[0];
                         let place_map: HashMap<u32, u32> = b.homes.clone();
                         match translate_function(
+                            opts.target_sm,
                             &mut dec70,
                             &functions[&si],
                             &predicates[0],
@@ -533,6 +534,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             }
                         }
                         match translate_function(
+                            opts.target_sm,
                             &mut dec70,
                             &functions[&si],
                             predicates,
