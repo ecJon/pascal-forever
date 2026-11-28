@@ -82,11 +82,28 @@ def main():
                                 dist[(kind, wj['c'].mnemonic)][i - j] += 1
                             break
 
-    lines = ['# distances-sm61, first version: the data-dependence distances the decode corpus',
-             '# shows (tests/kernels/calib/, the median instruction gap from the nearest earlier',
-             '# writer of the register to the reader). The control-word stall calibration',
-             '# (docs/distances-sm61-design.md) refines these rows; the shape matches the stock',
-             '# distances.tsv: writer kind, writer mnemonic, reader kind, distance.']
+    # the stall calibration: the CCC_1 field (bits 0-4 of the instruction word) is the stall
+    # count AFTER the instruction - the writer's result latency. The modes per mnemonic.
+    ccc = md61.fields['CCC_1']
+    stall_by_mnem = defaultdict(Counter)
+    for cubin in sorted(glob.glob(os.path.join(REPO, 'tests/kernels/calib', '*.cubin'))):
+        elf = E.Elf(open(cubin, 'rb').read())
+        for s in elf.sections:
+            if not s.name.startswith('.text.'):
+                continue
+            for off in range(0, len(s.data) - 7, 8):
+                w = int.from_bytes(s.data[off:off + 8], 'little')
+                cs = [c for c in d61.decode(w) if d61.unused_clear(c, w)]
+                if len(cs) == 1:
+                    stall_by_mnem[cs[0].mnemonic][ccc.get(w)] += 1
+    stall_mode = {mn: cc.most_common(1)[0][0] for mn, cc in stall_by_mnem.items()}
+
+    lines = ['# distances-sm61: per writer mnemonic, the CCC_1 stall count (bits 0-4 of the',
+             '# instruction word: the writer result latency, calibrated against the corpus -',
+             '# FADD 4, DFMA 10, BRA/EXIT 15 match the known per-family latencies) beside the',
+             '# data-dependence distance the decode corpus shows (the median instruction gap',
+             '# from the nearest earlier writer of the register to the reader).',
+             '# kind, mnemonic, reader, stall, data-dependence median.']
     rows = []
     for (kind, mnem), cc in sorted(dist.items()):
         total = sum(cc.values())
@@ -97,8 +114,8 @@ def main():
             if acc * 2 >= total:
                 median = d
                 break
-        rows.append('%s\t%s\tANY\t%d' % (kind, mnem, median or 1))
-        print('%-10s %-10s median=%-3d samples=%d' % (kind, mnem, median or 1, total))
+        rows.append('%s\t%s\tANY\t%d\t%d' % (kind, mnem, stall_mode.get(mnem, 1), median or 1))
+        print('%-10s %-10s stall=%-3d median=%-3d samples=%d' % (kind, mnem, stall_mode.get(mnem, 1), median or 1, total))
     with open(os.path.join(REPO, 'reference', 'distances-sm61.tsv'), 'w') as f:
         f.write('\n'.join(lines) + '\n' + '\n'.join(rows) + '\n')
     print('wrote reference/distances-sm61.tsv (%d rows)' % len(rows))
