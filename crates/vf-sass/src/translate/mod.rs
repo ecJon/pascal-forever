@@ -51,6 +51,8 @@ struct Item {
     changed: bool,
     first: bool,
     target: Option<u64>,
+    /// The target architecture of the translation: 70 (Volta, the stock) or 61 (Pascal).
+    pub target_sm: u32,
     fix: Option<u64>,
     d: Option<Decoded>,
     /// It reads, some time after it is issued, registers the translation gave it (`late`).
@@ -87,6 +89,7 @@ impl Item {
             changed,
             first: false,
             target: None,
+            target_sm: 70,
             fix: None,
             d: None,
             late: false,
@@ -301,6 +304,8 @@ pub struct TranslateResult {
 /// Options for the translator.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// The target architecture: 70 (Volta, the stock) or 61 (Pascal, the SM61 tables).
+    pub target_sm: u32,
     /// Whether pairs of products on whole rows are translated as such (`VF_PAIRS=0`: they are
     /// not, and every product is translated by itself).
     pub pairs: bool,
@@ -329,6 +334,7 @@ pub fn borrow_from(value: Option<&str>) -> u32 {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            target_sm: 70,
             pairs: true,
             aligned_rows: true,
             borrow: BORROW_DEFAULT,

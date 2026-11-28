@@ -26,7 +26,8 @@ pub fn translate(data: &[u8], want_map: bool) -> Result<TranslateResult, String>
 /// Translate an sm_75 or supported sm_80 cubin to sm_70 with the given options.
 pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Result<TranslateResult, String> {
     let mut dec75 = Decoder::new(75);
-    let mut dec70 = Decoder::new(70);
+    let target_sm = opts.target_sm;
+    let mut dec70 = Decoder::new(target_sm);
     let mut e = Elf::parse(data)?;
     let arch = super::ampere::source(&e.header)?;
     let symbols = e.symbols()?;

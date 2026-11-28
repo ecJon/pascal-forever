@@ -437,6 +437,7 @@ fn borrowed_pool_instruction_waits_for_all_scoreboards() {
     // This is tested indirectly through the full cubin comparison (compare.sh), but we
     // verify the invariant on the Options struct.
     let opts = Options {
+        target_sm: 70,
         borrow: 1,
         ..Options::default()
     };
@@ -903,6 +904,7 @@ fn a_store_to_the_frame_has_no_guard() {
         "/../../tests/kernels/translate/k_guards.guard-written.sm75.cubin"
     ));
     let opts = Options {
+        target_sm: 70,
         borrow: 8,
         ..Options::default()
     };
@@ -975,6 +977,7 @@ fn held_predicate_survives_in_the_frame_under_register_pressure() {
     set(18, NOP);
 
     let options = Options {
+        target_sm: 70,
         borrow: 8,
         ..Options::default()
     };
@@ -1079,6 +1082,7 @@ fn uimad_stride_and_wide_kernel_translates_and_preserves_pairs() {
     let mut decoder = Decoder::new(70);
     for borrow in [Options::default().borrow, 8] {
         let options = Options {
+            target_sm: 70,
             borrow,
             ..Options::default()
         };
@@ -1150,6 +1154,7 @@ fn uimad_x_and_uimad_wide_x_preserve_predicates_and_pairs() {
     let u_bytes = u_in.write();
     for borrow in [Options::default().borrow, 8] {
         let options = Options {
+            target_sm: 70,
             borrow,
             ..Options::default()
         };
@@ -1238,6 +1243,7 @@ fn graph_register_policy_only_rebudgets_an_entry_that_loses_a_legal_block() {
         let data = elf.write();
         let text = |borrow| {
             let opts = Options {
+                target_sm: 70,
                 borrow,
                 ..Options::default()
             };
@@ -1277,6 +1283,7 @@ fn graph_policy_keeps_the_default_borrowed_layout_if_it_already_fits() {
     let data = input.write();
     let layout = |borrow| {
         let opts = Options {
+            target_sm: 70,
             borrow,
             ..Options::default()
         };
@@ -1318,6 +1325,7 @@ fn graph_policy_preserves_a_relocation_on_the_stack_setup() {
     let input = e.write();
     let layout = |borrow| {
         let opts = Options {
+            target_sm: 70,
             borrow,
             ..Options::default()
         };
@@ -1407,6 +1415,7 @@ fn with_block(shape: Option<(u8, u32)>, borrow: u32) -> Result<(u32, Vec<u8>), S
         }
     }
     let opts = Options {
+        target_sm: 70,
         borrow,
         ..Options::default()
     };
@@ -1458,6 +1467,7 @@ fn the_report_says_which_functions_compute_their_products_in_pairs() {
     let original = include_bytes!("../../../../tests/kernels/k_pairs.135.sm75.cubin");
     let paired = |pairs| {
         let opts = Options {
+            target_sm: 70,
             pairs,
             ..Options::default()
         };
