@@ -38,4 +38,4 @@
 - `width of pmode` 9（prmt 家族）：**探查结论**——目标 PMode 是 4 位纯编码字段（无声明操作数，同 HILO 形态）；值映射需查 denvdis 的 PRMT PMode 表格后建 shift conv（shift4 机制已就绪，映射表待定）
 - `type of Ra` 9、`width of hsel` 8、`width of ofmt` 7、`Ra_offset` 6、`Sc_offset SCALE 4` 8：宽度/类型系，按同型机制逐族推进
 - `nothing for Rb/Rc`（fadd/ffma-Const/mufu/hset2 族）：**定性**——元数差异（Maxwell FADD 二元、MUFU 单源、HSET2 二元比较 vs Turing 的多输入）：需要指令序列拆解（a+b+c → 两条），超出规则表，属翻译器运行时
-- `nothing for Pu` 57 对（uniform 变体族）：**探查结论（修正）**——这些 Pu 是普通 Predicate（非统一谓词）：源类带双谓词（Pg 条件 + Pu 第二谓词），Maxwell 目标单谓词。drop 的安全性取决于 ptxas 产物中 Pu 的实际值（恒 PT 则无条件 drop 安全）——需语料验证，人工决策项
+- `nothing for Pu` 57 对（uniform 变体族）：**探查结论（定稿）**——Pu 是普通 Predicate；sm_75 产物实测 Pu 有具体值（P0 等，非恒 PT）——ptxas 确实使用第二谓词，drop 不安全：**57 对拒绝**（双谓词语义需保留，谓词合成的翻译属阶段二控制流工程）
