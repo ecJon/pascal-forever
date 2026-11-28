@@ -28,11 +28,11 @@ pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], R
     // encodes (the two-input form: Dest, RegA, RegB). The base word carries the opcode
     // and the constant fields; the three operands move in.
     //   Dest bits 0-7, RegA 24-31, RegB 32-39 (the sm_57 FADD ENCODING positions).
-    let first = (base & !0xFF00_0000_0000_00FF_u64)
+    let first = (base & !0x1F_0000_0000_00FF_u64)
         | tmp as u64
         | (ra << 24)
         | (rb << 32);
-    let second = (base & !0xFF00_0000_0000_00FF_u64)
+    let second = (base & !0x1F_0000_0000_00FF_u64)
         | rd
         | (tmp as u64) << 24
         | (rc << 32);
@@ -58,7 +58,7 @@ mod tests {
     /// (the opcode bits 51..63 = 0b0101110001011, Dest 0-7, RegA 24-31, RegB 32-39).
     #[test]
     fn fadd3_lowers_through_the_borrow() {
-        let base: u64 = 0x5c58_0000_0000_0000; // the FADD opcode field set
+        let base: u64 = 0x5c58_0000_0027_0200; // a real sm_61 FADD word (the calibration corpus)
         let decoded = Decoded {
             word: 0,
             class_id: 0,
@@ -84,11 +84,9 @@ mod tests {
         assert_eq!((words[1] >> 24) & 0xFF, 21, "second FADD RegA = the temporary");
         assert_eq!((words[1] >> 32) & 0xFF, 16, "second FADD RegB = Rc");
         // both keep the FADD opcode field of the base word
-        let opcode = (0x5c58u64 << 51) & u64::MAX;
         for w in words {
             assert_eq!((w >> 51) & 0x1fff, (base >> 51) & 0x1fff, "the opcode field survives");
         }
-        let _ = opcode;
     }
 
     #[test]
