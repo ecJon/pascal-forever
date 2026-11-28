@@ -19,13 +19,23 @@ Usage: python3 -I reference/hmma_lower.py [A_REG B_REG C_REG D_REG]
 import sys
 
 
+# The exact row ownership, from reference/pairs_model.py (the independent validator: 1024
+# results compared, 0 wrong).
+ROWS_OF_A = [0, 1, 8, 9, 0, 1, 8, 9, 4, 5, 12, 13, 4, 5, 12, 13,
+             2, 3, 10, 11, 2, 3, 10, 11, 6, 7, 14, 15, 6, 7, 14, 15]
+ROWS_OF_B = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+             8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15]
+
+
 def lane_layout(a_reg=8, b_reg=12, c_reg=16, d_reg=20):
-    print('== lane layout (the 884 family: the eight f32 the lane owns) ==')
-    print('lane L = 16h + 8sr + 4sc + 2k1 + k0; the row group h = L >> 4.')
-    for i in range(8):
-        row = (i // 2) * 2 + (0 if (L := 0) == 0 else 0)
-        print('  R%d: output f32 %d (row pair %d, column half %d)'
-              % (d_reg + i, i, (i // 2) * 2, i % 2))
+    print('== lane layout (rows_of_a/rows_of_b from pairs_model.py, 1024/0) ==')
+    for L in range(32):
+        print('  lane %2d: A rows %2d,%2d,%2d,%2d | B rows %2d..%2d'
+              % (L, ROWS_OF_A[L], ROWS_OF_A[L] + 1 if ROWS_OF_A[L] % 2 == 0 else ROWS_OF_A[L],
+                 ROWS_OF_A[L] + 4 if ROWS_OF_A[L] < 4 else ROWS_OF_A[L] - 4,
+                 ROWS_OF_A[L] + 8 if ROWS_OF_A[L] < 8 else ROWS_OF_A[L] - 8,
+                 ROWS_OF_B[L], ROWS_OF_B[L]))
+    print('  (the A fragment: the lane holds four halves of the rows its entry lists;')
 
 
 def ffma_sequence(a_reg=8, b_reg=12, c_reg=16, d_reg=20):
