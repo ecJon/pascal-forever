@@ -110,7 +110,10 @@ class Rule:
             if key in drop or (kind == 'table' and 'TABLE' in drop):
                 self.dropped[key] = fields
                 continue
-            target, t_key = sb_lookup(ordinary(key))
+            # the scaled keys strip their SCALE suffix for the lookup (the source
+            # 'sImm SCALE 4' looks up the target's 'sImm')
+            plain_key = ordinary(key).split(' SCALE ')[0]
+            target, t_key = sb_lookup(plain_key)
             o = a.operands.get(operand) if operand else None
             conv = 'raw'
             if o is not None and kind == 'operand' and o.type in UNIFORM_REGISTER:

@@ -18,7 +18,7 @@ st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) 
 st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 sts_uniform_	I_STS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
-bra_	BRA	nothing on sm_70 for sImm SCALE 4
+bra_	BRA	width of sImm SCALE 4
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 exit_	EXIT	nothing on sm_70 for no_atexit
 ide_	IDE_DI	nothing on sm_70 for Pg
