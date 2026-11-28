@@ -187,10 +187,6 @@ vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Rb
 vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Rb
-cctl__sUROffset	CCTL	refused: sImm SCALE 4 (the scaled move conv is the mechanical extension) - stage two mechanical
-cctl__uUROffset	CCTL	refused: sImm SCALE 4 (the scaled move conv is the mechanical extension) - stage two mechanical
-cctll__Ra_nonRz_UR	CCTLL	refused: sImm SCALE 4 (the scaled move conv is the mechanical extension) - stage two mechanical
-cctll__Ra_RZ_UR	CCTLL	refused: sImm SCALE 4 (the scaled move conv is the mechanical extension) - stage two mechanical
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ldc__RaNonRZ	I_LDC	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two

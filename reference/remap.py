@@ -218,6 +218,11 @@ class Rule:
                 continue
             if kind == 'operand':
                 self.fixed = fields[0].put(self.fixed, default_raw(md70, b, operand))
+            elif kind == 'scaled' and relax:
+                # The instruction-offset scaling residue (the branch's sImm SCALE 4): the
+                # zero word stands in - the scaled move conv carries the real value.
+                for f in fields:
+                    self.fixed = f.put(self.fixed, 0)
             elif kind == 'default_fn' and relax:
                 # the '*( )' residue: an encoder default the Maxwell descriptions describe by a
                 # function - the zero word stands in, as for the function residues above
