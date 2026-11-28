@@ -43,3 +43,4 @@
 - `type of Ra` 13 对（ld_uniform 家族）：**探查结论**——源 NonZeroRegister（R0-R255）vs 目标 ZeroRegister（R0-R254 + RZ=255）：目标是源的父集但 R255/RZ 的名字不同导致名字级子集失败——需要数字级匹配（值 255 的名字归一）扩展子集语义——机械可修（下一迭代）
 - **wrap relocation 行为验证完成**：stock finish 遍消费 item.fix（put_operand_by_class 将目标写入 BRA 的 Sb 域）——wrap 的 guard/landing fix（base+3×8 / base+4×8）被同一机制正确改写，Pascal wrap 的重定位完整接线 ✓
 - `nothing for Rd2` 45 对落地：TEX 纹理族拒绝标注（227125d）——atom/CAS 部分此前已在 refusal() 落地
+- `width of ofmt` 7 对（hadd2/hfma2 族）：**探查结论**——源 1 位 vs 目标 2 位、枚举值一致（F16_V2 0/F32 1）——宽目标枚举分支已写入 remap.py 但位置待精确移动（当前在枚举比较内，宽度检查更早触发）——下一迭代的机械落地
