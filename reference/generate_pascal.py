@@ -472,6 +472,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # The wider-source selector (width of hsel: the source 2 bits against the
                 # target 1): the enums match exactly (H0 0, H1 1 both) - the rule constrains
                 # itself to the valid values, the INVALID encodings refuse at application time.
+                # The vabsdiff4 reduction field: the denvdis table settles the values
+                # (VRed2 SIMD_MRG 0, ACC 1 - the same as the source red enum): the rule
+                # constrains itself to the valid values, the INVALID encodings refuse.
+                if why.startswith('nothing for red') and 'red' in sa:
+                    sf, kind, sop = sa['red']
+                    drop = drop + ('red',)
+                    extra_allowed.append((fc.add(sf[0]), [0, 1]))
+                    notes.append('red-VRed2')
+                    continue
                 if why.startswith('width of hsel') and 'hsel' in sa:
                     sf, kind, sop = sa['hsel']
                     drop = drop + ('hsel',)
