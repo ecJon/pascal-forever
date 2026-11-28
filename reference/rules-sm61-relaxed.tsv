@@ -20,7 +20,7 @@ st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeho
 sts_uniform_	I_STS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 exit_	EXIT	nothing on sm_70 for no_atexit
-ide_	IDE_DI	nothing on sm_70 for Pg
+ide_	IDE_DI	refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three
 jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
 jmp_const_	JMP	nothing on sm_70 for ConstBankAddress0(Sa_bank,Sa_addr)
 jmx_	JMX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two

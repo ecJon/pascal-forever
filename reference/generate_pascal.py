@@ -650,6 +650,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # DECISIONS-413 three's ruling - the suatom pairs refuse
         if why.startswith('type of dim'):
             return [], 'refused: dim (the surface dimension modeling differs) - DECISIONS-413 three'
+        # the IDE device I/O family: the Maxwell target class is a residue shell (the uImm
+        # only - the IDE hardware does not exist on Maxwell) - the DECISIONS-413 three
+        # reasoning (the hardware does not exist) covers it
+        if why.startswith('nothing on sm_70 for Pg') and sm75_name.startswith('ide'):
+            return [], 'refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three'
         # the uniform variants' Ra: the Maxwell I_LD's register field is a ZeroRegister (the
         # uniform addressing is the zero placeholder plus the immediate - a real register does
         # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it
