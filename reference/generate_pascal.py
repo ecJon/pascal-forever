@@ -359,7 +359,7 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
 # format field is redundant. lodlc: the load/store level-of-detail class split, same.
 AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
              'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc',
-             'cop', 'sem', 'sco', 'private'}
+             'cop', 'sem', 'sco', 'private', 'depth'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
@@ -457,6 +457,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_s = {**alias_s, 'rnd': 'Round1'}
                     alias_r = {**alias_r, 'rnd': 'Round1'}
                     notes.append('rnd-Round1')
+                    continue
+                # The branch predicate: the Maxwell BRA carries it in its Pg field - the move,
+                # not the drop (dropping a branch predicate makes the branch unconditional).
+                if key == 'Pp' and 'Pg' in sb_keys:
+                    alias_s = {**alias_s, 'Pp': 'Pg'}
+                    alias_r = {**alias_r, 'Pp': 'Pg'}
+                    notes.append('Pp-Pg')
                     continue
                 # The half selector: Maxwell names it halfsel (the f2f conversions' H0/H1).
                 if key == 'hsel' and 'halfsel' in sb_keys:

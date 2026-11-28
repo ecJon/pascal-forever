@@ -18,17 +18,17 @@ st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset
 st_uniform__Ra32	I_ST	type of Ra
 st_uniform__Ra64	I_ST	type of Ra
 sts_uniform_	I_STS	nothing on sm_70 for stride
-bra_	BRA	nothing on sm_70 for Pp
-brx_	BRX	nothing on sm_70 for Pp
+bra_	BRA	nothing on sm_70 for sImm SCALE 4
+brx_	BRX	nothing on sm_70 for Ra_offset SCALE 4
 exit_	EXIT	nothing on sm_70 for no_atexit
 ide_	IDE_DI	nothing on sm_70 for Pg
-jmp_imm_	JMP	nothing on sm_70 for Pp
-jmp_const_	JMP	nothing on sm_70 for Pp
-jmx_	JMX	nothing on sm_70 for Pp
-ret__REL	RET	nothing on sm_70 for Pp
-ret__REL_UR	RET	nothing on sm_70 for Pp
-ret__ABS	RET	nothing on sm_70 for Pp
-ret__ABS_UR	RET	nothing on sm_70 for Pp
+jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
+jmp_const_	JMP	nothing on sm_70 for ConstBankAddress0(Sa_bank,Sa_addr)
+jmx_	JMX	nothing on sm_70 for Ra_offset SCALE 4
+ret__REL	RET	nothing on sm_70 for Ra
+ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
+ret__ABS	RET	nothing on sm_70 for Ra
+ret__ABS_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 rtt_	RTT	nothing on sm_70 for Pg
 f2f_f32_upconvert__RRR_RRR	F2F_2_16	width of hsel
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
@@ -152,14 +152,10 @@ imad__RCR_RCR	Const1_IMAD	nothing on sm_70 for Rc
 imad__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad__RRsI_RRI	Imm_IMAD	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
-imad_x__RRR_RRR	IMAD	nothing on sm_70 for Pp
 imad_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RCR_RCR	Const1_IMAD	nothing on sm_70 for Rc
-imad_x__RUR_RUR	IMAD	nothing on sm_70 for Pp
 imad_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RRsI_RRI	Imm_IMAD	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-imad_x__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pp
-imad_x__RRU_RRU	IMAD	nothing on sm_70 for Pp
 imad_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
 imad_wide__RRR_RRR	IMAD	nothing on sm_70 for Pu
 imad_wide__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Pu
@@ -202,11 +198,6 @@ isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bi
 isetp__RUR_RUR	ISETP	nothing on sm_70 for Pr
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
-lea_lo_noimm_x__RUR_RUR	LEA_HI_CONST	nothing on sm_70 for Pp
-lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	nothing on sm_70 for Pp
-lea_hi_noimm_x__RUR_RUR	LEA_HI_REG	nothing on sm_70 for Pp
-lea_hi_noimm_sx32_x__RRR_RRR	LEA_HI_REG	nothing on sm_70 for Pp
-lea_hi_noimm_sx32_x__RUR_RUR	LEA_HI_REG	nothing on sm_70 for Pp
 lop3_lut__RRR_RRR	LOP3_LUT_BConst	nothing on sm_70 for pop
 lop3_lut__RUR_RUR	LOP3_LUT_BConst	nothing on sm_70 for pop
 mov__RI	Imm_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
