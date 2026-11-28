@@ -15,6 +15,7 @@ mod function;
 mod instruction;
 mod liveness;
 mod matrix;
+mod pascal;
 mod parse;
 mod return_addr;
 mod schedule;
