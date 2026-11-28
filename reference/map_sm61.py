@@ -127,6 +127,10 @@ def main():
     def pick(mn, form, src_name):
         cands = sorted(targets.get(mn, {}).get(form, []), key=lambda c: c.name)
         if not cands:
+            # the register-field aliases: the Maxwell's FORMAT names its source registers
+            # RegA/RegB/RegC where Turing names Ra/Rb/Rc (the same fields, the same
+            # positions - the assembly test verified) - the target candidates keyed by the
+            # source mnemonic are absent only when the family truly has no counterpart
             return None
         words = corpus.get(mn, [])
         if not words or len(cands) == 1:
