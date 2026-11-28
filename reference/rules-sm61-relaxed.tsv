@@ -54,71 +54,35 @@ f2i__Cb_16b	Const_F2I	nothing on sm_70 for hsel
 f2i__Ib_16b	Imm_F2I	nothing on sm_70 for Sb
 f2i__URb_16b	F2I	nothing on sm_70 for hsel
 f2i__CXb_16b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i__Rb_32b	F2I	sm_70 has *( )
-f2i__Cb_32b	Const_F2I	sm_70 has *( )
 f2i__IU_32b	Imm_F2I	nothing on sm_70 for Sb
-f2i__URb_32b	F2I	sm_70 has *( )
 f2i__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i__Rb_64b	F2I	sm_70 has *( )
-f2i__Cb_64b	Const_F2I	sm_70 has *( )
 f2i__Ib_64b	Imm_F2I	nothing on sm_70 for Sb
-f2i__URb_64b	F2I	sm_70 has *( )
 f2i__CXb_64b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 f2i_Rd64__Rb_16b	F2I	nothing on sm_70 for hsel
 f2i_Rd64__Cb_16b	Const_F2I	nothing on sm_70 for hsel
 f2i_Rd64__Ib_16b	Imm_F2I	nothing on sm_70 for Sb
 f2i_Rd64__URb_16b	F2I	nothing on sm_70 for hsel
 f2i_Rd64__CXb_16b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i_Rd64__Rb_32b	F2I	sm_70 has *( )
-f2i_Rd64__Cb_32b	Const_F2I	sm_70 has *( )
 f2i_Rd64__IU_32b	Imm_F2I	nothing on sm_70 for Sb
-f2i_Rd64__URb_32b	F2I	sm_70 has *( )
 f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i_Rd64__Rb_64b	F2I	sm_70 has *( )
-f2i_Rd64__Cb_64b	Const_F2I	sm_70 has *( )
 f2i_Rd64__Ib_64b	Imm_F2I	nothing on sm_70 for Sb
-f2i_Rd64__URb_64b	F2I	sm_70 has *( )
 f2i_Rd64__CXb_64b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-i2f__Rb_8b	I2F	sm_70 has *( )
-i2f__Cb_8b	Const_I2F	sm_70 has *( )
 i2f__CX_8b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_8b	I2F	sm_70 has *( )
-i2f__Rb_16b	I2F	sm_70 has *( )
-i2f__Cb_16b	Const_I2F	sm_70 has *( )
 i2f__CX_16b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_16b	I2F	sm_70 has *( )
-i2f__Rb_32b	I2F	sm_70 has *( )
-i2f__Cb_32b	Const_I2F	sm_70 has *( )
 i2f__IU_32b	Imm_I2F	nothing on sm_70 for Sb
 i2f__IS_32b	Imm_I2F	nothing on sm_70 for Sb
 i2f__CX_32b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_32b	I2F	sm_70 has *( )
-i2f__Rb_64b	I2F	sm_70 has *( )
-i2f__Cb_64b	Const_I2F	sm_70 has *( )
 i2f__IU_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f__IS_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f__CX_64b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_64b	I2F	sm_70 has *( )
-i2f_Rd64__Rb_8b	I2F	sm_70 has *( )
-i2f_Rd64__Cb_8b	Const_I2F	sm_70 has *( )
 i2f_Rd64__CX_8b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f_Rd64__UR_8b	I2F	sm_70 has *( )
-i2f_Rd64__Rb_16b	I2F	sm_70 has *( )
-i2f_Rd64__Cb_16b	Const_I2F	sm_70 has *( )
 i2f_Rd64__CX_16b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f_Rd64__UR_16b	I2F	sm_70 has *( )
-i2f_Rd64__Rb_32b	I2F	sm_70 has *( )
-i2f_Rd64__Cb_32b	Const_I2F	sm_70 has *( )
 i2f_Rd64__IU_32b	Imm_I2F	nothing on sm_70 for Sb
 i2f_Rd64__IS_32b	Imm_I2F	nothing on sm_70 for Sb
 i2f_Rd64__CX_32b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f_Rd64__UR_32b	I2F	sm_70 has *( )
-i2f_Rd64__Rb_64b	I2F	sm_70 has *( )
-i2f_Rd64__Cb_64b	Const_I2F	sm_70 has *( )
 i2f_Rd64__IU_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f_Rd64__IS_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f_Rd64__CX_64b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f_Rd64__UR_64b	I2F	sm_70 has *( )
 hadd2__RR	hadd2__v1	width of ofmt
 hadd2__RU	hadd2__v1	width of ofmt
 hfma2__RUR	HFMA2_CCST	width of ofmt
@@ -178,10 +142,7 @@ flo__RuIR_RIR	Imm_FLO	nothing on sm_70 for Pu
 flo__RCR_RCR	Const_FLO	nothing on sm_70 for Pu
 flo__RUR_RUR	FLO	nothing on sm_70 for Pu
 flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for Pu
-i2i__RRR_RRR	I2I	sm_70 has *( )
-i2i__RCR_RCR	Const_I2I	sm_70 has *( )
 i2i__RsIR_RIR	Imm_I2I	nothing on sm_70 for Sb
-i2i__RUR_RUR	I2I	sm_70 has *( )
 i2i__RCxR_RCxR	Const_I2I	nothing on sm_70 for Sb_offset SCALE 4
 iadd3_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pu
 iadd3_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pu
@@ -304,7 +265,6 @@ stg_uniform__Ra32	I_STG	nothing on sm_70 for sz
 stg_uniform__Ra64	I_STG	nothing on sm_70 for sz
 stl_uniform_	I_STL	nothing on sm_70 for sz
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
-b2r__WARP	B2R_BAR	sm_70 has *( )
 b2r__RESULT	B2R_BAR	nothing on sm_70 for Pu
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
 bar__RED_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op

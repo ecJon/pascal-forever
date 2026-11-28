@@ -182,6 +182,11 @@ class Rule:
                 continue
             if kind == 'operand':
                 self.fixed = fields[0].put(self.fixed, default_raw(md70, b, operand))
+            elif kind == 'default_fn' and relax:
+                # the '*( )' residue: an encoder default the Maxwell descriptions describe by a
+                # function - the zero word stands in, as for the function residues above
+                for f in fields:
+                    self.fixed = f.put(self.fixed, 0)
             elif kind == 'function' and relax:
                 # A derived field (PSignFFMA's nAB = negate(Ra) XOR negate(Rb)): the zero word
                 # is correct exactly when the source constraints pin the derivation inputs (the

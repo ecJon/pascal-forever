@@ -372,8 +372,8 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     a = mc.md75.by_name[sm75_name]
     up_types = M.UNIFORM_TYPES + ('UniformPredicate',)
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
-                if kind == 'operand' and a.operands.get(op) is not None
-                and a.operands[op].type in up_types)
+                if kind == 'operand' and remap.operand_of(a, op) is not None
+                and remap.operand_of(a, op).type in up_types)
     sa = remap.steps(mc.md75, mc.d75, a)
     sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
     alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
@@ -416,7 +416,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         vals = [x for n, x in e.items() if not n.startswith('INVALID')]
                         if len(vals) == 1:
                             drop = drop + (key,)
-                            extra_allowed.append((fld, vals))
+                            extra_allowed.append((fc.add(fld), vals))
                             notes.append('mode-' + key)
                             continue
                         # b. The 64-bit selectors: the Maxwell IMAD/SHF are 32-bit instructions;
