@@ -35,3 +35,5 @@
 - `sm_70 has PSignFFMA(...)` ffma 系：**已破译 + 机制发现**——nAB = negate(Ra) XOR negate(Rb)（denvdis 真值表证实）；但 `sm_70 has X` 失败来自规则机制的**目标侧残留**（Rule 的 fixed-default 尾段只容忍 operand 类步骤，PSignFFMA 是 function 类），drop 元组只作用于源侧——需规则机制新增"目标侧残留容忍"能力（function 步骤 + 源侧约束可推默认值时填充），属翻译器阶段工程
 - `type of fmz` 14：**探查结论（修正）**——HFMA2 家族（fmz 枚举两侧都有且大小写已兼容），Const_F2F_1 实测完全无 fmz（FORMAT/plan/conditions 全无——早前"ENCODING 引用 fmz"的结论仅适用于部分变体）；14 对需逐对识别归属族并分别处理
 - `type of fmz` 14：HFMA2 的 fmz 枚举（子集语义适用性待查）
+- `width of pmode` 9（prmt 家族）：**探查结论**——目标 PMode 是 4 位纯编码字段（无声明操作数，同 HILO 形态）；值映射需查 denvdis 的 PRMT PMode 表格后建 shift conv（shift4 机制已就绪，映射表待定）
+- `type of Ra` 9、`width of hsel` 8、`width of ofmt` 7、`Ra_offset` 6、`Sc_offset SCALE 4` 8：宽度/类型系，按同型机制逐族推进
