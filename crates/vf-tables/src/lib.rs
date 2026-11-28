@@ -23,5 +23,6 @@ pub mod assembly;
 pub mod classes;
 pub mod distances;
 pub mod fields;
+pub mod pascal;
 pub mod rules;
 pub mod special;
