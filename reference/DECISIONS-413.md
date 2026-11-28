@@ -44,3 +44,4 @@
 - **wrap relocation 行为验证完成**：stock finish 遍消费 item.fix（put_operand_by_class 将目标写入 BRA 的 Sb 域）——wrap 的 guard/landing fix（base+3×8 / base+4×8）被同一机制正确改写，Pascal wrap 的重定位完整接线 ✓
 - `nothing for Rd2` 45 对落地：TEX 纹理族拒绝标注（227125d）——atom/CAS 部分此前已在 refusal() 落地
 - `width of ofmt` 7 对（hadd2/hfma2 族）：**探查结论**——源 1 位 vs 目标 2 位、枚举值一致（F16_V2 0/F32 1）——宽目标枚举分支已写入 remap.py 但位置待精确移动（当前在枚举比较内，宽度检查更早触发）——下一迭代的机械落地
+- `width of ofmt` 7 对：**分支移动尝试已回退**——条件变量作用域与触发时序需逐步跟踪（ob 定义在宽度分支之后），下一迭代的精确调试项（枚举一致性已确认，仅剩分支位置的机械工作）
