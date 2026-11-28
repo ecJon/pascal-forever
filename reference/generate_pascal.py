@@ -349,6 +349,14 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
     return alias
 
 
+# The sm_75 modifiers with no Maxwell counterpart, where the Maxwell default stands in:
+# ftz - the single-precision conversions and arithmetic of Maxwell flush denormals by default;
+# f16rm - the Maxwell f16 rounding is fixed (RN). Anything else stays for a human: dropping it
+# would change what the instruction computes (hilo selects the high half; the suatom modifiers
+# are surface instructions Pascal does not have).
+AUTO_DROP = {'ftz', 'f16rm'}
+
+
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     """A rule for the Rust tables, with the Maxwell correspondence layered on the stock one:
     the name matching first, then the structural aliases of pair_alias, then the relaxed
@@ -360,26 +368,27 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and a.operands.get(op) is not None
                 and a.operands[op].type in M.UNIFORM_TYPES)
-
+    alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
+    alias_r = pair_alias(mc, sm75_name, sm61_name, relax=True)
     saved_alias = dict(remap.ALIAS)
     try:
-        strategies = [
-            ('stock', dict(remap.ALIAS), (), False),
-            ('alias', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name)}, (), False),
-            ('alias+updrop', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name)}, ups, False),
-            ('relaxed', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name, relax=True)}, (), True),
-            ('relaxed+updrop', {**remap.ALIAS, **pair_alias(mc, sm75_name, sm61_name, relax=True)}, ups, True),
-        ]
-        for strategy, alias, drop, relax in strategies:
-            remap.ALIAS = alias
-            r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
-            if r is not None:
-                return r, strategy
-        why = ''
-        remap.ALIAS = strategies[-1][1]
-        probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name.get(sm61_name), strategies[-1][2], True) if sm61_name in mc.md70.by_name else None
-        if probe is not None:
-            why = probe.why
+        for relax, alias, tag in ((False, alias_s, ''), (True, alias_r, 'relaxed')):
+            drop = tuple(ups)
+            notes = []
+            for _round in range(8):
+                remap.ALIAS = {**saved_alias, **alias}
+                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
+                if r is not None:
+                    strategy = tag + ''.join('+' + n for n in notes)
+                    return r, strategy or 'stock'
+                probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name[sm61_name], drop, relax)
+                why = probe.why or ''
+                m = re.match(r'(?:nothing on sm_70 for|no operand) (\w+)$', why)
+                if m and m.group(1) in AUTO_DROP and m.group(1) not in drop:
+                    drop = drop + (m.group(1),)
+                    notes.append('drop-' + m.group(1))
+                    continue
+                break
         return None, why or 'no rule'
     finally:
         remap.ALIAS = saved_alias

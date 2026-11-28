@@ -34,61 +34,61 @@ ret__REL_UR	RET	nothing on sm_70 for depth
 ret__ABS	RET	nothing on sm_70 for depth
 ret__ABS_UR	RET	nothing on sm_70 for depth
 rtt_	RTT	nothing on sm_70 for Pg
-f2f_f32_upconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for ftz
-f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for ftz
+f2f_f32_upconvert__RRR_RRR	F2F_2_16	type of rnd
+f2f_f32_upconvert__RCR_RCR	Const_F2F_1	width of rnd
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	width of rnd
-f2f_f32_upconvert__RUR_RUR	F2F_2_16	nothing on sm_70 for ftz
-f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_R32_R_RRR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	nothing on sm_70 for ftz
+f2f_f32_upconvert__RUR_RUR	F2F_2_16	type of rnd
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	width of rnd
+f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	type of rnd
+f2f_f64_upconvert__R_R32_R_RRR	F2F_2_64	type of rnd
+f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	width of rnd
+f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	width of rnd
 f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	width of rnd
 f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	width of rnd
-f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	nothing on sm_70 for ftz
-f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	nothing on sm_70 for ftz
-f2f_f32_downconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for ftz
-f2f_f32_downconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for ftz
+f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	type of rnd
+f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_64	type of rnd
+f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	width of rnd
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	width of rnd
+f2f_f32_downconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for dstfmt.srcfmt
+f2f_f32_downconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for dstfmt.srcfmt
 f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	nothing on sm_70 for dstfmt.srcfmt
-f2f_f32_downconvert__RUR_RUR	F2F_2_16	nothing on sm_70 for ftz
-f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for ftz
-f2f_f64_downconvert__RRR_RRR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_downconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for ftz
+f2f_f32_downconvert__RUR_RUR	F2F_2_16	nothing on sm_70 for dstfmt.srcfmt
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for dstfmt.srcfmt
+f2f_f64_downconvert__RRR_RRR	F2F_2_64	nothing on sm_70 for dstfmt.srcfmt
+f2f_f64_downconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for dstfmt.srcfmt
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	nothing on sm_70 for dstfmt.srcfmt
-f2f_f64_downconvert__RUR_RUR	F2F_2_64	nothing on sm_70 for ftz
-f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for ftz
-f2i__Rb_16b	F2I	nothing on sm_70 for ftz
-f2i__Cb_16b	Const_F2I	nothing on sm_70 for ftz
+f2f_f64_downconvert__RUR_RUR	F2F_2_64	nothing on sm_70 for dstfmt.srcfmt
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for dstfmt.srcfmt
+f2i__Rb_16b	F2I	nothing on sm_70 for dstfmt
+f2i__Cb_16b	Const_F2I	nothing on sm_70 for dstfmt
 f2i__Ib_16b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i__URb_16b	F2I	nothing on sm_70 for ftz
-f2i__CXb_16b	Const_F2I	nothing on sm_70 for ftz
-f2i__Rb_32b	F2I	nothing on sm_70 for ftz
-f2i__Cb_32b	Const_F2I	nothing on sm_70 for ftz
+f2i__URb_16b	F2I	nothing on sm_70 for dstfmt
+f2i__CXb_16b	Const_F2I	nothing on sm_70 for dstfmt
+f2i__Rb_32b	F2I	nothing on sm_70 for dstfmt
+f2i__Cb_32b	Const_F2I	nothing on sm_70 for dstfmt
 f2i__IU_32b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i__URb_32b	F2I	nothing on sm_70 for ftz
-f2i__CXb_32b	Const_F2I	nothing on sm_70 for ftz
-f2i__Rb_64b	F2I	nothing on sm_70 for ftz
-f2i__Cb_64b	Const_F2I	nothing on sm_70 for ftz
+f2i__URb_32b	F2I	nothing on sm_70 for dstfmt
+f2i__CXb_32b	Const_F2I	nothing on sm_70 for dstfmt
+f2i__Rb_64b	F2I	nothing on sm_70 for dstfmt
+f2i__Cb_64b	Const_F2I	nothing on sm_70 for dstfmt
 f2i__Ib_64b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i__URb_64b	F2I	nothing on sm_70 for ftz
-f2i__CXb_64b	Const_F2I	nothing on sm_70 for ftz
-f2i_Rd64__Rb_16b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__Cb_16b	Const_F2I	nothing on sm_70 for ftz
+f2i__URb_64b	F2I	nothing on sm_70 for dstfmt
+f2i__CXb_64b	Const_F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Rb_16b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Cb_16b	Const_F2I	nothing on sm_70 for dstfmt
 f2i_Rd64__Ib_16b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i_Rd64__URb_16b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__CXb_16b	Const_F2I	nothing on sm_70 for ftz
-f2i_Rd64__Rb_32b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__Cb_32b	Const_F2I	nothing on sm_70 for ftz
+f2i_Rd64__URb_16b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__CXb_16b	Const_F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Rb_32b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Cb_32b	Const_F2I	nothing on sm_70 for dstfmt
 f2i_Rd64__IU_32b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i_Rd64__URb_32b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for ftz
-f2i_Rd64__Rb_64b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__Cb_64b	Const_F2I	nothing on sm_70 for ftz
+f2i_Rd64__URb_32b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Rb_64b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__Cb_64b	Const_F2I	nothing on sm_70 for dstfmt
 f2i_Rd64__Ib_64b	Imm_F2I	nothing on sm_70 for dstfmt
-f2i_Rd64__URb_64b	F2I	nothing on sm_70 for ftz
-f2i_Rd64__CXb_64b	Const_F2I	nothing on sm_70 for ftz
+f2i_Rd64__URb_64b	F2I	nothing on sm_70 for dstfmt
+f2i_Rd64__CXb_64b	Const_F2I	nothing on sm_70 for dstfmt
 i2f__Rb_8b	I2F	nothing on sm_70 for srcfmt
 i2f__Cb_8b	Const_I2F	nothing on sm_70 for srcfmt
 i2f__CX_8b	Const_I2F	nothing on sm_70 for srcfmt
@@ -143,11 +143,11 @@ hsetp2__RI	Imm_HSETP2	no operand Test on sm_70
 hsetp2__RC	Const_HSETP2	no operand Test on sm_70
 hsetp2__RU	HSETP2	no operand Test on sm_70
 hsetp2__RCx	Const_HSETP2	no operand Test on sm_70
-fadd__RRR_RR	FADD	nothing on sm_70 for ftz
+fadd__RRR_RR	FADD	nothing on sm_70 for sat
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
-fadd__RRC_RC	Const_FADD	nothing on sm_70 for ftz
-fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for ftz
-fadd__RRU_RU	FADD	nothing on sm_70 for ftz
+fadd__RRC_RC	Const_FADD	nothing on sm_70 for sat
+fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for sat
+fadd__RRU_RU	FADD	nothing on sm_70 for sat
 fchk__RIR_RI	Imm_FCHK	nothing on sm_70 for Sb
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for Sb_offset SCALE 4
 ffma__RIR_RIR	Imm_FFMA	type of fmz
@@ -159,27 +159,18 @@ ffma__RRI_RRI	Imm_FFMA	type of fmz
 ffma__RRC_RRC	Const1_FFMA	type of fmz
 ffma__RRU_RRU	FFMA	type of fmz
 ffma__RRCx_RRCx	Const1_FFMA	type of fmz
-fmnmx__RRR_RRR	FMNMX	nothing on sm_70 for ftz
 fmnmx__RIR_RIR	Imm_FMNMX	nothing on sm_70 for Sb
-fmnmx__RCR_RCR	Const_FMNMX	nothing on sm_70 for ftz
-fmnmx__RUR_RUR	FMNMX	nothing on sm_70 for ftz
-fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for ftz
+fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for Sb_offset SCALE 4
 fmul__RRR_RR	FMUL	type of fmz
 fmul__RIR_RI	Imm_FMUL	type of fmz
 fmul__RCR_RC	Const_FMUL	type of fmz
 fmul__RCxR_RCx	Const_FMUL	type of fmz
 fmul__RUR_RU	FMUL	type of fmz
-fset__RRR_RRR	FSET	nothing on sm_70 for ftz
 fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
-fset__RCR_RCR	Const_FSET	nothing on sm_70 for ftz
-fset__RUR_RUR	FSET	nothing on sm_70 for ftz
-fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for ftz
-fsetp__RRR_RRR	FSETP	nothing on sm_70 for ftz
+fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb
-fsetp__RCR_RCR	Const_FSETP	nothing on sm_70 for ftz
-fsetp__RUR_RUR	FSETP	nothing on sm_70 for ftz
-fsetp__RCxR_RCxR	Const_FSETP	nothing on sm_70 for ftz
-fswzadd_	FSWZADD	nothing on sm_70 for ftz
+fsetp__RCxR_RCxR	Const_FSETP	nothing on sm_70 for Sb_offset SCALE 4
+fswzadd_	FSWZADD	nothing on sm_70 for ndv
 mufu__RRR_RR	MUFU	no operand MufuOp on sm_70
 mufu__RUR_RU	MUFU	no operand MufuOp on sm_70
 mufu_fp16__RR	MUFU	no operand MufuOp on sm_70
@@ -410,16 +401,16 @@ sust_p_imm_	SUST_D_IMM	type of dim
 sust_p_tid_	SUST_D_IMM	type of dim
 sust_p_reg_	SUST_D_IMM	type of dim
 sust_p_urc_	SUST_D_IMM	type of dim
-tex_	TEX	nothing on sm_70 for f16rm
-tex_scr_	TEX	nothing on sm_70 for f16rm
-tex_b_	TEX	nothing on sm_70 for f16rm
-tex_scr_b_	TEX	nothing on sm_70 for f16rm
-tex_b_noConst_	TEX	nothing on sm_70 for f16rm
-tex_scr_b_noConst_	TEX	nothing on sm_70 for f16rm
-tex_b_tid_	TEX	nothing on sm_70 for f16rm
-tex_scr_b_tid_	TEX	nothing on sm_70 for f16rm
-tex_urc_	TEX	nothing on sm_70 for f16rm
-tex_scr_urc_	TEX	nothing on sm_70 for f16rm
+tex_	TEX	nothing on sm_70 for lodlc
+tex_scr_	TEX	nothing on sm_70 for lodlc
+tex_b_	TEX	nothing on sm_70 for lodlc
+tex_scr_b_	TEX	nothing on sm_70 for lodlc
+tex_b_noConst_	TEX	nothing on sm_70 for lodlc
+tex_scr_b_noConst_	TEX	nothing on sm_70 for lodlc
+tex_b_tid_	TEX	nothing on sm_70 for lodlc
+tex_scr_b_tid_	TEX	nothing on sm_70 for lodlc
+tex_urc_	TEX	nothing on sm_70 for lodlc
+tex_scr_urc_	TEX	nothing on sm_70 for lodlc
 tld4_	TLD4	no operand TexComp on sm_70
 tld4_scr_	TLD4	no operand TexComp on sm_70
 tld4_b_	TLD4	no operand TexComp on sm_70
@@ -430,26 +421,26 @@ tld4_b_tid_	TLD4	no operand TexComp on sm_70
 tld4_scr_b_tid_	TLD4	no operand TexComp on sm_70
 tld4_urc_	TLD4	no operand TexComp on sm_70
 tld4_scr_urc_	TLD4	no operand TexComp on sm_70
-tld_	TLD	nothing on sm_70 for f16rm
-tld_scr_	TLD	nothing on sm_70 for f16rm
-tld_b_	TLD	nothing on sm_70 for f16rm
-tld_scr_b_	TLD	nothing on sm_70 for f16rm
-tld_b_noConst_	TLD	nothing on sm_70 for f16rm
-tld_scr_b_noConst_	TLD	nothing on sm_70 for f16rm
-tld_b_tid_	TLD	nothing on sm_70 for f16rm
-tld_scr_b_tid_	TLD	nothing on sm_70 for f16rm
-tld_urc_	TLD	nothing on sm_70 for f16rm
-tld_scr_urc_	TLD	nothing on sm_70 for f16rm
+tld_	TLD	nothing on sm_70 for lodlc
+tld_scr_	TLD	nothing on sm_70 for lodlc
+tld_b_	TLD	nothing on sm_70 for lodlc
+tld_scr_b_	TLD	nothing on sm_70 for lodlc
+tld_b_noConst_	TLD	nothing on sm_70 for lodlc
+tld_scr_b_noConst_	TLD	nothing on sm_70 for lodlc
+tld_b_tid_	TLD	nothing on sm_70 for lodlc
+tld_scr_b_tid_	TLD	nothing on sm_70 for lodlc
+tld_urc_	TLD	nothing on sm_70 for lodlc
+tld_scr_urc_	TLD	nothing on sm_70 for lodlc
 tmml_	TMML	nothing on sm_70 for nodep
 tmml_b_	TMML	nothing on sm_70 for ndv
 tmml_b_noConst_	TMML	nothing on sm_70 for ndv
 tmml_b_tid_	TMML	nothing on sm_70 for ndv
 tmml_urc_	TMML	nothing on sm_70 for nodep
-txd_	TXD	nothing on sm_70 for f16rm
-txd_b_	TXD	nothing on sm_70 for f16rm
-txd_b_noConst_	TXD	nothing on sm_70 for f16rm
-txd_b_tid_	TXD	nothing on sm_70 for f16rm
-txd_urc_	TXD	nothing on sm_70 for f16rm
+txd_	TXD	no operand NODEP on sm_70
+txd_b_	TXD	no operand TOFF1 on sm_70
+txd_b_noConst_	TXD	no operand TOFF1 on sm_70
+txd_b_tid_	TXD	no operand TOFF1 on sm_70
+txd_urc_	TXD	no operand NODEP on sm_70
 txq_	TXQ	no operand NODEP on sm_70
 txq_b_	TXQ	nothing on sm_70 for nodep
 txq_b_noConst_	TXQ	nothing on sm_70 for nodep
