@@ -69,8 +69,11 @@ CFG 是新增组件（stock `docs/translator.md` 未含）。工作量：数周�
 
 - 数学核心（hmma_lower.py + pairs_model.py 已校准）：lane 表（1024/0 验证器数组）+ FFMA
   序列（8 输出 f32/lane × 4 k = 32 FFMA）
-- 待解：半字选择的模型维度（16 行模型的 half 公式——开放项 fe1dcfa）；跨 lane 的 A/B
-  gather（stock 的 SHFL gather 机制可复用——borrowed.rs 的池 + ctx.lane）
+- **半字公式定型阻塞于外部文档**：内部权威源已穷尽——pairs_model.py 给了行归属数组
+  （1024/0），stock matrix.rs 的实现是运行时 SHFL 动态形式（无静态公式可提取）；
+  ROWS_OF_A/B 的 lane→行对/半字完整语义需要 NVIDIA 的 fragment 布局规范定型
+  （verify harness 已就绪，外部文档到位后可直接闭环）；
+  跨 lane 的 A/B gather 复用 stock 的 SHFL 机制（borrowed.rs 池 + ctx.lane）
 - 当前状态：target_sm==61 的 HMMA 显式拒绝（正确行为——拒绝优于错误翻译）
 - 工作量估计：数周（lane 公式定型 + SHFL gather 移植 + FFMA 链装配 + 验证）
 
