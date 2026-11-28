@@ -96,11 +96,21 @@ class Rule:
         self.a, self.b, self.ok, self.why, self.allowed = a, b, True, '', []
         sa, sb = steps(md75, d75, a), steps(md70, d70, b)
         self.moves, taken, self.dropped = [], set(), {}
+        # The Maxwell-family descriptions write their encoding names uppercase (FTZ, HILO) where
+        # Turing's are lowercase (ftz, hilo): the steps match case-insensitively.
+        sb_ci = {k.lower(): k for k in sb}
+        def sb_lookup(key):
+            if key in sb:
+                return sb[key], key
+            k2 = sb_ci.get(key.lower())
+            if k2 is not None:
+                return sb[k2], k2
+            return None, None
         for key, (fields, kind, operand) in sa.items():
             if key in drop or (kind == 'table' and 'TABLE' in drop):
                 self.dropped[key] = fields
                 continue
-            target = sb.get(ordinary(key))
+            target, t_key = sb_lookup(ordinary(key))
             o = a.operands.get(operand) if operand else None
             conv = 'raw'
             if o is not None and kind == 'operand' and o.type in UNIFORM_REGISTER:
@@ -113,9 +123,10 @@ class Rule:
                 other = operand_of(b, ordinary(operand))
                 if target is None or other is None or md70.enums.get(other.type) is None or len(set(md70.enums[other.type].values())) == 1:
                     continue
-            if target is None and ALIAS.get(key) in sb:
-                target = sb[ALIAS[key]]
-                self.aliased = getattr(self, 'aliased', []) + [(key, ALIAS[key])]
+            if target is None and ALIAS.get(key) is not None:
+                target, t_key = sb_lookup(ALIAS.get(key))
+                if target is not None:
+                    self.aliased = getattr(self, 'aliased', []) + [(key, ALIAS[key])]
             if target is None:
                 self.ok, self.why = False, 'nothing on sm_70 for %s' % key
                 return
@@ -141,7 +152,8 @@ class Rule:
                 if ea is not None and eb is not None and ea != eb:
                     # Two enumerations: the values that have the same names in both.
                     def names(e, v):
-                        return frozenset(n for n, x in e.items() if x == v and not n.startswith('INVALID'))
+                        # the member names compare case-insensitively (Maxwell RN, Turing rn)
+                        return frozenset(n.lower() for n, x in e.items() if x == v and not n.startswith('INVALID'))
                     same = frozenset(v for v in set(ea.values()) if names(ea, v) and names(ea, v) == names(eb, v))
                     if not same:
                         self.ok, self.why = False, 'type of %s' % key
@@ -154,7 +166,7 @@ class Rule:
                 elif (ea, ta.args if ea is None else None) != (eb, tb.args if eb is None else None):
                     self.ok, self.why = False, 'type of %s' % key
                     return
-            taken.add(ordinary(key) if ordinary(key) in sb else ALIAS.get(key))
+            taken.add(t_key)
             self.moves.append((fields, target[0], conv))
         # What the sm_70 class has and the sm_75 one does not: its default.
         self.fixed = 0

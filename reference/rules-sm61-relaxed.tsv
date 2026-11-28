@@ -2,24 +2,24 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom__RaRZ	ATOM	nothing on sm_70 for e
-atom__RaNonRZ	ATOM	nothing on sm_70 for e
-atom_uniform__RaRZ	ATOM	nothing on sm_70 for e
-atom_uniform__Ra32	ATOM	nothing on sm_70 for e
+atom__RaRZ	ATOM	no operand AtomOp on sm_70
+atom__RaNonRZ	ATOM	no operand AtomOp on sm_70
+atom_uniform__RaRZ	ATOM	no operand AtomOp on sm_70
+atom_uniform__Ra32	ATOM	no operand AtomOp on sm_70
 atom_uniform__Ra64	ATOM	no operand AtomOp on sm_70
 atoms__RaRZ	ATOMS	nothing on sm_70 for sz
 atoms__RaNonRZ	ATOMS	nothing on sm_70 for sz
 atoms_uniform_	ATOMS	nothing on sm_70 for sz
-ld_uniform__RaRZ	I_LD	nothing on sm_70 for e
-ld_uniform__Ra32	I_LD	nothing on sm_70 for e
+ld_uniform__RaRZ	I_LD	type of cop
+ld_uniform__Ra32	I_LD	type of cop
 ld_uniform__Ra64	I_LD	type of cop
-ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for e
-ld_zd_uniform__Ra32	I_LD	nothing on sm_70 for e
+ld_zd_uniform__RaRZ	I_LD	type of cop
+ld_zd_uniform__Ra32	I_LD	type of cop
 ld_zd_uniform__Ra64	I_LD	type of cop
 lds_uniform_	I_LDS	nothing on sm_70 for sz
 lds_zd_uniform_	I_LDS	nothing on sm_70 for sz
-st_uniform__RaRZ	I_ST	nothing on sm_70 for e
-st_uniform__Ra32	I_ST	nothing on sm_70 for e
+st_uniform__RaRZ	I_ST	type of cop
+st_uniform__Ra32	I_ST	type of cop
 st_uniform__Ra64	I_ST	type of cop
 sts_uniform_	I_STS	no operand CInteger on sm_70
 bra_	BRA	nothing on sm_70 for depth
@@ -143,11 +143,9 @@ hsetp2__RI	Imm_HSETP2	no operand Test on sm_70
 hsetp2__RC	Const_HSETP2	no operand Test on sm_70
 hsetp2__RU	HSETP2	no operand Test on sm_70
 hsetp2__RCx	Const_HSETP2	no operand Test on sm_70
-fadd__RRR_RR	FADD	nothing on sm_70 for sat
+fadd__RRR_RR	FADD	nothing on sm_70 for Rc
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
-fadd__RRC_RC	Const_FADD	nothing on sm_70 for sat
-fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for sat
-fadd__RRU_RU	FADD	nothing on sm_70 for sat
+fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for Sc_offset SCALE 4
 fchk__RIR_RI	Imm_FCHK	nothing on sm_70 for Sb
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for Sb_offset SCALE 4
 ffma__RIR_RIR	Imm_FFMA	type of fmz
@@ -170,7 +168,7 @@ fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
 fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb
 fsetp__RCxR_RCxR	Const_FSETP	nothing on sm_70 for Sb_offset SCALE 4
-fswzadd_	FSWZADD	nothing on sm_70 for ndv
+fswzadd_	FSWZADD	no operand PNWord on sm_70
 mufu__RRR_RR	MUFU	no operand MufuOp on sm_70
 mufu__RUR_RU	MUFU	no operand MufuOp on sm_70
 mufu_fp16__RR	MUFU	no operand MufuOp on sm_70
@@ -199,9 +197,9 @@ dsetp__RRCx_RCx	Const_DSETP	no operand Test on sm_70
 dsetp__RRU_RU	DSETP	no operand Test on sm_70
 al2p__RaRZ	AL2P	no operand AInteger on sm_70
 al2p__RaNonRZ	AL2P	no operand AInteger on sm_70
-ipa_	IPA_1	nothing on sm_70 for ipaop
-ipa_ur_	IPA_1	nothing on sm_70 for ipaop
-isberd_	ISBERD	nothing on sm_70 for skew
+ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
+ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
+isberd_	ISBERD	no operand ISBERDInteger on sm_70
 out__EMIT_Rb	Imm_OUT	no operand OutType on sm_70
 out__EMIT_Imm	Imm_OUT	no operand OutType on sm_70
 out__EMIT_URb	Imm_OUT	no operand OutType on sm_70
@@ -308,15 +306,15 @@ p2r__RCxR_RCxR	Const_P2R	no operand B3B0 on sm_70
 p2r__RUR_RUR	P2R	no operand B3B0 on sm_70
 popc__RuIR_RIR	Imm_POPC	nothing on sm_70 for Sb
 popc__RCxR_RCxR	Const_POPC	nothing on sm_70 for Sb_offset SCALE 4
-prmt__RRR_RRR	PRMT	nothing on sm_70 for pmode
-prmt__RuIR_RIR	Imm_PRMT	nothing on sm_70 for pmode
-prmt__RCR_RCR	Const1_PRMT	nothing on sm_70 for pmode
-prmt__RCxR_RCxR	Const1_PRMT	nothing on sm_70 for pmode
-prmt__RUR_RUR	PRMT	nothing on sm_70 for pmode
-prmt__RRuI_RRI	Imm_PRMT	nothing on sm_70 for pmode
-prmt__RRC_RRC	Const1_PRMT	nothing on sm_70 for pmode
-prmt__RRCx_RRCx	Const1_PRMT	nothing on sm_70 for pmode
-prmt__RRU_RRU	PRMT	nothing on sm_70 for pmode
+prmt__RRR_RRR	PRMT	width of pmode
+prmt__RuIR_RIR	Imm_PRMT	width of pmode
+prmt__RCR_RCR	Const1_PRMT	width of pmode
+prmt__RCxR_RCxR	Const1_PRMT	width of pmode
+prmt__RUR_RUR	PRMT	width of pmode
+prmt__RRuI_RRI	Imm_PRMT	width of pmode
+prmt__RRC_RRC	Const1_PRMT	width of pmode
+prmt__RRCx_RRCx	Const1_PRMT	width of pmode
+prmt__RRU_RRU	PRMT	width of pmode
 r2p__RRR	R2P	no operand B3B0 on sm_70
 r2p__RIR	Imm_R2P	no operand B3B0 on sm_70
 r2p__RCR	Const_R2P	no operand B3B0 on sm_70
@@ -337,29 +335,29 @@ vabsdiff__RuIR_RIR	Imm_VABSDIFF	no operand DFormat on sm_70
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	no operand DFormat on sm_70
 vabsdiff__RUR_RUR	SImm_VABSDIFF	no operand DFormat on sm_70
 vabsdiff__RRU_RRU	SImm_VABSDIFF	no operand DFormat on sm_70
-cctl__sUROffset	CCTL	nothing on sm_70 for e
-cctl__uUROffset	CCTL	nothing on sm_70 for e
+cctl__sUROffset	CCTL	nothing on sm_70 for cop
+cctl__uUROffset	CCTL	nothing on sm_70 for cop
 cctll__Ra_nonRz_UR	CCTLL	nothing on sm_70 for cop
 cctll__Ra_RZ_UR	CCTLL	nothing on sm_70 for cop
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	nothing on sm_70 for Sb_bank
 ldc__RaRZ	I_LDC	no operand CInteger_n64_n128 on sm_70
 ldc__RaNonRZ	I_LDC	no operand CInteger_n64_n128 on sm_70
-ldg_uniform__RaRZ	I_LDG	nothing on sm_70 for e
-ldg_uniform__Ra32	I_LDG	nothing on sm_70 for e
+ldg_uniform__RaRZ	I_LDG	type of cop
+ldg_uniform__Ra32	I_LDG	type of cop
 ldg_uniform__Ra64	I_LDG	type of cop
-ldg_zd_uniform__RaRZ	I_LDG	nothing on sm_70 for e
-ldg_zd_uniform__Ra32	I_LDG	nothing on sm_70 for e
+ldg_zd_uniform__RaRZ	I_LDG	type of cop
+ldg_zd_uniform__Ra32	I_LDG	type of cop
 ldg_zd_uniform__Ra64	I_LDG	type of cop
 ldl_uniform_	I_LDL	type of cop
 membar_	MEMBAR	no operand MemBarLevel on sm_70
-red__RaRZ	I_RED	nothing on sm_70 for e
-red__RaNonRZ	I_RED	nothing on sm_70 for e
-red_uniform__RaRZ	I_RED	nothing on sm_70 for e
-red_uniform__Ra32	I_RED	nothing on sm_70 for e
+red__RaRZ	I_RED	no operand SQInteger on sm_70
+red__RaNonRZ	I_RED	no operand SQInteger on sm_70
+red_uniform__RaRZ	I_RED	no operand SQInteger on sm_70
+red_uniform__Ra32	I_RED	no operand SQInteger on sm_70
 red_uniform__Ra64	I_RED	no operand SQInteger on sm_70
-stg_uniform__RaRZ	I_STG	nothing on sm_70 for e
-stg_uniform__Ra32	I_STG	nothing on sm_70 for e
+stg_uniform__RaRZ	I_STG	type of cop
+stg_uniform__Ra32	I_STG	type of cop
 stg_uniform__Ra64	I_STG	type of cop
 stl_uniform_	I_STL	type of cop
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
@@ -431,18 +429,18 @@ tld_b_tid_	TLD	nothing on sm_70 for lodlc
 tld_scr_b_tid_	TLD	nothing on sm_70 for lodlc
 tld_urc_	TLD	nothing on sm_70 for lodlc
 tld_scr_urc_	TLD	nothing on sm_70 for lodlc
-tmml_	TMML	nothing on sm_70 for nodep
-tmml_b_	TMML	nothing on sm_70 for ndv
-tmml_b_noConst_	TMML	nothing on sm_70 for ndv
-tmml_b_tid_	TMML	nothing on sm_70 for ndv
-tmml_urc_	TMML	nothing on sm_70 for nodep
+tmml_	TMML	no operand nodep on sm_70
+tmml_b_	TMML	no operand nodep on sm_70
+tmml_b_noConst_	TMML	no operand nodep on sm_70
+tmml_b_tid_	TMML	no operand nodep on sm_70
+tmml_urc_	TMML	no operand nodep on sm_70
 txd_	TXD	no operand NODEP on sm_70
 txd_b_	TXD	no operand TOFF1 on sm_70
 txd_b_noConst_	TXD	no operand TOFF1 on sm_70
 txd_b_tid_	TXD	no operand TOFF1 on sm_70
 txd_urc_	TXD	no operand NODEP on sm_70
 txq_	TXQ	no operand NODEP on sm_70
-txq_b_	TXQ	nothing on sm_70 for nodep
-txq_b_noConst_	TXQ	nothing on sm_70 for nodep
-txq_b_tid_	TXQ	nothing on sm_70 for nodep
+txq_b_	TXQ	no operand nodep on sm_70
+txq_b_noConst_	TXQ	no operand nodep on sm_70
+txq_b_tid_	TXQ	no operand nodep on sm_70
 txq_urc_	TXQ	no operand NODEP on sm_70
