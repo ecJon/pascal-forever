@@ -179,10 +179,10 @@ sel__RuIR_RIR	Imm_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm)
 sel__RCxR_RCxR	Const_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	refused: Sc (the vabsdiff extra source - the sequence work is stage two)
-vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Rb
+vabsdiff__RRR_RRR	SImm_VABSDIFF	refused: Rb (the vabsdiff extra source - the sequence work is stage two)
 vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Rb
+vabsdiff__RRU_RRU	SImm_VABSDIFF	refused: Rb (the vabsdiff extra source - the sequence work is stage two)
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ldc__RaNonRZ	I_LDC	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two

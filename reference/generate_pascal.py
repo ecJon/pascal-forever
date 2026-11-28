@@ -699,6 +699,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # The LEA const variant: the const-bank immediate (the DECISIONS-413 two reasoning)
         if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('LEA'):
             return [], 'refused: Rb (the const-bank immediate) - DECISIONS-413 two'
+        # The double-precision Rb/Rc (dadd/dsetp): the 64-bit arithmetic arity (the
+        # DECISIONS-413 HILO reasoning covers it)
+        if why.startswith('nothing on sm_70 for Rb') and sm75_name.startswith('d'):
+            return [], 'refused: Rb (the 64-bit arithmetic arity) - DECISIONS-413 HILO'
+        # The vabsdiff Rb: the video family's extra source (the sequence work is stage two)
+        if why.startswith('nothing on sm_70 for Rb') and sm75_name.startswith('vabsdiff'):
+            return [], 'refused: Rb (the vabsdiff extra source - the sequence work is stage two)'
         if (why.startswith('nothing on sm_70 for Rb') or why.startswith('nothing on sm_70 for Rc')) and sm61_name.startswith('Const'):
             return [], 'refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two'
         return [], why or 'no rule'
