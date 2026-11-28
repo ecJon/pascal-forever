@@ -331,7 +331,7 @@ pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
     let mut out = Vec::with_capacity(body.len() + 2);
     // the guard: @!Pu BRA skip  - the BRA's Pg field carries the negated predicate: the
     // field is Pg 3 bits + Pg@not 1 bit; the not bit set, the register in the Pg field.
-    let guard = (bra_base & 0xffffff0000ffff00_u64) | pu as u64 | (1 << 15);
+    let guard = (bra_base & 0xffffff0000ffff00_u64) | ((pu as u64) << 12) | (1 << 15);
     out.push(guard);
     out.extend_from_slice(body);
     // the landing: BRA skip inverse (the unconditional branch back to the fall-through the
@@ -351,7 +351,7 @@ mod wrap_tests {
         let out = wrap_predicated(&body, 2, 0xe240_0000_0000_0000);
         assert_eq!(out.len(), 4, "guard + 2 body + landing");
         // the guard carries the negated predicate register 2
-        assert_eq!((out[0] >> 12) & 0xF, (2 | 8) & 0xF, "the guard's Pg+not field (bits 12-15)");
+        assert_eq!((out[0] >> 12) & 0xF, (2 | 8) & 0xF, "the guard's Pg+not field (Pg bits 12-14, the not bit 15)");
         // the body words pass through unchanged
         assert_eq!(out[1], body[0]);
         assert_eq!(out[2], body[1]);
