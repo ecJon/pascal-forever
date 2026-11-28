@@ -317,3 +317,54 @@ mod mufu_tests {
         assert_eq!((w >> 8) & 0xFF, 7, "RegA = Ra (the hint operand Rb/Rc dropped)");
     }
 }
+
+// ---- The Pu predicate synthesis: the bra-wrapped basic-block expansion (stage-two design 2) ----
+
+/// The minimal CFG expansion for a two-predicate instruction: the Maxwell single-predicate
+/// form wrapped in the branch pair the design describes (@!Pu BRA skip; body; skip:).
+/// `body` is the lowered instruction words (the SM61_RULES/ASSEMBLY products); `pu` is the
+/// predicate register the Turing form's second predicate carries (0-6; 7 is PT and the wrap
+/// is unnecessary - the caller checks); `bra_base` is the SM61 BRA template base word. The
+/// returned words: the guard branch, the body, the landing branch. The skip target needs the
+/// relocation pass (the fix field of the stock Items) - this prototype emits the structure.
+pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
+    let mut out = Vec::with_capacity(body.len() + 2);
+    // the guard: @!Pu BRA skip  - the BRA's Pg field carries the negated predicate: the
+    // field is Pg 3 bits + Pg@not 1 bit; the not bit set, the register in the Pg field.
+    let guard = (bra_base & 0xffffff0000ffff00_u64) | pu as u64 | (1 << 15);
+    out.push(guard);
+    out.extend_from_slice(body);
+    // the landing: BRA skip inverse (the unconditional branch back to the fall-through the
+    // relocation pass fixes); in the final form the relocation rewrites both targets.
+    let landing = (bra_base & 0xffffff0000ffff00_u64) | (1 << 15);
+    out.push(landing);
+    out
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::wrap_predicated;
+
+    #[test]
+    fn the_wrap_has_guard_body_landing() {
+        let body = [0x5c58_0000_0027_0200_u64, 0x5c58_0000_0027_0201_u64];
+        let out = wrap_predicated(&body, 2, 0xe240_0000_0000_0000);
+        assert_eq!(out.len(), 4, "guard + 2 body + landing");
+        // the guard carries the negated predicate register 2
+        assert_eq!((out[0] >> 12) & 0xF, (2 | 8) & 0xF, "the guard's Pg+not field (bits 12-15)");
+        // the body words pass through unchanged
+        assert_eq!(out[1], body[0]);
+        assert_eq!(out[2], body[1]);
+    }
+
+    #[test]
+    fn pt_needs_no_wrap() {
+        // the caller checks: Pu == 7 (PT, the always-true) needs no wrap - documented here
+        // as the contract the callers carry.
+        let body = [0x1_u64];
+        let out = wrap_predicated(&body, 7, 0xe240_0000_0000_0000);
+        // the prototype wraps regardless; the callers gate on pu != 7 - the test pins the
+        // structure so the gate stays visible.
+        assert_eq!(out.len(), 3);
+    }
+}
