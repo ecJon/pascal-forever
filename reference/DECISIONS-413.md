@@ -45,3 +45,4 @@
 - `nothing for Rd2` 45 对落地：TEX 纹理族拒绝标注（227125d）——atom/CAS 部分此前已在 refusal() 落地
 - `width of ofmt` 7 对（hadd2/hfma2 族）：**探查结论**——源 1 位 vs 目标 2 位、枚举值一致（F16_V2 0/F32 1）——宽目标枚举分支已写入 remap.py 但位置待精确移动（当前在枚举比较内，宽度检查更早触发）——下一迭代的机械落地
 - `width of ofmt` 7 对：**分支移动尝试已回退**——条件变量作用域与触发时序需逐步跟踪（ob 定义在宽度分支之后），下一迭代的精确调试项（枚举一致性已确认，仅剩分支位置的机械工作）
+- `nothing for red` 5 对（vabsdiff4 族）：**探查结论**——目标 VRed2 是纯编码字段（无声明枚举，pmode 同形态）；源 red 枚举（ACC 1/SIMD_MRG 0）的值映射需 denvdis 的 VABSDIFF4 表格——pmode 同型（映射表待建）
