@@ -18,17 +18,17 @@ st_uniform__RaRZ	I_ST	type of cop
 st_uniform__Ra32	I_ST	type of cop
 st_uniform__Ra64	I_ST	type of cop
 sts_uniform_	I_STS	nothing on sm_70 for stride
-bra_	BRA	nothing on sm_70 for depth
-brx_	BRX	nothing on sm_70 for depth
-exit_	EXIT	nothing on sm_70 for mode
+bra_	BRA	nothing on sm_70 for Pp
+brx_	BRX	nothing on sm_70 for Pp
+exit_	EXIT	nothing on sm_70 for no_atexit
 ide_	IDE_DI	nothing on sm_70 for Pg
-jmp_imm_	JMP	nothing on sm_70 for depth
-jmp_const_	JMP	nothing on sm_70 for depth
-jmx_	JMX	nothing on sm_70 for depth
-ret__REL	RET	nothing on sm_70 for depth
-ret__REL_UR	RET	nothing on sm_70 for depth
-ret__ABS	RET	nothing on sm_70 for depth
-ret__ABS_UR	RET	nothing on sm_70 for depth
+jmp_imm_	JMP	nothing on sm_70 for Pp
+jmp_const_	JMP	nothing on sm_70 for Pp
+jmx_	JMX	nothing on sm_70 for Pp
+ret__REL	RET	nothing on sm_70 for Pp
+ret__REL_UR	RET	nothing on sm_70 for Pp
+ret__ABS	RET	nothing on sm_70 for Pp
+ret__ABS_UR	RET	nothing on sm_70 for Pp
 rtt_	RTT	nothing on sm_70 for Pg
 f2f_f32_upconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for hsel
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	width of rnd
@@ -54,11 +54,11 @@ f2i__Cb_16b	Const_F2I	type of srcfmt
 f2i__Ib_16b	Imm_F2I	type of srcfmt
 f2i__URb_16b	F2I	type of srcfmt
 f2i__CXb_16b	Const_F2I	type of srcfmt
-f2i__Rb_32b	F2I	nothing on sm_70 for ntz
-f2i__Cb_32b	Const_F2I	nothing on sm_70 for ntz
+f2i__Rb_32b	F2I	sm_70 has *( )
+f2i__Cb_32b	Const_F2I	sm_70 has *( )
 f2i__IU_32b	Imm_F2I	nothing on sm_70 for Sb
-f2i__URb_32b	F2I	nothing on sm_70 for ntz
-f2i__CXb_32b	Const_F2I	nothing on sm_70 for ntz
+f2i__URb_32b	F2I	sm_70 has *( )
+f2i__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 f2i__Rb_64b	F2I	type of srcfmt
 f2i__Cb_64b	Const_F2I	type of srcfmt
 f2i__Ib_64b	Imm_F2I	type of srcfmt
@@ -69,11 +69,11 @@ f2i_Rd64__Cb_16b	Const_F2I	type of srcfmt
 f2i_Rd64__Ib_16b	Imm_F2I	type of srcfmt
 f2i_Rd64__URb_16b	F2I	type of srcfmt
 f2i_Rd64__CXb_16b	Const_F2I	type of srcfmt
-f2i_Rd64__Rb_32b	F2I	nothing on sm_70 for ntz
-f2i_Rd64__Cb_32b	Const_F2I	nothing on sm_70 for ntz
+f2i_Rd64__Rb_32b	F2I	sm_70 has *( )
+f2i_Rd64__Cb_32b	Const_F2I	sm_70 has *( )
 f2i_Rd64__IU_32b	Imm_F2I	nothing on sm_70 for Sb
-f2i_Rd64__URb_32b	F2I	nothing on sm_70 for ntz
-f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for ntz
+f2i_Rd64__URb_32b	F2I	sm_70 has *( )
+f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 f2i_Rd64__Rb_64b	F2I	type of srcfmt
 f2i_Rd64__Cb_64b	Const_F2I	type of srcfmt
 f2i_Rd64__Ib_64b	Imm_F2I	type of srcfmt
@@ -259,11 +259,11 @@ imnmx__RCR_RCR	Const_IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RsIR_RIR	Imm_IMNMX	nothing on sm_70 for Sb
 imnmx__RUR_RUR	IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for Sb_offset SCALE 4
-isetp__RRR_RRR	ISETP	nothing on sm_70 for ex
-isetp__RsIR_RIR	Imm_ISETP	nothing on sm_70 for ex
-isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for ex
-isetp__RCxR_RCxR	Const_ISETP	nothing on sm_70 for ex
-isetp__RUR_RUR	ISETP	nothing on sm_70 for ex
+isetp__RRR_RRR	ISETP	nothing on sm_70 for Pr
+isetp__RsIR_RIR	Imm_ISETP	nothing on sm_70 for Sb
+isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for Pr
+isetp__RCxR_RCxR	Const_ISETP	nothing on sm_70 for Sb_offset SCALE 4
+isetp__RUR_RUR	ISETP	nothing on sm_70 for Pr
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
 lea_lo_noimm__RUR_RUR	LEA_HI_CONST	sm_70 has ConstBankAddress2(constBank,immConstOffset)
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
@@ -317,7 +317,6 @@ ldg_zd_uniform__RaRZ	I_LDG	type of cop
 ldg_zd_uniform__Ra32	I_LDG	type of cop
 ldg_zd_uniform__Ra64	I_LDG	type of cop
 ldl_uniform_	I_LDL	type of cop
-membar_	MEMBAR	nothing on sm_70 for mmio
 red__RaRZ	I_RED	nothing on sm_70 for sz
 red__RaNonRZ	I_RED	nothing on sm_70 for sz
 red_uniform__RaRZ	I_RED	nothing on sm_70 for sz
@@ -361,23 +360,23 @@ sust_p_urc_	SUST_D_IMM	type of dim
 tex_	TEX	nothing on sm_70 for Rd2
 tex_scr_	TEX	nothing on sm_70 for Rd2
 tex_b_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_	TEX	nothing on sm_70 for aoffi
+tex_scr_b_	TEX	nothing on sm_70 for Rd2
 tex_b_noConst_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_noConst_	TEX	nothing on sm_70 for aoffi
+tex_scr_b_noConst_	TEX	nothing on sm_70 for Rd2
 tex_b_tid_	TEX	nothing on sm_70 for Rd2
-tex_scr_b_tid_	TEX	nothing on sm_70 for aoffi
+tex_scr_b_tid_	TEX	nothing on sm_70 for Rd2
 tex_urc_	TEX	nothing on sm_70 for Rd2
 tex_scr_urc_	TEX	nothing on sm_70 for Rd2
-tld4_	TLD4	nothing on sm_70 for toff
-tld4_scr_	TLD4	nothing on sm_70 for toff
-tld4_b_	TLD4	nothing on sm_70 for toff
-tld4_scr_b_	TLD4	nothing on sm_70 for toff
-tld4_b_noConst_	TLD4	nothing on sm_70 for toff
-tld4_scr_b_noConst_	TLD4	nothing on sm_70 for toff
-tld4_b_tid_	TLD4	nothing on sm_70 for toff
-tld4_scr_b_tid_	TLD4	nothing on sm_70 for toff
-tld4_urc_	TLD4	nothing on sm_70 for toff
-tld4_scr_urc_	TLD4	nothing on sm_70 for toff
+tld4_	TLD4	nothing on sm_70 for Rd2
+tld4_scr_	TLD4	nothing on sm_70 for Rd2
+tld4_b_	TLD4	nothing on sm_70 for Rd2
+tld4_scr_b_	TLD4	nothing on sm_70 for Rd2
+tld4_b_noConst_	TLD4	nothing on sm_70 for Rd2
+tld4_scr_b_noConst_	TLD4	nothing on sm_70 for Rd2
+tld4_b_tid_	TLD4	nothing on sm_70 for Rd2
+tld4_scr_b_tid_	TLD4	nothing on sm_70 for Rd2
+tld4_urc_	TLD4	nothing on sm_70 for Rd2
+tld4_scr_urc_	TLD4	nothing on sm_70 for Rd2
 tld_	TLD	nothing on sm_70 for Rd2
 tld_scr_	TLD	nothing on sm_70 for Rd2
 tld_b_	TLD	nothing on sm_70 for Rd2

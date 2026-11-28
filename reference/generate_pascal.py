@@ -417,8 +417,19 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                             vals32 = [x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')]
                             if vals32:
                                 drop = drop + (key,)
-                                extra_allowed.append((fld, vals32))
+                                extra_allowed.append((fc.add(fld), vals32))
                                 notes.append('fmt32')
+                                continue
+                        # The modifier-absent value: the enums whose single 'no*'-prefixed member
+                        # is the modifier-absent default (fmz: nofmz=0 - the FTZ/FMZ encodings
+                        # swap between the families, the no-modifier words translate correctly,
+                        # the modified words refuse at application time).
+                        if e is not None:
+                            nomember = [x for n, x in e.items() if n.lower().startswith('no') and not n.startswith('INVALID')]
+                            if len(nomember) == 1:
+                                drop = drop + (key,)
+                                extra_allowed.append((fc.add(fld), nomember))
+                                notes.append('nomod-' + key)
                                 continue
                 if key and key in AUTO_DROP and key not in drop:
                     drop = drop + (key,)
