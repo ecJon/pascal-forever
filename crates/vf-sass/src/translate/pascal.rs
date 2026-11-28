@@ -277,3 +277,43 @@ mod hmma_tests {
         assert_eq!((words[4] >> 8) & 0xFF, 8, "the A pair register of k=0 (shared)");
     }
 }
+
+// ---- The mufu splitting: the two-source form's hint operand drops, the single-source MUFU stands ----
+
+/// The mufu lowering: Turing's mufu__RRR_RR reads Rd, Ra and the hint pair Rb/Rc; the Maxwell
+/// MUFU is single-source (Rd = fn(Ra)) - the hint operand drops (the same reasoning the nomod
+/// handler carries: the Maxwell default stands in), the template base carries the function
+/// selection (MUFU's opcode field, from the SM61 template the caller names).
+pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
+    use vf_tables::fields::{OP_RA, OP_RD};
+    let rd = decoded.op(OP_RD).ok_or_else(|| Refused("mufu: no Rd".into()))? as u64;
+    let ra = decoded.op(OP_RA).ok_or_else(|| Refused("mufu: no Ra".into()))? as u64;
+    // the Maxwell MUFU's operand positions (the sm_57 MUFU ENCODING the SM61_FIELDS carry):
+    // Dest and RegA in the same fields the FADD template family uses (Dest 0-7, RegA 8-15).
+    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (ra << 8))
+}
+
+#[cfg(test)]
+mod mufu_tests {
+    use super::lower_mufu;
+    use crate::decode::{Decoded, Kind};
+    use vf_tables::fields::{OP_RA, OP_RD};
+
+    #[test]
+    fn the_mufu_lowering_drops_the_hint_operand() {
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 30), (OP_RA, 7)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let base = 0x1; // a minimal base word (the real one comes from SM61_ASM_TEMPLATES)
+        let w = lower_mufu(&decoded, base).expect("lowers");
+        assert_eq!(w & 0xFF, 30, "Dest = Rd");
+        assert_eq!((w >> 8) & 0xFF, 7, "RegA = Ra (the hint operand Rb/Rc dropped)");
+    }
+}

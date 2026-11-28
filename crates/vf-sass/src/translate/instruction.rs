@@ -44,6 +44,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     // traps; no silent mis-translation), and the fadd three-input form lowers through the
     // borrowed temporary (the pool's first register, docs/stage-two-design.md).
     if ctx.target_sm == 61 {
+        // the mufu splitting: the hint operand drops, the single-source MUFU stands
+        if d.mnemonic == "MUFU" {
+            let base = vf_tables::pascal::SM61_ASM_TEMPLATES
+                .iter()
+                .find(|t| t.0 == "MUFU")
+                .ok_or_else(|| Refused("the SM61 MUFU template is missing".into()))?
+                .1 as u64;
+            let w = super::pascal::lower_mufu(d, base)?;
+            return Ok(vec![Item::new(w as u128, i, "mufu->single-source", true)]);
+        }
         if let Some(r) = super::pascal::refuse_arity(d) {
             return Err(r);
         }
