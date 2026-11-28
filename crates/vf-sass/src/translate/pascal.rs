@@ -341,9 +341,26 @@ pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
     out
 }
 
+/// The relocation contract of the wrap: the guard branches to the landing (the skip target),
+/// the landing branches back to the fall-through. `skip_at` is the index of the landing in
+/// the emitted sequence; the guard's fix is the landing's word address (the base + skip_at*8
+/// per the Maxwell record), the landing's fix is the word address after the wrap. The stock
+/// Items' fix field carries these; the relocation pass rewrites them.
+pub fn wrap_relocation(sequence_len: usize, word_base: u64) -> [(u64, u64); 2] {
+    let guard_target = word_base + (sequence_len as u64 - 1) * 8; // the landing
+    let landing_target = word_base + sequence_len as u64 * 8;     // after the wrap
+    [(0, guard_target), (sequence_len as u64 - 1, landing_target)]
+}
+
+/// The gate the callers carry: the second predicate PT (7) means the instruction is
+/// unconditional - no wrap; any other register wraps.
+pub fn needs_wrap(pu: u32) -> bool {
+    pu != 7
+}
+
 #[cfg(test)]
 mod wrap_tests {
-    use super::wrap_predicated;
+    use super::{needs_wrap, wrap_predicated, wrap_relocation};
 
     #[test]
     fn the_wrap_has_guard_body_landing() {
@@ -355,6 +372,23 @@ mod wrap_tests {
         // the body words pass through unchanged
         assert_eq!(out[1], body[0]);
         assert_eq!(out[2], body[1]);
+    }
+
+    #[test]
+    fn the_relocation_targets_the_landing_and_the_fallthrough() {
+        let body_len = 2;
+        let r = wrap_relocation(2 + body_len, 0x1000);
+        // the guard (index 0) branches to the landing (index body_len+1)
+        assert_eq!(r[0], (0, 0x1000 + 3 * 8));
+        // the landing branches past the wrap
+        assert_eq!(r[1], (3, 0x1000 + 4 * 8));
+    }
+
+    #[test]
+    fn the_gate_distinguishes_pt_from_a_register() {
+        assert!(!needs_wrap(7), "PT: unconditional, no wrap");
+        assert!(needs_wrap(0), "P0: wraps");
+        assert!(needs_wrap(6), "P6: wraps");
     }
 
     #[test]
