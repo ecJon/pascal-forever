@@ -388,7 +388,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     for fld, vals in extra_allowed:
                         r['allowed'].append((fld, sorted(vals)))
                     strategy = tag + ''.join('+' + n for n in notes)
-                    return r, strategy or 'stock'
+                    return [r], strategy or 'stock'
                 probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name[sm61_name], drop, relax)
                 why = probe.why or ''
                 m = re.match(r'(?:nothing on sm_70 for|no operand) (.+)$', why)
@@ -442,8 +442,58 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), lo or [0]))
                     notes.append('hilo-LO')
                     continue
-                break
-        return None, why or 'no rule'
+                # The shf mode dispatch: the dir field selects among the Maxwell opcodes
+                # (SHF_L_reg/SHF_R_reg/SHF_L_imm/SHF_R_imm) - one rule per mode, each restricted
+                # (allowed) to its mode value, the mode field dropped.
+                if a.mnemonic.upper() == 'SHF' and key in ('dir', 'fmt', 'hilo', 'cw'):
+                    sf, kind, sop = sa['dir']
+                    dir_fld = sf[0]
+                    o = remap.operand_of(a, sop)
+                    e = mc.md75.enums.get(o.type) if o else None
+                    sig = sm75_name.split('__', 1)[1] if '__' in sm75_name else ''
+                    form = 'const' if 'C' in sig else ('imm' if 'I' in sig else 'plain')
+                    # The explicit correspondence: the sm_75 cw (clamp/wrap) is the sm_57 CWMode;
+                    # the greedy structural matcher pairs dir against CWMode instead (both are
+                    # 1-bit and the Maxwell CWMode declares no enum), so it is written here.
+                    results = []
+                    fmt_fld = sa['fmt'][0][0] if 'fmt' in sa else None
+                    fmt_op = remap.operand_of(a, 'fmt') if 'fmt' in sa else None
+                    fmt_e = mc.md75.enums.get(fmt_op.type) if fmt_op else None
+                    fmt_vals = [x for n, x in fmt_e.items() if '64' not in n.lower() and not n.startswith('INVALID')] if fmt_e else []
+                    hilo_fld = sa['hilo'][0][0] if 'hilo' in sa else None
+                    hilo_op = remap.operand_of(a, 'hilo') if 'hilo' in sa else None
+                    hilo_e = mc.md75.enums.get(hilo_op.type) if hilo_op else None
+                    hilo_lo = [x for n, x in hilo_e.items() if n.lower() == 'lo'] if hilo_e else []
+                    drop_all = ('dir',) + (('fmt',) if fmt_fld and fmt_vals else ()) + (('hilo',) if hilo_fld and hilo_lo else ())
+                    extra = [(dir_fld, None)] + ([(fmt_fld, fmt_vals)] if fmt_fld and fmt_vals else []) + ([(hilo_fld, hilo_lo)] if hilo_fld and hilo_lo else [])
+                    remap.ALIAS = {**saved_alias, 'cw': 'CWMode'}
+                    if o and e:
+                        for symbol, value in sorted(e.items(), key=lambda kv: kv[1]):
+                            if symbol.startswith('INVALID'):
+                                continue
+                            tgt = None
+                            # the SHF form is the name suffix: SHF_L_reg/SHF_L_imm (the const
+                            # forms take the immediate encoding, their c[] operand rides it)
+                            suffix = '_reg' if form == 'plain' else '_imm'
+                            for c61 in mc.md70.classes:
+                                if c61.alternate or c61.mnemonic != 'SHF':
+                                    continue
+                                nl = c61.name.lower()
+                                if nl.endswith('_' + symbol.lower() + suffix):
+                                    tgt = c61.name
+                                    break
+                            if tgt is None:
+                                continue
+                            r = analyze_rule(mc, fc, onc, sm75_name, tgt, drop=drop_all, relax=True)
+                            if r is not None:
+                                for fld, vals in extra:
+                                    vv = [value] if fld is dir_fld else vals
+                                    r['allowed'].append((fc.add(fld), sorted(vv)))
+                                results.append(r)
+                    if results:
+                        return results, 'mode-dispatch'
+                    break
+        return [], why or 'no rule'
     finally:
         remap.ALIAS = saved_alias
 
@@ -471,10 +521,10 @@ def emit_rules_pascal(f, mc, fc, onc):
     failed = []
     strategies = collections.Counter()
     for sm75_name, sm61_name in mc.rule_of.items():
-        r, strategy = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
+        rules_list, strategy = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
         strategies[strategy] += 1
-        if r is not None:
-            all_rules.append(r)
+        if rules_list:
+            all_rules.extend(rules_list)
         else:
             failed.append((sm75_name, sm61_name, strategy))
     for prefix, plain in M.__dict__.get('x', []) or []:

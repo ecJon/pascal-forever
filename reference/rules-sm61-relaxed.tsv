@@ -297,9 +297,6 @@ r2p__RIR	Imm_R2P	nothing on sm_70 for Sb
 r2p__RCxR	Const_R2P	nothing on sm_70 for Sb_offset SCALE 4
 sel__RuIR_RIR	Imm_SEL	nothing on sm_70 for Sb
 sel__RCxR_RCxR	Const_SEL	nothing on sm_70 for Sb_offset SCALE 4
-shf__RRR_RRR	SHF_L_reg	nothing on sm_70 for cw
-shf__RUR_RUR	SHF_L_reg	nothing on sm_70 for cw
-shf__RRU_RRU	SHF_L_reg	nothing on sm_70 for cw
 vabsdiff4__RRR_RRR	SImm_VABSDIFF4	nothing on sm_70 for red
 vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	nothing on sm_70 for red
 vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for red
