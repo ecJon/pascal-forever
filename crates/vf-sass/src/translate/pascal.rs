@@ -28,11 +28,11 @@ pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], R
     // encodes (the two-input form: Dest, RegA, RegB). The base word carries the opcode
     // and the constant fields; the three operands move in.
     //   Dest bits 0-7, RegA 24-31, RegB 32-39 (the sm_57 FADD ENCODING positions).
-    let first = (base & !0x1F_0000_0000_00FF_u64)
+    let first = (base & !0xffffff0000ffff00_u64)
         | tmp as u64
         | (ra << 24)
         | (rb << 32);
-    let second = (base & !0x1F_0000_0000_00FF_u64)
+    let second = (base & !0xffffff0000ffff00_u64)
         | rd
         | (tmp as u64) << 24
         | (rc << 32);
