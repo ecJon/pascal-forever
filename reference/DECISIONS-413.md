@@ -62,3 +62,4 @@
 - **f2f hsel Const 变体 4 对**：人工确认项维持（f32/f64 源无半字选择概念——hmmaller 源类有 hsel 但 Const 目标无 halfsel——需要逐对确认转换语义）
 - **fadd/dadd 的 Rc 3 对**：三元算术元数（fadd 拆解原型已就绪——规则层面待 borrow 机制接入规则表）
 - **bar 组已在 rules-sm61.tsv 落地** ✓（bar__ARV/BAR__RED/BAR__RED_dfrBlk 3 行目标变体修正确认）
+- `Sa_offset SCALE 4` 2 对（ret__REL_UR 族）：**探查结论**——kind 确认 scaled ✓ 但宽度相等场景不进入宽度分支（scale4 conv 分支在宽度检查内）——需要在宽度检查外的独立分支处理（下一迭代的精确调试项）
