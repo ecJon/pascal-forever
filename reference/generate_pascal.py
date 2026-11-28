@@ -368,6 +368,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and a.operands.get(op) is not None
                 and a.operands[op].type in M.UNIFORM_TYPES)
+    sa = remap.steps(mc.md75, mc.d75, a)
     alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
     alias_r = pair_alias(mc, sm75_name, sm61_name, relax=True)
     saved_alias = dict(remap.ALIAS)
@@ -375,18 +376,47 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         for relax, alias, tag in ((False, alias_s, ''), (True, alias_r, 'relaxed')):
             drop = tuple(ups)
             notes = []
+            extra_allowed = []
             for _round in range(8):
                 remap.ALIAS = {**saved_alias, **alias}
                 r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
                 if r is not None:
+                    for fld, vals in extra_allowed:
+                        r['allowed'].append((fld, sorted(vals)))
                     strategy = tag + ''.join('+' + n for n in notes)
                     return r, strategy or 'stock'
                 probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name[sm61_name], drop, relax)
                 why = probe.why or ''
-                m = re.match(r'(?:nothing on sm_70 for|no operand) (\w+)$', why)
-                if m and m.group(1) in AUTO_DROP and m.group(1) not in drop:
-                    drop = drop + (m.group(1),)
-                    notes.append('drop-' + m.group(1))
+                m = re.match(r'(?:nothing on sm_70 for|no operand) (.+)$', why)
+                key = m.group(1) if m else None
+                if key and key in drop:
+                    break
+                if key and key in sa:
+                    sf, kind, sop = sa[key]
+                    fld = sf[0]
+                    op_obj = remap.operand_of(a, sop) if sop else None
+                    e = mc.md75.enums.get(op_obj.type) if op_obj else None
+                    # a. The class is specialized to a single value of this mode field: constrain
+                    #    the rule to that value and drop the field (the target bakes it in).
+                    if e is not None:
+                        vals = [x for n, x in e.items() if not n.startswith('INVALID')]
+                        if len(vals) == 1:
+                            drop = drop + (key,)
+                            extra_allowed.append((fld, vals))
+                            notes.append('mode-' + key)
+                            continue
+                        # b. The 64-bit selectors: the Maxwell IMAD/SHF are 32-bit instructions;
+                        #    the 64-bit values refuse (NotAllowed) at application time.
+                        if key in ('fmt',) and e is not None:
+                            vals32 = [x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')]
+                            if vals32:
+                                drop = drop + (key,)
+                                extra_allowed.append((fld, vals32))
+                                notes.append('fmt32')
+                                continue
+                if key and key in AUTO_DROP and key not in drop:
+                    drop = drop + (key,)
+                    notes.append('drop-' + key)
                     continue
                 break
         return None, why or 'no rule'

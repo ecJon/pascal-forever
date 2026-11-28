@@ -205,11 +205,11 @@ out__EMIT_Imm	Imm_OUT	no operand OutType on sm_70
 out__EMIT_URb	Imm_OUT	no operand OutType on sm_70
 out__CUT	Const_OUT	sm_70 has ConstBankAddress2(constBank,immConstOffset)
 pixld_	I_PIXLD	nothing on sm_70 for mode
-flo__RRR_RRR	FLO	nothing on sm_70 for fmt
+flo__RRR_RRR	FLO	nothing on sm_70 for Pu
 flo__RuIR_RIR	Imm_FLO	no operand UnaryInv on sm_70
-flo__RCR_RCR	Const_FLO	nothing on sm_70 for fmt
-flo__RUR_RUR	FLO	nothing on sm_70 for fmt
-flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for fmt
+flo__RCR_RCR	Const_FLO	nothing on sm_70 for Pu
+flo__RUR_RUR	FLO	nothing on sm_70 for Pu
+flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for Pu
 i2i__RRR_RRR	I2I	sm_70 has IntSize(dstfmt)
 i2i__RCR_RCR	Const_I2I	sm_70 has IntSize(dstfmt)
 i2i__RsIR_RIR	Imm_I2I	nothing on sm_70 for Sb
@@ -273,11 +273,11 @@ imad_hi_x__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
 imad_hi_x__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
 imad_hi_x__RRU_RRU	IMAD	no operand HILO on sm_70
 imad_hi_x__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imnmx__RRR_RRR	IMNMX	nothing on sm_70 for fmt
-imnmx__RCR_RCR	Const_IMNMX	nothing on sm_70 for fmt
-imnmx__RsIR_RIR	Imm_IMNMX	nothing on sm_70 for fmt
-imnmx__RUR_RUR	IMNMX	nothing on sm_70 for fmt
-imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for fmt
+imnmx__RRR_RRR	IMNMX	sm_70 has IsSigned(Integer32)
+imnmx__RCR_RCR	Const_IMNMX	sm_70 has IsSigned(Integer32)
+imnmx__RsIR_RIR	Imm_IMNMX	nothing on sm_70 for Sb
+imnmx__RUR_RUR	IMNMX	sm_70 has IsSigned(Integer32)
+imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for Sb_offset SCALE 4
 isetp__RRR_RRR	ISETP	no operand ICmpAll on sm_70
 isetp__RsIR_RIR	Imm_ISETP	no operand ICmpAll on sm_70
 isetp__RCR_RCR	Const_ISETP	no operand ICmpAll on sm_70
