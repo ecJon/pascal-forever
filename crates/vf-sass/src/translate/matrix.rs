@@ -437,24 +437,15 @@ pub(super) fn translate_matrix_load(
 /// other way to it, does not gather again (`Ctx::kept_gathering`). In floats: 25 instructions
 /// when it gathers, 14 when it does not (33 every time until 2026-11-18).
 pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
-    // The Pascal target: the HMMA.884 lowering of translate/pascal.rs - the 32-FFMA
-    // lane-local sequence on the SM61 FADD templates (docs/stage-two-design.md). The
-    // temporaries borrow the pool the stock borrow machinery holds (or the 60..68 fallback
-    // the tests use); the accumulate chain's stalls come from distances-sm61.
+    // The Pascal target: the HMMA.884 needs the SASS-level FFMA split (the Volta path
+    // below assembles HMMA.884 steps - Volta has the tensor core; Pascal does not). The
+    // FFMA sequences live in vf-ptx's program-text lowering (lower.rs); their SASS-level
+    // port is the stage-two work docs/stage-two-design.md carries. Until then the Pascal
+    // target refuses the HMMA instructions explicitly.
     if ctx.target_sm == 61 {
-        let tmp0 = ctx.pool_at.unwrap_or(60);
-        let tmps = [tmp0, tmp0 + 1, tmp0 + 2, tmp0 + 3, tmp0 + 4, tmp0 + 5, tmp0 + 6, tmp0 + 7];
-        let base = vf_tables::pascal::SM61_ASM_TEMPLATES
-            .iter()
-            .find(|t| t.0 == "FADD")
-            .ok_or_else(|| Refused("the SM61 FADD template is missing".into()))?
-            .1 as u64;
-        let bases = [base; 4];
-        let words = super::pascal::lower_hmma884_sm61(d, bases, tmps)?;
-        return Ok(words
-            .into_iter()
-            .map(|word| Item::new(word as u128, i, "hmma884->FFMA", true))
-            .collect());
+        return Err(Refused(
+            "HMMA on the Pascal target: the SASS-level FFMA split is stage-two (docs/stage-two-design.md)".into(),
+        ));
     }
     use assemble::OpVal::Int;
     let w = d.word;
