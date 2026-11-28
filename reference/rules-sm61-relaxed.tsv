@@ -139,20 +139,13 @@ fchk__RIR_RI	Imm_FCHK	nothing on sm_70 for Sb
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for Sb_offset SCALE 4
 ffma__RIR_RIR	Imm_FFMA	nothing on sm_70 for Sb
 ffma__RCR_RCR	Const1_FFMA	nothing on sm_70 for Rc
-ffma__RUR_RUR	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 ffma__RCxR_RCxR	Const1_FFMA	nothing on sm_70 for Sb_offset SCALE 4
-ffma__RRR_RRR	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 ffma__RRI_RRI	Imm_FFMA	nothing on sm_70 for Rb
-ffma__RRC_RRC	Const1_FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
-ffma__RRU_RRU	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for Sc_offset SCALE 4
 fmnmx__RIR_RIR	Imm_FMNMX	nothing on sm_70 for Sb
 fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for Sb_offset SCALE 4
-fmul__RRR_RR	FMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 fmul__RIR_RI	Imm_FMUL	nothing on sm_70 for Sb
-fmul__RCR_RC	Const_FMUL	sm_70 has PSignFFMA(Ra@negate,srcConst@negate)
 fmul__RCxR_RCx	Const_FMUL	nothing on sm_70 for Sb_offset SCALE 4
-fmul__RUR_RU	FMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
 fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb
@@ -166,18 +159,11 @@ dadd__RRsI_RI	Imm_DADD	nothing on sm_70 for Sc
 dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for Sc_offset SCALE 4
 dfma__RsIR_RIR	Imm_DFMA	nothing on sm_70 for Sb
 dfma__RCR_RCR	Const1_DFMA	nothing on sm_70 for Rc
-dfma__RUR_RUR	DFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dfma__RCxR_RCxR	Const1_DFMA	nothing on sm_70 for Sb_offset SCALE 4
-dfma__RRR_RRR	DFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dfma__RRsI_RRI	Imm_DFMA	nothing on sm_70 for Rb
-dfma__RRC_RRC	Const1_DFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
-dfma__RRU_RRU	DFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dfma__RRCx_RRCx	Const1_DFMA	nothing on sm_70 for Sc_offset SCALE 4
-dmul__RRR_RR	DMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dmul__RsIR_RI	Imm_DMUL	nothing on sm_70 for Sb
-dmul__RCR_RC	Const_DMUL	sm_70 has PSignFFMA(Ra@negate,srcConst@negate)
 dmul__RCxR_RCx	Const_DMUL	nothing on sm_70 for Sb_offset SCALE 4
-dmul__RUR_RU	DMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
 dsetp__RRsI_RI	Imm_DSETP	nothing on sm_70 for Sc
 dsetp__RRCx_RCx	Const_DSETP	nothing on sm_70 for Sc_offset SCALE 4
@@ -186,17 +172,16 @@ ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
 ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
 out__EMIT_Rb	Imm_OUT	nothing on sm_70 for Rb
 out__EMIT_Imm	Imm_OUT	nothing on sm_70 for Sb
-out__CUT	Const_OUT	sm_70 has ConstBankAddress2(constBank,immConstOffset)
 pixld_	I_PIXLD	nothing on sm_70 for mode
 flo__RRR_RRR	FLO	nothing on sm_70 for Pu
 flo__RuIR_RIR	Imm_FLO	nothing on sm_70 for Pu
 flo__RCR_RCR	Const_FLO	nothing on sm_70 for Pu
 flo__RUR_RUR	FLO	nothing on sm_70 for Pu
 flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for Pu
-i2i__RRR_RRR	I2I	sm_70 has IntSize(dstfmt)
-i2i__RCR_RCR	Const_I2I	sm_70 has IntSize(dstfmt)
+i2i__RRR_RRR	I2I	sm_70 has *( )
+i2i__RCR_RCR	Const_I2I	sm_70 has *( )
 i2i__RsIR_RIR	Imm_I2I	nothing on sm_70 for Sb
-i2i__RUR_RUR	I2I	sm_70 has IntSize(dstfmt)
+i2i__RUR_RUR	I2I	sm_70 has *( )
 i2i__RCxR_RCxR	Const_I2I	nothing on sm_70 for Sb_offset SCALE 4
 iadd3_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pu
 iadd3_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pu
@@ -204,14 +189,10 @@ iadd3_x_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Pu
 iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pu
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode
-imad__RRR_RRR	IMAD	sm_70 has IsSigned(us32b)
 imad__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Sb
 imad__RCR_RCR	Const1_IMAD	nothing on sm_70 for Rc
-imad__RUR_RUR	IMAD	sm_70 has IsSigned(us32b)
 imad__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Sb_offset SCALE 4
 imad__RRsI_RRI	Imm_IMAD	nothing on sm_70 for Rb
-imad__RRC_RRC	Const1_IMAD	sm_70 has IsSigned(us32b)
-imad__RRU_RRU	IMAD	sm_70 has IsSigned(us32b)
 imad__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
 imad_x__RRR_RRR	IMAD	nothing on sm_70 for Pp
 imad_x__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Sb
@@ -254,10 +235,7 @@ imad_hi_x__RCR_RCR	Const1_IMAD	nothing on sm_70 for Pu
 imad_hi_x__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pu
 imad_hi_x__RRU_RRU	IMAD	nothing on sm_70 for Pu
 imad_hi_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Pu
-imnmx__RRR_RRR	IMNMX	sm_70 has IsSigned(Integer32)
-imnmx__RCR_RCR	Const_IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RsIR_RIR	Imm_IMNMX	nothing on sm_70 for Sb
-imnmx__RUR_RUR	IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for Sb_offset SCALE 4
 isetp__RRR_RRR	ISETP	nothing on sm_70 for Pr
 isetp__RsIR_RIR	Imm_ISETP	nothing on sm_70 for Sb
@@ -265,7 +243,6 @@ isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for Pr
 isetp__RCxR_RCxR	Const_ISETP	nothing on sm_70 for Sb_offset SCALE 4
 isetp__RUR_RUR	ISETP	nothing on sm_70 for Pr
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
-lea_lo_noimm__RUR_RUR	LEA_HI_CONST	sm_70 has ConstBankAddress2(constBank,immConstOffset)
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
 lea_lo_noimm_x__RUR_RUR	LEA_HI_CONST	nothing on sm_70 for Pp
 lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	nothing on sm_70 for Pp

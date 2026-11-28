@@ -182,6 +182,13 @@ class Rule:
                 continue
             if kind == 'operand':
                 self.fixed = fields[0].put(self.fixed, default_raw(md70, b, operand))
+            elif kind == 'function' and relax:
+                # A derived field (PSignFFMA's nAB = negate(Ra) XOR negate(Rb)): the zero word
+                # is correct exactly when the source constraints pin the derivation inputs (the
+                # analyze_rule61 handler constrains the negate attributes to absent before this
+                # runs). The relaxed construction only; the strict one still refuses.
+                for f in fields:
+                    self.fixed = f.put(self.fixed, 0)
             elif kind != 'attribute':
                 self.ok, self.why = False, 'sm_70 has %s' % key
                 return
