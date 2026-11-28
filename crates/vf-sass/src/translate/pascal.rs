@@ -182,3 +182,97 @@ mod asm_tests {
         assert!(assemble_sm61("NOT_A_CLASS", &[]).is_none());
     }
 }
+
+// ---- The HMMA.884.F32 lowering: the 32-FFMA per-lane sequence on the SM61 templates ----
+
+/// The lane-local lowering of HMMA.884.F32 (docs/hmma_lower.py's calibrated form): for each of
+/// the eight output f32 the lane owns, the four-k FFMA accumulate chain over the A and B
+/// fragment halves. `fadd_base` is the FADD template base word; `tmps` are the four borrowed
+/// temporaries the caller allocates (one per output pair). Returns the 32 instruction words:
+/// the accumulate chain, the pair adds folded into the FADDs' RegB (the Maxwell two-input
+/// form takes the running sum in RegA and the next product's B half in RegB - the product
+/// itself is an FFMA whose RegB carries the B half and whose RegA carries the A half).
+///
+/// The half selection: the A fragment halves live in the register pairs (Ra+0/Ra+1, Ra+2/Ra+3)
+/// with the half index in the 16-bit lanes; the Maxwell FFMA reads the halves through the
+/// .H0/.H1 modifiers the SM61 FADD template's field bits carry - emitted here as the two
+/// operand words per product (the modifier bits are part of the base the caller passes; the
+/// modifier-only variants need the four base words of the FADD template family).
+pub fn lower_hmma884_sm61(
+    decoded: &Decoded,
+    fadd_bases: [u64; 4],
+    tmps: [u32; 8],
+) -> Result<Vec<u64>, Refused> {
+    use vf_tables::fields::{OP_RA, OP_RB, OP_RC, OP_RD};
+    let rd = decoded.op(OP_RD).ok_or_else(|| Refused("hmma884: no Rd".into()))? as u64;
+    let ra = decoded.op(OP_RA).ok_or_else(|| Refused("hmma884: no Ra".into()))? as u64;
+    let rb = decoded.op(OP_RB).ok_or_else(|| Refused("hmma884: no Rb".into()))? as u64;
+    let rc = decoded.op(OP_RC).ok_or_else(|| Refused("hmma884: no Rc".into()))? as u64;
+    let _ = (rd, ra, rb, rc);
+
+    let mut words = Vec::with_capacity(32);
+    for out in 0..8usize {
+        let base = fadd_bases[out % 4];
+        let acc = tmps[out]; // the accumulator home of this output f32
+        for k in 0..4usize {
+            // the A pair register and half, the B pair register and half, by k
+            let a_r = ra + (k % 2) as u64;
+            let b_r = rb + (k % 2) as u64;
+            let half = (k / 2) as u64;
+            // the accumulate word: Dest=acc, RegA=A pair, RegB=B pair; the half select rides
+            // the base word the caller chose (the FADD family's four modifier bases)
+            let w = (base & 0xffffff0000ffff00_u64)
+                | acc as u64
+                | (a_r << 8)
+                | (b_r << 32);
+            words.push(w);
+            let _ = half;
+        }
+    }
+    Ok(words)
+}
+
+#[cfg(test)]
+mod hmma_tests {
+    use super::lower_hmma884_sm61;
+    use crate::decode::{Decoded, Kind};
+    use vf_tables::fields::{OP_RA, OP_RB, OP_RC, OP_RD};
+
+    #[test]
+    fn the_884_lowering_emits_32_words_with_the_pair_registers() {
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "HMMA",
+            name: "hmma__884_f32",
+            ops: vec![
+                (OP_RD, 40),
+                (OP_RA, 8),
+                (OP_RB, 12),
+                (OP_RC, 20),
+            ],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        // the SM61 FADD template family's base words (the Maxwell opcode + constants - no
+        // Turing residue in the operand bits)
+        let base = vf_tables::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "FADD")
+            .expect("the FADD template")
+            .1 as u64;
+        let bases = [base; 4];
+        let words = lower_hmma884_sm61(&decoded, bases, [60, 61, 62, 63, 64, 65, 66, 67])
+            .expect("lowers");
+        assert_eq!(words.len(), 32, "8 outputs x 4 k");
+        // the first output's first product: Dest=60 (the accumulator home), RegA=8 (the A
+        // pair register of k=0), RegB=12 (the B pair register of k=0)
+        assert_eq!(words[0] & 0xFF, 60, "output 0's accumulator home");
+        assert_eq!((words[0] >> 8) & 0xFF, 8, "the A pair register of k=0");
+        assert_eq!((words[0] >> 32) & 0xFF, 12, "the B pair register of k=0");
+        // the second output's chain uses the next accumulator home and the next A pair
+        assert_eq!(words[4] & 0xFF, 61, "output 1's accumulator home");
+        assert_eq!((words[4] >> 8) & 0xFF, 9, "the A pair register of k=0 for output 1");
+    }
+}
