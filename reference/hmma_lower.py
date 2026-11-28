@@ -66,3 +66,10 @@ def ffma_sequence(a_reg=8, b_reg=12, c_reg=16, d_reg=20):
     print('; %d FFMA (32 lanes x 8 outputs x 4 k = 1024 FMA = 8x8x4); lane-local' % (total // 32))
 
 
+
+
+if __name__ == '__main__':
+    import sys
+    args = [int(x) for x in sys.argv[1:5]] if len(sys.argv) >= 5 else []
+    lane_layout(*args) if args else lane_layout()
+    ffma_sequence(*args) if args else ffma_sequence()
