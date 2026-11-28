@@ -1,0 +1,46 @@
+//
+// sm_61 calibration kernel #1: assorted ALU/compare/memory instructions
+//
+.version 6.3
+.target sm_61
+.visible .entry calib1(.param .u64 p_out, .param .u64 p_in, .param .u32 p_n)
+{
+    .reg .pred %p<4>;
+    .reg .f32 %f<8>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<9>;
+
+    ld.param.u64    %rd1, [p_out];
+    ld.param.u64    %rd2, [p_in];
+    ld.param.u32    %r1, [p_n];
+    cvta.to.global.u64 %rd3, %rd2;
+    mov.u32         %r2, %ctaid.x;
+    mov.u32         %r3, %ntid.x;
+    mov.u32         %r4, %tid.x;
+    mad.lo.u32      %r5, %r2, %r3, %r4;
+    setp.ge.u32     %p1, %r5, %r1;
+@%p1 bra          L_DONE;
+    mul.wide.u32    %rd4, %r5, 4;
+    add.s64         %rd5, %rd3, %rd4;
+    ld.global.f32   %f1, [%rd5];
+    add.f32         %f2, %f1, %f1;
+    mul.f32         %f3, %f2, 0f3F800000;
+    fma.rn.f32      %f4, %f3, %f2, %f1;
+    min.f32         %f5, %f4, 0f7F800000;
+    max.f32         %f6, %f5, 0fFF800000;
+    setp.lt.f32     %p2, %f6, 0f00000000;
+    selp.f32        %f7, %f6, %f5, %p2;
+    cvt.rzi.u32.f32 %r6, %f7;
+    dp4a.u32.u32    %r7, %r6, %r6, 0;
+    shl.b32         %r8, %r7, 2;
+    shr.u32         %r9, %r7, 1;
+    or.b32          %r10, %r8, %r9;
+    and.b32         %r11, %r10, %r6;
+    lop3.b32        %r8, %r10, %r11, %r6, 0x96;
+    cvta.to.global.u64 %rd6, %rd1;
+    mul.wide.u32    %rd7, %r5, 4;
+    add.s64         %rd8, %rd6, %rd7;
+    st.global.f32   [%rd8], %f7;
+L_DONE:
+    ret;
+}

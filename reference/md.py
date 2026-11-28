@@ -18,13 +18,18 @@ DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), '../src/denvdis/
 
 
 class Field:
-    """A named set of bits of the instruction word, most significant first."""
-    __slots__ = ('name', 'bits', 'mask')
+    """A named set of bits of the instruction word, most significant first.
+
+    The pictures of the sm_70/sm_75 descriptions are 128 bits wide (Volta/Turing record). The
+    Maxwell-family ones are 88 bits wide: 24 bits of control followed by the 64-bit instruction
+    word (hence `ENCODING WIDTH 88`). The bit numbers are relative to the picture width."""
+    __slots__ = ('name', 'width', 'bits', 'mask')
 
     def __init__(self, name, picture):
-        assert len(picture) == 128, (name, len(picture))
+        assert len(picture) in (128, 88), (name, len(picture))
         self.name = name
-        self.bits = [127 - i for i, c in enumerate(picture) if c == 'X']
+        self.width = len(picture)
+        self.bits = [self.width - 1 - i for i, c in enumerate(picture) if c == 'X']
         self.mask = sum(1 << b for b in self.bits)
 
     def get(self, word):
@@ -63,12 +68,20 @@ class Class:
 
 OPERAND = re.compile(r'([A-Za-z_][A-Za-z0-9_.]*)(?:\(([^()]*)\))?(\*)?:([A-Za-z_][A-Za-z0-9_.]*)')
 
+# Section markers of the Maxwell-family descriptions (sm_5x, sm_6x). There the section headers may
+# be indented, and a header carries an argument that ends with a semicolon ("ENCODING WIDTH 88;",
+# "PROPERTIES SECONDARY;"). The stock descriptions of sm_70/sm_75 put every header at column 0.
+MARKERS = 'FORMAT_ALIAS|FORMAT|CONDITIONS|PROPERTIES|PREDICATES|OPCODES|ENCODING|REMAP'
+MARKER_RE_MAXWELL = re.compile(r'^[ \t]*(' + MARKERS + r')\b[ \t]*([^\n]*)', re.M)
+
 
 class MD:
-    def __init__(self, path):
+    def __init__(self, path, maxwell=False):
         self.path = path
+        self.maxwell = maxwell
         text = open(path).read()
-        first = re.search(r'^(?:ALTERNATE )?CLASS "', text, re.M).start()
+        # (Maxwell: the first class header may be indented, so allow leading whitespace here too)
+        first = re.search(r'^[ \t]*(?:ALTERNATE )?CLASS "', text, re.M).start()
         head, body = text[:first], text[first:]
         self.enums = {}      # name -> {symbol: value}
         self.defaults = {}   # name -> default symbol (marked '*=')
@@ -87,7 +100,7 @@ class MD:
         funit = head.index('\nFUNIT uC')
         self._enums(head[registers + len('\nREGISTERS'):tables])
         self._tables(head[tables + len('\nTABLES'):after])
-        for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_.]*)\s+'([.X]{128})'", head[funit:], re.M):
+        for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_.]*)\s+'([.X]{88}|[.X]{128})'", head[funit:], re.M):
             self.fields[m.group(1)] = Field(m.group(1), m.group(2))
 
     def _enums(self, text):
@@ -173,6 +186,8 @@ class MD:
 
     # ---- classes ------------------------------------------------------------------------------------
     def _classes(self, body, line0):
+        if self.maxwell:
+            return self._classes_maxwell(body, line0)
         starts = [(m.start(), m.group(1) is not None, m.group(2)) for m in re.finditer(r'^(ALTERNATE )?CLASS "([^"]+)"', body, re.M)]
         for i, (pos, alternate, name) in enumerate(starts):
             end = starts[i + 1][0] if i + 1 < len(starts) else len(body)
@@ -211,6 +226,71 @@ class MD:
             c.mnemonic = min(c.opcodes, key=len)
             self.classes.append(c)
 
+    def _classes_maxwell(self, body, line0):
+        """The Maxwell-family dialect (sm_5x, sm_6x): section headers may be indented and carry an
+        argument that ends with a semicolon ("ENCODING WIDTH 88;", "PROPERTIES SECONDARY;"), and a
+        class may repeat sections of one kind. The content of every section but FORMAT starts on the
+        line after its header; FORMAT's text begins on the header line itself, as in stock."""
+        starts = [(m.start(), m.group(1) is not None, m.group(2)) for m in re.finditer(r'^[ \t]*(ALTERNATE )?CLASS "([^"]+)"', body, re.M)]
+        for i, (pos, alternate, name) in enumerate(starts):
+            end = starts[i + 1][0] if i + 1 < len(starts) else len(body)
+            block = body[pos:end]
+            c = Class()
+            c.name, c.alternate, c.line = name, alternate, line0 + body[:pos].count('\n') + 1
+            marks = [(m.start(), m.group(1), m.group(2).strip().rstrip(';').strip()) for m in MARKER_RE_MAXWELL.finditer(block)]
+            marks.append((len(block), None, ''))
+            fmt, ops, enc, conds, props, preds = [], [], [], [], [], []
+            for j, (p, key, hdr_args) in enumerate(marks[:-1]):
+                e = marks[j + 1][0]
+                nl = block.find('\n', p, e)
+                after_header = block[nl + 1:e] if nl != -1 else ''
+                if key in ('FORMAT', 'FORMAT_ALIAS'):
+                    fmt.append(block[p + len(key):e])       # the format text starts on the header line
+                elif key == 'OPCODES':
+                    ops.append(after_header)
+                elif key == 'ENCODING':
+                    if hdr_args.startswith('WIDTH'):
+                        continue                            # "ENCODING WIDTH 88;": the word width, no statements
+                    enc.append(after_header)
+                elif key == 'CONDITIONS':
+                    conds.append(after_header)
+                elif key == 'PROPERTIES':
+                    if hdr_args:
+                        continue                            # "PROPERTIES SECONDARY;": alternate table, kept out for now
+                    props.append(after_header)
+                elif key == 'PREDICATES':
+                    preds.append(after_header)
+                # REMAP: absent from the Maxwell descriptions (no uniform registers there); ignore if met
+            c.format = fmt[-1].strip() if fmt else ''
+            c.conditions = '\n'.join(conds).strip()
+            c.properties = self._assignments('\n'.join(props))
+            c.predicates = self._assignments('\n'.join(preds))
+            c.opcodes = {}
+            for m in re.finditer(r'([A-Za-z_0-9]+)\s*=\s*(?:0b([01_]+)|(\d+))\s*;', '\n'.join(ops)):
+                if m.group(2) is not None:
+                    c.opcodes[m.group(1)] = int(m.group(2).replace('_', ''), 2)
+                else:
+                    c.opcodes[m.group(1)] = int(m.group(3))
+            c.encoding = []
+            for stmt in '\n'.join(enc).split(';'):
+                stmt = stmt.strip()
+                if not stmt:
+                    continue
+                if stmt.startswith('!'):
+                    c.encoding.append(([stmt[1:].strip()], '!'))
+                    continue
+                lhs, rhs = stmt.split('=', 1)
+                c.encoding.append(([x.strip() for x in lhs.split(',')], rhs.strip()))
+            c.operands = {}
+            for m in OPERAND.finditer(c.format):
+                c.operands[m.group(4)] = Operand(m.group(1), m.group(2), m.group(3) is not None, m.group(4))
+            values = set(c.opcodes.values())
+            assert len(values) == 1, (name, c.opcodes)
+            c.opcode = values.pop()
+            c.opcode_field = next(lhs[0] for lhs, rhs in c.encoding if rhs == 'Opcode')
+            c.mnemonic = min(c.opcodes, key=len)
+            self.classes.append(c)
+
     @staticmethod
     def _assignments(text):
         out = {}
@@ -221,8 +301,8 @@ class MD:
         return out
 
 
-def load(sm):
-    return MD(os.path.join(DATA, 'sm%d_1.txt' % sm))
+def load(sm, maxwell=False):
+    return MD(os.path.join(DATA, 'sm%d_1.txt' % sm), maxwell=maxwell)
 
 
 if __name__ == '__main__':
@@ -271,18 +351,32 @@ class Decoder:
         md, p = self.md, []
         for lhs, rhs in c.encoding:
             fields = [md.fields[n] for n in lhs]
+            if md.maxwell:
+                # The Maxwell record is 64 bits of instruction word; the fields above bit 63 live in
+                # the control words, which the ELF keeps elsewhere, so they say nothing about a word.
+                fields = [f for f in fields if f.bits and max(f.bits) < 64]
+                if not fields:
+                    continue
             if rhs == '!':
                 p.append(('unused', fields, None))
             elif rhs == 'Opcode':
                 p.append(('opcode', fields, c.opcode))
             elif re.fullmatch(r'\*\s*\d+', rhs):
                 p.append(('default', fields, int(rhs[1:])))
-            elif re.fullmatch(r'\d+', rhs):
-                p.append(('const', fields, int(rhs)))
+            elif re.fullmatch(r'0[xX][0-9a-fA-F]+|0[bB][01]+|\d+', rhs):
+                base = 16 if rhs[:2] in ('0x', '0X') else (2 if rhs[:2] in ('0b', '0B') else 10)
+                p.append(('const', fields, int(rhs, base)))
             elif re.fullmatch(r'\*?\s*[A-Za-z_][A-Za-z0-9_.]*', rhs):
                 p.append(('operand', fields, rhs.lstrip('* ')))
-            elif re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*@[a-z]+', rhs):
-                p.append(('attribute', fields, tuple(rhs.split('@'))))
+            elif re.fullmatch(r'`?[A-Za-z_][A-Za-z0-9_.]*@[A-Za-z_]+', rhs):
+                name, attr = rhs.lstrip('`').split('@')
+                p.append(('attribute', fields, (name, attr)))
+            elif re.fullmatch(r'\*\s*`?[A-Za-z_][A-Za-z0-9_.]*@[A-Za-z_]+', rhs):
+                p.append(('default_fn', fields, rhs))
+            elif re.fullmatch(r'\*\s*[A-Za-z_][A-Za-z0-9_]+\s*\(.*\)', rhs):
+                # (Maxwell: an unused-by-this-class field whose content a function describes; the
+                # decoder treats it as don't-care, as ptxas fills it with its default.)
+                p.append(('default_fn', fields, rhs))
             elif rhs.startswith('TABLES_'):
                 name, args = rhs[:-1].split('(')
                 p.append(('table', fields, (name, [a.strip() for a in args.split(',')])))
