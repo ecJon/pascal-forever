@@ -215,15 +215,11 @@ p2r__RsIR_RIR	Imm_P2R	refused: Sb (the 32-bit immediate against the 20-bit uImm)
 p2r__RCxR_RCxR	Const_P2R	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 popc__RuIR_RIR	Imm_POPC	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 popc__RCxR_RCxR	Const_POPC	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-prmt__RRR_RRR	PRMT	width of pmode
-prmt__RuIR_RIR	Imm_PRMT	width of pmode
-prmt__RCR_RCR	Const1_PRMT	width of pmode
-prmt__RCxR_RCxR	Const1_PRMT	width of pmode
-prmt__RUR_RUR	PRMT	width of pmode
-prmt__RRuI_RRI	Imm_PRMT	width of pmode
-prmt__RRC_RRC	Const1_PRMT	width of pmode
-prmt__RRCx_RRCx	Const1_PRMT	width of pmode
-prmt__RRU_RRU	PRMT	width of pmode
+prmt__RuIR_RIR	Imm_PRMT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+prmt__RCR_RCR	Const1_PRMT	nothing on sm_70 for Rc
+prmt__RCxR_RCxR	Const1_PRMT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+prmt__RRuI_RRI	Imm_PRMT	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+prmt__RRCx_RRCx	Const1_PRMT	nothing on sm_70 for Sc_offset SCALE 4
 r2p__RIR	Imm_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 r2p__RCxR	Const_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 sel__RuIR_RIR	Imm_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
