@@ -60,7 +60,13 @@ mod tests {
     /// (the opcode bits 51..63 = 0b0101110001011, Dest 0-7, RegA 24-31, RegB 32-39).
     #[test]
     fn fadd3_lowers_through_the_borrow() {
-        let base: u64 = 0x5c58_0000_0027_0200; // a real sm_61 FADD word (the calibration corpus)
+        // the template base word (the SM61_ASM_TEMPLATES FADD row's base - the Maxwell
+        // opcode field and the constant fields, no Turing residue)
+        let base: u64 = vf_tables::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "FADD")
+            .expect("the FADD template")
+            .1 as u64;
         let decoded = Decoded {
             word: 0,
             class_id: 0,
