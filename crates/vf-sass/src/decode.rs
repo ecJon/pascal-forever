@@ -9,6 +9,10 @@ use std::collections::HashMap;
 use crate::field;
 use crate::generated::classes::*;
 use crate::generated::fields::OP_NAMES;
+use crate::generated::pascal::{
+    SM61_CLASSES, SM61_CONST_CHECKS, SM61_DOMAIN_CHECKS, SM61_DOMAIN_OFFSETS, SM61_DOMAIN_VALUES, SM61_FIELD_BITS,
+    SM61_FIELDS, SM61_OPERANDS,
+};
 use crate::generated::special::*;
 
 /// The scheduling kind of an instruction.
@@ -208,11 +212,103 @@ impl Decoder {
         }
         let result = if self.sm == 75 {
             self.decode_sm(word, true)
+        } else if self.sm == 61 {
+            self.decode_sm61(word)
         } else {
             self.decode_sm(word, false)
         };
         self.cache.insert(word, result.clone());
         result
+    }
+
+    /// The Pascal decode path: a 64-bit instruction word (zero-extended into the u128) against
+    /// the SM61 tables. The class scan is direct (the tables have no reads/writes/kind data: the
+    /// scheduling of Pascal instructions is not modelled yet).
+    fn decode_sm61(&self, word: u128) -> Option<Decoded> {
+        fn field_get(word: u128, fid: usize) -> u128 {
+            let (offset, len, _mask_lo, _mask_hi, _start) = SM61_FIELDS[fid];
+            let mut v = 0u128;
+            for k in 0..len as usize {
+                let b = SM61_FIELD_BITS[offset as usize + k] as usize;
+                v = (v << 1) | ((word >> b) & 1);
+            }
+            v
+        }
+        let mut matches: Vec<u16> = Vec::new();
+        for (i, cls) in SM61_CLASSES.iter().enumerate() {
+            let (
+                _name,
+                _mnemonic,
+                alternate,
+                opcode_fid,
+                opcode_value,
+                cc_off,
+                cc_len,
+                dc_off,
+                dc_len,
+                _op_off,
+                _op_len,
+                unused_lo,
+                unused_hi,
+            ) = *cls;
+            if alternate {
+                continue;
+            }
+            if field_get(word, opcode_fid as usize) != opcode_value as u128 {
+                continue;
+            }
+            let mut ok = true;
+            for k in 0..cc_len as usize {
+                let (fid, val) = SM61_CONST_CHECKS[cc_off as usize + k];
+                if field_get(word, fid as usize) != val as u128 {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            for k in 0..dc_len as usize {
+                let (fid, did) = SM61_DOMAIN_CHECKS[dc_off as usize + k];
+                let (doff, dlen) = SM61_DOMAIN_OFFSETS[did as usize];
+                let v = field_get(word, fid as usize);
+                if !(0..dlen as usize).any(|k| SM61_DOMAIN_VALUES[doff as usize + k] == v as u32) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let unused = ((unused_hi as u128) << 64) | unused_lo as u128;
+            if word & unused != 0 {
+                continue;
+            }
+            matches.push(i as u16);
+        }
+        if matches.len() != 1 {
+            return None;
+        }
+        let idx = matches[0] as usize;
+        let (name, mnemonic, _alternate, _opcode_fid, _opcode_value, _cco, _ccl, _dco, _dcl, op_off, op_len, _ul, _uh) =
+            SM61_CLASSES[idx];
+        let mut ops = Vec::new();
+        for k in 0..op_len as usize {
+            let (nid, fid, scale, op_kind) = SM61_OPERANDS[op_off as usize + k];
+            let raw = field_get(word, fid as usize);
+            let v = if op_kind == 2 { raw * scale as u128 } else { raw };
+            ops.push((nid, v as u32));
+        }
+        Some(Decoded {
+            word,
+            class_id: idx as u16,
+            kind: Kind::OTHER,
+            mnemonic,
+            name,
+            ops,
+            reads: Vec::new(),
+            writes: Vec::new(),
+        })
     }
 
     fn decode_sm(&self, word: u128, is_75: bool) -> Option<Decoded> {

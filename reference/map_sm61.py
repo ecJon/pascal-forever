@@ -103,13 +103,37 @@ def main():
             continue
         targets[mnemonic61(c)].setdefault(form61(c.name), []).append(c)
 
-    def pick(mn, form):
+    # the decoded class names of every corpus word, computed once
+    decoded = {}
+    for words in corpus.values():
+        for w, _ in words:
+            if w not in decoded:
+                decoded[w] = {x.name for x in d61.decode(w) if d61.unused_clear(x, w)}
+
+    def pick(mn, form, src_name):
         cands = sorted(targets.get(mn, {}).get(form, []), key=lambda c: c.name)
+        if not cands:
+            return None
         words = corpus.get(mn, [])
-        if not words or len(cands) <= 1:
-            return cands[0] if cands else None
+        if not words or len(cands) == 1:
+            return cands[0]
+        # The mode tokens of the source class (shf_l_wrap -> {l, wrap}, shfl_idx -> {idx}): a
+        # corpus word matches the source when the dot-segments of nvdisasm's mnemonic (SHF.L.W,
+        # SHFL.IDX) carry one of them. Classes score by the matching words they decode.
+        name_mnem = src_name.split('__', 1)[0]
+        base = mn
+        toks = set(name_mnem.split('_')) - {base, name_mnem.split('_')[0]}
+        toks = {t for t in toks if t != ''}
         def hits(c):
-            return sum(1 for w, _ in words if c.name in [x.name for x in d61.decode(w) if d61.unused_clear(x, w)])
+            n = 0
+            for w, full in words:
+                segs = set(full.lower().split('.')[1:])
+                if toks and not (toks & segs):
+                    continue
+                if c.name in decoded.get(w, ()):
+                    n += 1
+            return n
+        # ties go to the alphabetically first class (cands are sorted by name)
         return max(cands, key=hits)
 
     rows, unmapped, direct_name = [], [], 0
@@ -120,7 +144,7 @@ def main():
         if c.name in m61.by_name:
             direct_name += 1                      # a same-name pair would need no rule
             continue
-        tgt = pick(c.mnemonic.lower(), form75(c.name))
+        tgt = pick(c.mnemonic.lower(), form75(c.name), c.name)
         reason = None
         if tgt is None:
             if c.mnemonic.lower() not in targets:

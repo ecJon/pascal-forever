@@ -19,7 +19,8 @@ import collections, os, re, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import md as M
-from generate import FieldCollector, OpNameCollector, rust_str
+import remap
+from generate import FieldCollector, OpNameCollector, rust_str, analyze_rule
 
 REPO = os.path.normpath(os.path.join(HERE, '..'))
 OUT = os.path.join(REPO, 'crates/vf-tables/src')
@@ -298,6 +299,225 @@ def emit_classes(f, classes_61, fc, onc):
     f.write('\n'.join(lines))
 
 
+def pair_alias(mc, sm75_name, sm61_name):
+    """The operand-key aliases of a pair that the name matching leaves over: the remaining source
+    and target fields pair up by kind, width and enum member names (the descriptions name the same
+    field differently on Maxwell: op against AtomOp, sz against SQInteger...). Greedy first fit."""
+    a = mc.md75.by_name[sm75_name]
+    b = mc.md70.by_name[sm61_name]
+    sa = remap.steps(mc.md75, mc.d75, a)
+    sb = remap.steps(mc.md70, mc.d70, b)
+
+    def enum_names(md, c, operand):
+        o = c.operands.get(operand)
+        if o is None:
+            return None
+        e = md.enums.get(o.type)
+        if e is None:
+            return None
+        return frozenset(n for n, x in e.items() if not n.startswith('INVALID'))
+
+    taken = set()
+    for k in sa:
+        ok_key = remap.ordinary(k)
+        if ok_key in sb:
+            taken.add(ok_key)
+        elif remap.ALIAS.get(k, ok_key) in sb:
+            taken.add(remap.ALIAS.get(k, ok_key))
+    rest_s = [(k, v) for k, v in sa.items()
+              if k not in remap.ALIAS and remap.ordinary(k) not in taken and remap.ALIAS.get(k, remap.ordinary(k)) not in taken]
+    rest_t = [(k, v) for k, v in sb.items() if k not in taken]
+    alias = {}
+    for sk, (sf, kind, sop) in rest_s:
+        w_s = sum(len(f) for f in sf)
+        for tk, (tf, tkind, top) in rest_t:
+            if tk in taken or tkind != kind:
+                continue
+            w_t = sum(len(f) for f in tf)
+            if w_s != w_t:
+                continue
+            if kind == 'operand':
+                es = enum_names(mc.md75, a, sop)
+                et = enum_names(mc.md70, b, top)
+                if (es is None) != (et is None):
+                    continue
+                if es is not None and es != et:
+                    continue
+            alias[sk] = tk
+            taken.add(tk)
+            break
+    return alias
+
+
+def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
+    """A rule for the Rust tables, with the Maxwell correspondence layered on the stock one:
+    the name matching first, then the structural aliases of pair_alias, and, when the only
+    failures are uniform-predicate writes (Pascal has none), those fields dropped."""
+    import remap
+    r = analyze_rule(mc, fc, onc, sm75_name, sm61_name)
+    if r is not None:
+        return r
+
+    saved_alias = dict(remap.ALIAS)
+    try:
+        alias = pair_alias(mc, sm75_name, sm61_name)
+        if alias:
+            remap.ALIAS = {**saved_alias, **alias}
+            r = analyze_rule(mc, fc, onc, sm75_name, sm61_name)
+        if r is None:
+            # A uniform-predicate write has no Pascal counterpart: the caller deals with it.
+            a = mc.md75.by_name[sm75_name]
+            ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
+                        if kind == 'operand' and a.operands.get(op) is not None
+                        and a.operands[op].type in M.UNIFORM_TYPES)
+            if ups:
+                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=ups)
+            elif alias:
+                alias2 = dict(alias)
+                alias2.update({k: v for k, v in alias.items()})
+                remap.ALIAS = {**saved_alias, **alias2}
+                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=ups if ups else ())
+        if r is None:
+            return None
+        # The rule_of of the stock machinery keys by source name; the emitter reads r['sm70_name'].
+        return r
+    finally:
+        remap.ALIAS = saved_alias
+
+
+def emit_rules_pascal(f, mc, fc, onc):
+    """The rules of rules-sm61.tsv as Rust data, in the shape of the stock rules.rs: the
+    rule_of map and the pre-computed field mappings (remap.Rule of every pair, computed by
+    what the fields hold). The pairs whose fields do not correspond get a RULE_OF row but no
+    pre-computed rule: the translator refuses them until a hand mapping exists."""
+    lines = []
+
+    name75_to_id = {c.name: i for i, c in enumerate(mc.md75.classes)}
+
+    lines.append('/// rule_of: (sm75_class_id, sm61_class_name) for each rule in rules-sm61.tsv.')
+    lines.append('pub static SM61_RULE_OF: [(u16, &str); %d] = [' % len(mc.rule_of))
+    n = 0
+    for sm75_name, sm61_name in mc.rule_of.items():
+        if sm75_name in name75_to_id:
+            lines.append('    (%d, %s),' % (name75_to_id[sm75_name], rust_str(sm61_name)))
+            n += 1
+    lines.append('];')
+    lines.append('')
+
+    all_rules = []
+    failed = []
+    for sm75_name, sm61_name in mc.rule_of.items():
+        r = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
+        if r is not None:
+            all_rules.append(r)
+        else:
+            failed.append((sm75_name, sm61_name))
+    for prefix, plain in M.__dict__.get('x', []) or []:
+        pass
+
+    seen = set()
+    unique_rules = []
+    for r in all_rules:
+        key = (r['sm75_name'], r['sm70_name'], r['drop_tuple'])
+        if key not in seen:
+            seen.add(key)
+            unique_rules.append(r)
+    all_rules = unique_rules
+
+    all_moves = []
+    all_allowed = []
+    all_allowed_values = []
+    allowed_domain_map = {}
+    all_dropped = []
+    rule_structs = []
+    for r in all_rules:
+        moves_offset = len(all_moves)
+        for src_fids, dst_fids, conv in r['moves']:
+            assert len(src_fids) == len(dst_fids), (r['sm75_name'], r['sm70_name'])
+            for sf, df in zip(src_fids, dst_fids):
+                all_moves.append((sf, df, conv))
+        moves_len = len(all_moves) - moves_offset
+
+        allowed_offset = len(all_allowed)
+        for fid, vals in r['allowed']:
+            key = tuple(vals)
+            if key not in allowed_domain_map:
+                allowed_domain_map[key] = len(all_allowed_values)
+                all_allowed_values.extend(vals)
+                all_allowed_values.append(0xFFFFFFFF)
+            all_allowed.append((fid, allowed_domain_map[key]))
+        allowed_len = len(all_allowed) - allowed_offset
+
+        dropped_offset = len(all_dropped)
+        for key, fids in r['dropped'].items():
+            for fid in fids:
+                all_dropped.append((key, fid))
+        dropped_len = len(all_dropped) - dropped_offset
+
+        rule_structs.append({
+            'sm75_name': r['sm75_name'],
+            'sm61_name': r['sm70_name'],
+            'fixed': r['fixed'],
+            'moves_offset': moves_offset, 'moves_len': moves_len,
+            'allowed_offset': allowed_offset, 'allowed_len': allowed_len,
+            'dropped_offset': dropped_offset, 'dropped_len': dropped_len,
+            'drop_tuple': r['drop_tuple'],
+        })
+
+    lines.append('/// Rule moves: (src_field_id, dst_field_id, conv).')
+    lines.append('/// conv: 0=raw, 1=register (uniform->ordinary), 2=predicate (uniform->ordinary),')
+    lines.append('/// 3=a signed number into a wider field. The field ids index SM61_FIELD_BITS: the')
+    lines.append('/// source fields are sm_75 fields the rules reference, beside the sm_61 ones.')
+    lines.append('pub static SM61_RULE_MOVES: [(u16, u16, u8); %d] = [' % len(all_moves))
+    for sf, df, conv in all_moves:
+        lines.append('    (%d, %d, %d),' % (sf, df, conv))
+    lines.append('];')
+    lines.append('')
+
+    lines.append('pub static SM61_RULE_ALLOWED: [(u16, u32); %d] = [' % len(all_allowed))
+    for fid, doff in all_allowed:
+        lines.append('    (%d, %d),' % (fid, doff))
+    lines.append('];')
+    lines.append('')
+
+    lines.append('pub static SM61_RULE_ALLOWED_VALUES: [u32; %d] = [' % len(all_allowed_values))
+    for i in range(0, len(all_allowed_values), 16):
+        chunk = all_allowed_values[i:i + 16]
+        lines.append('    ' + ', '.join('0x%x' % v for v in chunk) + ',')
+    lines.append('];')
+    lines.append('')
+
+    lines.append('pub static SM61_RULE_DROPPED: [(&str, u16); %d] = [' % len(all_dropped))
+    for key, fid in all_dropped:
+        lines.append('    (%s, %d),' % (rust_str(key), fid))
+    lines.append('];')
+    lines.append('')
+
+    lines.append('/// Pre-computed sm_75 -> sm_61 rules: (sm75_name, sm61_name, fixed_lo, fixed_hi,')
+    lines.append('///  moves_off, moves_len, allowed_off, allowed_len, dropped_off, dropped_len, drop_key).')
+    lines.append('#[allow(clippy::type_complexity)]')
+    lines.append('pub static SM61_RULES: [(&str, &str, u64, u64, u16, u16, u16, u16, u16, u16, &str); %d] = [' % len(rule_structs))
+    for rs in rule_structs:
+        lo = rs['fixed'] & ((1 << 64) - 1)
+        hi = (rs['fixed'] >> 64) & ((1 << 64) - 1)
+        drop_key = ','.join(rs['drop_tuple']) if rs['drop_tuple'] else ''
+        lines.append('    (%s, %s, 0x%016x, 0x%016x, %d, %d, %d, %d, %d, %d, %s),' % (
+            rust_str(rs['sm75_name']), rust_str(rs['sm61_name']), lo, hi,
+            rs['moves_offset'], rs['moves_len'],
+            rs['allowed_offset'], rs['allowed_len'],
+            rs['dropped_offset'], rs['dropped_len'],
+            rust_str(drop_key),
+        ))
+    lines.append('];')
+    lines.append('')
+
+    f.write('\n'.join(lines))
+    print('rules: %d rule_of rows, %d pre-computed (%d without a field mapping), field ids now %d' % (
+        n, len(rule_structs), len(failed), len(fc.fields)))
+    if failed:
+        print('no field mapping for %d pairs (examples): %s' % (len(failed), failed[:5]))
+
+
 def main():
     print('Loading the sm_57 (Maxwell) descriptions...')
     md61 = M.load(57, maxwell=True)
@@ -311,10 +531,16 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     print('Writing pascal.rs...')
+    # The rules: the field ids of the moves index the same SM61_FIELD_BITS array, so the rules
+    # emission shares the collector with the classes above.
+    import machine61
+    mc = machine61.Machine61()
+
     with open(os.path.join(OUT, 'pascal.rs'), 'w') as f:
         f.write(HEADER + '\n')
         emit_field_data(f, fc, onc)
         emit_classes(f, classes_61, fc, onc)
+        emit_rules_pascal(f, mc, fc, onc)
 
     lib_path = os.path.join(OUT, 'lib.rs')
     lib = open(lib_path).read()

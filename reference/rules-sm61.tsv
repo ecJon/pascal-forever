@@ -17,12 +17,12 @@ ld_uniform__Ra64	I_LD	0
 ld_zd_uniform__RaRZ	I_LD	0
 ld_zd_uniform__Ra32	I_LD	0
 ld_zd_uniform__Ra64	I_LD	0
-lds_uniform_	LDS	corpus 1/1
-lds_zd_uniform_	LDS	corpus 1/1
+lds_uniform_	I_LDS	corpus 0/1
+lds_zd_uniform_	I_LDS	corpus 0/1
 st_uniform__RaRZ	I_ST	0
 st_uniform__Ra32	I_ST	0
 st_uniform__Ra64	I_ST	0
-sts_uniform_	STS	corpus 1/1
+sts_uniform_	I_STS	corpus 0/1
 bra_	BRA	corpus 13/13
 brx_	BRX	0
 exit_	EXIT	corpus 10/10
@@ -40,14 +40,14 @@ f2f_f32_upconvert__RCR_RCR	Const_F2F_1	corpus 0/2
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
 f2f_f32_upconvert__RUR_RUR	F2F_2_16	corpus 1/2
 f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_R16_R_RRR	F2F_2_16	corpus 1/2
-f2f_f64_upconvert__R_R32_R_RRR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	corpus 1/2
+f2f_f64_upconvert__R_R32_R_RRR	F2F_2_64	corpus 1/2
 f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	corpus 0/2
 f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	corpus 0/2
 f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	corpus 0/2
 f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_16	corpus 1/2
-f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_16	corpus 1/2
+f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	corpus 1/2
+f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_64	corpus 1/2
 f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	corpus 0/2
 f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	corpus 0/2
 f2f_f32_downconvert__RRR_RRR	F2F_2_16	corpus 1/2
@@ -55,10 +55,10 @@ f2f_f32_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
 f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
 f2f_f32_downconvert__RUR_RUR	F2F_2_16	corpus 1/2
 f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
-f2f_f64_downconvert__RRR_RRR	F2F_2_16	corpus 1/2
+f2f_f64_downconvert__RRR_RRR	F2F_2_64	corpus 1/2
 f2f_f64_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
-f2f_f64_downconvert__RUR_RUR	F2F_2_16	corpus 1/2
+f2f_f64_downconvert__RUR_RUR	F2F_2_64	corpus 1/2
 f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
 f2i__Rb_16b	F2I	0
 f2i__Cb_16b	Const_F2I	0
@@ -235,14 +235,14 @@ i2i__RCR_RCR	Const_I2I	corpus 1/1
 i2i__RsIR_RIR	Imm_I2I	corpus 0/1
 i2i__RUR_RUR	I2I	corpus 0/1
 i2i__RCxR_RCxR	Const_I2I	corpus 1/1
-iadd3_noimm__RRR_RRR	IADD3	corpus 8/10
-iadd3_noimm__RUR_RUR	IADD3	corpus 8/10
-iadd3_x_noimm__RRR_RRR	IADD3	corpus 8/10
-iadd3_x_noimm__RUR_RUR	IADD3	corpus 8/10
+iadd3_noimm__RRR_RRR	BConst_IADD3	corpus 2/10
+iadd3_noimm__RUR_RUR	BConst_IADD3	corpus 2/10
+iadd3_x_noimm__RRR_RRR	BConst_IADD3	corpus 2/10
+iadd3_x_noimm__RUR_RUR	BConst_IADD3	corpus 2/10
 idp_4a__R	IDP_4A	corpus 3/3
 idp_4a__URb	IDP_4A	corpus 3/3
-idp_2a__R	IDP_4A	corpus 3/3
-idp_2a__URb	IDP_4A	corpus 3/3
+idp_2a__R	IDP_2A	corpus 0/3
+idp_2a__URb	IDP_2A	corpus 0/3
 imad__RRR_RRR	IMAD	0
 imad__RsIR_RIR	Imm_IMAD	0
 imad__RCR_RCR	Const1_IMAD	0
@@ -303,10 +303,10 @@ isetp__RsIR_RIR	Imm_ISETP	corpus 3/14
 isetp__RCR_RCR	Const_ISETP	corpus 4/14
 isetp__RCxR_RCxR	Const_ISETP	corpus 4/14
 isetp__RUR_RUR	ISETP	corpus 7/14
-lea_lo_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
-lea_lo_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
-lea_lo_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
-lea_lo_noimm_x__RUR_RUR	LEA_HI_REG	corpus 2/2
+lea_lo_noimm__RRR_RRR	LEA_HI_CONST	corpus 0/2
+lea_lo_noimm__RUR_RUR	LEA_HI_CONST	corpus 0/2
+lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	corpus 0/2
+lea_lo_noimm_x__RUR_RUR	LEA_HI_CONST	corpus 0/2
 lea_hi_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
@@ -374,12 +374,12 @@ cctlt__const	CCTLT_IDX	0
 cctlt__URb	CCTLT_IDX	0
 ldc__RaRZ	I_LDC	0
 ldc__RaNonRZ	I_LDC	0
-ldg_uniform__RaRZ	LDG	corpus 7/7
-ldg_uniform__Ra32	LDG	corpus 7/7
-ldg_uniform__Ra64	LDG	corpus 7/7
-ldg_zd_uniform__RaRZ	LDG	corpus 7/7
-ldg_zd_uniform__Ra32	LDG	corpus 7/7
-ldg_zd_uniform__Ra64	LDG	corpus 7/7
+ldg_uniform__RaRZ	I_LDG	corpus 0/7
+ldg_uniform__Ra32	I_LDG	corpus 0/7
+ldg_uniform__Ra64	I_LDG	corpus 0/7
+ldg_zd_uniform__RaRZ	I_LDG	corpus 0/7
+ldg_zd_uniform__Ra32	I_LDG	corpus 0/7
+ldg_zd_uniform__Ra64	I_LDG	corpus 0/7
 ldl_uniform_	I_LDL	0
 membar_	MEMBAR	corpus 2/2
 red__RaRZ	I_RED	0
@@ -388,9 +388,9 @@ red_uniform__RaRZ	I_RED	0
 red_uniform__Ra32	I_RED	0
 red_uniform__Ra64	I_RED	0
 shfl__RRR	b_SHFL	corpus 5/10
-stg_uniform__RaRZ	STG	corpus 14/14
-stg_uniform__Ra32	STG	corpus 14/14
-stg_uniform__Ra64	STG	corpus 14/14
+stg_uniform__RaRZ	I_STG	corpus 0/14
+stg_uniform__Ra32	I_STG	corpus 0/14
+stg_uniform__Ra64	I_STG	corpus 0/14
 stl_uniform_	I_STL	0
 b2r__BAR	B2R_BAR	0
 b2r__WARP	B2R_BAR	0
