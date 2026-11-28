@@ -28,13 +28,15 @@ pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], R
     // encodes (the two-input form: Dest, RegA, RegB). The base word carries the opcode
     // and the constant fields; the three operands move in.
     //   Dest bits 0-7, RegA 24-31, RegB 32-39 (the sm_57 FADD ENCODING positions).
+    // the Maxwell FADD's operand positions (the sm_57 FADD ENCODING the SM61_FIELDS carry):
+    // Dest bits 0-7, RegA bits 8-15, RegB bits 32-39.
     let first = (base & 0xffffff0000ffff00_u64)
         | tmp as u64
-        | (ra << 24)
+        | (ra << 8)
         | (rb << 32);
     let second = (base & 0xffffff0000ffff00_u64)
         | rd
-        | (tmp as u64) << 24
+        | (tmp as u64) << 8
         | (rc << 32);
     Ok([first, second])
 }
@@ -77,11 +79,11 @@ mod tests {
         let words = lower_fadd3(&decoded, base, 21).expect("lowers");
         // the first: Ra=8 into RegA, Rb=12 into RegB, Rtmp=21 into Dest
         assert_eq!(words[0] & 0xFF, 21, "first FADD dest = the borrowed temporary");
-        assert_eq!((words[0] >> 24) & 0xFF, 8, "first FADD RegA = Ra");
+        assert_eq!((words[0] >> 8) & 0xFF, 8, "first FADD RegA = Ra");
         assert_eq!((words[0] >> 32) & 0xFF, 12, "first FADD RegB = Rb");
         // the second: Rc=16 into RegB, the temporary into RegA, Rd=20 into Dest
         assert_eq!(words[1] & 0xFF, 20, "second FADD dest = Rd");
-        assert_eq!((words[1] >> 24) & 0xFF, 21, "second FADD RegA = the temporary");
+        assert_eq!((words[1] >> 8) & 0xFF, 21, "second FADD RegA = the temporary");
         assert_eq!((words[1] >> 32) & 0xFF, 16, "second FADD RegB = Rc");
         // both keep the FADD opcode field of the base word
         for w in words {
