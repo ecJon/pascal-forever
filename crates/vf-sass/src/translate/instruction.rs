@@ -47,8 +47,53 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     if ctx.target_sm == 61 && d.name.contains("uniform") {
         if let Some(pu) = d.op(crate::generated::fields::OP_PU) {
             if super::pascal::needs_wrap(pu) {
+                // the wrap path: the body is the uniform variant's own rule translation (the
+                // rules-sm61.tsv row, applied without the Pu operand), wrapped by the
+                // bra pair the prototype's contract carries.
+                let target = vf_tables::pascal::SM61_RULE_OF
+                    .iter()
+                    .find(|&&(_, t)| {
+                        d.name.ends_with("atom_uniform__RaRZ") && t == "ATOM"
+                            || d.name.starts_with("ld_uniform") && (t == "I_LD" || t == "LDG")
+                    })
+                    .map(|t| t.1);
+                if let Some(target) = target {
+                    // the body: the non-uniform sibling's rule applied (the ATOM/I_LD rows
+                    // carry the pre-computed mappings; the uniform variant's Pu field drops
+                    // per the rule's allowed constraints)
+                    let body_word = {
+                        // the sibling rule index (the plain family's rule for this mnemonic)
+                        let idx = vf_tables::pascal::SM61_RULES
+                            .iter()
+                            .position(|r| r.1 == target);
+                        match idx {
+                            Some(idx) => match crate::rule::apply(
+                                idx,
+                                d.word,
+                                &|u| Some(100 + u),
+                                &|q| Some(q),
+                            ) {
+                                crate::rule::Applied::Word(w) => Some(w as u64),
+                                _ => None,
+                            },
+                            None => None,
+                        }
+                    };
+                    if let Some(body) = body_word {
+                        let bra_base = vf_tables::pascal::SM61_ASM_TEMPLATES
+                            .iter()
+                            .find(|t| t.0 == "BRA")
+                            .map(|t| t.1 as u64)
+                            .unwrap_or(0xe240_0000_0000_0000);
+                        let words = super::pascal::wrap_predicated(&[body], pu, bra_base);
+                        return Ok(words
+                            .into_iter()
+                            .map(|word| Item::new(word as u128, i, "uniform->wrap", true))
+                            .collect());
+                    }
+                }
                 return Err(Refused(format!(
-                    "uniform variant under the second predicate Pu=P{}: the wrap path (the prototype's contract)",
+                    "uniform variant under Pu=P{}: the body's rule has no pre-computed mapping yet",
                     pu
                 )));
             }
