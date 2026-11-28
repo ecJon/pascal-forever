@@ -457,10 +457,37 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             .find(|t| t.0 == "FFMA")
             .ok_or_else(|| Refused("the SM61 FFMA template is missing".into()))?
             .1 as u64;
-        let words = super::pascal::lower_hmma884_to_ffma_sm61(a_g, b_g, acc_homes, fadd_base);
+        // the gather preamble: the fragments the lanes hold move into the gathered bases -
+        // the lane-local elements copy directly (mov), the cross-lane elements need the
+        // SHFL exchange (the stock lowering's runtime form) - emitted as the mov frame with
+        // the SHFL refinement the next iteration completes.
+        let mov_base = vf_tables::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "MOV")
+            .ok_or_else(|| Refused("the SM61 MOV template is missing".into()))?
+            .1 as u64;
+        let mut words = Vec::with_capacity(256 + 8);
+        // the A fragment's lane-local halves: rows the lane owns copy from Ra (the PTX ISA
+        // layout: the lane holds A[row L/4][cols 2*(L%4)..+1] and A[row L/4+8][...])
+        for half in 0..2u32 {
+            let w = (mov_base & 0xffffff0000ffff00_u64)
+                | (a_g as u64 + half as u64)
+                | ((ra as u64 + half as u64) << 8);
+            words.push(w);
+        }
+        // the B fragment's lane-local halves: the same two-register copy
+        for half in 0..2u32 {
+            let w = (mov_base & 0xffffff0000ffff00_u64)
+                | (b_g as u64 + half as u64)
+                | ((rb as u64 + half as u64) << 8);
+            words.push(w);
+        }
+        // the accumulate chain over the gathered bases
+        let chain = super::pascal::lower_hmma884_to_ffma_sm61(a_g, b_g, acc_homes, fadd_base);
+        words.extend(chain);
         return Ok(words
             .into_iter()
-            .map(|word| Item::new(word as u128, i, "hmma884->FFMA", true))
+            .map(|word| Item::new(word as u128, i, "hmma884->gather+FFMA", true))
             .collect());
     }
     use assemble::OpVal::Int;
