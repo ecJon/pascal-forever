@@ -2,21 +2,21 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom_uniform__RaRZ	ATOM	nothing on sm_70 for sz
-atom_uniform__Ra32	ATOM	nothing on sm_70 for sz
-atom_uniform__Ra64	ATOM	nothing on sm_70 for sz
-atoms_uniform_	ATOMS	nothing on sm_70 for sz
-ld_uniform__RaRZ	I_LD	nothing on sm_70 for sz
-ld_uniform__Ra32	I_LD	nothing on sm_70 for sz
-ld_uniform__Ra64	I_LD	nothing on sm_70 for sz
-ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for sz
-ld_zd_uniform__Ra32	I_LD	nothing on sm_70 for sz
-ld_zd_uniform__Ra64	I_LD	nothing on sm_70 for sz
-lds_uniform_	I_LDS	nothing on sm_70 for sz
-lds_zd_uniform_	I_LDS	nothing on sm_70 for sz
-st_uniform__RaRZ	I_ST	nothing on sm_70 for sz
-st_uniform__Ra32	I_ST	nothing on sm_70 for sz
-st_uniform__Ra64	I_ST	nothing on sm_70 for sz
+atom_uniform__RaRZ	ATOM	nothing on sm_70 for Pu
+atom_uniform__Ra32	ATOM	nothing on sm_70 for Pu
+atom_uniform__Ra64	ATOM	nothing on sm_70 for Pu
+atoms_uniform_	ATOMS	nothing on sm_70 for stride
+ld_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
+ld_uniform__Ra32	I_LD	type of Ra
+ld_uniform__Ra64	I_LD	type of Ra
+ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
+ld_zd_uniform__Ra32	I_LD	type of Ra
+ld_zd_uniform__Ra64	I_LD	type of Ra
+lds_uniform_	I_LDS	nothing on sm_70 for stride
+lds_zd_uniform_	I_LDS	nothing on sm_70 for Pu
+st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset
+st_uniform__Ra32	I_ST	type of Ra
+st_uniform__Ra64	I_ST	type of Ra
 sts_uniform_	I_STS	nothing on sm_70 for stride
 bra_	BRA	nothing on sm_70 for Pp
 brx_	BRX	nothing on sm_70 for Pp
@@ -31,24 +31,21 @@ ret__ABS	RET	nothing on sm_70 for Pp
 ret__ABS_UR	RET	nothing on sm_70 for Pp
 rtt_	RTT	nothing on sm_70 for Pg
 f2f_f32_upconvert__RRR_RRR	F2F_2_16	nothing on sm_70 for hsel
-f2f_f32_upconvert__RCR_RCR	Const_F2F_1	width of rnd
-f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	width of rnd
+f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
+f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	nothing on sm_70 for Sb
 f2f_f32_upconvert__RUR_RUR	F2F_2_16	nothing on sm_70 for hsel
-f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	width of rnd
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for Sb_offset SCALE 4
 f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	width of rnd
-f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	width of rnd
-f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	width of rnd
-f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	width of rnd
+f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	nothing on sm_70 for hsel
+f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	nothing on sm_70 for Sb
+f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	nothing on sm_70 for Sb
 f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	width of rnd
-f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	width of rnd
-f2f_f32_downconvert__RCR_RCR	Const_F2F_1	width of rnd
-f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	width of rnd
-f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	width of rnd
-f2f_f64_downconvert__RCR_RCR	Const_F2F_1	width of rnd
-f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	width of rnd
-f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	width of rnd
+f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	nothing on sm_70 for Sb_offset SCALE 4
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	nothing on sm_70 for Sb_offset SCALE 4
+f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	nothing on sm_70 for Sb
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for Sb_offset SCALE 4
+f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	nothing on sm_70 for Sb
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for Sb_offset SCALE 4
 f2i__Rb_16b	F2I	nothing on sm_70 for hsel
 f2i__Cb_16b	Const_F2I	nothing on sm_70 for hsel
 f2i__Ib_16b	Imm_F2I	nothing on sm_70 for Sb
@@ -248,28 +245,25 @@ cctll__Ra_RZ_UR	CCTLL	sm_70 has sImm SCALE 4
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	nothing on sm_70 for Sb_bank
 ldc__RaNonRZ	I_LDC	type of Ra
-ldg_uniform__RaRZ	I_LDG	nothing on sm_70 for sz
-ldg_uniform__Ra32	I_LDG	nothing on sm_70 for sz
-ldg_uniform__Ra64	I_LDG	nothing on sm_70 for sz
-ldg_zd_uniform__RaRZ	I_LDG	nothing on sm_70 for sz
-ldg_zd_uniform__Ra32	I_LDG	nothing on sm_70 for sz
-ldg_zd_uniform__Ra64	I_LDG	nothing on sm_70 for sz
-ldl_uniform_	I_LDL	nothing on sm_70 for sz
-red__RaRZ	I_RED	nothing on sm_70 for sz
-red__RaNonRZ	I_RED	nothing on sm_70 for sz
-red_uniform__RaRZ	I_RED	nothing on sm_70 for sz
-red_uniform__Ra32	I_RED	nothing on sm_70 for sz
-red_uniform__Ra64	I_RED	nothing on sm_70 for sz
-stg_uniform__RaRZ	I_STG	nothing on sm_70 for sz
-stg_uniform__Ra32	I_STG	nothing on sm_70 for sz
-stg_uniform__Ra64	I_STG	nothing on sm_70 for sz
-stl_uniform_	I_STL	nothing on sm_70 for sz
+ldg_uniform__RaRZ	I_LDG	nothing on sm_70 for Pu
+ldg_uniform__Ra32	I_LDG	nothing on sm_70 for Pu
+ldg_uniform__Ra64	I_LDG	nothing on sm_70 for Pu
+ldg_zd_uniform__RaRZ	I_LDG	nothing on sm_70 for Pu
+ldg_zd_uniform__Ra32	I_LDG	nothing on sm_70 for Pu
+ldg_zd_uniform__Ra64	I_LDG	nothing on sm_70 for Pu
+red__RaRZ	I_RED	nothing on sm_70 for Ra_offset
+red__RaNonRZ	I_RED	nothing on sm_70 for Ra
+red_uniform__RaRZ	I_RED	nothing on sm_70 for Ra_offset
+red_uniform__Ra32	I_RED	nothing on sm_70 for Ra
+red_uniform__Ra64	I_RED	nothing on sm_70 for Ra
+stg_uniform__Ra32	I_STG	type of Ra
+stg_uniform__Ra64	I_STG	type of Ra
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
 b2r__RESULT	B2R_BAR	nothing on sm_70 for Pu
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
 bar__RED_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op
 bar__RED_dfrBlk_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for op
-cs2r_	CS2R	nothing on sm_70 for sz
+cs2r_	CS2R	nothing on sm_70 for SRa
 getlmembase_	GETLMEMBASE	nothing on sm_70 for Pg
 r2b_	R2B	nothing on sm_70 for mode
 s2r_	S2R	nothing on sm_70 for SRa
