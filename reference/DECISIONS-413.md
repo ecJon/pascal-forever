@@ -31,6 +31,6 @@
 - `nothing for Sb` 22 + `Sb_offset SCALE 4` 19：**探测结论**——Sb 是 32 位源操作数（非立即数拆分场景），Maxwell 侧 Imm_F2I 的源建模完全不同（`*( )`/`B1B0` 结构）；这些对需逐对人工分析，属决策清单的扩展项
 - `type of srcfmt/dstfmt` 40：枚举子集复核（rnd 系已解，srcfmt/dstfmt 的成员集差异待逐对分析）
 - `width of rnd` 15：rnd 字段宽度不匹配（源宽于目标——值域截断不可接受，拒绝）
-- `sm_70 has PSignFFMA(...)` ffma 系：**探查结论**——Maxwell FFMA 的符号选择字段（PSignFFMA）不是 Turing negate 属性的冗余（P 位选择翻转方式），机械 drop 会破坏符号语义——人工映射项（映射语义：分析 psign 值与 Ra@negate/Rb@negate 的对应）
+- `sm_70 has PSignFFMA(...)` ffma 系：**已破译 + 机制发现**——nAB = negate(Ra) XOR negate(Rb)（denvdis 真值表证实）；但 `sm_70 has X` 失败来自规则机制的**目标侧残留**（Rule 的 fixed-default 尾段只容忍 operand 类步骤，PSignFFMA 是 function 类），drop 元组只作用于源侧——需规则机制新增"目标侧残留容忍"能力（function 步骤 + 源侧约束可推默认值时填充），属翻译器阶段工程
 - `type of fmz` 14：**探查结论（修正）**——HFMA2 家族（fmz 枚举两侧都有且大小写已兼容），Const_F2F_1 实测完全无 fmz（FORMAT/plan/conditions 全无——早前"ENCODING 引用 fmz"的结论仅适用于部分变体）；14 对需逐对识别归属族并分别处理
 - `type of fmz` 14：HFMA2 的 fmz 枚举（子集语义适用性待查）

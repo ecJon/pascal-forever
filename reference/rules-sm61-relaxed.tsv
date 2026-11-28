@@ -137,22 +137,22 @@ fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
 fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for Sc_offset SCALE 4
 fchk__RIR_RI	Imm_FCHK	nothing on sm_70 for Sb
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for Sb_offset SCALE 4
-ffma__RIR_RIR	Imm_FFMA	nothing on sm_70 for rnd
-ffma__RCR_RCR	Const1_FFMA	nothing on sm_70 for rnd
-ffma__RUR_RUR	FFMA	nothing on sm_70 for rnd
-ffma__RCxR_RCxR	Const1_FFMA	nothing on sm_70 for rnd
-ffma__RRR_RRR	FFMA	nothing on sm_70 for rnd
-ffma__RRI_RRI	Imm_FFMA	nothing on sm_70 for rnd
-ffma__RRC_RRC	Const1_FFMA	nothing on sm_70 for rnd
-ffma__RRU_RRU	FFMA	nothing on sm_70 for rnd
-ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for rnd
+ffma__RIR_RIR	Imm_FFMA	nothing on sm_70 for Sb
+ffma__RCR_RCR	Const1_FFMA	nothing on sm_70 for Rc
+ffma__RUR_RUR	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
+ffma__RCxR_RCxR	Const1_FFMA	nothing on sm_70 for Sb_offset SCALE 4
+ffma__RRR_RRR	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
+ffma__RRI_RRI	Imm_FFMA	nothing on sm_70 for Rb
+ffma__RRC_RRC	Const1_FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
+ffma__RRU_RRU	FFMA	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
+ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for Sc_offset SCALE 4
 fmnmx__RIR_RIR	Imm_FMNMX	nothing on sm_70 for Sb
 fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for Sb_offset SCALE 4
-fmul__RRR_RR	FMUL	nothing on sm_70 for rnd
-fmul__RIR_RI	Imm_FMUL	nothing on sm_70 for rnd
-fmul__RCR_RC	Const_FMUL	nothing on sm_70 for rnd
-fmul__RCxR_RCx	Const_FMUL	nothing on sm_70 for rnd
-fmul__RUR_RU	FMUL	nothing on sm_70 for rnd
+fmul__RRR_RR	FMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
+fmul__RIR_RI	Imm_FMUL	nothing on sm_70 for Sb
+fmul__RCR_RC	Const_FMUL	sm_70 has PSignFFMA(Ra@negate,srcConst@negate)
+fmul__RCxR_RCx	Const_FMUL	nothing on sm_70 for Sb_offset SCALE 4
+fmul__RUR_RU	FMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
 fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb

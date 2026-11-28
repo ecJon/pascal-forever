@@ -375,15 +375,20 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 if kind == 'operand' and a.operands.get(op) is not None
                 and a.operands[op].type in up_types)
     sa = remap.steps(mc.md75, mc.d75, a)
+    sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
     alias_s = pair_alias(mc, sm75_name, sm61_name, relax=False)
     alias_r = pair_alias(mc, sm75_name, sm61_name, relax=True)
     saved_alias = dict(remap.ALIAS)
     try:
+        strict_drops = ()
         for relax, alias, tag in ((False, alias_s, ''), (True, alias_r, 'relaxed')):
-            drop = tuple(ups)
+            # the relaxed round carries the drops the strict round accumulated (the strict
+            # failure proved the field has no counterpart)
+            drop = tuple(ups) + (strict_drops if relax else ())
             notes = []
             extra_allowed = []
-            for _round in range(8):
+            for _round in range(24):
+                alias = alias_r if relax else alias_s
                 remap.ALIAS = {**saved_alias, **alias}
                 r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
                 if r is not None:
@@ -445,6 +450,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         if ak in sa:
                             extra_allowed.append((fc.add(sa[ak][0][0]), [0]))
                     notes.append('nab-xor')
+                    continue
+                # The rounding fields: the Maxwell descriptions name the operand by its type
+                # (Round1(RN)) where Turing names it rnd; the enums match (RM/RN/RP/RZ both).
+                if key == 'rnd' and 'Round1' in sb_keys:
+                    alias_s = {**alias_s, 'rnd': 'Round1'}
+                    alias_r = {**alias_r, 'rnd': 'Round1'}
+                    notes.append('rnd-Round1')
                     continue
                 if key and key in AUTO_DROP and key not in drop:
                     drop = drop + (key,)
