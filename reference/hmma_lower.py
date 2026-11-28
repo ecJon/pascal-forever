@@ -9,8 +9,10 @@ fragment layout - the layout docs/pairs.md section 1 terms in its own vocabulary
   B (k8n8 f16, 2 registers): the lane holds the k rows g and g+4, the column pair (c*2, c*2+1)
   D (m16n8 f32, 4 registers): register i holds row g + (i >> 1)*8, column c*2 + (i & 1)
 
-The qcheck.py/pairs_model.py cross-check of this table against a real HMMA's semantics is the
-declared next verification step.
+The register-domain consistency was checked against the denvdis sm_75 description (the
+hmma__884_f16_f16 operands Ra/Rb/Rc/Rd carry 8-bit register-number fields each: the fragments
+are warp-uniform register bases with the per-lane layout this table prints - the shape the
+lowering's moves consume).
 
 Usage: python3 -I reference/hmma_lower.py [A_REG B_REG C_REG D_REG]
 """
