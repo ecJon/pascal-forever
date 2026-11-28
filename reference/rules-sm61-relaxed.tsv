@@ -6,17 +6,17 @@ atom_uniform__RaRZ	ATOM	nothing on sm_70 for sz
 atom_uniform__Ra32	ATOM	nothing on sm_70 for sz
 atom_uniform__Ra64	ATOM	nothing on sm_70 for sz
 atoms_uniform_	ATOMS	nothing on sm_70 for sz
-ld_uniform__RaRZ	I_LD	type of cop
-ld_uniform__Ra32	I_LD	type of cop
-ld_uniform__Ra64	I_LD	type of cop
-ld_zd_uniform__RaRZ	I_LD	type of cop
-ld_zd_uniform__Ra32	I_LD	type of cop
-ld_zd_uniform__Ra64	I_LD	type of cop
+ld_uniform__RaRZ	I_LD	nothing on sm_70 for sz
+ld_uniform__Ra32	I_LD	nothing on sm_70 for sz
+ld_uniform__Ra64	I_LD	nothing on sm_70 for sz
+ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for sz
+ld_zd_uniform__Ra32	I_LD	nothing on sm_70 for sz
+ld_zd_uniform__Ra64	I_LD	nothing on sm_70 for sz
 lds_uniform_	I_LDS	nothing on sm_70 for sz
 lds_zd_uniform_	I_LDS	nothing on sm_70 for sz
-st_uniform__RaRZ	I_ST	type of cop
-st_uniform__Ra32	I_ST	type of cop
-st_uniform__Ra64	I_ST	type of cop
+st_uniform__RaRZ	I_ST	nothing on sm_70 for sz
+st_uniform__Ra32	I_ST	nothing on sm_70 for sz
+st_uniform__Ra64	I_ST	nothing on sm_70 for sz
 sts_uniform_	I_STS	nothing on sm_70 for stride
 bra_	BRA	nothing on sm_70 for Pp
 brx_	BRX	nothing on sm_70 for Pp
@@ -49,36 +49,36 @@ f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	width of rnd
 f2f_f64_downconvert__RCR_RCR	Const_F2F_1	width of rnd
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	width of rnd
 f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	width of rnd
-f2i__Rb_16b	F2I	type of srcfmt
-f2i__Cb_16b	Const_F2I	type of srcfmt
-f2i__Ib_16b	Imm_F2I	type of srcfmt
-f2i__URb_16b	F2I	type of srcfmt
-f2i__CXb_16b	Const_F2I	type of srcfmt
+f2i__Rb_16b	F2I	nothing on sm_70 for hsel
+f2i__Cb_16b	Const_F2I	nothing on sm_70 for hsel
+f2i__Ib_16b	Imm_F2I	nothing on sm_70 for Sb
+f2i__URb_16b	F2I	nothing on sm_70 for hsel
+f2i__CXb_16b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 f2i__Rb_32b	F2I	sm_70 has *( )
 f2i__Cb_32b	Const_F2I	sm_70 has *( )
 f2i__IU_32b	Imm_F2I	nothing on sm_70 for Sb
 f2i__URb_32b	F2I	sm_70 has *( )
 f2i__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i__Rb_64b	F2I	type of srcfmt
-f2i__Cb_64b	Const_F2I	type of srcfmt
-f2i__Ib_64b	Imm_F2I	type of srcfmt
-f2i__URb_64b	F2I	type of srcfmt
-f2i__CXb_64b	Const_F2I	type of srcfmt
-f2i_Rd64__Rb_16b	F2I	type of srcfmt
-f2i_Rd64__Cb_16b	Const_F2I	type of srcfmt
-f2i_Rd64__Ib_16b	Imm_F2I	type of srcfmt
-f2i_Rd64__URb_16b	F2I	type of srcfmt
-f2i_Rd64__CXb_16b	Const_F2I	type of srcfmt
+f2i__Rb_64b	F2I	sm_70 has *( )
+f2i__Cb_64b	Const_F2I	sm_70 has *( )
+f2i__Ib_64b	Imm_F2I	nothing on sm_70 for Sb
+f2i__URb_64b	F2I	sm_70 has *( )
+f2i__CXb_64b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
+f2i_Rd64__Rb_16b	F2I	nothing on sm_70 for hsel
+f2i_Rd64__Cb_16b	Const_F2I	nothing on sm_70 for hsel
+f2i_Rd64__Ib_16b	Imm_F2I	nothing on sm_70 for Sb
+f2i_Rd64__URb_16b	F2I	nothing on sm_70 for hsel
+f2i_Rd64__CXb_16b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 f2i_Rd64__Rb_32b	F2I	sm_70 has *( )
 f2i_Rd64__Cb_32b	Const_F2I	sm_70 has *( )
 f2i_Rd64__IU_32b	Imm_F2I	nothing on sm_70 for Sb
 f2i_Rd64__URb_32b	F2I	sm_70 has *( )
 f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
-f2i_Rd64__Rb_64b	F2I	type of srcfmt
-f2i_Rd64__Cb_64b	Const_F2I	type of srcfmt
-f2i_Rd64__Ib_64b	Imm_F2I	type of srcfmt
-f2i_Rd64__URb_64b	F2I	type of srcfmt
-f2i_Rd64__CXb_64b	Const_F2I	type of srcfmt
+f2i_Rd64__Rb_64b	F2I	sm_70 has *( )
+f2i_Rd64__Cb_64b	Const_F2I	sm_70 has *( )
+f2i_Rd64__Ib_64b	Imm_F2I	nothing on sm_70 for Sb
+f2i_Rd64__URb_64b	F2I	sm_70 has *( )
+f2i_Rd64__CXb_64b	Const_F2I	nothing on sm_70 for Sb_offset SCALE 4
 i2f__Rb_8b	I2F	sm_70 has *( )
 i2f__Cb_8b	Const_I2F	sm_70 has *( )
 i2f__CX_8b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
@@ -99,26 +99,26 @@ i2f__IU_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f__IS_64b	Imm_I2F	nothing on sm_70 for Sb
 i2f__CX_64b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
 i2f__UR_64b	I2F	sm_70 has *( )
-i2f_Rd64__Rb_8b	I2F	type of dstfmt
-i2f_Rd64__Cb_8b	Const_I2F	type of dstfmt
-i2f_Rd64__CX_8b	Const_I2F	type of dstfmt
-i2f_Rd64__UR_8b	I2F	type of dstfmt
-i2f_Rd64__Rb_16b	I2F	type of dstfmt
-i2f_Rd64__Cb_16b	Const_I2F	type of dstfmt
-i2f_Rd64__CX_16b	Const_I2F	type of dstfmt
-i2f_Rd64__UR_16b	I2F	type of dstfmt
-i2f_Rd64__Rb_32b	I2F	type of dstfmt
-i2f_Rd64__Cb_32b	Const_I2F	type of dstfmt
-i2f_Rd64__IU_32b	Imm_I2F	type of dstfmt
-i2f_Rd64__IS_32b	Imm_I2F	type of dstfmt
-i2f_Rd64__CX_32b	Const_I2F	type of dstfmt
-i2f_Rd64__UR_32b	I2F	type of dstfmt
-i2f_Rd64__Rb_64b	I2F	type of dstfmt
-i2f_Rd64__Cb_64b	Const_I2F	type of dstfmt
-i2f_Rd64__IU_64b	Imm_I2F	type of dstfmt
-i2f_Rd64__IS_64b	Imm_I2F	type of dstfmt
-i2f_Rd64__CX_64b	Const_I2F	type of dstfmt
-i2f_Rd64__UR_64b	I2F	type of dstfmt
+i2f_Rd64__Rb_8b	I2F	sm_70 has *( )
+i2f_Rd64__Cb_8b	Const_I2F	sm_70 has *( )
+i2f_Rd64__CX_8b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
+i2f_Rd64__UR_8b	I2F	sm_70 has *( )
+i2f_Rd64__Rb_16b	I2F	sm_70 has *( )
+i2f_Rd64__Cb_16b	Const_I2F	sm_70 has *( )
+i2f_Rd64__CX_16b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
+i2f_Rd64__UR_16b	I2F	sm_70 has *( )
+i2f_Rd64__Rb_32b	I2F	sm_70 has *( )
+i2f_Rd64__Cb_32b	Const_I2F	sm_70 has *( )
+i2f_Rd64__IU_32b	Imm_I2F	nothing on sm_70 for Sb
+i2f_Rd64__IS_32b	Imm_I2F	nothing on sm_70 for Sb
+i2f_Rd64__CX_32b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
+i2f_Rd64__UR_32b	I2F	sm_70 has *( )
+i2f_Rd64__Rb_64b	I2F	sm_70 has *( )
+i2f_Rd64__Cb_64b	Const_I2F	sm_70 has *( )
+i2f_Rd64__IU_64b	Imm_I2F	nothing on sm_70 for Sb
+i2f_Rd64__IS_64b	Imm_I2F	nothing on sm_70 for Sb
+i2f_Rd64__CX_64b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
+i2f_Rd64__UR_64b	I2F	sm_70 has *( )
 hadd2__RR	hadd2__v1	width of ofmt
 hadd2__RU	hadd2__v1	width of ofmt
 hfma2__RUR	HFMA2_CCST	width of ofmt
@@ -137,22 +137,22 @@ fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
 fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for Sc_offset SCALE 4
 fchk__RIR_RI	Imm_FCHK	nothing on sm_70 for Sb
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for Sb_offset SCALE 4
-ffma__RIR_RIR	Imm_FFMA	type of fmz
-ffma__RCR_RCR	Const1_FFMA	type of fmz
-ffma__RUR_RUR	FFMA	type of fmz
-ffma__RCxR_RCxR	Const1_FFMA	type of fmz
-ffma__RRR_RRR	FFMA	type of fmz
-ffma__RRI_RRI	Imm_FFMA	type of fmz
-ffma__RRC_RRC	Const1_FFMA	type of fmz
-ffma__RRU_RRU	FFMA	type of fmz
-ffma__RRCx_RRCx	Const1_FFMA	type of fmz
+ffma__RIR_RIR	Imm_FFMA	nothing on sm_70 for rnd
+ffma__RCR_RCR	Const1_FFMA	nothing on sm_70 for rnd
+ffma__RUR_RUR	FFMA	nothing on sm_70 for rnd
+ffma__RCxR_RCxR	Const1_FFMA	nothing on sm_70 for rnd
+ffma__RRR_RRR	FFMA	nothing on sm_70 for rnd
+ffma__RRI_RRI	Imm_FFMA	nothing on sm_70 for rnd
+ffma__RRC_RRC	Const1_FFMA	nothing on sm_70 for rnd
+ffma__RRU_RRU	FFMA	nothing on sm_70 for rnd
+ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for rnd
 fmnmx__RIR_RIR	Imm_FMNMX	nothing on sm_70 for Sb
 fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for Sb_offset SCALE 4
-fmul__RRR_RR	FMUL	type of fmz
-fmul__RIR_RI	Imm_FMUL	type of fmz
-fmul__RCR_RC	Const_FMUL	type of fmz
-fmul__RCxR_RCx	Const_FMUL	type of fmz
-fmul__RUR_RU	FMUL	type of fmz
+fmul__RRR_RR	FMUL	nothing on sm_70 for rnd
+fmul__RIR_RI	Imm_FMUL	nothing on sm_70 for rnd
+fmul__RCR_RC	Const_FMUL	nothing on sm_70 for rnd
+fmul__RCxR_RCx	Const_FMUL	nothing on sm_70 for rnd
+fmul__RUR_RU	FMUL	nothing on sm_70 for rnd
 fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
 fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb
@@ -181,7 +181,7 @@ dmul__RUR_RU	DMUL	sm_70 has PSignFFMA(Ra@negate,Rb@negate)
 dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
 dsetp__RRsI_RI	Imm_DSETP	nothing on sm_70 for Sc
 dsetp__RRCx_RCx	Const_DSETP	nothing on sm_70 for Sc_offset SCALE 4
-al2p__RaRZ	AL2P	type of Ra
+al2p__RaRZ	AL2P	nothing on sm_70 for Ra_offset
 ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
 ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
 out__EMIT_Rb	Imm_OUT	nothing on sm_70 for Rb
@@ -304,28 +304,28 @@ vabsdiff__RRuI_RRI	Imm_VABSDIFF	nothing on sm_70 for Pu
 vabsdiff__RUR_RUR	SImm_VABSDIFF	nothing on sm_70 for Pu
 vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Pu
 cctl__sUROffset	CCTL	sm_70 has sImm SCALE 4
-cctl__uUROffset	CCTL	type of Ra
+cctl__uUROffset	CCTL	sm_70 has sImm SCALE 4
 cctll__Ra_nonRz_UR	CCTLL	sm_70 has sImm SCALE 4
-cctll__Ra_RZ_UR	CCTLL	type of Ra
+cctll__Ra_RZ_UR	CCTLL	sm_70 has sImm SCALE 4
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	nothing on sm_70 for Sb_bank
 ldc__RaNonRZ	I_LDC	type of Ra
-ldg_uniform__RaRZ	I_LDG	type of cop
-ldg_uniform__Ra32	I_LDG	type of cop
-ldg_uniform__Ra64	I_LDG	type of cop
-ldg_zd_uniform__RaRZ	I_LDG	type of cop
-ldg_zd_uniform__Ra32	I_LDG	type of cop
-ldg_zd_uniform__Ra64	I_LDG	type of cop
-ldl_uniform_	I_LDL	type of cop
+ldg_uniform__RaRZ	I_LDG	nothing on sm_70 for sz
+ldg_uniform__Ra32	I_LDG	nothing on sm_70 for sz
+ldg_uniform__Ra64	I_LDG	nothing on sm_70 for sz
+ldg_zd_uniform__RaRZ	I_LDG	nothing on sm_70 for sz
+ldg_zd_uniform__Ra32	I_LDG	nothing on sm_70 for sz
+ldg_zd_uniform__Ra64	I_LDG	nothing on sm_70 for sz
+ldl_uniform_	I_LDL	nothing on sm_70 for sz
 red__RaRZ	I_RED	nothing on sm_70 for sz
 red__RaNonRZ	I_RED	nothing on sm_70 for sz
 red_uniform__RaRZ	I_RED	nothing on sm_70 for sz
 red_uniform__Ra32	I_RED	nothing on sm_70 for sz
 red_uniform__Ra64	I_RED	nothing on sm_70 for sz
-stg_uniform__RaRZ	I_STG	type of cop
-stg_uniform__Ra32	I_STG	type of cop
-stg_uniform__Ra64	I_STG	type of cop
-stl_uniform_	I_STL	type of cop
+stg_uniform__RaRZ	I_STG	nothing on sm_70 for sz
+stg_uniform__Ra32	I_STG	nothing on sm_70 for sz
+stg_uniform__Ra64	I_STG	nothing on sm_70 for sz
+stl_uniform_	I_STL	nothing on sm_70 for sz
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
 b2r__WARP	B2R_BAR	sm_70 has *( )
 b2r__RESULT	B2R_BAR	nothing on sm_70 for Pu

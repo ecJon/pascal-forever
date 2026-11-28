@@ -395,6 +395,9 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 why = probe.why or ''
                 m = re.match(r'(?:nothing on sm_70 for|no operand) (.+)$', why)
                 key = m.group(1) if m else None
+                if key is None:
+                    m2 = re.match(r'type of (.+)$', why)
+                    key = m2.group(1) if m2 else None
                 if key and key in drop:
                     break
                 if key and key in sa:
