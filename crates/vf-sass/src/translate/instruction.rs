@@ -41,10 +41,24 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
 
     // The Pascal target's arities: the explicit refusals DECISIONS-413 prescribes (the
     // mufu two-source and the hset2 three-input forms - the caller reports, the function
-    // traps; no silent mis-translation).
+    // traps; no silent mis-translation), and the fadd three-input form lowers through the
+    // borrowed temporary (the pool's first register, docs/stage-two-design.md).
     if ctx.target_sm == 61 {
         if let Some(r) = super::pascal::refuse_arity(d) {
             return Err(r);
+        }
+        if name == "fadd__RRR_RR" {
+            let base = vf_tables::pascal::SM61_ASM_TEMPLATES
+                .iter()
+                .find(|t| t.0 == "FADD")
+                .ok_or_else(|| Refused("the SM61 FADD template is missing".into()))?
+                .1 as u64;
+            let tmp = ctx.pool_at.unwrap_or(60);
+            let words = super::pascal::lower_fadd3(d, base, tmp)?;
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "fadd3->2xFADD", true))
+                .collect());
         }
     }
 
