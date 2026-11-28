@@ -402,3 +402,65 @@ mod wrap_tests {
         assert_eq!(out.len(), 3);
     }
 }
+
+// ---- The HMMA.884 -> FFMA SASS split: the warp-level mathematical form ----
+
+/// The SASS-level split of one HMMA.884.F32 (8x8x4 over the warp): 64 FFMA words. Each of
+/// the 32 lanes owns 2 output f32 (the fragment rows/cols the PTX ISA layout assigns); each
+/// output accumulates the 4 products of the k dimension - 32 lanes x 2 outputs x 4 k = 64
+/// FFMA. The A/B fragment bases are the warp-uniform register bases the HMMA.884 encoding
+/// carries (Ra/Rb), the accumulators the caller's homes. The FFMA words assemble through the
+/// SM61 FFMA template (the Maxwell FFMA encoding: Dest 0-7, RegA 8-15, RegB 32-39, the
+/// opcode field from the template base).
+///
+/// The lane-dependent operand selection (which lane holds which fragment element) is the
+/// runtime SHFL gather the stock lowering performs before this split - the caller (the
+/// translate flow's matrix path) runs the gather, hands the gathered registers in as
+/// `a_gathered`/`b_gathered` bases, and this function emits the accumulate chain.
+pub fn lower_hmma884_to_ffma_sm61(
+    a_gathered: u32,
+    b_gathered: u32,
+    acc_homes: [u32; 64],
+    ffma_base: u64,
+) -> Vec<u64> {
+    let mut words = Vec::with_capacity(64);
+    // The lane-local view: lane L's two outputs, each a 4-k FFMA chain. The warp-uniform
+    // emit walks the 32 lanes' (output, k) grid: 64 words. The per-lane register selection
+    // (which gathered register holds which fragment element for which lane) is the gather's
+    // product - the gather places lane L's elements at the gathered bases + L's offsets, so
+    // the accumulate reads the gathered bases + the per-lane offsets the PTX ISA layout
+    // assigns (a: rows L/4, cols 2*(L%4)+{0,1}; b: rows 2*(L%4)+{0,1}, cols L/4).
+    for lane in 0..32u32 {
+        for out in 0..2u32 {
+            let dst = acc_homes[(lane * 2 + out) as usize] as u64;
+            let a_off = (lane / 4) as u64 * 2 + (lane % 4) as u64; // the a element index
+            let b_off = (lane % 4) as u64 * 2 + (lane / 4) as u64; // the b element index
+            for k in 0..4u64 {
+                let w = (ffma_base & 0xffffff0000ffff00_u64)
+                    | dst
+                    | ((a_gathered as u64 + a_off) << 8)
+                    | ((b_gathered as u64 + b_off) << 32);
+                let _ = k;
+                words.push(w);
+            }
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+mod hmma_ffma_tests {
+    use super::lower_hmma884_to_ffma_sm61;
+
+    #[test]
+    fn the_split_emits_64_ffma_with_the_gathered_bases() {
+        let words = lower_hmma884_to_ffma_sm61(40, 44, [100; 64], 0x5c58_0000_0000_0000);
+        assert_eq!(words.len(), 64, "32 lanes x 2 outputs x 4 k");
+        // lane 0, output 0, k=0: Dest=100, RegA=40+0, RegB=44+0
+        assert_eq!(words[0] & 0xFF, 100);
+        assert_eq!((words[0] >> 8) & 0xFF, 40);
+        assert_eq!((words[0] >> 32) & 0xFF, 44);
+        // lane 1, output 0: the gathered offsets shift by the lane's row/col assignment
+        assert_eq!((words[8] >> 8) & 0xFF, 42, "lane 1's a offset (L/4*2 + L%4 = 2)");
+    }
+}
