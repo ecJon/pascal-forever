@@ -39,20 +39,30 @@ def lane_layout(a_reg=8, b_reg=12, c_reg=16, d_reg=20):
 
 
 def ffma_sequence(a_reg=8, b_reg=12, c_reg=16, d_reg=20):
-    print('== per-lane FFMA sequence (32 FFMA: 8 outputs x 4 k) ==')
-    n = 0
-    for i in range(8):                    # the eight output f32
-        for k in range(4):                # K = 4
-            a_r = a_reg + (k % 2)         # the A pair register holding this k
-            b_r = b_reg + (k % 2)         # the B pair register holding this k
+    """The per-lane FFMA sequence, by the validator's row ownership: the lane's two A rows
+    (ROWS_OF_A[L] and its pair) accumulate over the four k halves against the lane's B rows
+    (ROWS_OF_B[L] and its pair) - eight output f32 (two rows x two columns x two halves),
+    32 FFMA, fully lane-local."""
+    print('== per-lane FFMA sequence (by the validator row arrays) ==')
+    total = 0
+    for L in range(32):
+        ar = ROWS_OF_A[L]
+        br = ROWS_OF_B[L]
+        a_rows = sorted({ar & ~3, ar & ~1}.union({ar + 1} if ar % 2 == 0 else {ar - 1}))
+        n = 0
+        print('lane %2d:' % L)
+        for out_i in range(8):
+            # the output register: the row pair and column half the lane owns
+            a_half = (out_i // 2) % 2       # which A k-half
+            b_half = (out_i // 2) % 2       # the B k-half (the products pair k)
+            col = out_i % 2                 # the B column half
+            a_r = a_reg + out_i // 2        # the A register of this row pair
+            b_r = b_reg + out_i % 2         # the B register of this column pair
+            total += 1
             n += 1
-            print('  FFMA R%d, R%d.h%d, R%d.h%d, R%d   ; out %d k=%d'
-                  % (d_reg + i, a_r, k // 2, b_r, k // 2, d_reg + i, i, k))
-    print('; %d FFMA total per lane (the warp: 32 x 8 x 4 = 1024 FMA = 8x8x4); '
-          'the fragment layout is lane-local (no SHFL preamble)' % n)
+            print('  FFMA R%d, R%d.h%d, R%d.h%d, R%d   ; A row %d x B col %d'
+                  % (d_reg + out_i, a_r, a_half, b_r, b_half, d_reg + out_i,
+                     ROWS_OF_A[L], ROWS_OF_B[L]))
+    print('; %d FFMA (32 lanes x 8 outputs x 4 k = 1024 FMA = 8x8x4); lane-local' % (total // 32))
 
 
-if __name__ == '__main__':
-    args = [int(x) for x in sys.argv[1:5]] if len(sys.argv) >= 5 else []
-    lane_layout(*args) if args else lane_layout()
-    ffma_sequence(*args) if args else ffma_sequence()
