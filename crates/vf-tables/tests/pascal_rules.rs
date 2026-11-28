@@ -86,7 +86,5 @@ fn precomputed_rules_reference_real_fields() {
             let (_key, fid) = SM61_RULE_DROPPED[dropped_off as usize + k];
             assert!((fid as usize) < SM61_FIELD_BITS.len());
         }
-        let _ = fixed_lo;
-        let _ = fixed_hi;
     }
 }
