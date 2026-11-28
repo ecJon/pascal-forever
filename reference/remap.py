@@ -138,6 +138,11 @@ class Rule:
                     # A signed number in a wider field (the offset of a generic load or store has
                     # 24 bits beside a uniform register, 32 without one): the same number.
                     conv = 'signed'
+                elif oa_e is not None and len(fields) == 1 and len(target[0]) == 1:
+                    # The wider-target enum (the Maxwell ofmt 2 bits against the Turing 1): the
+                    # same values in a wider field - the raw move lands the value correctly in
+                    # the wide field's low bits, no conversion.
+                    pass
                 else:
                     # The shifted encoding (the Maxwell rounding values are the Turing ones + 4:
                     # RN 0->4, RM 1->5, RP 2->6, RZ 3->7): a value-translating move the layer
