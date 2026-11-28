@@ -88,10 +88,7 @@ hfma2__RRU	HFMA2_CCST	width of ofmt
 hmul2__RR	hmul2__v1	width of ofmt
 hmul2__RU	hmul2__v1	width of ofmt
 hset2__RR	hset2__v0	nothing on sm_70 for Rc
-hset2__RU	hset2__v0	nothing on sm_70 for iswzB_as_C
-hsetp2__RR	HSETP2	nothing on sm_70 for Rc
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
-hsetp2__RC	Const_HSETP2	nothing on sm_70 for iswzB
 hsetp2__RCx	Const_HSETP2	nothing on sm_70 for Sc_offset SCALE 4
 fadd__RRR_RR	FADD	nothing on sm_70 for Rc
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc

@@ -359,7 +359,8 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
 # format field is redundant. lodlc: the load/store level-of-detail class split, same.
 AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
              'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc',
-             'cop', 'sem', 'sco', 'private', 'depth'}
+             'cop', 'sem', 'sco', 'private', 'depth',
+             'iswzA', 'iswzB', 'iswzB_as_C', 'iswz_Ra', 'iswz_Rb'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
@@ -381,7 +382,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # support (the enums and the widths match).
     extra_alias = {}
     if a.mnemonic.upper() in ('HSETP2', 'HSET2'):
-        extra_alias = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd'}
+        extra_alias = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd', 'Rc': 'Rb'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
