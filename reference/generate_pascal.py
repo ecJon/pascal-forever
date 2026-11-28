@@ -596,6 +596,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # the atom Ra_offset (24 bits against the 20-bit Maxwell immediate): DECISIONS-413 two
         if why.startswith('nothing on sm_70 for Ra_offset'):
             return [], 'refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two'
+        # the suatom dimension (the surface family's dimension modeling differs):
+        # DECISIONS-413 three's ruling - the suatom pairs refuse
+        if why.startswith('type of dim'):
+            return [], 'refused: dim (the surface dimension modeling differs) - DECISIONS-413 three'
         # the uniform variants' Ra: the Maxwell I_LD's register field is a ZeroRegister (the
         # uniform addressing is the zero placeholder plus the immediate - a real register does
         # not fit): the DECISIONS-413 two reasoning (the value range/semantics) covers it

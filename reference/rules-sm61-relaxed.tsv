@@ -221,26 +221,26 @@ getlmembase_	GETLMEMBASE	nothing on sm_70 for Pg
 r2b_	R2B	nothing on sm_70 for mode
 s2r_	S2R	nothing on sm_70 for SRa
 setlmembase_	SETLMEMBASE	nothing on sm_70 for Pg
-suld_d_imm_	SULD_D_IMM	type of dim
-suld_d_tid_	SULD_D_IMM	type of dim
-suld_d_reg_	SULD_D_IMM	type of dim
-suld_d_urc_	SULD_D_IMM	type of dim
-suld_p_imm_	SULD_D_IMM	type of dim
-suld_p_tid_	SULD_D_IMM	type of dim
-suld_p_reg_	SULD_D_IMM	type of dim
-suld_p_urc_	SULD_D_IMM	type of dim
-sured_imm_	SURED_D_IMM	type of dim
-sured_tid_	SURED_D_IMM	type of dim
-sured_reg_	SURED_D_IMM	type of dim
-sured_urc_	SURED_D_IMM	type of dim
-sust_d_imm_	SUST_D_IMM	type of dim
-sust_d_tid_	SUST_D_IMM	type of dim
-sust_d_reg_	SUST_D_IMM	type of dim
-sust_d_urc_	SUST_D_IMM	type of dim
-sust_p_imm_	SUST_D_IMM	type of dim
-sust_p_tid_	SUST_D_IMM	type of dim
-sust_p_reg_	SUST_D_IMM	type of dim
-sust_p_urc_	SUST_D_IMM	type of dim
+suld_d_imm_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_d_tid_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_d_reg_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_d_urc_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_p_imm_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_p_tid_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_p_reg_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+suld_p_urc_	SULD_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sured_imm_	SURED_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sured_tid_	SURED_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sured_reg_	SURED_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sured_urc_	SURED_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_d_imm_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_d_tid_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_d_reg_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_d_urc_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_p_imm_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_p_tid_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_p_reg_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
+sust_p_urc_	SUST_D_IMM	refused: dim (the surface dimension modeling differs) - DECISIONS-413 three
 tex_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
 tex_scr_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
 tex_b_	TEX	refused: Rd2 (the CAS compare destination) - DECISIONS-413 one
