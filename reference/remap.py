@@ -145,10 +145,8 @@ class Rule:
                 # The same type, or enumerations with the same values.
                 tb_name = ALIAS.get(operand, ordinary(operand)) if ordinary(operand) not in b.operands else ordinary(operand)
                 ta, tb = a.operands[operand], operand_of(b, tb_name)
-                if tb is None:
-                    self.ok, self.why = False, 'no operand %s on sm_70' % tb_name
-                    return
-                ea, eb = md75.enums.get(ta.type), md70.enums.get(tb.type)
+                ea = md75.enums.get(ta.type)
+                eb = md70.enums.get(tb.type) if tb is not None else None
                 if ea is not None and eb is not None and ea != eb:
                     # Two enumerations: the values that have the same names in both.
                     def names(e, v):
@@ -162,10 +160,13 @@ class Rule:
                         self.ok, self.why = False, 'type of %s' % key
                         return
                     self.allowed.append((fields[0], same))
-                elif relax and eb is None:
-                    # The Maxwell descriptions declare no type for this operand: the kinds and the
-                    # width checked above stand in for the type check.
+                elif relax and (tb is None or eb is None):
+                    # The Maxwell descriptions declare no FORMAT operand (or no type) for this
+                    # field: the kind and the width checked above stand in for the type check.
                     pass
+                elif tb is None:
+                    self.ok, self.why = False, 'type of %s' % key
+                    return
                 elif (ea, ta.args if ea is None else None) != (eb, tb.args if eb is None else None):
                     self.ok, self.why = False, 'type of %s' % key
                     return

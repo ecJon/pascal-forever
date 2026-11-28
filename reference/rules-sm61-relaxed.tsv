@@ -2,11 +2,11 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom__RaRZ	ATOM	no operand AtomOp on sm_70
-atom__RaNonRZ	ATOM	no operand AtomOp on sm_70
-atom_uniform__RaRZ	ATOM	no operand AtomOp on sm_70
-atom_uniform__Ra32	ATOM	no operand AtomOp on sm_70
-atom_uniform__Ra64	ATOM	no operand AtomOp on sm_70
+atom__RaRZ	ATOM	nothing on sm_70 for sz
+atom__RaNonRZ	ATOM	nothing on sm_70 for sz
+atom_uniform__RaRZ	ATOM	nothing on sm_70 for sz
+atom_uniform__Ra32	ATOM	nothing on sm_70 for sz
+atom_uniform__Ra64	ATOM	nothing on sm_70 for sz
 atoms__RaRZ	ATOMS	nothing on sm_70 for sz
 atoms__RaNonRZ	ATOMS	nothing on sm_70 for sz
 atoms_uniform_	ATOMS	nothing on sm_70 for sz
@@ -21,7 +21,7 @@ lds_zd_uniform_	I_LDS	nothing on sm_70 for sz
 st_uniform__RaRZ	I_ST	type of cop
 st_uniform__Ra32	I_ST	type of cop
 st_uniform__Ra64	I_ST	type of cop
-sts_uniform_	I_STS	no operand CInteger on sm_70
+sts_uniform_	I_STS	nothing on sm_70 for stride
 bra_	BRA	nothing on sm_70 for depth
 brx_	BRX	nothing on sm_70 for depth
 exit_	EXIT	nothing on sm_70 for mode
@@ -60,7 +60,7 @@ f2i__URb_16b	F2I	type of srcfmt
 f2i__CXb_16b	Const_F2I	type of srcfmt
 f2i__Rb_32b	F2I	nothing on sm_70 for ntz
 f2i__Cb_32b	Const_F2I	nothing on sm_70 for ntz
-f2i__IU_32b	Imm_F2I	no operand UnaryNeg on sm_70
+f2i__IU_32b	Imm_F2I	nothing on sm_70 for Sb
 f2i__URb_32b	F2I	nothing on sm_70 for ntz
 f2i__CXb_32b	Const_F2I	nothing on sm_70 for ntz
 f2i__Rb_64b	F2I	type of srcfmt
@@ -75,7 +75,7 @@ f2i_Rd64__URb_16b	F2I	type of srcfmt
 f2i_Rd64__CXb_16b	Const_F2I	type of srcfmt
 f2i_Rd64__Rb_32b	F2I	nothing on sm_70 for ntz
 f2i_Rd64__Cb_32b	Const_F2I	nothing on sm_70 for ntz
-f2i_Rd64__IU_32b	Imm_F2I	no operand UnaryNeg on sm_70
+f2i_Rd64__IU_32b	Imm_F2I	nothing on sm_70 for Sb
 f2i_Rd64__URb_32b	F2I	nothing on sm_70 for ntz
 f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for ntz
 f2i_Rd64__Rb_64b	F2I	type of srcfmt
@@ -83,14 +83,14 @@ f2i_Rd64__Cb_64b	Const_F2I	type of srcfmt
 f2i_Rd64__Ib_64b	Imm_F2I	type of srcfmt
 f2i_Rd64__URb_64b	F2I	type of srcfmt
 f2i_Rd64__CXb_64b	Const_F2I	type of srcfmt
-i2f__Rb_8b	I2F	no operand Round1 on sm_70
-i2f__Cb_8b	Const_I2F	no operand Round1 on sm_70
+i2f__Rb_8b	I2F	sm_70 has *( )
+i2f__Cb_8b	Const_I2F	sm_70 has *( )
 i2f__CX_8b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_8b	I2F	no operand Round1 on sm_70
-i2f__Rb_16b	I2F	no operand Round1 on sm_70
-i2f__Cb_16b	Const_I2F	no operand Round1 on sm_70
+i2f__UR_8b	I2F	sm_70 has *( )
+i2f__Rb_16b	I2F	sm_70 has *( )
+i2f__Cb_16b	Const_I2F	sm_70 has *( )
 i2f__CX_16b	Const_I2F	nothing on sm_70 for Sb_offset SCALE 4
-i2f__UR_16b	I2F	no operand Round1 on sm_70
+i2f__UR_16b	I2F	sm_70 has *( )
 i2f__Rb_32b	I2F	sm_70 has *( )
 i2f__Cb_32b	Const_I2F	sm_70 has *( )
 i2f__IU_32b	Imm_I2F	nothing on sm_70 for Sb
@@ -132,11 +132,10 @@ hmul2__RR	hmul2__v1	width of ofmt
 hmul2__RU	hmul2__v1	width of ofmt
 hset2__RR	hset2__v0	nothing on sm_70 for Rc
 hset2__RU	hset2__v0	nothing on sm_70 for iswzB_as_C
-hsetp2__RR	HSETP2	no operand Test on sm_70
-hsetp2__RI	Imm_HSETP2	no operand Test on sm_70
-hsetp2__RC	Const_HSETP2	no operand Test on sm_70
-hsetp2__RU	HSETP2	no operand Test on sm_70
-hsetp2__RCx	Const_HSETP2	no operand Test on sm_70
+hsetp2__RR	HSETP2	nothing on sm_70 for Rc
+hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
+hsetp2__RC	Const_HSETP2	nothing on sm_70 for iswzB
+hsetp2__RCx	Const_HSETP2	nothing on sm_70 for Sc_offset SCALE 4
 fadd__RRR_RR	FADD	nothing on sm_70 for Rc
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
 fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for Sc_offset SCALE 4
@@ -162,11 +161,10 @@ fset__RIR_RIR	Imm_FSET	nothing on sm_70 for Sb
 fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for Sb_offset SCALE 4
 fsetp__RIR_RIR	Imm_FSETP	nothing on sm_70 for Sb
 fsetp__RCxR_RCxR	Const_FSETP	nothing on sm_70 for Sb_offset SCALE 4
-fswzadd_	FSWZADD	no operand PNWord on sm_70
-mufu__RRR_RR	MUFU	no operand MufuOp on sm_70
-mufu__RUR_RU	MUFU	no operand MufuOp on sm_70
-mufu_fp16__RR	MUFU	no operand MufuOp on sm_70
-mufu_fp16__RU	MUFU	no operand MufuOp on sm_70
+fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
+mufu__RRR_RR	MUFU	nothing on sm_70 for Rb
+mufu_fp16__RR	MUFU	nothing on sm_70 for Rb
+mufu_fp16__RU	MUFU	nothing on sm_70 for extract
 dadd__RRR_RR	DADD	nothing on sm_70 for Rc
 dadd__RRsI_RI	Imm_DADD	nothing on sm_70 for Sc
 dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for Sc_offset SCALE 4
@@ -184,23 +182,18 @@ dmul__RsIR_RI	Imm_DMUL	nothing on sm_70 for Ra@absolute
 dmul__RCR_RC	Const_DMUL	nothing on sm_70 for Ra@absolute
 dmul__RCxR_RCx	Const_DMUL	nothing on sm_70 for Ra@absolute
 dmul__RUR_RU	DMUL	nothing on sm_70 for Ra@absolute
-dsetp__RRR_RR	DSETP	no operand Test on sm_70
-dsetp__RRsI_RI	Imm_DSETP	no operand Test on sm_70
-dsetp__RRC_RC	Const_DSETP	no operand Test on sm_70
-dsetp__RRCx_RCx	Const_DSETP	no operand Test on sm_70
-dsetp__RRU_RU	DSETP	no operand Test on sm_70
-al2p__RaRZ	AL2P	no operand AInteger on sm_70
-al2p__RaNonRZ	AL2P	no operand AInteger on sm_70
+dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
+dsetp__RRsI_RI	Imm_DSETP	nothing on sm_70 for Sc
+dsetp__RRCx_RCx	Const_DSETP	nothing on sm_70 for Sc_offset SCALE 4
+al2p__RaRZ	AL2P	type of Ra
 ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
 ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
-isberd_	ISBERD	no operand ISBERDInteger on sm_70
-out__EMIT_Rb	Imm_OUT	no operand OutType on sm_70
-out__EMIT_Imm	Imm_OUT	no operand OutType on sm_70
-out__EMIT_URb	Imm_OUT	no operand OutType on sm_70
+out__EMIT_Rb	Imm_OUT	nothing on sm_70 for Rb
+out__EMIT_Imm	Imm_OUT	nothing on sm_70 for Sb
 out__CUT	Const_OUT	sm_70 has ConstBankAddress2(constBank,immConstOffset)
 pixld_	I_PIXLD	nothing on sm_70 for mode
 flo__RRR_RRR	FLO	nothing on sm_70 for Pu
-flo__RuIR_RIR	Imm_FLO	no operand UnaryInv on sm_70
+flo__RuIR_RIR	Imm_FLO	nothing on sm_70 for Pu
 flo__RCR_RCR	Const_FLO	nothing on sm_70 for Pu
 flo__RUR_RUR	FLO	nothing on sm_70 for Pu
 flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for Pu
@@ -217,66 +210,66 @@ idp_4a__R	IDP_4A	nothing on sm_70 for Rc@negate
 idp_4a__URb	IDP_4A	nothing on sm_70 for Rc@negate
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode
-imad__RRR_RRR	IMAD	no operand HILO on sm_70
-imad__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad__RUR_RUR	IMAD	no operand HILO on sm_70
-imad__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad__RRsI_RRI	Imm_IMAD	no operand HILO on sm_70
-imad__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad__RRU_RRU	IMAD	no operand HILO on sm_70
-imad__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imad_x__RRR_RRR	IMAD	no operand HILO on sm_70
-imad_x__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad_x__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad_x__RUR_RUR	IMAD	no operand HILO on sm_70
-imad_x__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad_x__RRsI_RRI	Imm_IMAD	no operand HILO on sm_70
-imad_x__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad_x__RRU_RRU	IMAD	no operand HILO on sm_70
-imad_x__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imad_wide__RRR_RRR	IMAD	no operand HILO on sm_70
-imad_wide__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad_wide__RUR_RUR	IMAD	no operand HILO on sm_70
-imad_wide__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad_wide__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad_wide__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad_wide__RRU_RRU	IMAD	no operand HILO on sm_70
-imad_wide__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imad_wide_x__RRR_RRR	IMAD	no operand HILO on sm_70
-imad_wide_x__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad_wide_x__RUR_RUR	IMAD	no operand HILO on sm_70
-imad_wide_x__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad_wide_x__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad_wide_x__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad_wide_x__RRU_RRU	IMAD	no operand HILO on sm_70
-imad_wide_x__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imad_hi__RRR_RRR	IMAD	no operand HILO on sm_70
-imad_hi__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad_hi__RUR_RUR	IMAD	no operand HILO on sm_70
-imad_hi__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad_hi__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad_hi__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad_hi__RRU_RRU	IMAD	no operand HILO on sm_70
-imad_hi__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
-imad_hi_x__RRR_RRR	IMAD	no operand HILO on sm_70
-imad_hi_x__RsIR_RIR	Imm_IMAD	no operand HILO on sm_70
-imad_hi_x__RUR_RUR	IMAD	no operand HILO on sm_70
-imad_hi_x__RCxR_RCxR	Const1_IMAD	no operand HILO on sm_70
-imad_hi_x__RCR_RCR	Const1_IMAD	no operand HILO on sm_70
-imad_hi_x__RRC_RRC	Const1_IMAD	no operand HILO on sm_70
-imad_hi_x__RRU_RRU	IMAD	no operand HILO on sm_70
-imad_hi_x__RRCx_RRCx	Const1_IMAD	no operand HILO on sm_70
+imad__RRR_RRR	IMAD	nothing on sm_70 for Rc@negate
+imad__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Sb
+imad__RCR_RCR	Const1_IMAD	nothing on sm_70 for Rc
+imad__RUR_RUR	IMAD	nothing on sm_70 for Rc@negate
+imad__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Sb_offset SCALE 4
+imad__RRsI_RRI	Imm_IMAD	nothing on sm_70 for Rb
+imad__RRC_RRC	Const1_IMAD	nothing on sm_70 for Sc@negate
+imad__RRU_RRU	IMAD	nothing on sm_70 for URc@negate
+imad__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
+imad_x__RRR_RRR	IMAD	nothing on sm_70 for Rc@invert
+imad_x__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Sb
+imad_x__RCR_RCR	Const1_IMAD	nothing on sm_70 for Rc
+imad_x__RUR_RUR	IMAD	nothing on sm_70 for Rc@invert
+imad_x__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Sb_offset SCALE 4
+imad_x__RRsI_RRI	Imm_IMAD	nothing on sm_70 for Rb
+imad_x__RRC_RRC	Const1_IMAD	nothing on sm_70 for Sc@invert
+imad_x__RRU_RRU	IMAD	nothing on sm_70 for URc@invert
+imad_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Sc_offset SCALE 4
+imad_wide__RRR_RRR	IMAD	nothing on sm_70 for Pu
+imad_wide__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Pu
+imad_wide__RUR_RUR	IMAD	nothing on sm_70 for Pu
+imad_wide__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide__RCR_RCR	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide__RRU_RRU	IMAD	nothing on sm_70 for Pu
+imad_wide__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide_x__RRR_RRR	IMAD	nothing on sm_70 for Pu
+imad_wide_x__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Pu
+imad_wide_x__RUR_RUR	IMAD	nothing on sm_70 for Pu
+imad_wide_x__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide_x__RCR_RCR	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide_x__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pu
+imad_wide_x__RRU_RRU	IMAD	nothing on sm_70 for Pu
+imad_wide_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi__RRR_RRR	IMAD	nothing on sm_70 for Pu
+imad_hi__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Pu
+imad_hi__RUR_RUR	IMAD	nothing on sm_70 for Pu
+imad_hi__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi__RCR_RCR	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi__RRU_RRU	IMAD	nothing on sm_70 for Pu
+imad_hi__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi_x__RRR_RRR	IMAD	nothing on sm_70 for Pu
+imad_hi_x__RsIR_RIR	Imm_IMAD	nothing on sm_70 for Pu
+imad_hi_x__RUR_RUR	IMAD	nothing on sm_70 for Pu
+imad_hi_x__RCxR_RCxR	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi_x__RCR_RCR	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi_x__RRC_RRC	Const1_IMAD	nothing on sm_70 for Pu
+imad_hi_x__RRU_RRU	IMAD	nothing on sm_70 for Pu
+imad_hi_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for Pu
 imnmx__RRR_RRR	IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RCR_RCR	Const_IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RsIR_RIR	Imm_IMNMX	nothing on sm_70 for Sb
 imnmx__RUR_RUR	IMNMX	sm_70 has IsSigned(Integer32)
 imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for Sb_offset SCALE 4
-isetp__RRR_RRR	ISETP	no operand ICmpAll on sm_70
-isetp__RsIR_RIR	Imm_ISETP	no operand ICmpAll on sm_70
-isetp__RCR_RCR	Const_ISETP	no operand ICmpAll on sm_70
-isetp__RCxR_RCxR	Const_ISETP	no operand ICmpAll on sm_70
-isetp__RUR_RUR	ISETP	no operand ICmpAll on sm_70
+isetp__RRR_RRR	ISETP	nothing on sm_70 for ex
+isetp__RsIR_RIR	Imm_ISETP	nothing on sm_70 for ex
+isetp__RCR_RCR	Const_ISETP	nothing on sm_70 for ex
+isetp__RCxR_RCxR	Const_ISETP	nothing on sm_70 for ex
+isetp__RUR_RUR	ISETP	nothing on sm_70 for ex
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
 lea_lo_noimm__RUR_RUR	LEA_HI_CONST	nothing on sm_70 for URb@negate
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	nothing on sm_70 for Rb
@@ -293,11 +286,8 @@ lop3_lut__RRR_RRR	LOP3_LUT_BConst	nothing on sm_70 for pop
 lop3_lut__RUR_RUR	LOP3_LUT_BConst	nothing on sm_70 for pop
 mov__RI	Imm_MOV	nothing on sm_70 for Sb
 mov__RCx	Const_MOV	nothing on sm_70 for Sb_offset SCALE 4
-p2r__RRR_RRR	P2R	no operand B3B0 on sm_70
-p2r__RsIR_RIR	Imm_P2R	no operand B3B0 on sm_70
-p2r__RCR_RCR	Const_P2R	no operand B3B0 on sm_70
-p2r__RCxR_RCxR	Const_P2R	no operand B3B0 on sm_70
-p2r__RUR_RUR	P2R	no operand B3B0 on sm_70
+p2r__RsIR_RIR	Imm_P2R	nothing on sm_70 for Sb
+p2r__RCxR_RCxR	Const_P2R	nothing on sm_70 for Sb_offset SCALE 4
 popc__RuIR_RIR	Imm_POPC	nothing on sm_70 for Sb
 popc__RCxR_RCxR	Const_POPC	nothing on sm_70 for Sb_offset SCALE 4
 prmt__RRR_RRR	PRMT	width of pmode
@@ -309,34 +299,30 @@ prmt__RRuI_RRI	Imm_PRMT	width of pmode
 prmt__RRC_RRC	Const1_PRMT	width of pmode
 prmt__RRCx_RRCx	Const1_PRMT	width of pmode
 prmt__RRU_RRU	PRMT	width of pmode
-r2p__RRR	R2P	no operand B3B0 on sm_70
-r2p__RIR	Imm_R2P	no operand B3B0 on sm_70
-r2p__RCR	Const_R2P	no operand B3B0 on sm_70
-r2p__RUR	R2P	no operand B3B0 on sm_70
-r2p__RCxR	Const_R2P	no operand B3B0 on sm_70
+r2p__RIR	Imm_R2P	nothing on sm_70 for Sb
+r2p__RCxR	Const_R2P	nothing on sm_70 for Sb_offset SCALE 4
 sel__RuIR_RIR	Imm_SEL	nothing on sm_70 for Sb
 sel__RCxR_RCxR	Const_SEL	nothing on sm_70 for Sb_offset SCALE 4
-shf__RRR_RRR	SHF_L_reg	no operand CWMode on sm_70
-shf__RUR_RUR	SHF_L_reg	no operand CWMode on sm_70
-shf__RRU_RRU	SHF_L_reg	no operand CWMode on sm_70
-vabsdiff4__RRR_RRR	SImm_VABSDIFF4	no operand DFormat on sm_70
-vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	no operand DFormat on sm_70
-vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	no operand DFormat on sm_70
-vabsdiff4__RUR_RUR	SImm_VABSDIFF4	no operand DFormat on sm_70
-vabsdiff4__RRU_RRU	SImm_VABSDIFF4	no operand DFormat on sm_70
-vabsdiff__RRR_RRR	SImm_VABSDIFF	no operand DFormat on sm_70
-vabsdiff__RuIR_RIR	Imm_VABSDIFF	no operand DFormat on sm_70
-vabsdiff__RRuI_RRI	Imm_VABSDIFF	no operand DFormat on sm_70
-vabsdiff__RUR_RUR	SImm_VABSDIFF	no operand DFormat on sm_70
-vabsdiff__RRU_RRU	SImm_VABSDIFF	no operand DFormat on sm_70
+shf__RRR_RRR	SHF_L_reg	nothing on sm_70 for cw
+shf__RUR_RUR	SHF_L_reg	nothing on sm_70 for cw
+shf__RRU_RRU	SHF_L_reg	nothing on sm_70 for cw
+vabsdiff4__RRR_RRR	SImm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff4__RUR_RUR	SImm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff4__RRU_RRU	SImm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Pu
+vabsdiff__RuIR_RIR	Imm_VABSDIFF	nothing on sm_70 for Pu
+vabsdiff__RRuI_RRI	Imm_VABSDIFF	nothing on sm_70 for Pu
+vabsdiff__RUR_RUR	SImm_VABSDIFF	nothing on sm_70 for Pu
+vabsdiff__RRU_RRU	SImm_VABSDIFF	nothing on sm_70 for Pu
 cctl__sUROffset	CCTL	nothing on sm_70 for cop
 cctl__uUROffset	CCTL	nothing on sm_70 for cop
 cctll__Ra_nonRz_UR	CCTLL	nothing on sm_70 for cop
 cctll__Ra_RZ_UR	CCTLL	nothing on sm_70 for cop
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	nothing on sm_70 for Sb_bank
-ldc__RaRZ	I_LDC	no operand CInteger_n64_n128 on sm_70
-ldc__RaNonRZ	I_LDC	no operand CInteger_n64_n128 on sm_70
+ldc__RaNonRZ	I_LDC	type of Ra
 ldg_uniform__RaRZ	I_LDG	type of cop
 ldg_uniform__Ra32	I_LDG	type of cop
 ldg_uniform__Ra64	I_LDG	type of cop
@@ -344,12 +330,12 @@ ldg_zd_uniform__RaRZ	I_LDG	type of cop
 ldg_zd_uniform__Ra32	I_LDG	type of cop
 ldg_zd_uniform__Ra64	I_LDG	type of cop
 ldl_uniform_	I_LDL	type of cop
-membar_	MEMBAR	no operand MemBarLevel on sm_70
-red__RaRZ	I_RED	no operand SQInteger on sm_70
-red__RaNonRZ	I_RED	no operand SQInteger on sm_70
-red_uniform__RaRZ	I_RED	no operand SQInteger on sm_70
-red_uniform__Ra32	I_RED	no operand SQInteger on sm_70
-red_uniform__Ra64	I_RED	no operand SQInteger on sm_70
+membar_	MEMBAR	nothing on sm_70 for sco
+red__RaRZ	I_RED	nothing on sm_70 for sz
+red__RaNonRZ	I_RED	nothing on sm_70 for sz
+red_uniform__RaRZ	I_RED	nothing on sm_70 for sz
+red_uniform__Ra32	I_RED	nothing on sm_70 for sz
+red_uniform__Ra64	I_RED	nothing on sm_70 for sz
 stg_uniform__RaRZ	I_STG	type of cop
 stg_uniform__Ra32	I_STG	type of cop
 stg_uniform__Ra64	I_STG	type of cop
@@ -393,48 +379,48 @@ sust_p_imm_	SUST_D_IMM	type of dim
 sust_p_tid_	SUST_D_IMM	type of dim
 sust_p_reg_	SUST_D_IMM	type of dim
 sust_p_urc_	SUST_D_IMM	type of dim
-tex_	TEX	no operand TOFF1 on sm_70
-tex_scr_	TEX	no operand NODEP on sm_70
-tex_b_	TEX	no operand NODEP on sm_70
+tex_	TEX	nothing on sm_70 for cop
+tex_scr_	TEX	nothing on sm_70 for cop
+tex_b_	TEX	nothing on sm_70 for cop
 tex_scr_b_	TEX	nothing on sm_70 for aoffi
-tex_b_noConst_	TEX	no operand NODEP on sm_70
+tex_b_noConst_	TEX	nothing on sm_70 for cop
 tex_scr_b_noConst_	TEX	nothing on sm_70 for aoffi
-tex_b_tid_	TEX	no operand NODEP on sm_70
+tex_b_tid_	TEX	nothing on sm_70 for cop
 tex_scr_b_tid_	TEX	nothing on sm_70 for aoffi
-tex_urc_	TEX	no operand TOFF1 on sm_70
-tex_scr_urc_	TEX	no operand NODEP on sm_70
-tld4_	TLD4	no operand TexComp on sm_70
-tld4_scr_	TLD4	no operand TexComp on sm_70
-tld4_b_	TLD4	no operand TexComp on sm_70
-tld4_scr_b_	TLD4	no operand TexComp on sm_70
-tld4_b_noConst_	TLD4	no operand TexComp on sm_70
-tld4_scr_b_noConst_	TLD4	no operand TexComp on sm_70
-tld4_b_tid_	TLD4	no operand TexComp on sm_70
-tld4_scr_b_tid_	TLD4	no operand TexComp on sm_70
-tld4_urc_	TLD4	no operand TexComp on sm_70
-tld4_scr_urc_	TLD4	no operand TexComp on sm_70
-tld_	TLD	no operand LOD1 on sm_70
-tld_scr_	TLD	no operand TOFF1 on sm_70
-tld_b_	TLD	no operand TOFF1 on sm_70
-tld_scr_b_	TLD	no operand CL on sm_70
-tld_b_noConst_	TLD	no operand TOFF1 on sm_70
-tld_scr_b_noConst_	TLD	no operand CL on sm_70
-tld_b_tid_	TLD	no operand TOFF1 on sm_70
-tld_scr_b_tid_	TLD	no operand CL on sm_70
-tld_urc_	TLD	no operand LOD1 on sm_70
-tld_scr_urc_	TLD	no operand TOFF1 on sm_70
-tmml_	TMML	no operand nodep on sm_70
-tmml_b_	TMML	no operand nodep on sm_70
-tmml_b_noConst_	TMML	no operand nodep on sm_70
-tmml_b_tid_	TMML	no operand nodep on sm_70
-tmml_urc_	TMML	no operand nodep on sm_70
-txd_	TXD	no operand NODEP on sm_70
-txd_b_	TXD	no operand TOFF1 on sm_70
-txd_b_noConst_	TXD	no operand TOFF1 on sm_70
-txd_b_tid_	TXD	no operand TOFF1 on sm_70
-txd_urc_	TXD	no operand NODEP on sm_70
-txq_	TXQ	no operand NODEP on sm_70
-txq_b_	TXQ	no operand nodep on sm_70
-txq_b_noConst_	TXQ	no operand nodep on sm_70
-txq_b_tid_	TXQ	no operand nodep on sm_70
-txq_urc_	TXQ	no operand NODEP on sm_70
+tex_urc_	TEX	nothing on sm_70 for cop
+tex_scr_urc_	TEX	nothing on sm_70 for cop
+tld4_	TLD4	nothing on sm_70 for toff
+tld4_scr_	TLD4	nothing on sm_70 for toff
+tld4_b_	TLD4	nothing on sm_70 for toff
+tld4_scr_b_	TLD4	nothing on sm_70 for toff
+tld4_b_noConst_	TLD4	nothing on sm_70 for toff
+tld4_scr_b_noConst_	TLD4	nothing on sm_70 for toff
+tld4_b_tid_	TLD4	nothing on sm_70 for toff
+tld4_scr_b_tid_	TLD4	nothing on sm_70 for toff
+tld4_urc_	TLD4	nothing on sm_70 for toff
+tld4_scr_urc_	TLD4	nothing on sm_70 for toff
+tld_	TLD	nothing on sm_70 for cop
+tld_scr_	TLD	nothing on sm_70 for cop
+tld_b_	TLD	nothing on sm_70 for cop
+tld_scr_b_	TLD	nothing on sm_70 for cop
+tld_b_noConst_	TLD	nothing on sm_70 for cop
+tld_scr_b_noConst_	TLD	nothing on sm_70 for cop
+tld_b_tid_	TLD	nothing on sm_70 for cop
+tld_scr_b_tid_	TLD	nothing on sm_70 for cop
+tld_urc_	TLD	nothing on sm_70 for cop
+tld_scr_urc_	TLD	nothing on sm_70 for cop
+tmml_	TMML	nothing on sm_70 for Rd2
+tmml_b_	TMML	nothing on sm_70 for Rd2
+tmml_b_noConst_	TMML	nothing on sm_70 for Rd2
+tmml_b_tid_	TMML	nothing on sm_70 for Rd2
+tmml_urc_	TMML	nothing on sm_70 for Rd2
+txd_	TXD	nothing on sm_70 for cop
+txd_b_	TXD	nothing on sm_70 for cop
+txd_b_noConst_	TXD	nothing on sm_70 for cop
+txd_b_tid_	TXD	nothing on sm_70 for cop
+txd_urc_	TXD	nothing on sm_70 for cop
+txq_	TXQ	nothing on sm_70 for Rd2
+txq_b_	TXQ	nothing on sm_70 for Rd2
+txq_b_noConst_	TXQ	nothing on sm_70 for Rd2
+txq_b_tid_	TXQ	nothing on sm_70 for Rd2
+txq_urc_	TXQ	nothing on sm_70 for Rd2
