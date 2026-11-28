@@ -61,16 +61,18 @@ CFG 是新增组件（stock `docs/translator.md` 未含）。工作量：数周�
 是 drop（丢失条件）；正确映射是 move（Pp → Pg 位）。**修正 DECISIONS-413**：Pp 18 对
 可机械处理（move 而非 drop）——本会话时间外，下一会话首项。
 
-## 3. HMMA→FFMA 降级
+## 3. HMMA→FFMA 降级（定性修正：从零工程）
 
-Turing HMMA.1688.F32（8x8x4 张量积）→ Maxwell FFMA 序列：
+**移植源修正**（最终定性）：vf-ptx 的 f16 mma 降级终点**也是 HMMA.884 对**（scaled.rs：
+"8 个 mma.m8n8k4 = 32 Volta HMMA steps"——Volta 有 HMMA 硬件，vf-ptx 不产 FFMA 序列）。
+**HMMA→FFMA 的 SASS 级拆解没有移植源，是从零工程**：
 
-- 每个张量积 = 8 个 FFMA（k 维展开），加 lane 间数据重排（SHFL 前导）
-- 装配模板：FFMA 已有；SHFL 已有；序内停顿取 distances 表 FFMA 行（stall 4）
-- 产约 1 指令/2 FLOP → 1070 的 FP32 吞吐 ~5 TFLOPs 下 HMMA 替代效率约 1/8 张量峰值——
-  可接受（对照 volta-forever 在 V100 的实测先例）
-- **设计细节**：A/B fragment 的 lane 布局转换表（Turing HMMA 的寄存器布局 → Maxwell
-  FFMA 的操作数序）——`docs/pairs.md` 的 Q 排列分析可复用（Volta 语义近 Turing）
+- 数学核心（hmma_lower.py + pairs_model.py 已校准）：lane 表（1024/0 验证器数组）+ FFMA
+  序列（8 输出 f32/lane × 4 k = 32 FFMA）
+- 待解：半字选择的模型维度（16 行模型的 half 公式——开放项 fe1dcfa）；跨 lane 的 A/B
+  gather（stock 的 SHFL gather 机制可复用——borrowed.rs 的池 + ctx.lane）
+- 当前状态：target_sm==61 的 HMMA 显式拒绝（正确行为——拒绝优于错误翻译）
+- 工作量估计：数周（lane 公式定型 + SHFL gather 移植 + FFMA 链装配 + 验证）
 
 ## 优先级与依赖
 
