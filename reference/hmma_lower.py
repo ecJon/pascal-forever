@@ -61,7 +61,7 @@ def verify():
             col = col_lo + (out_i % 2) + (4 if (out_i // 2) % 2 == 1 else 0)
             for kh in range(2):
                 k = col_lo + kh
-                if row < 8 and k < 8:
+                if row < 8 and col < 8 and k < 8:
                     acc.setdefault((row, col), 0.0)
                     acc[(row, col)] += A[row][k] * B[k][col]
     covered = len(acc)
