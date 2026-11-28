@@ -139,8 +139,26 @@ class Rule:
                     # 24 bits beside a uniform register, 32 without one): the same number.
                     conv = 'signed'
                 else:
-                    self.ok, self.why = False, 'width of %s' % key
-                    return
+                    # The shifted encoding (the Maxwell rounding values are the Turing ones + 4:
+                    # RN 0->4, RM 1->5, RP 2->6, RZ 3->7): a value-translating move the layer
+                    # applies at load time.
+                    oa_e = md75.enums.get(o.type)
+                    ob_name = ALIAS.get(operand, ordinary(operand)) if ordinary(operand) not in b.operands else ordinary(operand)
+                    ob = operand_of(b, ob_name)
+                    ob_e = md70.enums.get(ob.type) if ob is not None else None
+                    if oa_e is not None and ob_e is not None:
+                        def _names(e, v):
+                            return frozenset(n.lower() for n, x in e.items() if x == v and not n.startswith('INVALID'))
+                        if all(any(v + 4 in set(ob_e.values()) and _names(oa_e, v) and _names(oa_e, v) <= _names(ob_e, v + 4)
+                                   for v in set(oa_e.values()) if not n.startswith('INVALID'))
+                               for n, v in oa_e.items() if not n.startswith('INVALID')):
+                            conv = 'shift4'
+                        else:
+                            self.ok, self.why = False, 'width of %s' % key
+                            return
+                    else:
+                        self.ok, self.why = False, 'width of %s' % key
+                        return
             if conv == 'raw' and kind == 'operand':
                 # The same type, or enumerations with the same values.
                 tb_name = ALIAS.get(operand, ordinary(operand)) if ordinary(operand) not in b.operands else ordinary(operand)

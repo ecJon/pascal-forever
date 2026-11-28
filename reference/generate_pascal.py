@@ -462,19 +462,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     drop = drop + (key,)
                     notes.append('drop-' + key)
                     continue
-                # The wider-source rounding field (width of rnd: the Maxwell encoding shifts the
-                # rounding values): the rule constrains itself to RN (the default rounding, the
-                # value 0), the other roundings refuse at application time. A value-translating
-                # move belongs to the translator.
-                if why.startswith('width of rnd') and 'rnd' in sa:
-                    sf, kind, sop = sa['rnd']
-                    o = remap.operand_of(a, sop) if sop else None
-                    e = mc.md75.enums.get(o.type) if o else None
-                    rn = [x for n, x in (e or {}).items() if n.lower() == 'rn']
-                    drop = drop + ('rnd',)
-                    extra_allowed.append((fc.add(sf[0]), rn or [0]))
-                    notes.append('rnd-RN')
-                    continue
                 # The attribute modifiers with no Maxwell counterpart (Rc@negate, Ra@absolute...):
                 # the rule applies only to the words with the modifier absent (the field value 0),
                 # the modified words refuse at application time.

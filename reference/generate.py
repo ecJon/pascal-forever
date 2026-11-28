@@ -243,7 +243,7 @@ def analyze_rule(mc, fc, onc, sm75_name, sm70_name, drop=(), relax=False):
     for src_fields, dst_fields, conv in rule.moves:
         src_fids = [fc.add(f) for f in src_fields]
         dst_fids = [fc.add(f) for f in dst_fields]
-        conv_id = {'raw': 0, 'register': 1, 'predicate': 2, 'signed': 3}[conv]
+        conv_id = {'raw': 0, 'register': 1, 'predicate': 2, 'signed': 3, 'shift4': 4}[conv]
         moves.append((src_fids, dst_fids, conv_id))
 
     allowed = []
@@ -695,7 +695,7 @@ def emit_rules(f, mc, fc, onc, classes_75):
         })
 
     lines.append('/// Rule moves: (src_field_id, dst_field_id, conv).')
-    lines.append('/// conv: 0=raw, 1=register (uniform->ordinary), 2=predicate (uniform->ordinary), 3=a signed number into a wider field.')
+    lines.append('/// conv: 0=raw, 1=register (uniform->ordinary), 2=predicate (uniform->ordinary), 3=a signed number into a wider field, 4=the value +4 (the shifted Maxwell rounding encoding).')
     lines.append('pub static RULE_MOVES: [(u16, u16, u8); %d] = [' % len(all_moves))
     for sf, df, conv in all_moves:
         lines.append('    (%d, %d, %d),' % (sf, df, conv))
