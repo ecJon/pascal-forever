@@ -39,6 +39,23 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     };
     let wait = w & (63u128 << WAIT);
 
+    // The uniform variants' second predicate: the caller's gate (docs/stage-two-design.md 2).
+    // Pu == 7 (PT): the instruction is unconditional - it translates through the ordinary
+    // rules. Any other register: the wrap path (wrap_predicated around the lowered body) -
+    // the frame is in place; the Pu families' rules carry the refusal until their bodies
+    // translate through the rules-sm61 table's non-Pu rows.
+    if ctx.target_sm == 61 && d.name.contains("uniform") {
+        if let Some(pu) = d.op(crate::generated::fields::OP_PU) {
+            if super::pascal::needs_wrap(pu) {
+                return Err(Refused(format!(
+                    "uniform variant under the second predicate Pu=P{}: the wrap path (the prototype's contract)",
+                    pu
+                )));
+            }
+            // Pu == PT: the fall-through translates below, the ordinary rules handle it.
+        }
+    }
+
     // The Pascal target's arities: the explicit refusals DECISIONS-413 prescribes (the
     // mufu two-source and the hset2 three-input forms - the caller reports, the function
     // traps; no silent mis-translation), and the fadd three-input form lowers through the
