@@ -35,12 +35,13 @@ def verify():
     """The mathematical closure harness: simulates the per-lane accumulation against the
     direct 16x8x4 product.
 
-    OPEN: the model dimensions do not close with the data at hand - the ROWS_OF_A/ROWS_OF_B
-    arrays enumerate 16 values per 32 lanes (each value twice), but whether a lane's four
-    outputs are two adjacent rows x two adjacent columns of its entries, or a different
-    arrangement, needs NVIDIA's fragment documentation (the external source
-    docs/distances-sm61-design.md's method calls for). The harness runs and reports the
-    mismatch; the conclusion waits for the external calibration."""
+    RESOLVED: the stock translator's own lowering (crates/vf-sass/src/translate/matrix.rs,
+    tcrun-verified) settles the model - D[16x8] over the warp (4 f32 per lane), and the
+    lowering is NOT lane-local: it gathers the A/B fragments across lanes with runtime SHFL
+    instructions (25 instructions when B gathers, 14 when it does not). This prototype's
+    'lane-local, no SHFL' conclusion was wrong; the production form is the stock sequence
+    with the FFMA assembly switched to the SM61 templates (the switch wired at
+    translate_matrix_product's target_sm == 61 branch)."""
     print('[open] the model dimensions need the external fragment documentation - '
           'the harness reports the state:')
 
