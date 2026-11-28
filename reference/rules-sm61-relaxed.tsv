@@ -2,29 +2,29 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom_uniform__RaRZ	ATOM	nothing on sm_70 for Ra_offset
-atom_uniform__Ra32	ATOM	nothing on sm_70 for Ra_offset
-atom_uniform__Ra64	ATOM	nothing on sm_70 for Ra_offset
+atom_uniform__RaRZ	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
+atom_uniform__Ra32	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
+atom_uniform__Ra64	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 atoms_uniform_	ATOMS	nothing on sm_70 for stride
-ld_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
+ld_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_offset
+ld_zd_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_zd_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 lds_uniform_	I_LDS	nothing on sm_70 for stride
 lds_zd_uniform_	I_LDS	nothing on sm_70 for stride
-st_uniform__RaRZ	I_ST	nothing on sm_70 for Ra_offset
+st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 sts_uniform_	I_STS	nothing on sm_70 for stride
 bra_	BRA	nothing on sm_70 for sImm SCALE 4
-brx_	BRX	nothing on sm_70 for Ra_offset SCALE 4
+brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 exit_	EXIT	nothing on sm_70 for no_atexit
 ide_	IDE_DI	nothing on sm_70 for Pg
 jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
 jmp_const_	JMP	nothing on sm_70 for ConstBankAddress0(Sa_bank,Sa_addr)
-jmx_	JMX	nothing on sm_70 for Ra_offset SCALE 4
+jmx_	JMX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ret__REL	RET	nothing on sm_70 for Ra
 ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
 ret__ABS	RET	nothing on sm_70 for Ra
@@ -117,7 +117,7 @@ dmul__RCxR_RCx	Const_DMUL	refused: Sb (the 32-bit immediate against the 20-bit u
 dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
 dsetp__RRsI_RI	Imm_DSETP	nothing on sm_70 for Sc
 dsetp__RRCx_RCx	Const_DSETP	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-al2p__RaRZ	AL2P	nothing on sm_70 for Ra_offset
+al2p__RaRZ	AL2P	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
 ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
 out__EMIT_Rb	Imm_OUT	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -205,9 +205,9 @@ ldg_uniform__Ra32	I_LDG	type of Ra
 ldg_uniform__Ra64	I_LDG	type of Ra
 ldg_zd_uniform__Ra32	I_LDG	type of Ra
 ldg_zd_uniform__Ra64	I_LDG	type of Ra
-red__RaRZ	I_RED	nothing on sm_70 for Ra_offset
+red__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 red__RaNonRZ	I_RED	nothing on sm_70 for Ra
-red_uniform__RaRZ	I_RED	nothing on sm_70 for Ra_offset
+red_uniform__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 red_uniform__Ra32	I_RED	nothing on sm_70 for Ra
 red_uniform__Ra64	I_RED	nothing on sm_70 for Ra
 stg_uniform__Ra32	I_STG	type of Ra
