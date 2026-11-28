@@ -564,6 +564,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
             return [], 'refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
         if why.startswith('nothing on sm_70 for Rb') and sm61_name.startswith('Imm_'):
             return [], 'refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
+        # The second predicate of the uniform variants: the sm_75 products carry real Pu values
+        # (P0, not the constant PT - measured) - dropping it changes the instruction's behavior.
+        # The predicate synthesis belongs to the stage-two control-flow work.
+        if why.startswith('nothing on sm_70 for Pu'):
+            return [], 'refused: Pu (the second predicate carries real values - measured) - DECISIONS-413'
         if (why.startswith('nothing on sm_70 for Rb') or why.startswith('nothing on sm_70 for Rc')) and sm61_name.startswith('Const'):
             return [], 'refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two'
         return [], why or 'no rule'
