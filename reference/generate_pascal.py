@@ -475,7 +475,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # The vabsdiff4 reduction field: the denvdis table settles the values
                 # (VRed2 SIMD_MRG 0, ACC 1 - the same as the source red enum): the rule
                 # constrains itself to the valid values, the INVALID encodings refuse.
-                if why.startswith('nothing for red') and 'red' in sa:
+                if why.startswith('nothing on sm_70 for red') and 'red' in sa:
                     sf, kind, sop = sa['red']
                     drop = drop + ('red',)
                     extra_allowed.append((fc.add(sf[0]), [0, 1]))

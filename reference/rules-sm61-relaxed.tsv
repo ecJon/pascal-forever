@@ -182,11 +182,8 @@ r2p__RIR	Imm_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DE
 r2p__RCxR	Const_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 sel__RuIR_RIR	Imm_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 sel__RCxR_RCxR	Const_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-vabsdiff4__RRR_RRR	SImm_VABSDIFF4	nothing on sm_70 for red
-vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	nothing on sm_70 for red
-vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for red
-vabsdiff4__RUR_RUR	SImm_VABSDIFF4	nothing on sm_70 for red
-vabsdiff4__RRU_RRU	SImm_VABSDIFF4	nothing on sm_70 for red
+vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	nothing on sm_70 for Sc
 vabsdiff__RRR_RRR	SImm_VABSDIFF	nothing on sm_70 for Rb
 vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
