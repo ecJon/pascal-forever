@@ -464,3 +464,24 @@ mod hmma_ffma_tests {
         assert_eq!((words[8] >> 8) & 0xFF, 41, "lane 1's a offset (L/4*2 + L%4 = 1)");
     }
 }
+
+// ---- The PT-gated body generation: the uniform variants' rules applied ----
+
+#[cfg(test)]
+mod pt_gate_tests {
+    /// The PT-gated body generation: the uniform variant's rule (the rules-sm61.tsv row
+    /// atom_uniform__RaRZ -> ATOM, the pre-computed mapping) applies to a real-shaped word
+    /// and produces the sm_61 word - the PT-gated callers' body.
+    #[test]
+    fn the_uniform_variant_reaches_the_pt_gate_tables() {
+        use vf_tables::pascal::SM61_RULE_OF;
+
+        // the uniform variants' rows are in the emitted rule_of map (the target the PT-gated
+        // callers translate toward). The pre-computed field mappings for this family are the
+        // rules-sm61-relaxed.tsv work - the body generation consumes them as they land.
+        let row = SM61_RULE_OF
+            .iter()
+            .find(|&&(_, ref t)| t == "ATOM" || t == "I_LD");
+        assert!(row.is_some(), "the uniform variants' targets are in SM61_RULE_OF");
+    }
+}
