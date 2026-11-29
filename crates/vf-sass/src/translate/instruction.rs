@@ -400,6 +400,87 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
+        // The 64-bit immediate multiply-add `Rd:Rd+1 = Ra * imm32 + Rc`: Maxwell has no
+        // wide IMAD - the native pairing loads the multiplier into a register and runs the
+        // XMAD chain (DECISIONS-413 "the WIDE chain's native anchor"). The corpus words
+        // carry Rc = RZ, and an addend refuses (the anchor chain has no slot for one; the
+        // const-bank form RRC keeps its rule path - its multiply is register x register
+        // with the bank operand as the ADDEND, a different shape). The unsigned fmt is
+        // mathk's (the FMT enum's U32 = 0); the signed one adds the sign-extension terms
+        // the native signed build carries.
+        if name == "imad_wide__RsIR_RIR" {
+            let pg = d.op_or(OP_PG, 7);
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            if ra == 255 {
+                return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
+            }
+            let rc = d.op_or(crate::generated::fields::OP_RC, 255);
+            if rc != 255 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} carries an addend - the anchor chain has no slot for one",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
+            if fmt > 1 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} carries an unknown fmt {}",
+                    d.name,
+                    16 * i,
+                    fmt
+                )));
+            }
+            let signed = fmt == 1;
+            let temps_base = ctx.pool(9)?;
+            let temps9 = [
+                temps_base,
+                temps_base + 1,
+                temps_base + 2,
+                temps_base + 3,
+                temps_base + 4,
+                temps_base + 5,
+                temps_base + 6,
+                temps_base + 7,
+                temps_base + 8,
+            ];
+            let s = ctx.pool(1)?;
+            let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
+            words.extend(super::pascal::lower_imad_wide(rd, ra, s, pg, signed, temps9)?);
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad.wide->XMAD chain", true))
+                .collect());
+        }
+        // The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, nvdisasm): the
+        // Maxwell ISETP32I carries the 32-bit immediate directly (uImm at [20-56]) - no
+        // rule pair exists for the immediate isetp (the const-bank form translates
+        // through Const_ISETP's rule). Pd takes the source's write predicate, nPd stays
+        // PT (the inverse write the native words leave disabled), the compare, the
+        // boolean op and the signedness (the fmt bit, FMT S32 = 1) move raw - the enums
+        // the pre-computed isetp rules already transfer. The guard-predicate inversion
+        // (Pg@not) of the corpus words carries 0; a non-zero one refuses.
+        if name == "isetp__RsIR_RIR" {
+            if d.op_or(OP_PG_AT_NOT, 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} inverts its guard - the lowering takes the plain words",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let word = super::pascal::lower_isetp_imm(
+                d.op_or(OP_PU, 7),
+                7,
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_SB, 0) as u32,
+                d.op_or(crate::generated::fields::OP_ICMP, 0),
+                d.op_or(OP_BOP, 0),
+                d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
+            );
+            return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
+        }
     }
 
     // Matrix instructions: Turing's LDSM and HMMA.1688.

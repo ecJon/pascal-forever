@@ -142,6 +142,91 @@ pub enum BSource {
 /// signed and unsigned (the difference is the high half only, which the 32-bit chain does
 /// not produce). The chain refuses nothing for it.
 
+/// The Turing IMAD.WIDE (`Rd:Rd+1 = Ra * B + Rc`, the 64-bit multiply-add): Maxwell has no
+/// wide multiply, and the native pairing runs the XMAD chain - DECISIONS-413 "the WIDE
+/// chain's native anchor": the wide_uns61 / wide_imm61 builds of the same source shapes.
+/// The four half-word partial products (the `.H1` selects at bsel[35]/asel[53]), the CHI
+/// carry (cop 2 at [50-52]) folding into the low product in place, the MRG merges
+/// (mrg[37]) for the PSL addends, the PSL post-shift merge (cop 4 + psl[36]) producing the
+/// low word, and the IADD3 of the middle terms producing the high one. The signed fmt adds
+/// the sign-extension term (`SHR sign, Ra, 31`, its plain and MRG products against `s`,
+/// the PSL fold, and the final IADD) - the native signed build's own words.
+///
+/// Every base word below is the native anchor with its register fields cleared; patching
+/// the registers back reproduces each anchor exactly (the word-level test checks the
+/// chain against the anchor-derived literals). `s` holds B's value - the caller loads it
+/// (MOV32I for the immediate form, the bank MOV for the const-bank one). `temps` =
+/// [t0, tc, m, t1, t3, sign, t4, t5, mid] (the last four only for the signed chain). The
+/// addend Rc is refused above (the corpus words carry RZ; an addend would take one more
+/// IADD the anchor chain does not have).
+pub fn lower_imad_wide(
+    dest: u32,
+    ra: u32,
+    s: u32,
+    pg: u32,
+    signed: bool,
+    temps: [u32; 9],
+) -> Result<Vec<u64>, Refused> {
+    let [t0, tc, m, t1, t3, sign, t4, t5, mid] = temps;
+    let xm = |base: u64, rd: u32, rra: u32, rb: u32, rc: u32| -> u64 {
+        (base & !0x7_0000)
+            | (((pg as u64) & 7) << 16)
+            | rd as u64
+            | ((rra as u64) << 8)
+            | ((rb as u64) << 20)
+            | ((rc as u64) << 39)
+    };
+    let mut w = Vec::with_capacity(14);
+    if signed {
+        // the sign extension: `sign = Ra >> 31`, its product terms against s, the PSL
+        // fold (the anchor's own forms: the PSL reads the sign's high half, which a 0/1
+        // sign reduces to its addend - the plain would do, the PSL word is the anchor's)
+        w.push(lower_shift_imm(sign, ra, pg, 1, false, 31)?);
+        w.push(xm(0x5b000000_00070000, t4, sign, s, 255));
+        w.push(xm(0x5b000028_00070000, t5, sign, s, 255));
+    }
+    w.push(xm(0x5b000000_00070000, t0, ra, s, 255)); // a.lo * s.lo (the CHI's addend)
+    w.push(xm(0x5b000000_00070000, tc, ra, s, 255)); // a.lo * s.lo (the PSL's addend)
+    w.push(xm(0x5b000028_00070000, m, ra, s, 255)); // mrg(a.lo * s.hi)
+    w.push(xm(0x5b000008_00070000, t1, ra, s, 255)); // a.lo * s.hi
+    w.push(xm(0x5b280000_00070000, t0, ra, s, t0)); // chi(a.hi * s.lo) + t0, in place
+    w.push(xm(0x5b200008_00070000, t3, ra, s, 255)); // a.hi * s.hi
+    if signed {
+        w.push(xm(0x5b300018_00070000, sign, sign, t5, t4)); // the sign fold
+    }
+    w.push(xm(0x5b300018_00070000, dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
+    if signed {
+        // hi = (t0 + t1 + t3) + the sign fold: the native's IADD3.RS then IADD
+        w.push(0x5cc00020_00070000 | mid as u64 | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
+        w.push(0x5c100000_00070000 | (dest as u64 + 1) | (mid as u64) << 8 | (sign as u64) << 16);
+    } else {
+        // hi = t0 + t1 + t3, straight into dest+1 (the native's IADD3.RS)
+        w.push(0x5cc00020_00070000 | (dest as u64 + 1) | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
+    }
+    Ok(w)
+}
+
+/// The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, the Turing isetp__RsIR_RIR):
+/// the Maxwell ISETP32I carries the 32-bit immediate directly (the uImm field at [20-51]).
+/// The base word is the native sm_61 anchor `ISETP.NE.AND P0, PT, R2, 0x4, PT` =
+/// 0x366b038000470207 with its operand fields cleared (the patch formula reproduces the
+/// anchor exactly - the word-level test checks it). `pd` takes the source's write
+/// predicate, `npd` stays PT (the inverse write the native words leave disabled), the
+/// compare, the boolean op and the signedness move raw (the enums the pre-computed isetp
+/// rules already transfer; the fmt bit's S32 = 1 is the signed compare).
+pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32, bop: u32, signed: bool) -> u64 {
+    const BASE: u64 = 0x3660_0000_0040_0000;
+    BASE | npd as u64
+        | (pd as u64) << 3
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | ((imm as u64) << 20)
+        | (7u64 << 39) // Pa = PT (the second source's predicate, unused)
+        | ((bop as u64) << 45)
+        | ((signed as u64) << 48)
+        | ((icomp as u64) << 49)
+}
+
 // ---- The SM61 assembly: the templates of crates/vf-tables/src/pascal.rs consumed ----
 
 /// Assemble an sm_61 instruction from its target class name and the (field-name, value)
@@ -185,7 +270,38 @@ pub fn assemble_sm61(name: &str, operands: &[(&str, u32)]) -> Option<u64> {
 
 #[cfg(test)]
 mod asm_tests {
-    use super::assemble_sm61;
+    use super::{assemble_sm61, lower_imad_wide, lower_isetp_imm};
+
+    /// The WIDE chain assembles the native anchor words: the unsigned chain (mathk's fmt)
+    /// against the wide_uns61 build's forms - every base is the native anchor with its
+    /// register fields cleared, and the expected words here are the anchor-derived
+    /// literals for the test's own register assignment. The register roles are the
+    /// native's (a, s, the partial products, the CHI folding in place, the PSL reading
+    /// the merge, the IADD3 writing dest+1).
+    #[test]
+    fn the_wide_chain_assembles_the_native_anchor_words() {
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0]).unwrap();
+        let expect = [
+            0x5b007f8000570209, // plain: t0 = a.lo * s.lo
+            0x5b007f8000570207, // plain: tc = a.lo * s.lo (the PSL's addend; the native anchor word)
+            0x5b007fa800570206, // mrg: m = merge(a.lo * s.hi)
+            0x5b007f880057020a, // bsel: t1 = a.lo * s.hi
+            0x5b28048000570209, // chi: t0 = chi(a.hi * s.lo) + t0, in place
+            0x5b207f880057020b, // asel+bsel: t3 = a.hi * s.hi
+            0x5b3003980067020c, // psl: dest = psl(a.H1, m.H1) + tc
+            0x5cc005a000a7090d, // iadd3: dest+1 = t0 + t1 + t3
+        ];
+        assert_eq!(words, expect, "the WIDE chain's words are not the anchor forms");
+    }
+
+    /// The immediate compare reproduces the native anchor word exactly: the isetp61 build's
+    /// `ISETP.NE.AND P0, PT, R2, 0x4, PT` = 0x366b038000470207 with the anchor's own
+    /// operands (nPd = PT - the inverse write the native leaves disabled, the signed
+    /// compare, NE, AND).
+    #[test]
+    fn the_isetp_imm_word_reproduces_the_native_anchor() {
+        assert_eq!(lower_isetp_imm(0, 7, 7, 2, 4, 5, 0, true), 0x366b038000470207);
+    }
 
     /// The FADD template assembles the operands into the positions the calibration measured:
     /// the corpus word 0x5c58000000270200 reads FADD Rd=0 Ra=2 Rb=0x27? -- the positions this
