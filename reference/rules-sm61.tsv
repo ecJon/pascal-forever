@@ -401,7 +401,7 @@ st__uImmOffset	ST	0
 ldl_uniform_	I_LDL	0
 membar_	MEMBAR	corpus 2/2
 red__RaRZ	I_RED	0
-red__RaNonRZ	I_RED	0
+red__RaNonRZ	RED	0
 red_uniform__RaRZ	I_RED	0
 red_uniform__Ra32	I_RED	0
 red_uniform__Ra64	I_RED	0

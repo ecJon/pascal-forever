@@ -434,10 +434,14 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     dropped. Returns (rule, strategy) or (None, why)."""
     import remap
     a = mc.md75.by_name[sm75_name]
-    up_types = M.UNIFORM_TYPES + ('UniformPredicate',)
+    # Only the uniform PREDICATE drops at entry (Pascal has no uniform predicates, the
+    # plain-predicate words still pair to Pg). The uniform REGISTERS used to drop here too
+    # (M.UNIFORM_TYPES) - that silently erased the uniform address of the atomics
+    # (red_uniform__'s Ra_URc): the produced I_RED reduced at address R0. A dropped
+    # register is a wrong instruction, not a default one: those pairs refuse instead.
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and remap.operand_of(a, op) is not None
-                and remap.operand_of(a, op).type in up_types)
+                and remap.operand_of(a, op).type == 'UniformPredicate')
     sa = remap.steps(mc.md75, mc.d75, a)
     sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
     # The hsetp2/hset2 predicate frame: the two predicate writes map to the Maxwell's Pd/nPd
@@ -466,13 +470,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # corpus 6/7; the ffma__RCR_RCR's third source pairs the same way).
     if a.mnemonic.upper() in ('FADD', 'FFMA'):
         extra_alias = {'Rc': 'Rb'}
-    # The atomics: the Maxwell I_RED names the value slot Rb ([0-7]) and the address slot
-    # Ra ([8-15], typed ZeroRegister = the assembler default RZ); the Turing register form
-    # names the address Ra and the value Rb, the uniform form names the address Ra_URc
-    # (a uniform register) with the RZ placeholder in Ra. The greedy first-fit pairs the
-    # two register slots the other way and swaps them.
+    # The atomics: the Maxwell RED names the value slot Rb ([0-7]) and the address Ra
+    # ([8-15]); the absolute-form I_RED names the address slot by its type Register@RZ
+    # (typed ZeroRegister = the assembler default RZ where the words carry real registers,
+    # nvdisasm-verified). The Turing register form (red__RaNonRZ, target RED) names both by
+    # the same names, the uniform form names the address Ra_URc (a uniform register, no
+    # Maxwell counterpart - the pair refuses). The aliases stop the greedy first-fit from
+    # pairing the two register slots the other way (the swap that produced address-at-R0
+    # words); for I_RED targets the Ra alias is the one that reaches the type-named step.
     if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
-        extra_alias = {'Ra_URc': 'Ra', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
+        extra_alias = {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
     # The float set-predicate: the comparison operator renames (the Turing fcomp, the
     # Maxwell Test), the boolean op renames (the Turing bop, the Maxwell bopopt), and the
     # 32-bit float immediate renames (the Turing Sb, the Maxwell uImm - both carry the
@@ -513,7 +520,12 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         r['allowed'].append((fld, sorted(vals)))
                     strategy = tag + ''.join('+' + n for n in notes)
                     return [r], strategy or 'stock'
-                probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name[sm61_name], drop, relax)
+                # The probe mirrors analyze_rule's construction exactly (the reg_relax
+                # included): a divergent probe reports a why the real Rule never failed
+                # with, and the round loop dispatches handlers on the wrong failure (the
+                # red__RaNonRZ round spun on 'type of Ra' while the real failure was the
+                # Ra_offset the red-offset0 handler exists for).
+                probe = remap.Rule(mc.md75, mc.d75, a, mc.md70, mc.d70, mc.md70.by_name[sm61_name], drop, relax, True)
                 why = probe.why or ''
                 m = re.match(r'(?:nothing on sm_70 for|no operand) (.+)$', why)
                 key = m.group(1) if m else None
@@ -533,10 +545,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), [1]))
                     notes.append('lds-stride1')
                     continue
-                # The uniform atomics: the address offset (the observed words carry 0) and
-                # the uniform-part descriptor (Ra_URc, the register the Maxwell has none of)
-                # drop; the non-zero offsets refuse at application time.
-                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith(('red_uniform__', 'red__')):
+                # The register-addressed atomics (red__RaNonRZ's form): the address offset
+                # (the observed words carry 0) drops; the non-zero offsets refuse at
+                # application time. The RZ-addressed class (red__RaRZ) is excluded: there
+                # [RZ+offset] is the ABSOLUTE addressing - the offset is the address itself
+                # (24 bits against the Maxwell's 20-bit uImm refuses below, DECISIONS-413 two).
+                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith('red__') \
+                        and a.operands.get('Ra') is not None and a.operands['Ra'].type != 'ZeroRegister':
                     sf, kind, sop = sa['Ra_offset']
                     drop = drop + ('Ra_offset',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
@@ -823,6 +838,12 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # the atom Ra_offset (24 bits against the 20-bit Maxwell immediate): DECISIONS-413 two
         if why.startswith('nothing on sm_70 for Ra_offset'):
             return [], 'refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two'
+        # the uniform-register address of the uniform atomics (red_uniform__'s Ra_URc):
+        # Pascal has no uniform registers - a raw transfer would read the plain register
+        # of the same number (a different register file, silently wrong). DECISIONS-413 two's
+        # reasoning: the value range/semantics differ, the pair refuses.
+        if why.startswith('nothing on sm_70 for Ra_URc'):
+            return [], 'refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)'
         # the suatom dimension (the surface family's dimension modeling differs):
         # DECISIONS-413 three's ruling - the suatom pairs refuse
         if why.startswith('type of dim'):

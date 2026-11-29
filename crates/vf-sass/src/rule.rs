@@ -24,6 +24,7 @@ pub fn rule_of_target(sm75_class_id: u16) -> Option<&'static str> {
 }
 
 /// What applying a rule to an instruction word gave.
+#[derive(Debug)]
 pub enum Applied {
     /// The sm_70 word.
     Word(u128),

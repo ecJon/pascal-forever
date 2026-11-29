@@ -151,6 +151,25 @@ def main():
                 if c.name in decoded.get(w, ()):
                     n += 1
             return n
+        # The address flavor: same-form candidates that differ in it (the Maxwell RED takes
+        # the register address, the I_RED the RZ+offset absolute one - the descriptions'
+        # operand types) are told apart by the source name's own flavor: 'NonRZ' names the
+        # register-address classes (the corpus anchor RED.E.ADD [R2], R4 nvdisasm-reads as
+        # the plain RED), 'RZ' without NonRZ the absolute ones. The corpus scoring cannot
+        # make this call while the decode-ambiguity fix is open (both classes decode the
+        # same words there, so the hits tie and the alphabetical order decides - which is
+        # how the register-address RED briefly targeted the absolute I_RED).
+        def addr_flavor(c):
+            o = c.operands.get('Ra')
+            if o is None:
+                return None
+            return 'rz' if 'Zero' in o.type else 'reg'
+        src_flavor = ('reg' if 'NonRZ' in src_name else 'rz') if 'RZ' in src_name else None
+        flavors = {addr_flavor(c) for c in cands}
+        if src_flavor is not None and len(flavors) > 1:
+            by_flavor = [c for c in cands if addr_flavor(c) == src_flavor]
+            if by_flavor:
+                cands = by_flavor
         # ties go to the alphabetically first class (cands are sorted by name)
         return max(cands, key=hits)
 

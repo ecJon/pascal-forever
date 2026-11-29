@@ -1650,8 +1650,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             let documented = [
                 // dbl: the CALL to the slow-path division (the Maxwell sm_61 tables carry no CALL)
                 "call_rel__RIR",
-                // histo: the register-address RED
-                "red__RaNonRZ",
+                // warp_sum: the uniform-address RED ([UR4] - the sequence lowering is the next
+                // RED work; the register-address RED of histo translates, see the rule test below)
+                "red_uniform__RaRZ",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
                 // mathk: the 64-bit immediate multiply
@@ -1671,4 +1672,38 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
         crate::rule::apply_61(rule_idx, 0xf0c8000002570000, &|u| Some(100 + u), &Some),
         crate::rule::Applied::Word(_)
     ));
+}
+
+/// The register-address RED (histo's corpus word): the rule moves the address register into the
+/// Maxwell slot at [8-15] and the value register into [0-7] - the anchor layout (`RED.E.ADD
+/// [R2], R4` = 0xebf9000000000204: value at [0-7], address at [8-15], nvdisasm). The target is
+/// the plain RED (the register-address class; the earlier mapping aimed at the absolute-form
+/// I_RED, and an earlier pairing still left the address out of the moves entirely - the
+/// produced word reduced at R0 while refusing nothing - this is the test that fails on both
+/// and passes on the fixed one).
+#[test]
+fn the_register_address_red_rule_moves_the_slots_the_anchor_names() {
+    // 0x000000070400798e = RED.E.ADD.F32.FTZ.RN.STRONG.GPU [R4], R7 (nvdisasm of the corpus):
+    // the address R4 at [24-31], the value R7 at [32-39].
+    let word = 0x000000070400798eu64 as u128;
+    let rule_idx = crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the red__RaNonRZ rule is pre-computed");
+    let out = match crate::rule::apply_61(rule_idx, word, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the rule did not apply: {:?}", other),
+    };
+    assert_eq!(out & 0xff, 7, "the value slot does not carry R7");
+    assert_eq!((out >> 8) & 0xff, 4, "the address slot does not carry R4");
+    let mut dec = crate::decode::Decoder::new(61);
+    let d = dec
+        .decode(out)
+        .expect("the produced word does not decode on the SM61 tables");
+    assert_eq!(d.name, "RED");
+}
+
+/// The uniform-address RED (warp_sum's corpus form, `[UR4]`): Pascal has no uniform registers,
+/// and a rule that drops the uniform address reduces at R0 - the class refuses, honestly.
+#[test]
+fn the_uniform_address_red_refuses() {
+    assert!(crate::rule::find_rule_61("red_uniform__RaRZ", "I_RED").is_none());
+    assert!(crate::rule::find_rule_61("red__RaRZ", "I_RED").is_none());
 }

@@ -6,15 +6,18 @@ atom_uniform__RaRZ	ATOM	nothing on sm_70 for op
 atom_uniform__Ra32	ATOM	nothing on sm_70 for op
 atom_uniform__Ra64	ATOM	nothing on sm_70 for op
 atoms_uniform_	ATOMS	nothing on sm_70 for op
-ld_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-ld_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ld_zd_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-ld_zd_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
+ld_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_URb
+ld_uniform__Ra32	I_LD	nothing on sm_70 for Ra_URb
+ld_uniform__Ra64	I_LD	nothing on sm_70 for Ra_URb
+ld_zd_uniform__RaRZ	I_LD	nothing on sm_70 for Ra_URb
+ld_zd_uniform__Ra32	I_LD	nothing on sm_70 for Ra_URb
+ld_zd_uniform__Ra64	I_LD	nothing on sm_70 for Ra_URb
+lds_uniform_	I_LDS	nothing on sm_70 for Ra_URb
+lds_zd_uniform_	I_LDS	nothing on sm_70 for Ra_URb
+st_uniform__RaRZ	I_ST	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+st_uniform__Ra32	I_ST	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+st_uniform__Ra64	I_ST	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+sts_uniform_	I_STS	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
 bssy_	SSY	nothing on sm_70 for Pg
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ide_	IDE_DI	refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three
@@ -22,168 +25,195 @@ jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
 jmp_const_	JMP	nothing on sm_70 for ConstBankAddress0(Sa_bank,Sa_addr)
 jmx_	JMX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ret__REL	RET	refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one
-ret__REL_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
+ret__REL_UR	RET	nothing on sm_70 for URa
 ret__ABS	RET	refused: Ra (the return address - the Maxwell RET takes no register) - DECISIONS-413 one
-ret__ABS_UR	RET	nothing on sm_70 for Sa_offset SCALE 4
+ret__ABS_UR	RET	nothing on sm_70 for URa
 rtt_	RTT	refused: Pg (the system-management family - user-mode workloads never use it) - DECISIONS-413 three
 f2f_f32_upconvert__RCR_RCR	Const_F2F_1	nothing on sm_70 for hsel
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for URb
 f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	nothing on sm_70 for hsel
 f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	nothing on sm_70 for hsel
 f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	nothing on sm_70 for hsel
-f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	nothing on sm_70 for URb
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	nothing on sm_70 for URb
 f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for URb
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	nothing on sm_70 for URb
 f2i__Ib_16b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i__CXb_16b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i__CXb_16b	Const_F2I	nothing on sm_70 for URb
 f2i__IU_32b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i__CXb_32b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i__CXb_32b	Const_F2I	nothing on sm_70 for URb
 f2i__Ib_64b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i__CXb_64b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i__CXb_64b	Const_F2I	nothing on sm_70 for URb
 f2i_Rd64__Ib_16b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i_Rd64__CXb_16b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i_Rd64__CXb_16b	Const_F2I	nothing on sm_70 for URb
 f2i_Rd64__IU_32b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i_Rd64__CXb_32b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i_Rd64__CXb_32b	Const_F2I	nothing on sm_70 for URb
 f2i_Rd64__Ib_64b	Imm_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-f2i_Rd64__CXb_64b	Const_F2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f__CX_8b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f__CX_16b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+f2i_Rd64__CXb_64b	Const_F2I	nothing on sm_70 for URb
+i2f__CX_8b	Const_I2F	nothing on sm_70 for URb
+i2f__CX_16b	Const_I2F	nothing on sm_70 for URb
 i2f__IU_32b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f__IS_32b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f__CX_32b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+i2f__CX_32b	Const_I2F	nothing on sm_70 for URb
 i2f__IU_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f__IS_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f__CX_64b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f_Rd64__CX_8b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f_Rd64__CX_16b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+i2f__CX_64b	Const_I2F	nothing on sm_70 for URb
+i2f_Rd64__CX_8b	Const_I2F	nothing on sm_70 for URb
+i2f_Rd64__CX_16b	Const_I2F	nothing on sm_70 for URb
 i2f_Rd64__IU_32b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__IS_32b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f_Rd64__CX_32b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+i2f_Rd64__CX_32b	Const_I2F	nothing on sm_70 for URb
 i2f_Rd64__IU_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2f_Rd64__IS_64b	Imm_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2f_Rd64__CX_64b	Const_I2F	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+i2f_Rd64__CX_64b	Const_I2F	nothing on sm_70 for URb
 hadd2__RR	hadd2__v1	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
+hadd2__RU	hadd2__v1	nothing on sm_70 for URc
 hfma2__RUR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hfma2__RRR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
+hfma2__RRU	HFMA2_CCST	nothing on sm_70 for URc
 hmul2__RR	hmul2__v1	refused: Rb (the half-arithmetic second source - the two-step lowering is stage two)
+hmul2__RU	hmul2__v1	nothing on sm_70 for URb
 hset2__RR	hset2__v0	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
+hset2__RU	hset2__v0	nothing on sm_70 for URc
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
-hsetp2__RCx	Const_HSETP2	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+hsetp2__RU	HSETP2	nothing on sm_70 for URc
+hsetp2__RCx	Const_HSETP2	nothing on sm_70 for URc
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
-fadd__RRCx_RCx	Const_FADD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+fadd__RRCx_RCx	Const_FADD	nothing on sm_70 for URc
+fadd__RRU_RU	FADD	nothing on sm_70 for URc
 fchk__RIR_RI	Imm_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fchk__RCxR_RCx	Const_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for URb
 ffma__RIR_RIR	Imm_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RCxR_RCxR	Const1_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RRI_RRI	Imm_FFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ffma__RRCx_RRCx	Const1_FFMA	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for URc
 fmnmx__RIR_RIR	Imm_FMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fmnmx__RCxR_RCxR	Const_FMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+fmnmx__RCxR_RCxR	Const_FMNMX	nothing on sm_70 for URb
 fmul__RIR_RI	Imm_FMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fmul__RCxR_RCx	Const_FMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+fmul__RCxR_RCx	Const_FMUL	nothing on sm_70 for URb
 fset__RIR_RIR	Imm_FSET	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fset__RCxR_RCxR	Const_FSET	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fsetp__RCxR_RCxR	Const_FSETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+fset__RCxR_RCxR	Const_FSET	nothing on sm_70 for URb
+fsetp__RCxR_RCxR	Const_FSETP	nothing on sm_70 for URb
 fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
+mufu__RUR_RU	MUFU	nothing on sm_70 for URb
 mufu_fp16__RR	MUFU	nothing on sm_70 for extract
-mufu_fp16__RU	MUFU	nothing on sm_70 for extract
+mufu_fp16__RU	MUFU	nothing on sm_70 for URb
 dadd__RRR_RR	DADD	nothing on sm_70 for Rc
 dadd__RRsI_RI	Imm_DADD	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO
-dadd__RRCx_RCx	Const_DADD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for URc
+dadd__RRU_RU	DADD	nothing on sm_70 for URc
 dfma__RsIR_RIR	Imm_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RCR_RCR	Const1_DFMA	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 dfma__RCxR_RCxR	Const1_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RRsI_RRI	Imm_DFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-dfma__RRCx_RRCx	Const1_DFMA	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+dfma__RRCx_RRCx	Const1_DFMA	nothing on sm_70 for URc
 dmul__RsIR_RI	Imm_DMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-dmul__RCxR_RCx	Const_DMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+dmul__RCxR_RCx	Const_DMUL	nothing on sm_70 for URb
 dsetp__RRR_RR	DSETP	nothing on sm_70 for Rc
 dsetp__RRsI_RI	Imm_DSETP	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO
-dsetp__RRCx_RCx	Const_DSETP	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+dsetp__RRCx_RCx	Const_DSETP	nothing on sm_70 for URc
+dsetp__RRU_RU	DSETP	nothing on sm_70 for URc
 al2p__RaRZ	AL2P	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ipa_	IPA_1	nothing on sm_70 for attr SCALE 4
 ipa_ur_	IPA_1	nothing on sm_70 for URa_offset SCALE 4
 out__EMIT_Rb	Imm_OUT	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 out__EMIT_Imm	Imm_OUT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+out__EMIT_URb	Imm_OUT	nothing on sm_70 for URb
 pixld_	I_PIXLD	nothing on sm_70 for mode
 flo__RuIR_RIR	Imm_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-flo__RCxR_RCxR	Const_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+flo__RCxR_RCxR	Const_FLO	nothing on sm_70 for URb
 i2i__RsIR_RIR	Imm_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-i2i__RCxR_RCxR	Const_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+i2i__RCxR_RCxR	Const_I2I	nothing on sm_70 for URb
 iadd3_imm__RsIR_RIR	IADD32I	nothing on sm_70 for Rc
 ushf__URuIUR_URIR	SHF_L_imm	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ushf__URURuI_URRI	SHF_L_imm	nothing on sm_70 for Sc
+iadd3_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for URb
 iadd3_x_noimm__RRR_RRR	IADD3	nothing on sm_70 for Pq
-iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pq
+iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for URb
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode
 imad__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 imad__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad__RRsI_RRI	Imm_IMAD	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-imad__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imad_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 imad_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_x__RRsI_RRI	Imm_IMAD	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-imad_x__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imad_wide__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_wide__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_wide__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
-imad_wide__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imad_wide_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_wide_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_wide_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
-imad_wide_x__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_wide_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imad_hi__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_hi__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_hi__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
-imad_hi__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imad_hi_x__RsIR_RIR	Imm_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_hi_x__RCxR_RCxR	Const1_IMAD	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 imad_hi_x__RCR_RCR	Const1_IMAD	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
-imad_hi_x__RRCx_RRCx	Const1_IMAD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imad_hi_x__RRCx_RRCx	Const1_IMAD	nothing on sm_70 for URc
 imnmx__RsIR_RIR	Imm_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-imnmx__RCxR_RCxR	Const_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+imnmx__RCxR_RCxR	Const_IMNMX	nothing on sm_70 for URb
 isetp__RsIR_RIR	Imm_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+isetp__RCxR_RCxR	Const_ISETP	nothing on sm_70 for URb
+lop3_lut__RUR_RUR	LOP3_LUT_BConst	nothing on sm_70 for URb
 lop3_lut__RuIR_RIR	LOP3_LUT_BImm	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 mov__RI	Imm_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-mov__RCx	Const_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+mov__RCx	Const_MOV	nothing on sm_70 for URb
 p2r__RsIR_RIR	Imm_P2R	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-p2r__RCxR_RCxR	Const_P2R	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+p2r__RCxR_RCxR	Const_P2R	nothing on sm_70 for URb
 popc__RuIR_RIR	Imm_POPC	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-popc__RCxR_RCxR	Const_POPC	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+popc__RCxR_RCxR	Const_POPC	nothing on sm_70 for URb
 prmt__RuIR_RIR	Imm_PRMT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 prmt__RCR_RCR	Const1_PRMT	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 prmt__RCxR_RCxR	Const1_PRMT	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 prmt__RRuI_RRI	Imm_PRMT	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-prmt__RRCx_RRCx	Const1_PRMT	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+prmt__RRCx_RRCx	Const1_PRMT	nothing on sm_70 for URc
 r2p__RIR	Imm_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-r2p__RCxR	Const_R2P	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+r2p__RCxR	Const_R2P	nothing on sm_70 for URb
 sel__RuIR_RIR	Imm_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-sel__RCxR_RCxR	Const_SEL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+sel__RCxR_RCxR	Const_SEL	nothing on sm_70 for URb
 vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	refused: Sc (the vabsdiff extra source - the sequence work is stage two)
+vabsdiff4__RUR_RUR	SImm_VABSDIFF4	nothing on sm_70 for URb
 vabsdiff__RRR_RRR	SImm_VABSDIFF	refused: Rb (the vabsdiff extra source - the sequence work is stage two)
 vabsdiff__RuIR_RIR	Imm_VABSDIFF	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+vabsdiff__RUR_RUR	SImm_VABSDIFF	nothing on sm_70 for URb
 vabsdiff__RRU_RRU	SImm_VABSDIFF	refused: Rb (the vabsdiff extra source - the sequence work is stage two)
+cctl__sUROffset	CCTL	nothing on sm_70 for Ra_URb
+cctl__uUROffset	CCTL	nothing on sm_70 for Ra_URb
+cctll__Ra_nonRz_UR	CCTLL	nothing on sm_70 for Ra_URb
+cctll__Ra_RZ_UR	CCTLL	nothing on sm_70 for Ra_URb
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ldg_uniform__Ra32	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ldg_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ldg_zd_uniform__Ra32	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-ldg_zd_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-red__RaNonRZ	I_RED	nothing on sm_70 for Ra
-red_uniform__Ra32	I_RED	nothing on sm_70 for Ra
-red_uniform__Ra64	I_RED	nothing on sm_70 for Ra
+cctlt__URb	CCTLT_IDX	nothing on sm_70 for URb
+ldg_uniform__RaRZ	I_LDG	nothing on sm_70 for Ra_URb
+ldg_uniform__Ra32	I_LDG	nothing on sm_70 for Ra_URb
+ldg_uniform__Ra64	I_LDG	nothing on sm_70 for Ra_URb
+ldg_zd_uniform__RaRZ	I_LDG	nothing on sm_70 for Ra_URb
+ldg_zd_uniform__Ra32	I_LDG	nothing on sm_70 for Ra_URb
+ldg_zd_uniform__Ra64	I_LDG	nothing on sm_70 for Ra_URb
+ldl_uniform_	I_LDL	nothing on sm_70 for Ra_URb
+red__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
+red_uniform__RaRZ	I_RED	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+red_uniform__Ra32	I_RED	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+red_uniform__Ra64	I_RED	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+stg_uniform__RaRZ	I_STG	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+stg_uniform__Ra32	I_STG	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+stg_uniform__Ra64	I_STG	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
+stl_uniform_	I_STL	refused: Ra_URc (the uniform register has no Pascal counterpart - a raw transfer reads the wrong register file)
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
 bar__RED_RR_RR	BAR_Red_a_b	nothing on sm_70 for IDENTICAL(Rb,Rc)

@@ -22,6 +22,8 @@ mod schedule;
 mod util;
 
 #[cfg(test)]
+mod probe_test;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, HashSet};

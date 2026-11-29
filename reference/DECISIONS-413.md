@@ -219,6 +219,14 @@ analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
 - **待验证**：op→RedOp 的裸值拷贝要求两侧 ADD 编码一致（Maxwell RedOp 位 [23-25]，实测 ADD 词 = 0x0；Turing op 位值待采——kbasic 的 RED 词全记录重解码时又见解码歧义变体：同词 python 列 red__RaNonRZ、Rust 选 red_uniform__RaRZ——RED/I_RED/RED_x 类族的域约束集合需一并理顺）。
 - 下一轮首项：采齐 Turing RED 词的 op 域值 + 判定裸拷贝是否成立；不成立则 rnd-vals 同型的值映射（把 ADD 的 Maxwell 值建表）。
 
+### RED 家族修通（本轮终）：三处叠加的静默错译一起清除
+
+1. **目标类纠正**：rules-sm61.tsv 的 `red__RaNonRZ I_RED` 改为 **`red__RaNonRZ RED`**（手工行）——寄存器地址形的目标是普通 RED（nvdisasm 锚 `RED.E.ADD [R2], R4` = 0xebf9000000000204：值 [0-7]、地址 [8-15]；原生 Pascal 配对即 `RED.E.ADD [R4], R6` 普通形）。机械映射选错的原因：RED/I_RED 解码歧义使语料命中数并列，字母序 I_RED 胜。map_sm61.py 的 pick() 已加地址风味判别（源名 'NonRZ'→寄存器地址候选、'RZ'→绝对形候选；候选 Ra 操作数类型的 Zero 前缀判 flavor），下次机械重生成时生效；**注意 map_sm61.py 全量重生成仍会冲掉手工行（iadd3-imm/lea_lo/bssy/ushf/lop3/ld-st 族等），重生成前必须备份并 diff**（本轮实测确认）。
+2. **ups 收窄**：analyze_rule61 的入口 drop 集原来把 M.UNIFORM_TYPES（uniform **寄存器**类型）连同 UniformPredicate 一起丢——red_uniform__RaRZ 的规则因此"通过"而**地址寄存器根本不在 move 里**（产出词在 R0 上做归约，静默错译！此前计入"3/7 全通过"的 warp_sum 正是吃了这条错规则）。收窄到 UniformPredicate 后：red_uniform__ 三对拒绝（诚实理由：Pascal 无 uniform 寄存器，裸拷会读错寄存器堆）、red__RaRZ 拒绝（[RZ+offset] 是绝对寻址，24 位地址对 20 位 uImm 截断——DECISIONS-413 two），共 31 条静默错规则翻成拒绝。
+3. **探针一致性**：analyze_rule61 轮循环的探针（失败原因提取用）没传 reg_relax——真实 Rule 经 reg_relax 通过了 Ra、死在 Ra_offset，探针却报 'type of Ra'（无处理器认领 → 24 轮空转）。探针改为与 analyze_rule 同构（reg_relax=True）后，red-offset0 处理器接手，red__RaNonRZ → RED **strict 轮直过**（Maxwell RED 的 Ra 也是 NonZeroRegister——类型相等，无需 relaxed）。
+4. **词级测试落地**（能失败）：`the_register_address_red_rule_moves_the_slots_the_anchor_names`——histo 语料词 0x000000070400798e（RED.E.ADD [R4], R7）过 apply_61 后断言值槽=R7、地址槽=R4、SM61 解码名=RED；`the_uniform_address_red_refuses`——red_uniform/red__RaRZ 无规则（拒绝）。附 Applied 衍生 Debug。
+5. **状态**：k_basic 7 kernel：saxpy、histo、half_dot 全函数翻译（3/7，成员换位：histo 进、warp_sum 出——其 RED 词解码为 red_uniform__RaRZ（uniform 地址形），诚拒绝，正确路径是序列降低（原生配对：地址先算进普通寄存器再 RED——DECISIONS"RED uniform 地址形的正确路径"节）；dbl（CALL）、block_sum（sts）、mathk（imad_wide）各钉原处。
+
 ### RED 槽位的最终定位（本轮收尾）
 
 - **op 值验证**：ADD 两侧编码一致（Turing op 位 [87-89]=0、Maxwell RedOp 位 [23-25]=0）——裸拷贝对 ADD 成立；其余 op 已钉 0 拒绝。

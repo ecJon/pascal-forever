@@ -234,3 +234,23 @@ red_uniform→I_RED 规则实测**地址/值槽互换**(nvdisasm 判读确立 Ma
 值 [0-7]、地址 [16-23],与 Turing 相反)——静默错译风险,规则回退为拒绝。同轮定位
 解码歧义(RED/I_RED 两个类都接受同一词,RedOp 表查找失败被静默跳过丢失区分约束)。
 两者一并修复为下一轮。ULDC/移位/BAR/重定位贯通等本轮其余产出保留。
+
+### 2026-11-29(续六):RED 家族修通,三处静默错译清除
+
+**已通**:①目标类纠正——`red__RaNonRZ` 的目标是普通 **RED**(寄存器地址形;锚
+`RED.E.ADD [R2], R4` = 0xebf9000000000204:值 [0-7]、地址 [8-15]),机械映射因解码
+歧义并列 + 字母序选了绝对形 I_RED,map_sm61.py 已加地址风味判别;②ups 收窄——入口
+drop 原来把 uniform **寄存器**类型一并丢,red_uniform 的"通过"规则地址根本不在 move
+里(在 R0 上归约的静默错译);收窄后 31 条静默错规则翻成诚实拒绝(red_uniform 无
+对应、red__RaRZ 的 [RZ+offset] 是 24 位绝对地址对 20 位 uImm);③探针一致性——轮
+循环的失败探针没传 reg_relax,报假因 'type of Ra' 而真因(Ra_offset)有处理器。
+**histo 全函数翻译通过**(词级测试钉槽位:histo 语料词过 apply_61 后值槽 R7、地址槽
+R4、解码 RED)。
+
+**状态**:3/7 全函数通过,成员换位——saxpy、**histo**、half_dot 进;warp_sum 出
+(其 RED 词是 uniform 地址形 [UR4],原吃错规则现诚拒绝;正确路径=序列降低:地址先
+算进普通寄存器再 RED,原生配对即此形)。dbl(CALL)、block_sum(sts)、mathk
+(imad_wide)各钉原处。
+
+**下一步**:warp_sum 的 uniform-RED 序列降低(原生配对已证)→ dbl 的 prec-div=false
+重建(或 CALL 机制)→ block_sum sts → mathk imad_wide → G1 复测(1070 实机对照)。
