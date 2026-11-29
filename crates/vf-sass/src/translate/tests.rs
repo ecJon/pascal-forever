@@ -1762,3 +1762,33 @@ fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
     assert!(crate::rule::find_rule_61("red_uniform__RaRZ", "I_RED").is_none());
     assert!(crate::rule::find_rule_61("red__RaRZ", "I_RED").is_none());
 }
+
+/// The shared-memory store's size: the Maxwell CInteger field ([48-50]) carries the byte-size
+/// code the Turing sz counts differently - the native sm_61 anchor `STS [R5], R0` =
+/// 0xef5c000000070500 carries CInteger 1 for the 32-bit form, where the Turing sz says 4. The
+/// move goes out as the scale4 arithmetic, pinned to the anchored 32-bit value; the earlier
+/// fmt32 drop made every 32-bit shared store an 8-bit one (the produced word's CInteger 0).
+#[test]
+fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
+    // block_sum's corpus record: STS [R7], R0, 32-bit (stride 1, sz 4)
+    let record: u128 = 0x004fe800000048000000000007007388;
+    let rule_idx = crate::rule::find_rule_61("sts__sImmOffset", "STS").expect("the sts rule is pre-computed");
+    let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the rule did not apply: {:?}", other),
+    };
+    // the Maxwell STS shape (the native anchor's layout): value R0 at [0-7], address R7 at
+    // [8-15], the predicate PT at [16-18]
+    assert_eq!(out & 0xff, 0, "the value slot does not carry R0");
+    assert_eq!((out >> 8) & 0xff, 7, "the address slot does not carry R7");
+    assert_eq!((out >> 16) & 7, 7, "the predicate is not PT");
+    // the size: CInteger [48-50] = 1 (32-bit), the native anchor's encoding
+    assert_eq!((out >> 48) & 7, 1, "CInteger does not carry the 32-bit size");
+    // an unanchored size refuses: sz 5 (64-bit) has no Maxwell anchor here
+    let sz_bits = 7u128 << 73;
+    let record64 = (record & !sz_bits) | (5 << 73);
+    assert!(matches!(
+        crate::rule::apply_61(rule_idx, record64, &|u| Some(u), &Some),
+        crate::rule::Applied::NotAllowed
+    ));
+}

@@ -427,7 +427,11 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     }
 
     // 4. Memory with stride
-    if STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0 {
+    // (The Pascal target skips the stride machinery: it assembles Volta classes, and its
+    // stride!=0 gate catches the UNSCALED shared-memory words too (they carry stride 1,
+    // nvdisasm). The sm_61 rule owns the form - its pin translates the stride-1 words and
+    // refuses the scaled ones at application.)
+    if STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0 && ctx.target_sm != 61 {
         return translate_stride(ctx, i, d, wait);
     }
 

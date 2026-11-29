@@ -227,6 +227,18 @@ analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
 4. **词级测试落地**（能失败）：`the_register_address_red_rule_moves_the_slots_the_anchor_names`——histo 语料词 0x000000070400798e（RED.E.ADD [R4], R7）过 apply_61 后断言值槽=R7、地址槽=R4、SM61 解码名=RED；`the_uniform_address_red_refuses`——red_uniform/red__RaRZ 无规则（拒绝）。附 Applied 衍生 Debug。
 5. **状态**：k_basic 7 kernel：saxpy、histo、half_dot 全函数翻译（3/7，成员换位：histo 进、warp_sum 出——其 RED 词解码为 red_uniform__RaRZ（uniform 地址形），诚拒绝，正确路径是序列降低（原生配对：地址先算进普通寄存器再 RED——DECISIONS"RED uniform 地址形的正确路径"节）；dbl（CALL）、block_sum（sts）、mathk（imad_wide）各钉原处。
 
+## G1 第十一轮：5/7 全函数通过（memory 尺寸框 + uniform-RED 序列）
+
+- **uniform-RED 序列降低落地**：`red_uniform__RaRZ`（warp_sum 的 `[UR4], R4` 浮点 atomicAdd）= 原生 Maxwell 配对——UR 家寄存器搬进相邻 pool 对（RED 从 [Ra:Ra+1] 读 64 位地址，两个无关家不必相邻），`red__RaNonRZ → RED` 规则携值/op/尺寸/谓词（两类在相同 record 位置命名这些字段——逐字段核对），地址槽覆写为 pool 对。旧拦截器瞄准已回退的 I_RED 规则（报 "no rule ... to I_RED"）。warp_sum 全函数通过。
+- **步 4 的 stride 门修**：`sts__sImmOffset` 在 STRIDED 集里、步 4 的 `OP_STRIDE != 0` 门把**未缩放**共享词（stride=1）也拦进 Volta 的 translate_stride——产出 Volta 形词不解码。Pascal 目标跳过该机制（它装配 Volta 类）；SM61 规则的 stride 钉 [1] 翻译未缩放形、缩放形在应用时拒绝。block_sum 全函数通过。
+- **memory 尺寸框（本轮最重要的静默错译清除）**：fmt32 分支原来把 ld/st 家族的 sz **丢掉**——16 位装载译成 32 位、32 位共享存储译成 8 位（CInteger 默认）。原生 sm_61 锚全采齐（scripts/nvcc-host.sh 逐个最小 kernel 构建，CCCL nv/target 缺失绕开）：
+  - 全局家族 **RAW**：`LDG.E.U16 R2, [R2]` = 0xeed2200000070202（LDInteger **2**）、`LDG.E` = 0xeed4200000070202（**4**）、`LDG.E.64` = 0xeed5200000070202（**5**）；`STG.E`/`STG.E.64` = 0xeedc200000070600 / 0xeedd200000070c02（CInteger 4/5）——即 Turing sz 自身值。钉 {2,4,5}（U8/S8/S16 无锚，拒绝）。
+  - 共享家族 **÷4**：`STS [R5], R0` = 0xef5c000000070500、`LDS.U.32 R2, [R5]` = 0xef4c100000090502 都带 CInteger **1**（32 位形，Turing sz=4）——scale4 算术（conv 5），钉 [4]。
+  - 生成器别名框：sco→StoreCacheOp/LoadCacheOp、sz→CInteger/LDInteger（贪心首配把 sco 配到尺寸字段、sz 无处可去）；fmt32 对这些目标排除 sz；成功路径统一改 conv + 钉。
+- **词级测试**：`the_shared_store_rule_moves_the_size_the_native_anchor_carries`（STS 产出词钉值/地址/Pt/CInteger=1，sz=5 拒绝）、`the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address`（uniform 记录过姊妹规则：值 R4、RedSize 3、地址落 pair）。
+- **状态**：**5/7 全函数通过**（saxpy、histo、warp_sum、half_dot、block_sum）。剩两处钉住：dbl（CALL——prec-div=false 重建路线已定性）、mathk（imad_wide__RsIR_RIR 的 64 位立即数乘——Maxwell 无 IMAD.WIDE，原生配对是 XMAD.MRG/CHI/PSL 六指令链（native mathk61.cubin /*01f8*/ 的 reg×reg 形采齐），逐词校准下一轮）。
+- **Python/Rust 解码分歧待查**：warp_sum 的 RED 全 record（0x000fe2000c11470400000004ff00798e）Rust 解码 red_uniform__RaRZ（与 nvdisasm 一致）、python M.load(75) 无匹配——两侧 sm75 表/解码器的 RED 家族约束不一致，入下一轮审计（validate_pascal_corpus 同型）。
+
 ### RED 槽位的最终定位（本轮收尾）
 
 - **op 值验证**：ADD 两侧编码一致（Turing op 位 [87-89]=0、Maxwell RedOp 位 [23-25]=0）——裸拷贝对 ADD 成立；其余 op 已钉 0 拒绝。

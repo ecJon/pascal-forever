@@ -496,6 +496,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 parts = [p.strip() for p in inner.split(',')]
                 tnames = ['constBank', 'immConstOffset'][:len(parts)]
                 extra_alias[k2] = 'ConstBankAddress2(%s)' % ','.join(tnames)
+    # The memory families' size and cache op: the Maxwell LDG/STG name them LDInteger/
+    # CInteger and LoadCacheOp/StoreCacheOp where the Turing classes say sz and sco - the
+    # same fields, the native sm_61 anchors carry the size RAW (LDG.E R2, [R2] =
+    # 0xeed4200000070202 and STG.E [R6], R0 = 0xeedc200000070600: LDInteger/CInteger 4,
+    # the Turing sz's own 32-bit value). The greedy first-fit pairs sco to the size field
+    # instead (both 3 bits) and leaves sz nowhere, so the aliases are written out.
+    if 'CInteger' in sb_keys:
+        extra_alias.update({'sco': 'StoreCacheOp', 'sz': 'CInteger'})
+    if 'LDInteger' in sb_keys:
+        extra_alias.update({'sco': 'LoadCacheOp', 'sz': 'LDInteger'})
     # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
     # can pick the wrong register slot (the atomics' address and value are both registers).
     alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
@@ -529,6 +539,24 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         sz_fid = fc.add(sa['sz'][0][0])
                         if not any(f == sz_fid for f, _ in r['allowed']):
                             r['allowed'].append((sz_fid, [0, 3]))
+                    # The memory sizes: the Maxwell size fields carry the Turing sz - the
+                    # global families RAW (the native sm_61 anchors: LDG.E.U16 R2, [R2] =
+                    # 0xeed2200000070202 carries LDInteger 2, LDG.E R2, [R2] =
+                    # 0xeed4200000070202 and STG.E [R6], R0 = 0xeedc200000070600 carry
+                    # LDInteger/CInteger 4 for the 32-bit form and LDG.E.64 R2, [R2] =
+                    # 0xeed5200000070202 and STG.E.64 [R12], R2 = 0xeedd200000070c02 carry
+                    # 5 for the 64-bit one - the Turing sz's own values), the shared
+                    # families by the scale4 arithmetic (STS [R5], R0 = 0xef5c000000070500
+                    # and LDS.U.32 R2, [R5] = 0xef4c100000090502 carry CInteger 1) - pinned
+                    # to the anchored values until the others are anchored (the fmt32 drop
+                    # made every 16-bit load a 32-bit one).
+                    if 'sz' in sa and ('CInteger' in sb_keys or 'LDInteger' in sb_keys):
+                        sz_fid = fc.add(sa['sz'][0][0])
+                        shared = sm75_name.startswith(('lds', 'sts'))
+                        r['moves'] = [(s, d, 5 if shared else c) if s == [sz_fid] else (s, d, c)
+                                      for s, d, c in r['moves']]
+                        if not any(f == sz_fid for f, _ in r['allowed']):
+                            r['allowed'].append((sz_fid, [4] if shared else [2, 4, 5]))
                     strategy = tag + ''.join('+' + n for n in notes)
                     return [r], strategy or 'stock'
                 # The probe mirrors analyze_rule's construction exactly (the reg_relax
@@ -623,9 +651,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         # Turing sz raw (U32 0 -> 0, F32.FTZ.RN 3 -> 3 - the native sm_61
                         # anchors 0xebf9000000000204 and 0xebf9000000370207), and dropping it
                         # here turned every float atomicAdd into an integer ADD. The pin to
-                        # the anchored values rides on the rule's success below.
+                        # the anchored values rides on the rule's success below. The memory
+                        # sizes are excluded too: the Maxwell size fields carry them (the
+                        # success-path pass below pins the anchored 32-bit value) - the drop
+                        # here made every 16-bit load a 32-bit one and every 32-bit shared
+                        # store an 8-bit one.
                         if key in ('fmt', 'sz') and e is not None \
-                                and not (key == 'sz' and a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS')):
+                                and not (key == 'sz' and (a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS')
+                                                          or 'CInteger' in sb_keys
+                                                          or 'LDInteger' in sb_keys)):
                             vals32 = [x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')]
                             if vals32:
                                 drop = drop + (key,)

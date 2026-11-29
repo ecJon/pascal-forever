@@ -254,3 +254,26 @@ R4、解码 RED)。
 
 **下一步**:warp_sum 的 uniform-RED 序列降低(原生配对已证)→ dbl 的 prec-div=false
 重建(或 CALL 机制)→ block_sum sts → mathk imad_wide → G1 复测(1070 实机对照)。
+
+### 2026-11-29(续七):5/7 全函数通过(uniform-RED 序列 + memory 尺寸框)
+
+**已通**:①uniform-RED 序列降低——`[UR4], R4` 浮点 atomicAdd 按原生 Maxwell 配对:UR
+家搬进相邻 pool 对(RED 从 [Ra:Ra+1] 读 64 位地址),`red__RaNonRZ→RED` 规则携
+值/op/尺寸/谓词(两类同 record 位置,逐字段核对),地址槽覆写——warp_sum 全函数通过;
+②步 4 stride 门——`OP_STRIDE != 0` 把未缩放共享词(stride=1)拦进 Volta 的
+translate_stride,Pascal 目标跳过该机制,SM61 规则钉 [1] 翻译——block_sum 全函数通过;
+③memory 尺寸框(静默错译清除)——fmt32 原来丢掉 ld/st 家族的 sz(16 位装载译成 32
+位、32 位共享存储译成 8 位)。原生 sm_61 锚采齐:全局家族 RAW(LDG.E.U16=2、LDG.E=4、
+LDG.E.64=5,STG.E=4、STG.E.64=5,即 Turing sz 自身值,钉 {2,4,5});共享家族 ÷4
+(STS/LDS 32 位形 CInteger=1,scale4 算术,钉 [4]);别名框 sco→StoreCacheOp/
+LoadCacheOp、sz→CInteger/LDInteger。
+
+**状态**:**5/7 全函数通过**(saxpy、histo、warp_sum、half_dot、block_sum)。剩:
+dbl(CALL——prec-div=false 重建路线)、mathk(imad_wide 的 XMAD.MRG/CHI/PSL 六指令
+链,原生 reg×reg 形已采)。
+
+**待查**:python/Rust 解码分歧——warp_sum 的 RED 全 record Rust 解码 red_uniform__RaRZ
+(与 nvdisasm 一致)、python 无匹配。
+
+**下一步**:mathk 的 WIDE 链(逐词校准)→ dbl 的 prec-div=false 重建 → 7/7 →
+G1 复测(1070 实机对照)。
