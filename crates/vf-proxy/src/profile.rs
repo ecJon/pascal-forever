@@ -82,7 +82,7 @@ struct SmLimits {
     max_blocks_per_sm: u32,
     /// Maximum warps per multiprocessor.
     max_warps_per_sm: u32,
-    /// Register allocation granularity (threads per allocation unit).
+    /// Register allocation granularity, in registers per thread (`warp_alloc_granularity_for`).
     warp_alloc_granularity: u32,
     /// Shared memory allocation granularity in bytes.
     smem_alloc_granularity: u32,
@@ -201,9 +201,26 @@ const FUNC_ATTR_SHARED_SIZE_BYTES: c_int = 1;
 const FUNC_ATTR_NUM_REGS: c_int = 4;
 
 /// `CU_DEVICE_ATTRIBUTE` values.
+const DEV_ATTR_MAX_THREADS_PER_MULTIPROCESSOR: c_int = 39;
+const DEV_ATTR_WARP_SIZE: c_int = 10;
 const DEV_ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: c_int = 81;
 const DEV_ATTR_MAX_REGISTERS_PER_MULTIPROCESSOR: c_int = 82;
 const DEV_ATTR_MAX_BLOCKS_PER_MULTIPROCESSOR: c_int = 106;
+
+/// Register allocation granularity, in registers per thread, for a device of `device_sm`.
+/// The occupancy model of `cuda_occupancy.h` 12.9.2 (`cudaOccRegAllocationGranularity`) rounds
+/// the registers of a warp (`numRegs * warpSize`) up to 256 on every architecture it supports
+/// (majors 3, 5, 6, 7, 8, 9, 10 and 12) — 8 per thread, on Pascal (major 6) as on Volta. Not a
+/// device attribute; what a kernel is really allocated is seen in the occupancy API (built on
+/// this model) and at a launch. Earlier here: 4 for sm_61, with no source.
+fn warp_alloc_granularity_for(device_sm: u32) -> u32 {
+    match device_sm {
+        // Both targets of the layer: 256 registers per warp is 8 per thread.
+        61 | 70 => 8,
+        // The profiler runs where the layer runs; the model is the same everywhere.
+        _ => 8,
+    }
+}
 
 /// Query the device limits from the driver. Called once at profiler initialization.
 fn query_device_limits() -> Option<SmLimits> {
@@ -221,14 +238,18 @@ fn query_device_limits() -> Option<SmLimits> {
     let shared_mem = query(DEV_ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR)?;
     let regs = query(DEV_ATTR_MAX_REGISTERS_PER_MULTIPROCESSOR)?;
     let max_blocks = query(DEV_ATTR_MAX_BLOCKS_PER_MULTIPROCESSOR)?;
-    // Max warps: 64 on V100, not a device attribute; use the known value.
-    // Max threads per multiprocessor / 32 would be it, but we know it is 64 (2048 threads).
-    let max_warps = 64u32;
-    // The allocation granularities are not device attributes. The register allocation
-    // granularity the programming guide's occupancy table gives: 4 threads per unit on Pascal
-    // (sm_6x), 8 on Volta (sm_70). The shared-memory granularity is the stock V100 value,
-    // kept until measured on the device (the profiler's numbers only, not correctness).
-    let warp_alloc_granularity = if super::config().policy.device_sm == 61 { 4 } else { 8 };
+    // Max warps: the resident threads of a multiprocessor (attribute 39) per its warp size
+    // (attribute 10). 64 on Volta and on Pascal; read from the device, with 64 kept for an
+    // answer that cannot be had.
+    let max_warps = query(DEV_ATTR_MAX_THREADS_PER_MULTIPROCESSOR)
+        .zip(query(DEV_ATTR_WARP_SIZE))
+        .map(|(threads, warp)| threads / warp)
+        .filter(|warps| *warps > 0)
+        .unwrap_or(64);
+    // The allocation granularities are not device attributes (warp_alloc_granularity_for). The
+    // shared-memory granularity of `cuda_occupancy.h` (`cudaOccSMemAllocationGranularity`) is
+    // 256 bytes on majors 3, 5, 6 and 7 (128 on 8 and later): the same for both targets here.
+    let warp_alloc_granularity = warp_alloc_granularity_for(super::config().policy.device_sm);
     log::info(format_args!(
         "profiling: device SM limits: shared_mem={shared_mem} regs={regs} max_blocks={max_blocks} max_warps={max_warps}"
     ));
@@ -238,7 +259,7 @@ fn query_device_limits() -> Option<SmLimits> {
         max_blocks_per_sm: max_blocks,
         max_warps_per_sm: max_warps,
         warp_alloc_granularity,
-        smem_alloc_granularity: 256, // sm_70: shared memory allocated in units of 256 bytes
+        smem_alloc_granularity: 256, // majors 3, 5, 6, 7 of cudaOccSMemAllocationGranularity
     })
 }
 
@@ -836,6 +857,27 @@ mod tests {
         );
         assert_eq!(format!("{}", CodeOrigin::CacheHit), "cache-hit");
         assert_eq!(format!("{}", CodeOrigin::Unknown), "unknown");
+    }
+
+    #[test]
+    fn pascal_register_allocation_follows_the_toolkit_occupancy_model() {
+        // cuda_occupancy.h 12.9.2 (cudaOccRegAllocationGranularity) rounds a warp's registers
+        // (`numRegs * warpSize`) up to 256 on major 6 as on major 7: 8 per thread. At 42
+        // registers a thread in 128-thread blocks, 8 per thread allocates 48, 1536 a warp, 10
+        // warps a subpartition of 16384, 10 blocks; 4 per thread would allocate 44, 1408 a
+        // warp, 11 warps, 11 blocks — a block of the launch the layer's own model would call
+        // resident that the driver can refuse.
+        assert_eq!(warp_alloc_granularity_for(61), 8);
+        assert_eq!(warp_alloc_granularity_for(70), 8);
+        let mut limits = SmLimits::v100_defaults();
+        limits.warp_alloc_granularity = warp_alloc_granularity_for(61);
+        let attrs = FuncAttrs {
+            num_regs: 42,
+            static_smem_bytes: 0,
+            max_threads_per_block: 1024,
+        };
+        let occ = compute_occupancy(&attrs, 0, 128, &limits);
+        assert_eq!(occ.by_registers, 10, "48 allocated registers a thread, 1536 a warp");
     }
 
     #[test]
