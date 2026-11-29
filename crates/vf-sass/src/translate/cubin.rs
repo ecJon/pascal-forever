@@ -210,7 +210,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         fd.scratch_need = fd.scratch_need.max(3)
                     }
                     super::ampere::Operation::Pack => {
-                        fd.needs_pool |= fd.src[*i].op_or(crate::generated::fields::OP_RC, 255) != 255
+                        if fd.src[*i].op_or(crate::generated::fields::OP_RC, 255) != 255 {
+                            fd.pool_need = fd.pool_need.max(2);
+                        }
                     }
                 }
             }
@@ -221,15 +223,21 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             Ok(mut fd) => {
                 // The Pascal lowerings that take registers of the pool: the multiply-add
                 // chains (the merge scratch, and the addend's when it comes from the constant
-                // bank) and the three-input FADD. Without the pool the sequences have nowhere
-                // to go, and the placement does not know to leave any.
-                if opts.target_sm == 61
-                    && fd
+                // bank) and the three-input FADD; and the wide chain, whose nine temporaries
+                // and multiplier take ten (the wide IMAD is native on Volta, so this is the
+                // Pascal target's own need). Without the pool the sequences have nowhere to
+                // go, and the placement does not know to leave any.
+                if opts.target_sm == 61 {
+                    if fd
                         .src
                         .iter()
                         .any(|d| matches!(d.name, "imad__RCR_RCR" | "imad__RRC_RRC" | "fadd__RRR_RR"))
-                {
-                    fd.needs_pool = true;
+                    {
+                        fd.pool_need = fd.pool_need.max(2);
+                    }
+                    if fd.src.iter().any(|d| d.name.starts_with("imad_wide")) {
+                        fd.pool_need = fd.pool_need.max(super::pascal::WIDE_CHAIN_POOL);
+                    }
                 }
                 functions.insert(si, fd);
                 report.push((name, None));
@@ -443,7 +451,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                             b.top + 1,
                             &[],
                             &[],
-                            false,
+                            0,
                             saves,
                             false,
                             0,
@@ -509,11 +517,16 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         all.dedup();
                         all.into_iter().filter(|u| !homed_set.contains(u)).collect()
                     };
+                    let pool_need = fs
+                        .iter()
+                        .map(|f| if borrow_level != 2 { f.pool_need } else { 0 })
+                        .max()
+                        .unwrap_or(0);
                     let placed = placement(
                         fs.iter().map(|f| f.highest).max().unwrap() + 1,
                         &uniform_for_placement,
                         &pairs_for_placement,
-                        fs.iter().any(|f| f.needs_pool) && borrow_level != 2,
+                        pool_need,
                         saves,
                         fs.iter().any(|f| f.needs_lane),
                         fs.iter().map(|f| f.scratch_need).max().unwrap_or(0),
@@ -524,7 +537,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     )?;
                     let (
                         mut place,
-                        pool,
+                        pool_at,
                         save,
                         lane,
                         kept,
@@ -535,6 +548,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         kept_rows_base,
                         hold_at,
                     ) = placed;
+                    let pool = pool_at.map(|at| (at, pool_need));
                     // Merge the borrowed homes into the placement map.
                     for (&u, &r) in &homes {
                         place.insert(u, r);
@@ -581,7 +595,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                         let f = &fs[0];
                         let count = result.iter().map(|(_, tr)| tr.count).max().unwrap_or(0);
                         let n_homes = borrowed.as_ref().map_or(0, |b| b.homes.len());
-                        let pool_count = if f.needs_pool && borrow_level != 2 { 2 } else { 0 };
+                        let pool_count = if borrow_level != 2 { f.pool_need } else { 0 };
                         let gu = if gave_up.is_empty() { "-".to_string() } else { gave_up.join("; ") };
                         eprintln!(
                             "  registers\t{}\t{}\t{}\tlevel {}\tuniform {}\thomed {}\tpool {}\tsaves {}\theld {}\tproducts {}\tgave up: {}",
@@ -1004,8 +1018,8 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
     let mut lives: Option<Vec<LifeEntry>> = if want_map { Some(Vec::new()) } else { None };
 
     // Update the container
-    let mut counts: HashMap<u32, u32> = HashMap::new();
-    let mut frames: HashMap<u32, u32> = HashMap::new();
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut frames: HashMap<String, u32> = HashMap::new();
     let mut symbols = symbols;
 
     for &si in &texts {
@@ -1035,9 +1049,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             }
             e.sections[si].data = tr.code.clone();
             e.sections[si].info = (tr.count << 24) | (e.sections[si].info & 0xffffff);
-            counts.insert(e.sections[si].info & 0xffffff, tr.count);
+            counts.insert(name.clone(), tr.count);
             if tr.frame_bytes > 0 {
-                frames.insert(e.sections[si].info & 0xffffff, tr.frame_bytes);
+                frames.insert(name.clone(), tr.frame_bytes);
             }
             let info_name = format!(".nv.info.{}", name);
             if let Some(ii) = e.section(&info_name) {
@@ -1213,34 +1227,72 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
 
     // Update global info
     if let Some(ii) = e.section(".nv.info") {
+        // The register count of a function (attr 0x2f) and its frame size (0x11, 0x12): one
+        // entry per function, the function named by the index of its FUNC symbol in the
+        // symbol table (the native anchors: wide1261's entry is (6, 16), symbol 6 `wide`;
+        // saxpy61's (5, 8), symbol 5 `saxpy`). The count was read by the section index the
+        // old write keyed it by - `e.sections[si].info & 0xffffff`, the shndx of the
+        // function's own `.nv.info` - which matches the symbol index only by accident of
+        // the layout: a relaid-out cubin (every corpus, the bisect images) has the entry's
+        // index sit at a section of another title, and the counts landed in one another's
+        // entries (the translated saxpy's words name R16 under the source count of 10 -
+        // the hardware answers 715). The function here is the name its symbol carries.
+        let mut written: HashSet<(String, u8)> = HashSet::new();
         let d = &mut e.sections[ii].data;
-        let mut raised: HashSet<(u32, u8)> = HashSet::new();
         let mut pos = 0;
         while pos + 4 <= d.len() {
             let fmt = d[pos];
             let attr = d[pos + 1];
             let val = u16::from_le_bytes(d[pos + 2..pos + 4].try_into().unwrap()) as usize;
-            if fmt == 4 && attr == 0x2f && pos + 12 <= d.len() {
+            if fmt == 4 && pos + 12 <= d.len() && matches!(attr, 0x2f | 0x11 | 0x12 | 0x23) {
                 let symbol = u32::from_le_bytes(d[pos + 4..pos + 8].try_into().unwrap());
-                if let Some(&count) = counts.get(&symbol) {
-                    d[pos + 8..pos + 12].copy_from_slice(&count.to_le_bytes());
-                }
-            }
-            // The frame of a function: more by the frame the translation added (level 3).
-            if fmt == 4 && (attr == 0x11 || attr == 0x12 || attr == 0x23) && pos + 12 <= d.len() {
-                let symbol = u32::from_le_bytes(d[pos + 4..pos + 8].try_into().unwrap());
-                if let Some(&frame) = frames.get(&symbol) {
-                    let old = u32::from_le_bytes(d[pos + 8..pos + 12].try_into().unwrap());
-                    d[pos + 8..pos + 12].copy_from_slice(&(old + frame).to_le_bytes());
-                    raised.insert((symbol, attr));
+                let named = symbols
+                    .get(symbol as usize)
+                    .filter(|s| s.info & 0xf == 2)
+                    .map(|s| s.name.clone());
+                if let Some(name) = named {
+                    match attr {
+                        0x2f => {
+                            if let Some(&count) = counts.get(&name) {
+                                d[pos + 8..pos + 12].copy_from_slice(&count.to_le_bytes());
+                                written.insert((name, 0x2f));
+                            }
+                        }
+                        frame => {
+                            if let Some(&frame_bytes) = frames.get(&name) {
+                                let old = u32::from_le_bytes(d[pos + 8..pos + 12].try_into().unwrap());
+                                d[pos + 8..pos + 12].copy_from_slice(&(old + frame_bytes).to_le_bytes());
+                                written.insert((name, frame));
+                            }
+                        }
+                    }
                 }
             }
             pos += if fmt == 4 { 4 + val } else { 4 };
         }
-        // Check that every function with a frame has both 0x11 and 0x12 raised.
-        for &symbol in frames.keys() {
-            if !raised.contains(&(symbol, 0x11)) || !raised.contains(&(symbol, 0x12)) {
-                return Err("a frame was added to a function that has no frame attributes to raise".into());
+        // The functions whose entries the file does not carry (a kernel of another layout's
+        // list, or a function with a frame and no frame entry of its own): one is appended,
+        // named by the index of its FUNC symbol. The frame value of an appended entry is
+        // the frame the translation added: the file carried no size of its own to raise.
+        let d = &mut e.sections[ii].data;
+        for (name, &count) in &counts {
+            if !written.contains(&(name.clone(), 0x2f))
+                && let Some(index) = symbols.iter().position(|s| s.info & 0xf == 2 && s.name == *name)
+            {
+                d.extend_from_slice(&[0x04, 0x2f, 0x08, 0x00]);
+                d.extend_from_slice(&(index as u32).to_le_bytes());
+                d.extend_from_slice(&count.to_le_bytes());
+            }
+        }
+        for (name, &frame_bytes) in &frames {
+            for attr in [0x11u8, 0x12] {
+                if !written.contains(&(name.clone(), attr))
+                    && let Some(index) = symbols.iter().position(|s| s.info & 0xf == 2 && s.name == *name)
+                {
+                    d.extend_from_slice(&[0x04, attr, 0x08, 0x00]);
+                    d.extend_from_slice(&(index as u32).to_le_bytes());
+                    d.extend_from_slice(&frame_bytes.to_le_bytes());
+                }
             }
         }
     }

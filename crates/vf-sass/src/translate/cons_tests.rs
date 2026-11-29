@@ -15,7 +15,7 @@ fn records(bytes: &[u8]) -> Vec<(String, usize, u128)> {
             continue;
         }
         for (r, chunk) in s.data.as_chunks::<16>().0.iter().enumerate() {
-            let word = u128::from_le_bytes((*chunk).as_slice().try_into().unwrap());
+            let word = u128::from_le_bytes(chunk.as_slice().try_into().unwrap());
             out.push((s.name.clone(), 16 * r, word));
         }
     }
@@ -555,11 +555,17 @@ fn the_const_bank_rules_shift_the_parameter_area() {
         84,
         "histo's c[0x0][0x170] must come out c[0x0][0x154]: 0x{produced:016x}"
     );
-    // Below the parameter area the address passes as it is: the system area is the two
-    // generations' shared one (the native Maxwell reads blockDim at c[0x0][0x8], where
-    // the Turing words read it too). The saxpy record with its address patched to the
-    // boundary and below - through the rule's own addr field id (the conv-8 move's second
-    // half: the generator emits the bank half first, the addr half second).
+    // Below the parameter area is the system area, and it is not the two generations'
+    // shared one: the Maxwell keeps the six dimensions a word higher than the Turing
+    // (blockDim.x the saxpys: Turing c[0x0][0x0], Maxwell c[0x0][0x8]; blockDim.y/z and
+    // gridDim.x/y/z the dimy/dimz/gridx/gridy/gridz native builds: Turing 0x4/0x8/0xc/
+    // 0x10/0x14, Maxwell 0xc/0x10/0x14/0x18/0x1c) and reads the stack setup at 0x20 where
+    // the Turing words say 0x28 (every native sm_61 kernel's `MOV R1, c[0x0][0x20]`).
+    // The word 8 of Turing (0x20, the frame walk of __noinline__ calls - k_pairs) has no
+    // Maxwell counterpart anchored: native Maxwell call code reads no frame constant, and
+    // the word passes as it is, a named limit. The saxpy record with its address patched -
+    // through the rule's own addr field id (the conv-8 move's second half: the generator
+    // emits the bank half first, the addr half second).
     let r = crate::generated::pascal::SM61_RULES[idx];
     let conv8: Vec<u16> = crate::generated::pascal::SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize]
         .iter()
@@ -570,8 +576,12 @@ fn the_const_bank_rules_shift_the_parameter_area() {
     let addr_fid = conv8[1];
     let patch = |word: u128, addr: u64| crate::field::put61(addr_fid, word, addr);
     for (addr, want, what) in [
-        (2u64, 2u64, "c[0x0][0x8], the system area"),
-        (87, 87, "c[0x0][0x15c], the word below the area"),
+        (0u64, 2u64, "c[0x0][0x0], blockDim.x, comes out c[0x0][0x8]"),
+        (2u64, 4u64, "c[0x0][0x8], blockDim.z, comes out c[0x0][0x10]"),
+        (3u64, 5u64, "c[0x0][0xc], gridDim.x, comes out c[0x0][0x14]"),
+        (8u64, 8u64, "c[0x0][0x20], the frame walk, stays (no Maxwell anchor)"),
+        (10u64, 8u64, "c[0x0][0x28], the stack setup, comes out c[0x0][0x20]"),
+        (87, 87, "c[0x0][0x15c], the word below the area, no anchor, stays"),
         (88, 80, "c[0x0][0x160], the area's first word"),
     ] {
         let produced = match apply_61(idx, patch(record(".text.saxpy", 0x40), addr), &reg, &Some) {
@@ -580,6 +590,26 @@ fn the_const_bank_rules_shift_the_parameter_area() {
         };
         assert_eq!(((produced as u64 >> 20) & 0x7ffff), want, "{what}: 0x{produced:016x}");
     }
+    // And a word of another bank passes whole: a pool of bank 2 (dbl's DFMA c[0x2][0x0],
+    // k_fit's c[0x4][0x0]) is the cubin's own layout - the bank half comes out 2 and the
+    // address takes no shift (the address half reads the word's bank; the bank half is a
+    // bank number, not an address - through the helper it would come out another bank).
+    let bank_fid = conv8[0];
+    let patched = {
+        let w = record(".text.saxpy", 0x40);
+        let addr_fid = conv8[1];
+        crate::field::put61(bank_fid, crate::field::put61(addr_fid, w, 0), 2)
+    };
+    let produced = match apply_61(idx, patched, &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the bank-2 word did not apply: {other:?}"),
+    };
+    assert_eq!((produced >> 34) & 0x1f, 2, "the bank stays 2: 0x{produced:016x}");
+    assert_eq!(
+        (produced >> 20) & 0x3fff,
+        0,
+        "the pool's first word takes no shift: 0x{produced:016x}"
+    );
 }
 
 /// The hand lowerings' const-bank words read the parameters where the Maxwell driver
@@ -628,14 +658,28 @@ fn the_sm61_const_words_read_the_maxwell_parameter_area() {
     );
     assert_eq!((w >> 47) & 1, 1, "writeCC: 0x{w:016x}");
     assert_eq!(w, 0x4c10800005270004, "the anchor's word with this word's registers");
-    // The system area and the area below pass as they are.
-    // histo 0x000's first word: the imad__RRC_RRC pool load of c[0x0][0x28] (10 words) -
-    // below the area, it moves as it was.
+    // The system area is not the two generations' shared one: the Maxwell keeps the six
+    // dimensions a word higher (the dimy/dimz/gridx/gridy/gridz native anchors: Turing
+    // c[0x0][0x4/0x8/0xc/0x10/0x14], Maxwell c[0x0][0xc/0x10/0x14/0x18/0x1c]; blockDim.x
+    // the saxpys: Turing c[0x0][0x0], Maxwell c[0x0][0x8]) and the stack setup R1 loads
+    // reads from 0x20 where the Turing words say 0x28 (every native sm_61 kernel's
+    // `MOV R1, c[0x0][0x20]` against every Turing kernel's `c[0x0][0x28]`).
+    // histo 0x000's first word: the imad__RRC_RRC load of the stack setup, c[0x0][0x28]
+    // (10 words) -> c[0x0][0x20] (8 words).
     let w = words_of("histo", ".text.histo", 0x0)[0];
-    assert_eq!((w >> 20) & 0x3fff, 10, "c[0x0][0x28] stays (10 words): 0x{w:016x}");
-    // block_sum 0x090: the uldc of c[0x0][0x0] stays the bank's first word.
+    assert_eq!(
+        (w >> 20) & 0x3fff,
+        8,
+        "c[0x0][0x28] comes out c[0x0][0x20] (8 words): 0x{w:016x}"
+    );
+    // block_sum 0x090: the uldc of c[0x0][0x0] (blockDim.x through the uniform bank: the
+    // loop that follows divides it by two) comes out c[0x0][0x8] (2 words).
     let w = words_of("block_sum", ".text.block_sum", 0x90)[0];
-    assert_eq!((w >> 20) & 0x3fff, 0, "c[0x0][0x0] stays: 0x{w:016x}");
+    assert_eq!(
+        (w >> 20) & 0x3fff,
+        2,
+        "c[0x0][0x0] comes out c[0x0][0x8] (2 words): 0x{w:016x}"
+    );
     // warp_sum 0x190: the uldc pair of the Turing c[0x0][0x168]/[0x16c] (90/91 words,
     // Sa_addr 360 bytes) comes out c[0x0][0x148]/[0x14c] (82/83 words).
     let words = words_of("warp_sum", ".text.warp_sum", 0x190);

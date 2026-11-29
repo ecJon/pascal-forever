@@ -611,16 +611,18 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     # The raw move would have every executed kernel read its parameters
                     # 0x20 bytes off. The ConstBankAddress2 move takes conv 8 (the param
                     # shift: a value of 0x58 words = 0x160 bytes or above shifts down 8
-                    # words = 0x20 bytes; below is the system area, which the two
-                    # generations share - the native Maxwell reads blockDim at
-                    # c[0x0][0x8], where the Turing words read it too). The conv rides
-                    # both halves of the move (the bank's values are all far below the
-                    # area and pass unchanged); it cannot see the bank, but the corpora's
-                    # words of another bank (dbl's DFMA c[0x2][0x0], mathk's c[0x2] and
-                    # the uldc's c[0x4]) all read below the area and pass - a word of
-                    # another bank inside the window is unobserved, and the hand
-                    # lowerings keep such banks raw through cbank_addr61's bank argument
-                    # (the translator's pascal.rs, the shared implementation).
+                    # words = 0x20 bytes; below is the system area, whose anchored
+                    # entries cbank_addr61 moves too - the six dimensions a word higher,
+                    # the stack setup a word lower; the anchors are named there). The
+                    # conv rides both halves of the move, and the rule (rule.rs's
+                    # apply_61) tells the halves apart by their order - the bank half
+                    # first, the address half second - so the address half reads the
+                    # word's bank (a pool of another bank, dbl's DFMA c[0x2][0x0] or
+                    # k_fit's c[0x4][0x0], passes whole) and the bank half passes as it
+                    # is: through the helper a bank number would be taken for an address
+                    # of the bank 0, and the output would name another bank. The hand
+                    # lowerings go through the same helper's bank argument (the
+                    # translator's pascal.rs, the shared implementation).
                     if any(k2.startswith('ConstBankAddress2(') for k2 in sb_keys):
                         for kk, (fields, kind, op) in sa.items():
                             if not kk.startswith('ConstBankAddress2(') or kk in r['dropped']:

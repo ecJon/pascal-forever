@@ -169,7 +169,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let rd = d.op_or(OP_RD, 255);
             let pg = d.op_or(OP_PG, 7);
             let pgb = ((pg as u64) & 7) << 16;
-            let temps_base = ctx.pool(9)?;
+            let temps_base = ctx.pool(super::pascal::WIDE_CHAIN_TEMPS)?;
             let temps9 = [
                 temps_base,
                 temps_base + 1,
@@ -897,7 +897,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let signed = fmt == 1;
-            let temps_base = ctx.pool(9)?;
+            // the pool's registers in one call: the nine temporaries of the chain, and,
+            // above them, the register that holds B - the multiplier, which must be
+            // outside the temporaries the chain writes (the multiplier is read back by
+            // every product word; `the_wide_chains_multiplier_is_no_destination_of_the_chain`
+            // pins it).
+            let base = ctx.pool(super::pascal::WIDE_CHAIN_POOL)?;
+            let temps_base = base;
             let temps9 = [
                 temps_base,
                 temps_base + 1,
@@ -909,7 +915,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 temps_base + 7,
                 temps_base + 8,
             ];
-            let s = ctx.pool(1)?;
+            let s = base + super::pascal::WIDE_CHAIN_TEMPS;
             let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
             // The chain only; the fold's carry flag follows the Turing word's own Pu/Pp:
             // the fold's first word writes the flag only when the word writes a carry (Pu)
@@ -1042,13 +1048,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     urc
                 )));
             }
-            let _rd = ctx.r(d.op_or(OP_URD, 63))?;
+            // the destination uniform's home is looked up (its side effects the same as
+            // the source's), then both fields carry the source's home
+            ctx.r(d.op_or(OP_URD, 63))?;
             let r = ctx.r(d.op_or(OP_URA, 63))?;
             let w = 0x1c00_0000_0000_0000u64
                 | r as u64
                 | (r as u64) << 8
                 | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
-                | ((u64::from(d.op_or(OP_SB, 0))) << 20);
+                | ((d.op_or(OP_SB, 0) as u64) << 20);
             return Ok(vec![Item::new(w as u128, i, "uiadd3->IADD32I", true)]);
         }
         // The uniform-register flavor of the carry add (the iadd3_x_noimm__RUR_RUR): the
@@ -1486,16 +1494,19 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
         }
         let r = ctx.r(urd)?;
         let mut out = vec![];
-        let mut ops = guard.clone();
-        ops.push(("Rd", assemble::OpVal::Int(r)));
-        ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
-        ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4)));
-        out.push(Item::new(
-            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?,
-            i,
-            "constant",
-            true,
-        ));
+        // the word the bytes sit in: the Maxwell address the shared helper makes of it
+        // (cbank_addr61 - the parameter and system areas move; the 32/64-bit path below
+        // goes through the same lower)
+        let mov_word: u128 = if ctx.target_sm == 61 {
+            super::pascal::lower_mov_const(r, ctx.p(upg)?, sa_bank, sa_addr / 4).into()
+        } else {
+            let mut ops = guard.clone();
+            ops.push(("Rd", assemble::OpVal::Int(r)));
+            ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
+            ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4)));
+            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?
+        };
+        out.push(Item::new(mov_word, i, "constant", true));
         let up = 32 - bits - 8 * at;
         if up > 0 {
             let mut ops2 = guard.clone();

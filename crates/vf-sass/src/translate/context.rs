@@ -25,8 +25,11 @@ pub(super) struct Ctx<'a> {
     pub(super) target_sm: u32,
     pub(super) dec70: &'a mut Decoder,
     pub(super) place: &'a HashMap<u32, u32>,
-    /// The first of the two registers of the pool (`Ctx::pool`), if the function has them.
+    /// The first of the registers of the pool (`Ctx::pool`), if the function has them.
     pub(super) pool_at: Option<u32>,
+    /// How many of them the placement reserved: a `pool` call wider than this refuses
+    /// rather than write into the registers placed after the pool.
+    pub(super) pool_reserved: u32,
     /// The first of the registers to save predicates in, if the function has any.
     pub(super) save_at: Option<u32>,
     /// The register that holds the lane of the thread (0 to 31) all through the function.
@@ -192,10 +195,13 @@ impl Ctx<'_> {
         }
         borrow.victims_at(i, width, &self.given)
     }
-    /// The first of the two registers that the sequences of the translation compute into. Each
+    /// The first of the registers that the sequences of the translation compute into. Each
     /// sequence writes what it needs of them and reads it before it ends, and an instruction that
     /// reads them late is waited for (`late`): one pair serves every sequence. `width` 1: the
-    /// sequence writes the first one only.
+    /// sequence writes the first one only. A `width` the placement did not reserve
+    /// (`pool_reserved`) refuses: the registers past the reservation are placed (the homes
+    /// after the pool, the saves, the lane) and a sequence that wrote them would overwrite
+    /// live values - the mis-translation a wide chain produced once.
     pub(super) fn pool(&mut self, width: u32) -> Result<u32, Refused> {
         if self.pool_at.is_none() && self.borrow.is_some() {
             // Borrowed for this instruction: `take`. What the sequence writes first waits for
@@ -211,10 +217,10 @@ impl Ctx<'_> {
             }
             let msg = format!(
                 "no {} nothing at 0x{:x}",
-                if width == 1 {
-                    "register holds"
-                } else {
-                    "two registers side by side hold"
+                match width {
+                    1 => "register holds".to_string(),
+                    2 => "two registers side by side hold".to_string(),
+                    n => format!("{n} registers side by side hold"),
                 },
                 16 * self.at
             );
@@ -223,8 +229,19 @@ impl Ctx<'_> {
             self.pool_width.insert(self.at, width);
             return Ok(r);
         }
-        self.pool_at
-            .ok_or_else(|| Refused("a sequence that needs registers in a function that was not given any".into()))
+        if let Some(at) = self.pool_at {
+            if width > self.pool_reserved {
+                return Err(Refused(format!(
+                    "the sequence at 0x{:x} takes {width} registers of the pool: {} are reserved",
+                    16 * self.at,
+                    self.pool_reserved
+                )));
+            }
+            return Ok(at);
+        }
+        Err(Refused(
+            "a sequence that needs registers in a function that was not given any".into(),
+        ))
     }
     /// The register that holds the lane of the thread (0 to 31): all through the function,
     /// or at level 3 one taken at the instruction.
@@ -304,15 +321,22 @@ impl Ctx<'_> {
         }
         let r = self.take(1, None)?;
         self.base_reg = Some(r);
-        let word = assemble::assemble(
-            "mov__RCR_RC",
-            &[
-                ("Rd", assemble::OpVal::Int(r)),
-                ("Sb_bank", assemble::OpVal::Int(0)),
-                ("Sb_addr", assemble::OpVal::Int(0x28 / 4)),
-            ],
-        )
-        .ok_or_else(|| Refused("cannot assemble MOV for frame top".into()))?;
+        // the Turing stack top c[0x0][0x28]: the Maxwell keeps it at 0x20 (the system map
+        // of cbank_addr61, whose lower the Pascal target goes through; the sm_70 word is
+        // the Volta ABI's own)
+        let word: u128 = if self.target_sm == 61 {
+            super::pascal::lower_mov_const(r, 7, 0, 0x28 / 4).into()
+        } else {
+            assemble::assemble(
+                "mov__RCR_RC",
+                &[
+                    ("Rd", assemble::OpVal::Int(r)),
+                    ("Sb_bank", assemble::OpVal::Int(0)),
+                    ("Sb_addr", assemble::OpVal::Int(0x28 / 4)),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble MOV for frame top".into()))?
+        };
         items.push(Item::new(word, i, "mem: base", true));
         Ok(r)
     }

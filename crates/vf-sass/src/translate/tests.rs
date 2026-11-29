@@ -43,7 +43,7 @@ fn a_batch_does_not_become_marks_of_reuse() {
 fn a_product_has_seventeen_registers() {
     for base in [10u32, 11] {
         let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, true, None, &[], &[]).unwrap();
+            placement(base, &[], &[], 0, 0, true, MATRIX_SCRATCH, true, None, &[], &[]).unwrap();
         let (lane, kept, gathered, scratch) = (lane.unwrap(), kept.unwrap(), gathered.unwrap(), scratch.unwrap());
         assert_eq!(free - base, 1 + KEPT + GATHERED + MATRIX_SCRATCH);
         assert!(gathered % 2 == 0 && scratch % 2 == 0);
@@ -241,7 +241,7 @@ fn the_schedule_goes_on_through_a_label() {
 fn loads_alone_keep_nothing() {
     for base in [10u32, 11] {
         let (_, _, _, lane, kept, gathered, scratch, free, _, _, _) =
-            placement(base, &[], &[], false, 0, true, MATRIX_SCRATCH, false, None, &[], &[]).unwrap();
+            placement(base, &[], &[], 0, 0, true, MATRIX_SCRATCH, false, None, &[], &[]).unwrap();
         assert_eq!(free - base, 1 + MATRIX_SCRATCH);
         assert!(lane.is_some() && kept.is_none() && gathered.is_none() && scratch.unwrap() % 2 == 0);
     }
@@ -256,7 +256,7 @@ type Uses<'a> = (&'a [(u8, u32, u8)], &'a [(u8, u32)]);
 /// Helper: build a minimal FuncData with explicit reads/writes for each instruction.
 /// Each instruction is specified as (reads, writes) where reads is [(letter, reg, role)]
 /// and writes is [(letter, reg)]. The mnemonic is NOP for all.
-fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u32], needs_pool: bool) -> FuncData {
+fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u32], pool_need: u32) -> FuncData {
     let mut dec75 = crate::decode::Decoder::new(75);
     // NOP word for sm_75: a known NOP.
     let nop_word: u128 = 0x000fc00000000000_0000000000007918;
@@ -288,7 +288,7 @@ fn make_borrow_func(instrs: &[Uses], registers: u32, uniform: &[u32], pairs: &[u
         src,
         uniform: uniform.to_vec(),
         pairs: pairs.to_vec(),
-        needs_pool,
+        pool_need,
         uniform_predicates: vec![],
         highest,
         scratch_need: 0,
@@ -313,7 +313,7 @@ fn borrowed_pair_avoids_alive_registers() {
         10,
         &[],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     assert_eq!(b.free_at(0, 2, &regset_empty()), Some(2));
@@ -340,7 +340,7 @@ fn borrowed_home_only_in_free_register() {
         10,
         &[4],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     // U4 should NOT get a home because R2..R7 are all busy in the span.
@@ -371,7 +371,7 @@ fn borrowed_never_takes_r0_r1() {
         10,
         &[4],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     for (&_u, &r) in &b.homes {
@@ -402,7 +402,7 @@ fn borrowed_no_shared_home_for_overlapping_lives() {
         15,
         &[4, 5],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     if b.homes.contains_key(&4) && b.homes.contains_key(&5) {
@@ -422,7 +422,7 @@ fn borrowed_pool_width_one() {
         10,
         &[],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     let r = b.free_at(0, 1, &regset_empty());
@@ -471,7 +471,7 @@ fn product_count_in_funcdata() {
         10,
         &[],
         &[],
-        false,
+        0,
     );
     assert_eq!(fd.product_count, 0);
 }
@@ -748,7 +748,7 @@ fn victims_at_finds_untouched_register() {
         10,
         &[],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     // At instruction 0: R2, R3, R4, R5 are touched. R6 is not touched.
@@ -773,7 +773,7 @@ fn victims_at_returns_none_when_all_touched() {
         10,
         &[],
         &[],
-        false,
+        0,
     );
     let b = Borrowed::new(&fd, false, None).unwrap();
     // highest = 4. range(2, 4+2-1, 1) = range(2, 5) = 2,3,4. All touched.
@@ -828,7 +828,7 @@ fn r1_depth_through_iadd3() {
         src,
         uniform: vec![],
         pairs: vec![],
-        needs_pool: false,
+        pool_need: 0,
         uniform_predicates: vec![],
         highest: 10,
         scratch_need: 0,

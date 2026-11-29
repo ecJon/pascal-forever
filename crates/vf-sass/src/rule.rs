@@ -190,6 +190,13 @@ pub fn apply_61(
     // do not carry over (the words go out with no control, the safe slow form).
     let mut out = fixed;
     let moves = &SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize];
+    // The const-bank move (conv 8) rides the bank half and the address half of one
+    // ConstBankAddress2 (the generator emits the bank half first, the address half
+    // second): the shift of the helper is bank-aware, and a conv sees only its own
+    // field - so the address half reads the bank from the rule's own bank field here.
+    let mut conv8_fids = moves.iter().filter(|&&(_, _, c)| c == 8).map(|&(f, _, _)| f);
+    let bank_fid = conv8_fids.next();
+    let addr_fid = conv8_fids.next();
     for &(src_fid, dst_fid, conv) in moves {
         let raw = crate::field::get61(src_fid, word);
         let v: u64 = match conv {
@@ -232,18 +239,29 @@ pub fn apply_61(
                 7 => 4,
                 _ => return Applied::NotAllowed,
             },
-            // 8: the const-bank's parameter area for the sm_61 target. The Turing words
-            // read the kernel parameters at c[0x0][0x160..], the Maxwell at 0x140 (the
-            // G1 bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and refuses
-            // the sm_75 0x160 with 801), so a parameter-area address shifts down 8 words
-            // = 0x20 bytes; below it is the system area, which the two generations share
-            // (the native Maxwell reads blockDim at c[0x0][0x8], where the Turing words
-            // read it too). The field unit is words on both sides. The conv sees the
-            // address only, not the bank; the corpora's words of another bank (dbl's
-            // DFMA c[0x2][0x0], the uldc's c[0x4]) all read below the area and pass. The
-            // hand lowerings, which see the bank, keep another bank raw through the
-            // shared helper (translate/pascal.rs's cbank_addr61 with its bank argument).
-            8 => crate::translate::cbank_addr61(0, raw),
+            // 8: the const-bank's parameter and system areas for the sm_61 target. The
+            // Turing words read the kernel parameters at c[0x0][0x160..], the Maxwell at
+            // 0x140 (the G1 bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and
+            // refuses the sm_75 0x160 with 801), so a parameter-area address shifts down 8
+            // words = 0x20 bytes; below it is the system area, whose anchored entries the
+            // shared helper moves (the six dimensions a word higher, the stack setup a
+            // word lower - translate/pascal.rs's cbank_addr61, where the anchors are
+            // named). The field unit is words on both sides. The conv rides both halves
+            // of the move: the address half is shifted by what the word's bank makes it -
+            // a pool of another bank (dbl's DFMA c[0x2][0x0], k_fit's c[0x4][0x0]) passes
+            // whole, its addresses the cubin's own; the bank half passes as it is (a bank
+            // number of 2 is 2 - through the helper it would be taken for an address of
+            // the bank 0 and the output would name another bank). The hand lowerings,
+            // which see the bank, go through the same helper's bank argument.
+            8 => {
+                if Some(src_fid) == addr_fid {
+                    let bank = bank_fid.map(|f| crate::field::get61(f, word) as u32).unwrap_or(0);
+                    crate::translate::cbank_addr61(bank, raw)
+                } else {
+                    // the bank half: a bank number, not an address - no shift
+                    raw
+                }
+            }
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);
