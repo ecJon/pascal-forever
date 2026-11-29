@@ -1,0 +1,39 @@
+// What ldmatrix.sync.aligned.m8n8.x1.shared.b16 leaves in the 32 lanes for ldmatrix.cu, by the
+// definition of the instruction in the PTX manual (each of the lanes 0 to 7 names a row of 8 halves;
+// lane L then holds columns (L % 4) * 2 and (L % 4) * 2 + 1 of row L / 4 as one 32-bit word): the
+// matrix is s[i] = (i * 3 + 1) mod 65536, written by the kernel. Pascal has no ldmatrix, so there is
+// no native run to compare with; pascal_g1_ptx.sh compares the words of the layer's translation with
+// these when the file NAME.expected is there. The layer's rewriting of the instruction is validated
+// by nothing else here.
+word 0 = 0x00040001
+word 1 = 0x000a0007
+word 2 = 0x0010000d
+word 3 = 0x00160013
+word 4 = 0x001c0019
+word 5 = 0x0022001f
+word 6 = 0x00280025
+word 7 = 0x002e002b
+word 8 = 0x00340031
+word 9 = 0x003a0037
+word 10 = 0x0040003d
+word 11 = 0x00460043
+word 12 = 0x004c0049
+word 13 = 0x0052004f
+word 14 = 0x00580055
+word 15 = 0x005e005b
+word 16 = 0x00640061
+word 17 = 0x006a0067
+word 18 = 0x0070006d
+word 19 = 0x00760073
+word 20 = 0x007c0079
+word 21 = 0x0082007f
+word 22 = 0x00880085
+word 23 = 0x008e008b
+word 24 = 0x00940091
+word 25 = 0x009a0097
+word 26 = 0x00a0009d
+word 27 = 0x00a600a3
+word 28 = 0x00ac00a9
+word 29 = 0x00b200af
+word 30 = 0x00b800b5
+word 31 = 0x00be00bb
