@@ -1660,6 +1660,7 @@ fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
 
 #[test]
 fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
+<<<<<<< HEAD
     // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. The counts moved from 5 to 4
     // with the carry investigations (2026-11-30): the Volta-word passthrough ("same") is off
     // on the Pascal target - it wrote Turing words into the sm_61 stream, where they decode
@@ -1671,6 +1672,20 @@ fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() 
         include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
         4,
         &["dfma__RRsI_RRI", "hmul2__RR", "fmul__RIR_RI"],
+=======
+    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. Since the "same" fast path
+    // stopped passing raw Turing words through on this target, four of the seven kernels
+    // translate (saxpy, warp_sum, histo, block_sum - the SHFL family's rules carry
+    // warp_sum's shuffles). mathk stops at the immediate FMUL, dbl at the immediate DFMA
+    // (the rule row the generator drops - `the_dfma_immediate_rule_is_absent_and_
+    // unanchored`), half_dot at the half multiply: the rules-sm61 table pairs none of
+    // them (the CALLs of nvcc's slow-path division sit behind those records in this
+    // build and are not reached).
+    check_corpus(
+        include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
+        4,
+        &["fmul__RIR_RI", "dfma__RRsI_RRI", "hmul2__RR"],
+>>>>>>> pascal-wt/fix6
     );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
@@ -1682,18 +1697,29 @@ fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() 
 }
 
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
+<<<<<<< HEAD
 /// The counts moved from 6 to 4 with the carry investigations (2026-11-30): dbl now walks
 /// its whole carry chain (the IADD3.X / IMAD.WIDE.X pairs lower to the native IADD.CC/X
 /// words) and refuses at the sign-extending LEA - Maxwell has no sx32 (the earlier state
 /// "translated" dbl by passing its IADD3.X through as a Volta word that decodes as a
 /// Maxwell TLD4S); half_dot's HMUL2 and mathk's FMUL have no pre-computed rule pair (their
 /// words had gone out as the Volta passthrough).
+=======
+/// Since the "same" fast path stopped passing raw Turing words through on this target,
+/// four of the seven kernels translate: mathk stops at the immediate FMUL, dbl at the
+/// immediate-carry three-input add, half_dot at the half multiply - the rules-sm61 table
+/// pairs none of them yet.
+>>>>>>> pascal-wt/fix6
 #[test]
 fn the_cuda_12_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
         4,
+<<<<<<< HEAD
         &["lea_hi_noimm_sx32_x__RRR_RRR", "hmul2__RR", "fmul__RIR_RI"],
+=======
+        &["fmul__RIR_RI", "iadd3_x_imm__RIR_RIR", "hmul2__RR"],
+>>>>>>> pascal-wt/fix6
     );
 }
 

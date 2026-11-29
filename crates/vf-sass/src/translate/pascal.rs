@@ -182,8 +182,12 @@ pub fn lower_imad_wide(
     if signed {
         // the sign extension: `sign = Ra >> 31`, its product terms against s, the PSL
         // fold (the anchor's own forms: the PSL reads the sign's high half, which a 0/1
-        // sign reduces to its addend - the plain would do, the PSL word is the anchor's)
-        w.push(lower_shift_imm(sign, ra, pg, 1, false, 31)?);
+        // sign reduces to its addend - the plain would do, the PSL word is the anchor's).
+        // The shift is the ARITHMETIC one (lower_shift_imm's signed=true, the IsSigned
+        // bit at [48]): the native signed chain's word wide_imm61 0x00b0
+        // `SHR R0, R2, 0x1f` = 0x3829000001f70200 carries it - a logical shift made the
+        // sign 1 for every negative Ra and the high word wrong.
+        w.push(lower_shift_imm(sign, ra, pg, 1, true, 31)?);
         w.push(xm(0x5b000000_00070000, t4, sign, s, 255));
         w.push(xm(0x5b000028_00070000, t5, sign, s, 255));
     }
@@ -285,24 +289,44 @@ pub fn shf_fmt_signed(fmt: u32) -> Option<bool> {
     }
 }
 
-/// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the Maxwell
-/// FADD32I carries the float bits directly at [20-51]. The anchors: `FADD R8, R7, 1.0` =
-/// 0x3858003f80070708 (plain) and `FADD R7, |R2|, 1.0` = 0x3858403f80070207 (the absolute
-/// modifier at [46]) - the base is the plain anchor with the operand fields cleared, the
-/// word-level test reproduces it. The ftz/rnd/sat bits and the negate/absolute modifiers
-/// ride raw at their positions (the Turing attrs' corpus words carry 0; the enums the
-/// pre-computed float rules already transfer).
+/// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the two
+/// Maxwell classes the native pairing picks between. A float whose low 12 bits are zero
+/// takes Imm_FADD (base 0x3858): the 19 low bits of the float's top 20 (the exponent at
+/// [31..38], the mantissa's top 11 at [20..30]) sit at [20..38] and the sign rides alone
+/// at bit 56. The anchors (nvdisasm words of native sm_61 builds): `FADD R8, R7, 1` =
+/// 0x3858003f80070708 and `FADD R7, |R2|, 1` = 0x3858403f80070207 (mathk61), `FADD R7,
+/// R7, -1` = 0x3958003f80070707 (mathk61) against `FADD R8, R4, -2` = 0x3958004000070808
+/// (faddimm61) - the sign is the only bit the last two differ in below the opcode, and
+/// the exponent words 31..38 read 127 and 128 there. Every other float takes FADD32I
+/// (base 0x0800, the raw float at [20..51] - the anchor `FADD32I R7, R4, -12583039` =
+/// 0x080cb40007f70407), whose own modifier positions the sm_61 description names: FTZ
+/// [55], Ra@absolute [54], Ra@negate [56]. That class has no rounding or SAT field, so a
+/// caller refuses those on it (the corpora carry none; the Imm_FADD modifiers Round1
+/// [39..40], FTZ [44], Ra@absolute [46], Ra@negate [48], SAT [50] are the anchored
+/// positions).
 pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, sat: u64, neg: u64, abs_: u64) -> u64 {
-    0x3858_0000_0000_0000u64
-        | rd as u64
-        | (ra as u64) << 8
-        | (((pg as u64) & 7) << 16)
-        | ((imm as u64) << 20)
-        | (ftz << 44)
-        | (rnd << 39)
-        | (sat << 50)
-        | (neg << 48)
-        | (abs_ << 46)
+    if imm & 0xfff == 0 {
+        0x3858_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (((imm as u64) >> 12) & 0x7_ffff) << 20
+            | (((imm as u64) >> 31) & 1) << 56
+            | (ftz << 44)
+            | (rnd << 39)
+            | (sat << 50)
+            | (neg << 48)
+            | (abs_ << 46)
+    } else {
+        0x0800_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | ((imm as u64) << 20)
+            | (ftz << 55)
+            | (abs_ << 54)
+            | (neg << 56)
+    }
 }
 
 /// The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, the Turing isetp__RsIR_RIR):
@@ -825,15 +849,28 @@ mod hmma_tests {
 
 /// The mufu lowering: Turing's mufu__RRR_RR reads Rd, Ra and the hint pair Rb/Rc; the Maxwell
 /// MUFU is single-source (Rd = fn(Ra)) - the hint operand drops (the same reasoning the nomod
-/// handler carries: the Maxwell default stands in), the template base carries the function
-/// selection (MUFU's opcode field, from the SM61 template the caller names).
+/// handler carries: the Maxwell default stands in). The function selection rides: the two
+/// descriptions' MufuOp enums name the same members in the same order (EX2 2, RCP 4, SQRT 8 -
+/// the corpus words carry 2/4/8 on MUFU.EX2/.RCP/.SQRT and the native mathk61 words answer
+/// MufuOp 2 and 4 there), and the Maxwell MufuOp field sits at [20..23] (the sm_61 tables; the
+/// anchors `MUFU` 0x5080000000270807 (EX2) and 0x5080000000470606 (RCP); the description's enum
+/// names SQRT = 8, for which no anchor word exists - a precise sqrtf lowers to a CAL slowpath
+/// natively). The guard rides with it (Pg [16..18], Pg@not [19] - the anchors carry PT, the
+/// corpus words PT as well).
 pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
-    use vf_tables::fields::{OP_RB, OP_RD};
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RB, OP_RD};
     let rd = decoded.op(OP_RD).ok_or_else(|| Refused("mufu: no Rd".into()))? as u64;
     let rb = decoded.op(OP_RB).ok_or_else(|| Refused("mufu: no Rb".into()))? as u64;
+    let op = decoded.op_or_name("mufuop", 0) as u64;
+    if op > 8 {
+        return Err(Refused(format!(
+            "mufu: the function selection {op} is outside the MufuOp enum"
+        )));
+    }
     // the Maxwell MUFU's operand positions: Dest [0-7], RegA [8-15] (the FADD family fields).
     // The Turing MUFU's source is Rb (the second operand slot).
-    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8))
+    let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
+    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20))
 }
 
 #[cfg(test)]

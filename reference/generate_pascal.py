@@ -569,6 +569,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         r['fixed'] |= (3 << 8) | (11 << 10)
                     if sm61_name == 'I2F' and ('_32b' in sm75_name):
                         r['fixed'] |= (2 << 8) | (10 << 10)
+                    # The f2f downconvert (F64 source, F32 result): the same gap, the same
+                    # cure - the fixed carried no source-format code, and the word matched
+                    # no class of the sm_61 tables (the finish pass refused the function).
+                    # The value is the native anchor's: mathk61 0x0578 'F2F.F32.F64 R7, R6'
+                    # = 0x5ca8000000670e07, fmts 14 at [8-11]. The upconvert rows pair
+                    # F2F_2_64 too but have no anchor (no corpus record reaches them);
+                    # they stay unpatched and refuse at the finish pass.
+                    if sm61_name == 'F2F_2_64' and ('downconvert' in sm75_name):
+                        r['fixed'] |= (14 << 8)
                     # The exponent scale: the two ISAs name the same members in different
                     # orders - the Turing (INVALID0, D8, D4, D2, noscale, M2, M4, M8)
                     # against the Maxwell's (NONE, D2, D4, D8, M8, M4, M2) - the
