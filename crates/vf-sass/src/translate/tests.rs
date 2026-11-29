@@ -1648,9 +1648,14 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                // dbl: the 64-bit LDG whose modifier value the Maxwell class's allowed list
-                // refuses (the .SYS semantics or the 64-bit type outside the allowed set)
-                "has a value that sm_61 does not have",
+                // dbl: the MUFU (the 1/(x²+1) reciprocal) two-source form
+                "mufu",
+                // histo: the register-address RED
+                "red__RaNonRZ",
+                // block_sum: the shared-memory store
+                "sts__sImmOffset",
+                // mathk: the 64-bit immediate multiply
+                "imad_wide__RsIR_RIR",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),

@@ -130,7 +130,7 @@ pub fn rule_sm70_name(rule_idx: usize) -> &'static str {
 // `reference/remap.py`, which the corpus audit keeps in agreement.
 
 use crate::generated::pascal::{
-    SM61_RULE_ALLOWED, SM61_RULE_ALLOWED_VALUES, SM61_RULE_MOVES, SM61_RULE_OF, SM61_RULES,
+    SM61_RULE_ALLOWED, SM61_RULE_ALLOWED_VALUES, SM61_RULE_DROPPED, SM61_RULE_MOVES, SM61_RULE_OF, SM61_RULES,
 };
 
 /// Find the rule_of target of an sm_75 class for the Pascal target (by class ID).
@@ -158,8 +158,18 @@ pub fn apply_61(
     let r = &SM61_RULES[rule_idx];
     let fixed = (r.3 as u128) << 64 | r.2 as u128;
 
+    let dropped_fids: std::collections::HashSet<u16> = SM61_RULE_DROPPED[r.8 as usize..(r.8 + r.9) as usize]
+        .iter()
+        .map(|(_, fid)| *fid)
+        .collect();
     let allowed = &SM61_RULE_ALLOWED[r.6 as usize..(r.6 + r.7) as usize];
     for &(fid, values_offset) in allowed {
+        // A dropped field's allowed constraint is meaningless: the field does not transfer,
+        // the target's default fills it. The constraint pins the source value the generator
+        // saw, but the source words carry different values in the target's bit positions.
+        if dropped_fids.contains(&fid) {
+            continue;
+        }
         let val = crate::field::get61(fid, word) as u32;
         let mut found = false;
         let mut idx = values_offset as usize;

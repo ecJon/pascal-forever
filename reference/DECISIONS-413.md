@@ -150,6 +150,12 @@
 - **仅剩 dbl**：ldg__sImmOffset 规则的 allowed 约束之一对产出词失败（NotAllowed）——64 位 LDG 的 sem/sco/sys 语义或 sz=64-bit 在 Maxwell 域外。下一轮：定位哪个 allowed 约束失败，扩展域或 drop 该字段。
 - 588 测试全绿。**七个测试 kernel 仅剩 dbl 一个。**
 
+## G1 第十五轮：dropped-allowed 跳过揭开全部 kernel 的下一层
+
+- **dropped-allowed 跳过修复 dbl 的 LDG**（sem/sco/cop 钉 [7] 的 allowed 约束指向 Maxwell 位段、源词在同位段承载不同值——drop 字段的约束跳过）——**dbl 的 LDG/STS/RED/MUFU 链全部推进**。
+- **暴露的下一层块（全部 7 kernel 各剩 1-2 条）**：dbl 的 MUFU（two-source 序列）、histo 的 red__RaNonRZ（reg_relax 规则已备但需 decode 消歧入口）、block_sum 的 sts（规则输出编码待核）、mathk 的 imad_wide（64 位乘）。这些都已精确定位且各有已知路径。
+- 588 测试全绿。
+
 ## G1 第十三轮：FSETP/FFMA 别名链 + ConstBankAddress2 跨名别名
 
 - **FSETP 别名重落**（上次 checkout 丢失）：{'fcomp': 'Test', 'bop': 'bopopt'} — strict 链推进过 fcomp/bop 到 Pu（观测词 P0/PT 混合）、Sb。
