@@ -59,8 +59,10 @@ pub fn cbank_addr61(bank: u32, off: u64) -> u64 {
 }
 
 /// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
-/// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in.
+/// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in; the
+/// parameter bank's address shifts to the Maxwell's own (cbank_addr61).
 pub fn lower_mov_const(rd: u32, pg: u32, bank: u32, word: u32) -> u64 {
+    let word = cbank_addr61(bank, u64::from(word)) as u32;
     0x4c98000000000000u64
         | rd as u64
         | ((pg as u64 & 7) << 16)
@@ -115,24 +117,28 @@ pub fn lower_imad_xmad(rd: u32, ra: u32, rc: u32, rt: u32, pg: u32, b: BSource) 
                 | (255 << 39), // Rc = RZ
             0x5b00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (rb as u64) << 20 | (rc as u64) << 39,
         ),
-        BSource::Bank(bank, word) => (
-            0x4f00000000000000u64
-                | rt as u64
-                | (ra as u64) << 8
-                | pgbits
-                | (((word as u64) & 0x3fff) << 20)
-                | ((bank as u64 & 0x1f) << 34)
-                | (255 << 39)
-                | (1 << 52) // bsel of the bank form
-                | (1 << 56), // mrg of the bank form
-            0x4e00000000000000u64
-                | rd as u64
-                | (ra as u64) << 8
-                | pgbits
-                | (((word as u64) & 0x3fff) << 20)
-                | ((bank as u64 & 0x1f) << 34)
-                | (rc as u64) << 39,
-        ),
+        BSource::Bank(bank, word) => {
+            // the parameter bank's address shifts to the Maxwell's own (cbank_addr61)
+            let word = cbank_addr61(bank, u64::from(word)) as u32;
+            (
+                0x4f00000000000000u64
+                    | rt as u64
+                    | (ra as u64) << 8
+                    | pgbits
+                    | (((word as u64) & 0x3fff) << 20)
+                    | ((bank as u64 & 0x1f) << 34)
+                    | (255 << 39)
+                    | (1 << 52) // bsel of the bank form
+                    | (1 << 56), // mrg of the bank form
+                0x4e00000000000000u64
+                    | rd as u64
+                    | (ra as u64) << 8
+                    | pgbits
+                    | (((word as u64) & 0x3fff) << 20)
+                    | ((bank as u64 & 0x1f) << 34)
+                    | (rc as u64) << 39,
+            )
+        }
         BSource::Immediate(_) => unreachable!(),
     };
     // the combine, of the register form on both sides (the anchors:
@@ -155,7 +161,8 @@ pub fn lower_imad_xmad(rd: u32, ra: u32, rc: u32, rt: u32, pg: u32, b: BSource) 
 #[derive(Clone, Copy, Debug)]
 pub enum BSource {
     Register(u32),
-    /// (const-bank, word offset)
+    /// (const-bank, word offset) - the offset in the Turing `Sb_addr`'s unit, shifted to
+    /// the Maxwell's parameter bank by the lowering (cbank_addr61)
     Bank(u32, u32),
     /// A 32-bit immediate: the two-instruction immediate form when it fits the 16 unsigned
     /// bits of the XMAD immediate (else the caller moves it into a register first).
