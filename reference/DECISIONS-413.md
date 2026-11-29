@@ -408,3 +408,24 @@ mathk 的四个 SHF RRR 词分两形:
 **环境事实(用户告知)**:/home/ecjon/ 下有 CUDA 本地仓库包 cuda-repo-debian12-12-9-local_12.9.2(4.7 GB)与 cuda-repo-debian13-13-5-local_13.5.0(3.9 GB)。已用 `dpkg-deb -x` 解到 /home/ecjon/code/cuda-local/{12.9.2,13.5.0}/(脚本 unpack.sh;不安装、不联网、不碰驱动包)。**CUDA 13.5 工具链可用**:nvcc 13.5.37(--list-gpu-arch 从 compute_75 起,没有 compute_61,所以原生 sm_61 参照仍用 12.9)、cuobjdump、nvdisasm 13.5。CUDA 12.9.2 的库在磁盘上:cuBLAS 12.9.2.10、cuFFT、cuSOLVER、cuSPARSE、cuRAND、NPP、nvJPEG、nvJitLink、cuobjdump 12.9,以及带真正 nv/target 头的 CCCL 12.9(替身头可退役)。此前"机器上只有 CUDA 12.9 的 nvcc"的结论是错的。
 
 **对路线的含义**:到 G2 最快的路是 PTX 路线——用 CUDA 13.5 把推理引擎编成带 compute_75 PTX 的 CUDA 13 构建。未知数是 compute_75 PTX 里的 sm_75 专有指令(mma、ldmatrix、各类 .sync):k_basic 只碰到 shfl.sync 且驱动的 JIT 接受了;已请 G1 代理收尾时跑 PTX 特性矩阵,这是 vf-ptx 下一步该降低哪些指令的依据。SASS 翻译路线不再是到 G2 的必经之路,但 G3(没有可用 PTX 的 kernel)仍需要它;其输出阶段(布局、控制字、ELF)要按 sm_61 从头设计,"N/7 翻译"不构成任何运行证据。
+
+### 测试回填代理交付(已独立抽查、已合入 pascal):六个 bug,四个静默错译类
+
+代理(-wt/tests,5 提交)给每个 Pascal 降低补了对原生锚的词级测试(24 个,全部锚定),并审计了全部手敲词。**六个 bug 以 `#[ignore = "BUG: …"]` 测试钉住(带产出词与原生词),生产代码未动**;合并后 617 通过、6 忽略。协调者独立复核了最大的一条(Turing `shfl__RII` 词 0x0a001f0003007f89 在 sm_61 表上解码为 FADD32I——原样放行,实锤)。
+
+1. **"same"快速路径原样放行(最大)**:translate_one 第 1 步用目标解码器解码,sm_61 下 Turing 词的低位恰好匹配某个 Maxwell 类就原样输出。k_basic.129 的 74 条、k_basic.135 的 95 条如此——**在报告"翻译完成"的 kernel 里**:warp_sum 的五条 SHFL 变成 FADD32I;half_dot 的 HMUL2 变成 Imm_VADD;dbl 的七条(i2f_wide 0xa0、imad 0xb0、iadd3_imm 0x150、iadd3_x_imm 0x160、iadd3_noimm 0x1e0、dfma 0x200、dmul 0x210)变成 LD/IADD32I/TLD4S/LOP3。finish 收货(能解码——只是错的指令)。测试 `no_turing_word_passes_through_as_an_sm61_class_it_is_not`。**修复方向**:sm_61 目标下第 1 步不得放行(让这些词走正常路径,该拒绝就拒绝)——之后两份语料的钉住数会下降,如实更新。
+2. **寄存器移量右移错译**:拦截器的 `shf__RRR_RRR` 分支是死代码(入口只认 `shf__RuIR_RIR`/`ushf__URuIUR_URIR`),词落到规则表单行 `shf__RRR_RRR → SHF_L_reg`(带不了 dir)。mathk129 0x640(`SHF.R.U32.HI R7, RZ, R4, R7` = R7>>R4)产出 SHF_L_reg 的低位(即 0);原生 `SHR.U32 R8, R8, R6` = 0x5c28000000670808。左移出的 SHF_L_reg 漏斗数值碰巧对(有通过的测试钉住)但不是原生 SHL 形。测试 `the_register_amount_right_shifts_lower_to_the_native_shr_form`。
+3. **FADD32I 立即数布局错**:`lower_fadd_imm` 在 0x3858 基上 `imm<<20`;原生 Imm_FADD 的立即数是浮点高 20 位散布在 [56,38..20],任意浮点走独立的 **FADD32I 类(基 0x0800,原始浮点在 [20-51])**。所有产出词都错——连函数自己引的锚都复现不出:1.0f 产出 0x385bf80000070708 对原生 0x3858003f80070708。修饰位(Round1 [39-40]、FTZ [44]、absolute [46]、negate [48])与锚一致;SAT [50] 无锚。测试 `the_fadd32i_words_reproduce_the_native_anchor_words`。
+4. **signed WIDE 链的符号扩展是逻辑移**:`lower_imad_wide` 给 `lower_shift_imm` 传 signed=false:产出 0x3828000001f70200(IsSigned=0)对原生 wide_imm61 0x3829000001f70200([48])——负 a 的每个符号项都错号。现无语料词带 signed fmt(潜伏)。测试 `the_signed_wide_chain_assembles_the_native_signed_words`。
+5. **MUFU 丢功能选择**:`lower_mufu` 的掩码清了 [32-47](MufuOp 所在):mathk 三条 MUFU 全产出 MufuOp=0(COS):EX2 产出 0x5080000000000707 对原生 0x5080000000270707(=2);RCP 产出 …0606 对 …470606(=4);SQRT 产出 …0a0a(描述说 SQRT=8;无锚词——精确 sqrtf 原生走 CAL 慢路径)。测试 `the_mufu_words_carry_the_function_selection_the_native_has`。
+6. **f2f_f64_downconvert 规则词不可解码**(安全拒绝非静默):产出 0x5ca8000000470004(fmts=0)对原生 mathk61 0x0578 `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07(fmts=14 在 [8-11]);finish 拒绝该函数——**mathk129 卡在这里而非 ffma**。与已修的 i2f 同族:生成器成功路径补了 i2f 没补 f2f。测试 `the_f2f_downconvert_rule_word_carries_the_source_format_the_native_has`。
+
+另记录(无 BUG 判定):uniform LDG 把 Turing sco 原样带进 LoadCacheOp(.CV=3,原生 __ldg 锚 ldgc61 是 .CI=2——仅缓存策略差异,硬件未验);TSV 的两条 Imm_DFMA 行没进生成表(`dfma__RRsI_RRI`、`dfma__RsIR_RIR`,find_rule_61 返回 None);装配的 IADD3.X 进位加能解码但原生配对是两源 IADD.X,无 IADD3+xmode 锚(硬件未验);.HI-left 漏斗出的反转移量 SHF_R_imm(maxshift S64 3)原生是 SHF.L.U64(maxshift U64 2)——覆盖范围内语义等价。
+
+**解码操作数发现(确认,记录在 pascal_tests 模块文档)**:decode_sm61 按 `SM61_OP_NAMES` 的 id 键控 ops,不是 sm_75 的 OP_* id——对 sm_61 解码结果用 `Decoded::op(OP_RD)` 读到的是别的操作数或没有。同一混淆也在 util.rs 的 `put_operand_by_class_61`(用 sm_75 名查 sm_61 id)。基线测试因此按类字段位断言。**这解释了此前 probe 的一处怪象,也是潜在 bug 源**(凡对 sm_61 解码结果用 sm_75 OP_* 常量的代码都要查)。
+
+无锚的手敲词清单(代理 item B):instruction.rs 407-414(RED-uniform 序列的两条 IADD3 拷贝)、pascal.rs wrap_predicated 的 BRA 卫词/落点词(谓词在 [12-15],原生 BRA 在 [16-19];语料不可达)、lower_hmma884 原型、装配的 IADD3-with-xmode。
+
+**代理未验证**:无产出词上过硬件;fadd_imm 的 Turing 侧修饰原始位读数除 135 语料的 ftz=1 外无语料实例;SAT 位无锚;wrap 路径未产出词。
+
+**下一步**:派修复代理"让六个 ignored 测试通过且全量测试不破"(含 probe 钉住数如实更新——bug 1 修复后两份语料的通过数会下降,那是诚实的结果);f2f 修复需动生成器成功路径(与 i2f 同型)+ 重生成。
