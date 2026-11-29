@@ -471,7 +471,16 @@ class Decoder:
         return [c for c in self.candidates(word) if (alternates or not c.alternate) and self.match(c, word)]
 
     def unused_clear(self, c, word):
-        """Whether the bits that class `c` does not use are zero in `word`."""
+        """Whether the bits that class `c` does not use are zero in `word`.
+
+        The rule of the words the translator gives Volta ("What is given to Volta has no bit set
+        that its class does not use", machine.py) and of native words, which have none. It is not
+        the rule of the sm_75 words a program brings: ptxas writes bits the description leaves out
+        of the class (the size of a register operand that RZ collapses, for one), nvdisasm decodes
+        them, and machine.py's decode applies this only for sm == 70. Of the 17,576 records of the
+        sm_75 cubins in this tree, 51 carry such a bit; filtered, they "decode to nothing"."""
+
+
         for kind, fields, data in self.plan(c):
             if kind == 'unused' and any(f.get(word) for f in fields):
                 return False

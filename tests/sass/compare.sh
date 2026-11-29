@@ -32,6 +32,11 @@ JOBS=${JOBS:-48}
 inputs=()
 if [ $# -eq 0 ]; then
     set -- "$root/tests/kernels/translate"
+    # The Pascal corpora: the two cubins the Pascal target's tests translate (the sm_61 path goes
+    # through the same translate step; on their records the two decoders are held together by
+    # tests/sass/decoders.py).
+    [ -f "$root/tests/kernels/k_basic.135.sm75.cubin" ] && set -- "$@" "$root/tests/kernels/k_basic.135.sm75.cubin"
+    [ -f "$root/tests/kernels/k_basic.129.sm75.cubin" ] && set -- "$@" "$root/tests/kernels/k_basic.129.sm75.cubin"
     [ -d "$TORCH" ] && set -- "$@" "$TORCH"
 fi
 for arg in "$@"; do
