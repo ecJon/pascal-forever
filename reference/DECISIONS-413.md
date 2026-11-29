@@ -156,6 +156,10 @@
 - **dbl 推进到 CALL**：`CALL.REL.NOINC (slowpath)` —— Maxwell sm_61 ISA 的描述表无 CALL 类（NVIDIA 的 sm57_*.txt 表不含 CALL）——但硬件支持 CALL（native sm_61 nvcc 发射 CALL）。dbl 的 CALL = 双精度除法慢路径调用，需要 call/return 机制完整接通（return_addr.rs 的 Pascal 对等）。**这是 dbl 的最后一块，也是工作量最大的一块（call/return 机制）。**
 - 588 测试全绿。**各 kernel 剩余块**：dbl=CALL、histo=red__RaNonRZ 解码消歧、block_sum=sts 编码、mathk=imad_wide 64 位乘。
 
+### dbl CALL 的定性修正（原生 Maxwell 实证）
+
+**原生 Maxwell sm_61 构建 dbl 有零个 CALL**——nvcc 对 sm_61 内联展开双精度除法（XMAD/FMNMX/FSETP 序列），不发 CALL 到慢路径。Turing 的 CALL 是 sm_75 编译器特有优化。**dbl 的 CALL 不是可映射指令，是编译器策略差异**——正确的 Pascal 路径要求 Turing 编译器不生成该 CALL（用 `-prec-div=false` 或不同的测试表达），或接受该函数拒绝（其余函数正确翻译）。这改变了 dbl 的 G1 复测策略：用 `--prec-div=false` 重建 Turing 测试 cubin 即可消除 CALL。
+
 ## G1 第十五轮：dropped-allowed 跳过揭开全部 kernel 的下一层
 
 - **dropped-allowed 跳过修复 dbl 的 LDG**（sem/sco/cop 钉 [7] 的 allowed 约束指向 Maxwell 位段、源词在同位段承载不同值——drop 字段的约束跳过）——**dbl 的 LDG/STS/RED/MUFU 链全部推进**。
