@@ -16,11 +16,17 @@ pub fn find_relative_decoded(d: &Decoded, sm: u32) -> Option<(u16, u32)> {
 }
 
 pub(super) fn find_relative(d: &Decoded, sm: u32) -> Option<(u16, u32)> {
+    if sm == 61 {
+        return find_relative_61(d);
+    }
     let (op_types, op_type_offsets) = if sm == 75 {
         (&SM75_OP_TYPES[..], &SM75_OP_TYPE_OFFSETS[..])
     } else {
         (&VF_OP_TYPES[..], &VF_OP_TYPE_OFFSETS[..])
     };
+    if d.class_id as usize >= op_type_offsets.len() {
+        return None;
+    }
     let (off, len) = op_type_offsets[d.class_id as usize];
     let types = &op_types[off as usize..(off as usize + len as usize)];
     // A branch through a register goes to the instruction after it, plus the register, plus a
@@ -42,6 +48,27 @@ pub(super) fn find_relative(d: &Decoded, sm: u32) -> Option<(u16, u32)> {
     };
     let cls = &classes[d.class_id as usize];
     let ops = &operands[cls.10 as usize..(cls.10 + cls.11) as usize];
+    for &(nid, fid, scale, kind) in ops {
+        if nid == rsimm_nid && kind == 2 && scale > 0 {
+            return Some((fid, scale as u32));
+        }
+    }
+    None
+}
+
+/// The Pascal target's relative-target field: the SM61 tables (the class rows' operand span
+/// is fields 9/10 of their 13-tuple). The relative scale the sm_61 operand rows carry comes
+/// from the descriptions' RSImm width (the generator emits it with the operand entries).
+pub(super) fn find_relative_61(d: &Decoded) -> Option<(u16, u32)> {
+    use crate::generated::pascal::{SM61_CLASSES, SM61_OP_TYPE_OFFSETS, SM61_OP_TYPES, SM61_OPERANDS};
+    if d.class_id as usize >= SM61_OP_TYPE_OFFSETS.len() {
+        return None;
+    }
+    let (off, len) = SM61_OP_TYPE_OFFSETS[d.class_id as usize];
+    let types = &SM61_OP_TYPES[off as usize..(off as usize + len as usize)];
+    let rsimm_nid = types.iter().find(|&&(_, tc)| tc == 5).map(|&(nid, _)| nid)?;
+    let cls = &SM61_CLASSES[d.class_id as usize];
+    let ops = &SM61_OPERANDS[cls.9 as usize..(cls.9 + cls.10) as usize];
     for &(nid, fid, scale, kind) in ops {
         if nid == rsimm_nid && kind == 2 && scale > 0 {
             return Some((fid, scale as u32));
@@ -74,6 +101,33 @@ pub(super) fn put_operand(d: &Decoded, name_id: u16, value: u64, sm: u32) -> Res
     )))
 }
 
+/// The Pascal target's operand put: the SM61 tables (the class rows' operand span is fields
+/// 9/10 of their 13-tuple; the operand rows are the same 4-tuple shape the sm_75 ones are).
+pub(super) fn put_operand_by_class_61(
+    class_name: &str,
+    word: u128,
+    operand: &str,
+    value: u64,
+) -> Result<u128, Refused> {
+    use crate::generated::pascal::{SM61_CLASSES, SM61_OPERANDS};
+    let nid = OP_NAMES
+        .iter()
+        .position(|&n| n == operand)
+        .ok_or_else(|| Refused(format!("unknown operand {}", operand)))? as u16;
+    let idx = SM61_CLASSES
+        .iter()
+        .position(|c| c.0 == class_name)
+        .ok_or_else(|| Refused(format!("class {} not found", class_name)))?;
+    let cls = &SM61_CLASSES[idx];
+    let ops = &SM61_OPERANDS[cls.9 as usize..(cls.9 + cls.10) as usize];
+    for &(n, fid, _, _) in ops {
+        if n == nid {
+            return Ok(field::put61(fid, word, value));
+        }
+    }
+    Err(Refused(format!("{} has no operand {}", class_name, operand)))
+}
+
 pub(super) fn put_operand_on_word(d: &Decoded, word: u128, name_id: u16, value: u64, sm: u32) -> Result<u128, Refused> {
     let classes = if sm == 75 {
         &crate::generated::classes::SM75_CLASSES[..]
@@ -103,23 +157,38 @@ pub(super) fn put_operand_by_class(
     word: u128,
     operand: &str,
     value: u64,
-    _sm70: bool,
+    sm: u32,
 ) -> Result<u128, Refused> {
-    let classes = &crate::generated::classes::VF_CLASSES;
-    let operands = &crate::generated::classes::VF_OPERANDS;
+    if sm == 61 {
+        return put_operand_by_class_61(class_name, word, operand, value);
+    }
     let nid = OP_NAMES
         .iter()
         .position(|&n| n == operand)
         .ok_or_else(|| Refused(format!("unknown operand {}", operand)))? as u16;
-    let idx = classes
-        .iter()
-        .position(|c| c.0 == class_name)
-        .ok_or_else(|| Refused(format!("class {} not found", class_name)))?;
-    let cls = &classes[idx];
-    let ops = &operands[cls.10 as usize..(cls.10 + cls.11) as usize];
-    for &(n, fid, _, _) in ops {
-        if n == nid {
-            return Ok(field::put(fid, word, value));
+    if sm == 75 {
+        let idx = crate::generated::classes::SM75_CLASSES
+            .iter()
+            .position(|c| c.0 == class_name)
+            .ok_or_else(|| Refused(format!("class {} not found", class_name)))?;
+        let cls = &crate::generated::classes::SM75_CLASSES[idx];
+        let ops = &crate::generated::classes::SM75_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+        for &(n, fid, _, _) in ops {
+            if n == nid {
+                return Ok(field::put(fid, word, value));
+            }
+        }
+    } else {
+        let idx = crate::generated::classes::VF_CLASSES
+            .iter()
+            .position(|c| c.0 == class_name)
+            .ok_or_else(|| Refused(format!("class {} not found", class_name)))?;
+        let cls = &crate::generated::classes::VF_CLASSES[idx];
+        let ops = &crate::generated::classes::VF_OPERANDS[cls.10 as usize..(cls.10 + cls.11) as usize];
+        for &(n, fid, _, _) in ops {
+            if n == nid {
+                return Ok(field::put(fid, word, value));
+            }
         }
     }
     Err(Refused(format!("{} has no operand {}", class_name, operand)))

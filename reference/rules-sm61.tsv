@@ -20,6 +20,7 @@ st_uniform__Ra32	I_ST	0
 st_uniform__Ra64	I_ST	0
 sts_uniform_	I_STS	corpus 0/1
 bra_	BRA	corpus 13/13
+bssy_	SSY	0
 brx_	BRX	0
 exit_	EXIT	corpus 10/10
 ide_	IDE_DI	0

@@ -199,6 +199,11 @@ pub struct Decoder {
 }
 
 impl Decoder {
+    /// The architecture the decoder decodes for (the target tables the finish pass needs).
+    pub fn sm(&self) -> u32 {
+        self.sm
+    }
+
     pub fn new(sm: u32) -> Self {
         Self {
             sm,

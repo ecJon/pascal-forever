@@ -124,19 +124,6 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         if let Some(r) = super::pascal::refuse_arity(d) {
             return Err(r);
         }
-        if name == "fadd__RRR_RR" {
-            let base = vf_tables::pascal::SM61_ASM_TEMPLATES
-                .iter()
-                .find(|t| t.0 == "FADD")
-                .ok_or_else(|| Refused("the SM61 FADD template is missing".into()))?
-                .1 as u64;
-            let tmp = ctx.pool(1)?;
-            let words = super::pascal::lower_fadd3(d, base, tmp)?;
-            return Ok(words
-                .into_iter()
-                .map(|word| Item::new(word as u128, i, "fadd3->2xFADD", true))
-                .collect());
-        }
         // The constant-bank and immediate families: the Maxwell forms the anchor-verified
         // lowerings build (docs/pascal-plan.md, the runs of 2026-11-28). The Turing `fmt`
         // drops: the 32-bit product is the same signed and unsigned.
@@ -269,6 +256,25 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(OP_SB, 0),
             )?;
             return Ok(vec![Item::new(w as u128, i, "shf->SHR/SHL", true)]);
+        }
+        // The divergence barrier set: the Maxwell SSY (the target rides item.target, the
+        // finish pass rewrites it through the SM61 tables' RSImm field)
+        if name == "bssy_" {
+            let (w, target) = super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_SA, 0))?;
+            let mut item = Item::new(w as u128, i, "bssy->SSY", true);
+            item.target = Some(target);
+            return Ok(vec![item]);
+        }
+        // The divergence barrier release: the Maxwell SYNC (stack-paired with its SSY)
+        if name == "bsync_" {
+            let w = super::pascal::lower_bsync();
+            return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
+        }
+        // The Turing barrier-state clear before the strong atomics: the native Maxwell
+        // build of the same source emits only the RED - the lower is the corpus NOP.
+        if name == "bmov_clear__Rd" {
+            let w = super::pascal::lower_bmov_clear(d.op_or(OP_RD, 255))?;
+            return Ok(vec![Item::new(w as u128, i, "bmov->NOP", true)]);
         }
         // The wide-immediate LOP3: the LUT folds into the LOP32I op (the even-bit map of
         // lower_lop32i); a three-input LOP3 or a table beyond AND/OR/XOR/PASS_B refuses.
@@ -466,7 +472,7 @@ fn translate_imad_hi(
     let wide = apply_rule(ctx, rule_idx, i, d)?;
     let wide_name70 = rule::rule_sm70_name(rule_idx);
     let pair = ctx.pool(2)?;
-    let wide = put_operand_by_class(wide_name70, wide, "Rd", pair as u64, false)?;
+    let wide = put_operand_by_class(wide_name70, wide, "Rd", pair as u64, 70)?;
     let mut ops = guard.to_vec();
     ops.push(("Rd", assemble::OpVal::Int(d.op_or(OP_RD, 255))));
     ops.push(("Rb", assemble::OpVal::Int(pair + 1)));

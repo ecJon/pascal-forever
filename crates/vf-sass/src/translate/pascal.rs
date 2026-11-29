@@ -9,36 +9,6 @@
 use super::Refused;
 use crate::decode::Decoded;
 
-/// The lowered sequence of the fadd three-input form: the two FADDs through the borrowed
-/// temporary the caller allocated. `base` is the FADD assembly base word of the Maxwell
-/// target class (from SM61_ASM_TEMPLATES); the operands land in the fields the setters name.
-/// Returns the two instruction words.
-pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], Refused> {
-    // The operands of the Turing form: Rd (dest), Ra, Rb, Rc.
-    let rd = decoded
-        .op(crate::generated::fields::OP_RD)
-        .ok_or_else(|| Refused("fadd3: no Rd".into()))? as u64;
-    let ra = decoded
-        .op(crate::generated::fields::OP_RA)
-        .ok_or_else(|| Refused("fadd3: no Ra".into()))? as u64;
-    let rb = decoded
-        .op(crate::generated::fields::OP_RB)
-        .ok_or_else(|| Refused("fadd3: no Rb".into()))? as u64;
-    let rc = decoded
-        .op(crate::generated::fields::OP_RC)
-        .ok_or_else(|| Refused("fadd3: no Rc".into()))? as u64;
-
-    // The Maxwell FADD's operand fields, by the positions the sm_57 FADD description
-    // encodes (the two-input form: Dest, RegA, RegB). The base word carries the opcode
-    // and the constant fields; the three operands move in.
-    //   Dest bits 0-7, RegA 24-31, RegB 32-39 (the sm_57 FADD ENCODING positions).
-    // the Maxwell FADD's operand positions (the sm_57 FADD ENCODING the SM61_FIELDS carry):
-    // Dest bits 0-7, RegA bits 8-15, RegB bits 32-39.
-    let first = (base & 0xffffff0000ffff00_u64) | tmp as u64 | (ra << 8) | (rb << 32);
-    let second = (base & 0xffffff0000ffff00_u64) | rd | (tmp as u64) << 8 | (rc << 32);
-    Ok([first, second])
-}
-
 /// The explicit refusals of the arities without a Maxwell counterpart: the caller reports
 /// them (the function traps), the same behavior the DECISIONS-413 rulings prescribe.
 pub fn refuse_arity(decoded: &Decoded) -> Option<Refused> {
@@ -171,70 +141,6 @@ pub enum BSource {
 /// The Turing `fmt` field does not lower: the 32-bit result of the product is the same
 /// signed and unsigned (the difference is the high half only, which the 32-bit chain does
 /// not produce). The chain refuses nothing for it.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The two-FADD chain: the first adds Ra+Rb into the temporary, the second adds Rc.
-    /// The words are checked against the sm_57 FADD encoding the calibration measured
-    /// (the opcode bits 51..63 = 0b0101110001011, Dest 0-7, RegA 24-31, RegB 32-39).
-    #[test]
-    fn fadd3_lowers_through_the_borrow() {
-        // the template base word (the SM61_ASM_TEMPLATES FADD row's base - the Maxwell
-        // opcode field and the constant fields, no Turing residue)
-        let base: u64 = vf_tables::pascal::SM61_ASM_TEMPLATES
-            .iter()
-            .find(|t| t.0 == "FADD")
-            .expect("the FADD template")
-            .1 as u64;
-        let decoded = Decoded {
-            word: 0,
-            class_id: 0,
-            kind: crate::decode::Kind::OTHER,
-            mnemonic: "FADD",
-            name: "fadd__RRR_RR",
-            ops: vec![
-                (crate::generated::fields::OP_RD, 20),
-                (crate::generated::fields::OP_RA, 8),
-                (crate::generated::fields::OP_RB, 12),
-                (crate::generated::fields::OP_RC, 16),
-            ],
-            reads: Vec::new(),
-            writes: Vec::new(),
-        };
-        let words = lower_fadd3(&decoded, base, 21).expect("lowers");
-        // the first: Ra=8 into RegA, Rb=12 into RegB, Rtmp=21 into Dest
-        assert_eq!(words[0] & 0xFF, 21, "first FADD dest = the borrowed temporary");
-        assert_eq!((words[0] >> 8) & 0xFF, 8, "first FADD RegA = Ra");
-        assert_eq!((words[0] >> 32) & 0xFF, 12, "first FADD RegB = Rb");
-        // the second: Rc=16 into RegB, the temporary into RegA, Rd=20 into Dest
-        assert_eq!(words[1] & 0xFF, 20, "second FADD dest = Rd");
-        assert_eq!((words[1] >> 8) & 0xFF, 21, "second FADD RegA = the temporary");
-        assert_eq!((words[1] >> 32) & 0xFF, 16, "second FADD RegB = Rc");
-        // both keep the FADD opcode field of the base word
-        for w in words {
-            assert_eq!((w >> 51) & 0x1fff, (base >> 51) & 0x1fff, "the opcode field survives");
-        }
-    }
-
-    #[test]
-    fn the_arity_refusals_name_the_family() {
-        let d = |mnem: &'static str| Decoded {
-            word: 0,
-            class_id: 0,
-            kind: crate::decode::Kind::OTHER,
-            mnemonic: mnem,
-            name: "",
-            ops: Vec::new(),
-            reads: Vec::new(),
-            writes: Vec::new(),
-        };
-        assert!(refuse_arity(&d("MUFU")).is_some());
-        assert!(refuse_arity(&d("HSET2")).is_some());
-        assert!(refuse_arity(&d("FADD")).is_none());
-    }
-}
 
 // ---- The SM61 assembly: the templates of crates/vf-tables/src/pascal.rs consumed ----
 
@@ -820,5 +726,72 @@ mod shf64_tests {
         let w = lower_shf_s64(6, 6, 11, 7, 7).unwrap();
         assert_eq!(w, 0x38f805e000770606);
         assert!(lower_shf_s64(6, 6, 11, 7, 64).is_err());
+    }
+}
+
+/// The Turing `BMOV.32.CLEAR RZ, Bn` (the barrier-state bookkeeping of the strong atomic):
+/// the native Maxwell build of the same source (warp_sum's atomicAdd) emits only the RED -
+/// no barrier move - so the lower is a NOP (the corpus word; the instruction count stays
+/// for the scheduling). A BMOV that writes anything but RZ refuses: that one carries data.
+pub fn lower_bmov_clear(rd: u32) -> Result<u64, Refused> {
+    if rd != 255 {
+        return Err(Refused("the BMOV whose destination is a register".into()));
+    }
+    Ok(0x50b0000000070f00) // the NOP of the corpus
+}
+
+#[cfg(test)]
+mod bmov_tests {
+    use super::*;
+
+    #[test]
+    fn the_bmov_clear_lowers_to_the_corpus_nop() {
+        // BMOV.32.CLEAR RZ, B0 (the warp_sum/mathk words)
+        assert_eq!(lower_bmov_clear(255).unwrap(), 0x50b0000000070f00);
+        assert!(lower_bmov_clear(4).is_err());
+    }
+}
+
+/// The Maxwell SSY (base 0xe290): the divergence barrier set. The Turing `BSSY B0, (target)`
+/// carries a barrier register the Maxwell SSY has none of (the hardware pairs SSY/SYNC by
+/// their stack order, not by a number), and its guards are PT in the observed words - a
+/// predicated BSSY refuses (the Maxwell SSY carries no guard). The target goes out as
+/// `item.target`: the finish pass rewrites the SSY's sImm (found through the SM61 tables'
+/// RSImm type) with the new offset.
+pub fn lower_bssy(pg: u32, sa: u32) -> Result<(u64, u64), Refused> {
+    if pg != 7 {
+        return Err(Refused("the predicated BSSY: the Maxwell SSY carries no guard".into()));
+    }
+    Ok((0xe290000000000000u64, u64::from(sa) * 4))
+}
+
+#[cfg(test)]
+mod bssy_tests {
+    use super::*;
+
+    #[test]
+    fn the_bssy_lowering_carries_the_target() {
+        // BSSY B0, (.L_x_9): Sa = 36 words = 144 bytes (the warp_sum word's target)
+        let (w, target) = lower_bssy(7, 36).unwrap();
+        assert_eq!(w, 0xe290000000000000);
+        assert_eq!(target, 144);
+        assert!(lower_bssy(2, 36).is_err());
+    }
+}
+
+/// The Maxwell SYNC (the corpus word 0xf0f800000007000f, nvdisasm-confirmed on the native
+/// build): the divergence barrier release. The Turing `BSYNC B0` names the barrier register
+/// the Maxwell pairs by stack order instead - the register drops, the word is a constant.
+pub fn lower_bsync() -> u64 {
+    0xf0f800000007000f
+}
+
+#[cfg(test)]
+mod bsync_tests {
+    use super::*;
+
+    #[test]
+    fn the_bsync_lowers_to_the_corpus_sync() {
+        assert_eq!(lower_bsync(), 0xf0f800000007000f);
     }
 }

@@ -15,6 +15,7 @@ ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero plac
 st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
+bssy_	SSY	nothing on sm_70 for Pg
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ide_	IDE_DI	refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three
 jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
@@ -74,7 +75,6 @@ hmul2__RR	hmul2__v1	refused: Rb (the half-arithmetic second source - the two-ste
 hset2__RR	hset2__v0	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hsetp2__RI	Imm_HSETP2	nothing on sm_70 for Sc
 hsetp2__RCx	Const_HSETP2	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fadd__RRR_RR	FADD	nothing on sm_70 for Rc
 fadd__RRI_RI	Imm_FADD	nothing on sm_70 for Sc
 fadd__RRCx_RCx	Const_FADD	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fchk__RIR_RI	Imm_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

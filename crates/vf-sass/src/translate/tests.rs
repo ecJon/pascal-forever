@@ -1650,9 +1650,13 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             let documented = [
                 // half_dot: the scalar fp16 multiply (the two-step half arithmetic, stage two)
                 "hmul2__RR",
-                "warp_sum",
-                "bmov_clear__Rd",
+                // mathk: the float-set-predicate immediate form (fsetp → Imm_FSETP)
+                "fsetp__RIR_RIR",
                 "ffma__RCR_RCR to Const1_FFMA",
+                // warp_sum: the uniform-indexed constant read (ULDC) - the stock path assembles
+                // Volta classes; the Pascal path needs the native pairing for what the Maxwell
+                // emits instead
+                "uldc_const__RCR",
                 // a load whose modifier value the Maxwell class's allowed list refuses
                 // (the value the sm_61 side does not have: the next relaxed wave)
                 "has a value that sm_61 does not have",

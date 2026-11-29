@@ -103,6 +103,13 @@ def analyze_class_decode(md, dec, c, fc, onc):
                 fid = fc.add(f)
                 operand_entries.append((nid, fid, 0, 3))
 
+    # The operand types (the relocation machinery's RSImm type 5 marks the relative targets).
+    op_types = {}
+    for name, o in c.operands.items():
+        if isinstance(o, str):
+            continue
+        op_types[name] = o.type
+
     return {
         'name': c.name,
         'mnemonic': c.mnemonic,
@@ -113,6 +120,7 @@ def analyze_class_decode(md, dec, c, fc, onc):
         'domain_checks': domain_checks,
         'unused_mask': unused_mask,
         'operand_entries': operand_entries,
+        'op_types': op_types,
     }
 
 
@@ -169,6 +177,11 @@ def emit_classes(f, classes_61, fc, onc):
     """The classes of sm_61 and the opcode -> candidate index, in the shape of the stock classes.rs
     (tag SM61; no scheduling kinds, reads or writes: the translator brings those later)."""
     lines = []
+
+    type_code_map = {'Register': 1, 'RegisterFAU': 1, 'NonZeroRegister': 1, 'ZeroRegister': 1,
+                     'UniformRegister': 2, 'NonZeroUniformRegister': 2, 'ZeroUniformRegister': 2,
+                     'Predicate': 3, 'UniformPredicate': 4,
+                     'RSImm': 5}
 
     all_const_checks = []
     all_domain_checks = []
@@ -296,6 +309,33 @@ def emit_classes(f, classes_61, fc, onc):
         lines.append('];')
         lines.append('')
 
+    # The operand types of the sm_61 classes: the relocation machinery's RSImm (type 5)
+    # marks the relative targets, the same shape the stock tables carry.
+    all_optypes = []
+    optype_offsets = []
+    for cl in classes_61:
+        offset = len(all_optypes)
+        for name, tp in cl['op_types'].items():
+            nid = onc.add(name)
+            tc = type_code_map.get(tp, 0)
+            if tc > 0:
+                all_optypes.append((nid, tc))
+        optype_offsets.append((offset, len(all_optypes) - offset))
+
+    lines.append('/// Operand type info for each sm_61 class: list of (op_name_id, type_code).')
+    lines.append('/// type_code: 0=other, 1=Register, 2=UniformRegister, 3=Predicate, 4=UniformPredicate, 5=RSImm.')
+    lines.append('pub static SM61_OP_TYPES: [(u16, u8); %d] = [' % len(all_optypes))
+    for nid, tc in all_optypes:
+        lines.append('    (%d, %d),' % (nid, tc))
+    lines.append('];')
+    lines.append('')
+
+    lines.append('pub static SM61_OP_TYPE_OFFSETS: [(u32, u16); %d] = [' % len(optype_offsets))
+    for off, length in optype_offsets:
+        lines.append('    (%d, %d),' % (off, length))
+    lines.append('];')
+    lines.append('')
+
     f.write('\n'.join(lines))
 
 
@@ -413,6 +453,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # names it CWMode - the same enum (C 0, W 1) on both sides (the descriptions agree).
     if a.mnemonic.upper() in ('SHF', 'USHF'):
         extra_alias = {'cw': 'CWMode'}
+    # The two-register FADD: the Turing names the second source Rc, the Maxwell FADD names
+    # it Rb - the same operand (the rules-sm61.tsv row carries corpus 6/7).
+    if a.mnemonic.upper() == 'FADD':
+        extra_alias = {'Rc': 'Rb'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)

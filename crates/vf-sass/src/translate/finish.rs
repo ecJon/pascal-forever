@@ -43,7 +43,7 @@ pub(super) fn finish(
     for (k, item) in items.iter_mut().enumerate() {
         let Some(d) = item.d.clone() else { continue };
         if let Some(target) = item.target {
-            let Some((rel_fid, scale)) = find_relative(&d, 70) else {
+            let Some((rel_fid, scale)) = find_relative(&d, dec70.sm()) else {
                 return Err(Refused(format!(
                     "the translation of the branch at 0x{:x} has nowhere to say where it goes",
                     16 * item.origin
@@ -55,7 +55,7 @@ pub(super) fn finish(
             item.word = field::put(rel_fid, item.word, (new_offset as u64) & mask);
         }
         if let Some(fix) = item.fix {
-            item.word = put_operand_by_class(d.name, item.word, "Sb", new_of[&fix], false)?;
+            item.word = put_operand_by_class(d.name, item.word, "Sb", new_of[&fix], dec70.sm())?;
         }
         if dec70.decode(item.word).is_none() {
             return Err(Refused(format!(

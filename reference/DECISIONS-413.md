@@ -119,6 +119,15 @@
 - **block_sum 全函数通过**（继 dbl、histo 后第三个）。剩余：warp_sum/mathk 的 bmov、half_dot 的 hmul2、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
 - 586 测试全绿。
 
+## G1 第八轮：warp_sum 的发散屏障落地，重定位机制贯通 Pascal
+
+- **bmov→NOP**：`BMOV.32.CLEAR RZ, Bn`（强原子的屏障簿记）——同一 C 源的原生 Maxwell build 只发 RED、无任何屏障簿记——降低为语料 NOP 词（写非 RZ 的 BMOV 携带数据，拒绝）。
+- **bssy→SSY / bsync→SYNC**：Maxwell SSY/SYNC 概念相同、按栈配对（无屏障寄存器号）。SSY 的目标经 `item.target` 走重定位；谓词形 BSSY 拒绝（Maxwell SSY 无 guard）。
+- **fadd 修正**：Turing `fadd__RRR_RR` 是**二元加**（Rd, Ra, Rc——第二源名为 Rc）——阶段二设计文档的"三元加"是误读；fadd3 原型按错误前提构建，已移除。直降：Rc→Rb 别名 + rnd→Round1(+4 conv) 规则行预计算成功（fadd/RRC/RRU 三行）。
+- **重定位机制贯通**：`SM61_OP_TYPES`（生成器发射，RSImm 类型 5 标相对目标）+ `find_relative_61`/`put_operand_by_class_61`（SM61 表路由，类行操作数跨度为 13 元组字段 9/10）+ finish 按 `dec70.sm()` 分路——Pascal 分支目标重定位机制完整。
+- **warp_sum 推进到 uldc**：ULDC（uniform 索引常量读）的 stock 路径装配 Volta 类——Pascal 路径需原生配对（native build 无 ULDC，待采替代序列）。
+- 587 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

@@ -1144,7 +1144,7 @@ pub(super) fn translate_uniform_address(
 
     if ra == 255 {
         // Nothing but the uniform part: the plain instruction on its ordinary registers.
-        let out_word = put_operand_by_class(plain, out, "Ra", uniform_r as u64, false)?;
+        let out_word = put_operand_by_class(plain, out, "Ra", uniform_r as u64, 70)?;
         return Ok(vec![late(plain, out_word, i, "on the uniform part")?]);
     }
 
@@ -1168,7 +1168,7 @@ pub(super) fn translate_uniform_address(
             ],
         )
         .ok_or_else(|| Refused("cannot assemble IMAD for address".into()))?;
-        let out_word = put_operand_by_class(plain, out, "Ra", shadow as u64, false)?;
+        let out_word = put_operand_by_class(plain, out, "Ra", shadow as u64, 70)?;
         return Ok(vec![
             Item::new(add | wait, i, "address", true),
             late(plain, out_word, i, "on the sum")?,
@@ -1205,7 +1205,7 @@ pub(super) fn translate_uniform_address(
         .ok_or_else(|| Refused("cannot assemble IADD3 for address".into()))?;
         items.push(Item::new(add_hi | wait, i, "address", true));
     }
-    let out_word = put_operand_by_class(plain, out, "Ra", shadow as u64, false)?;
+    let out_word = put_operand_by_class(plain, out, "Ra", shadow as u64, 70)?;
     items.push(late(plain, out_word, i, "on the sum")?);
     Ok(items)
 }

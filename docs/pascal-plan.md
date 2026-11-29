@@ -199,3 +199,17 @@ ffma(PSignFFMA function 步)、dbl 的 LDG 修饰值。
 **剩余**:warp_sum/mathk 的 bmov(Turing barrier-move → Maxwell 序列待设计)、
 half_dot 的 hmul2(半算术两步)、saxpy 的 ffma(PSignFFMA)、dbl 的 LDG 修饰值
 → G1 复测。
+
+### 2026-11-29(续三):warp_sum 的屏障落地,重定位贯通
+
+**已通**:bmov→NOP(原生配对证明无需簿记)、bssy→SSY/bsync→SYNC(目标走 SM61
+重定位)、**fadd 修正**(二元加误读纠正,fadd3 原型移除,Rc→Rb 别名直降)——
+**SM61_OP_TYPES 发射 + find_relative_61/put_operand_by_class_61 + finish 按
+dec70.sm() 分路:Pascal 分支重定位机制完整**。
+
+**剩余**(3 kernel 全函数通过:dbl、histo、block_sum):warp_sum 的 uldc(stock
+路径装配 Volta 类,待原生配对)、mathk 的 fsetp-imm、saxpy 的 ffma(PSignFFMA)、
+half_dot 的 hmul2、dbl 的 LDG 修饰值。
+
+**下一步**:uldc 的 Maxwell 替代(原生配对)→ fsetp → ffma → LDG → hmul2 →
+G1 复测(1070 实机对照)。
