@@ -461,3 +461,24 @@ mathk 的四个 SHF RRR 词分两形:
 **Pascal 缺口(只报不修)**:①`VF_CAPABILITY` 拒绝低于 7.0 的值——分支上应接受 6.1;②vf-ptxas 对 -arch 的映射全部落到 sm_70(适配输入被重定为 sm_61 但汇编器默认 sm_70,显式 sm_80 也产 sm_70);③doctor 的 Pascal 误导行:no Volta GPU found、bf16 cuBLAS 变体(Volta 专有!)、Triton 承诺、"compiles for the V100" 文案;④capability 告知:代码与实测都是 **7.5**(无内嵌 GPU 代码的调用方),与计划 §3.1.2 的"默认报 6.1"相反——**协调者裁决:保持 7.5**(CUDA 13 程序按被告知值选 sm_75 代码,由层翻译;报 6.1 会让程序选不存在的 6.1 产物),待记入计划。
 
 **代理未验证**:一切未上 GPU;库数字全是静态读取;cudart 视角与逐 op 派发(229 个 EXIT-only kernel 是否被实际选中、每 op 是否都在 sm_61 项里)待 G2/G3;deflate 路径无真实样本;LTO-IR 只计数不解析。
+
+### 一致性核查代理交付(已独立抽查计数、已合入):进位链修复 + 解码一致性守恒
+
+代理(-wt/cons,3 提交:eeff51b、8057083、f52b794;606 绿=基线 601+5 新,每个先见失败)。合并冲突仅 translate/mod.rs 的模块声明,已解;合入后两份语料钉住数变为 **4/7 与 4/7**(此前 5/7、6/7 被三处因素虚高:原样放行、进位丢失、专名缺失规则被掩盖)。
+
+**调查 1:解码从未分歧**。unused_clear 属 sm_70 词(reference/machine.py 89-91),Rust 镜像之(check_unused 对 is_75 为 false);nvdisasm 证实第 90 位是 Ra 尺寸、ptxas 12.9/13.5 都写 1;22 个 sm_75 cubin 17576 条 record 中过滤误拒 51 条。两份语料 936 条 record:Rust vs machine.decode(75) vs nvdisasm **零分歧**。守恒:cons_tests 钉三条 record;tests/sass/decoders.py 三方对账(936 条零问题);compare.sh 默认集纳入两份语料(20/20 与参照一致);md.py 的 unused_clear 文档写明适用范围。check.py 全库:7537 同、3 处"BMOV 屏障寄存器"既有误报;validate_pascal_corpus 366/366 再生不变;controls.sh 于 12.9 语料 117 控 27 异议、翻译 rc 0;**13.5 语料的 controls 需 CUDA 13.5 的 nvdisasm——已在盘(/home/ecjon/code/cuda-local/13.5.0),待跑**。
+
+**调查 2:进位链(每条都有产出词对原生锚的逐字段对照)**:
+- `imad_x`(histo 0xd0)此前产出 **X=0 且 Pp 泄漏进 Pg——`@P0` 卫词:仅在进位已置时才跑、且不加进位**(地址高位错 + 条件错);现 `IADD.X R5, RZ, c[0x0][0x16c]`(u64add61 锚 patch 验证)。
+- const-bank **wide 乘加 `IMAD.WIDE Rd, Ra, Rb, c`——每个 kernel 的地址算术——此前产出单条 32 位 IMAD.U32.U32:积的高字从未计算,地址高半静默错**;现 XMAD 链 + `IADD.CC dest, dest, c[off]` / `IADD.X dest+1, dest+1, c[off+1]` 折叠(锚 u64add61);其余 wide 规则形如实拒绝。
+- f52b794:block_sum 的 `@!P0` 卫词丢失取反(链带 Pg 不带 Pg@not,末词硬编码 PT)——`carry_the_guard` 把 Pg/Pg@not 压到两序列的每个词;block_sum 全词 `@!P0` 正确。
+- 其余:iadd3_noimm Pu≠PT → IADD.CC;imad_wide 的 writeCC 只按 Pu;imad_wide_x xmode 保留、writeCC 按 Pp、X+Pp=PT 拒绝;iadd3_x 单源 → IADD.X(原生 0x5c1008000097ff09),两/三源拒绝(无锚);iadd3_x_imm → IADD32I.X(u64cadd61);iadd3_imm → IADD32I.CC;LEA 族 → LEA.CC/LEA.HI.X 原生词;sx32 拒绝(Maxwell 无)。
+- **carry_scan**:进位谓词单生产者、消费者窗口内无其它进位形、窗口内无谓词普通读——mathk135 的交错链在此如实拒绝而非错进位。
+- **扫描顺带发现并修复(非进位)**:如上 wide 乘加。
+- **计数变化(有意,check_corpus 两测试已按最小改动更新并标记)**:13.x 4/7(dbl `dfma__RRsI_RRI`、half_dot `hmul2__RR`、mathk `fmul__RIR_RI`——**原样放行曾掩盖这些规则从未存在**);12.9 4/7(dbl 全进位链正确走完、拒于 sx32 LEA;half_dot/mathk 同上)。histo/saxpy/block_sum/warp_sum 两份语料全过、进位正确。
+
+**代理报告的既有异常(只报未修)**:①sm_61 的 `exit_` 规则丢卫词(`@P0 EXIT` → Pg=PT——**每个 kernel 的提前退出变成无条件**;stock Volta 路径原样带卫词)——高优先级待修;②sm_61 规则的 Pp→Pg 泄漏模式(imad_x、LEA 在拦截器之前);③machine.decode(70) 也收 warp_sum RED 的 Volta 姊妹词(Volta 侧无碍)。
+
+**代理未验证**:无产出词上过硬件(锚=nvcc 原生词 + nvdisasm patch 核对);13.5 语料 controls 待 CUDA 13.5 nvdisasm;carry_scan 的"重定义后读无碍"分支无语料实例。
+
+**测试回填代理的测试前提过时**(mathk/dbl 现在如实拒绝)——已恢复该代理更新其测试(先合并 pascal 再修);若发现"曾经对、现在错"的生产回归则 ignored BUG + 上报。
