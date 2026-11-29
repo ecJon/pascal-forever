@@ -22,6 +22,7 @@ mod schedule;
 mod util;
 
 #[cfg(test)]
+mod cons_tests;
 mod pascal_tests;
 #[cfg(test)]
 mod probe_test;

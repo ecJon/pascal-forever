@@ -326,6 +326,223 @@ pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32
         | ((icomp as u64) << 49)
 }
 
+// ---- The Turing predicate-carry chains ----
+//
+// Turing carries a carry in a predicate: a producer writes it (Pu: `IADD3 R4, P0, R0,
+// c[0x0][0x168], RZ`, `IMAD.WIDE.U32 R10, P0, ...`, `LEA R2, P0, ...`), a consumer reads it
+// as the carry-in (Pp with the X flag: `IMAD.X R5, RZ, RZ, c[0x0][0x16c], P0`, `IADD3.X`,
+// `IMAD.WIDE.X`, `LEA.HI.X`). Maxwell has no predicate carry: nvcc's own pairing on this
+// chip (the native u64add61, u64cadd61 and mathk61 builds) writes the carry flag (writeCC)
+// and reads it back (xmode):
+//   IADD R6.CC, R2, R4        = 0x5c10800000470206   IADD.X R7, R3, R5       = 0x5c10080000570307
+//   IADD R2.CC, R8, c[..148]  = 0x4c10800005270802   IADD.X R3, R0, c[..14c] = 0x4c10080005370003
+//   IADD32I R4.CC, R2, imm    = 0x1c12345678970204   IADD32I.X R5, R3, 0x1   = 0x1c20000000170305
+//   LEA R2.CC, R0, c[..148]   = 0x4bd7810005270002   LEA.HI.X R3, R0, c[..14c], R3 = 0x1a17018005370003
+// The lowerings below produce exactly those shapes (the register and immediate values are the
+// only difference); the pairs patch-checked with nvdisasm on a native-layout cubin where no
+// native word carries the very registers. Every form refuses unless the scan (`carry_scan`)
+// passes: the flag is one, so interleaved chains would read each other's carries, and a
+// plain read of the carry predicate would read a predicate the translation never writes.
+
+/// The predicate-carry role of an instruction, with the predicate it writes or reads.
+pub enum Carry {
+    Producer(u32),
+    Consumer(u32),
+}
+
+/// The carry role of an sm_75 instruction, or None when it carries no predicate carry.
+pub fn carry_role(d: &Decoded) -> Option<Carry> {
+    use crate::generated::fields::{OP_PP, OP_PU};
+    let name = d.name;
+    let consumer = name.starts_with("imad_x__")
+        || name.starts_with("iadd3_x_")
+        || name.starts_with("imad_wide_x__")
+        || name.starts_with("lea_hi_noimm_x__")
+        || name.starts_with("lea_hi_noimm_sx32_x__");
+    if consumer {
+        let pp = d.op_or(OP_PP, 7);
+        return if pp != 7 && d.op_or_name("X", 0) == 1 {
+            Some(Carry::Consumer(pp))
+        } else {
+            None
+        };
+    }
+    let producer = name.starts_with("iadd3_noimm__")
+        || name.starts_with("iadd3_imm__")
+        || name.starts_with("imad_wide__")
+        || name.starts_with("lea_lo_noimm__")
+        || name.starts_with("lea_hi_noimm__");
+    if producer {
+        let pu = d.op_or(OP_PU, 7);
+        return (pu != 7).then_some(Carry::Producer(pu));
+    }
+    None
+}
+
+/// A plain read of predicate `p` (a guard or a boolean input), as opposed to the carry-in
+/// of a carry consumer, which reads the flag.
+fn plain_predicate_read(d: &Decoded, p: u32) -> bool {
+    use crate::generated::fields::{OP_PG, OP_PP, OP_PV};
+    if matches!(carry_role(d), Some(Carry::Consumer(_))) {
+        // the consumer's carry-in is the flag read; its guard would be a plain read
+        return d.op_or(OP_PG, 7) == p;
+    }
+    // (Pq and Pr, the boolean inputs of the IADD3.X forms, ride the same rule through
+    // their names: the OP_ constants the generator emits do not carry them)
+    [OP_PG, OP_PP, OP_PV].iter().any(|&op| d.op_or(op, 7) == p)
+        || d.op_or_name("Pq", 7) == p
+        || d.op_or_name("Pr", 7) == p
+}
+
+/// A write of predicate `p` by an instruction that is not a carry producer (a comparison's
+/// destination, a shuffle's, a LOP3's, R2UR's): it redefines the predicate, which closes the
+/// window in which a plain read would read the carry.
+fn plain_predicate_write(d: &Decoded, p: u32) -> bool {
+    use crate::generated::fields::OP_PU;
+    carry_role(d).is_none() && d.op_or(OP_PU, 7) == p
+}
+
+/// The chain the predicate belongs to must be translatable as the single carry flag:
+/// between a producer and each of its consumers no other carry form may run (the flag is
+/// one: the chains would read each other's carries), and within the producer's window no
+/// plain read of the predicate may run (the translation writes the flag, not the
+/// predicate). A write of the predicate by a comparison or the like closes the window.
+pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused> {
+    let p = match form {
+        Carry::Producer(p) | Carry::Consumer(p) => *p,
+    };
+    let interpose = |at: usize, first: usize, second: usize| {
+        Refused(format!(
+            "the carry of P{p} written at 0x{:x} and read at 0x{:x} has the carry form at 0x{:x} between: \
+             Maxwell's single carry flag would hold the wrong carry",
+            16 * first,
+            16 * second,
+            16 * at
+        ))
+    };
+    match form {
+        Carry::Producer(_) => {
+            // the consumers of this chain: those after the producer and before the next
+            // producer of the same predicate (they read that one's carry, not this one's)
+            let next_producer = src
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(j, s)| matches!(carry_role(s), Some(Carry::Producer(q)) if q == p && *j > i))
+                .map_or(src.len(), |(j, _)| j);
+            let consumers: Vec<usize> = src
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .take(next_producer.saturating_sub(i + 1))
+                .filter(|(_, s)| matches!(carry_role(s), Some(Carry::Consumer(q)) if q == p))
+                .map(|(j, _)| j)
+                .collect();
+            if consumers.is_empty() {
+                return Err(Refused(format!(
+                    "the carry predicate P{p} written at 0x{:x} is read by no carry consumer",
+                    16 * i
+                )));
+            }
+            for &c in &consumers {
+                let mut between = src.iter().enumerate().skip(i + 1).take(c.saturating_sub(i + 1));
+                if let Some((j, _)) = between.clone().find(|(j, _)| carry_role(&src[*j]).is_some()) {
+                    return Err(interpose(j, i, c));
+                }
+                if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
+                    return Err(Refused(format!(
+                        "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                         the translation writes the carry flag, not the predicate",
+                        16 * i,
+                        16 * j
+                    )));
+                }
+            }
+            // the window: a plain read after the producer refuses until the predicate is
+            // redefined (a comparison or the like writing it) or a new chain produces it
+            for (j, s) in src
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .take(next_producer.saturating_sub(i + 1))
+            {
+                if plain_predicate_read(s, p) {
+                    return Err(Refused(format!(
+                        "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                         the translation writes the carry flag, not the predicate",
+                        16 * i,
+                        16 * j
+                    )));
+                }
+                if plain_predicate_write(s, p) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        Carry::Consumer(_) => {
+            let producer = src
+                .iter()
+                .enumerate()
+                .take(i)
+                .rev()
+                .find(|(_, s)| matches!(carry_role(s), Some(Carry::Producer(q)) if q == p));
+            let Some((prod, _)) = producer else {
+                return Err(Refused(format!(
+                    "the carry-in P{p} read at 0x{:x} is written by no carry producer before it",
+                    16 * i
+                )));
+            };
+            let mut between = src.iter().enumerate().skip(prod + 1).take(i.saturating_sub(prod + 1));
+            if let Some((j, _)) = between.clone().find(|(j, _)| carry_role(&src[*j]).is_some()) {
+                return Err(interpose(j, prod, i));
+            }
+            if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
+                return Err(Refused(format!(
+                    "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                     the translation writes the carry flag, not the predicate",
+                    16 * prod,
+                    16 * j
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The WIDE chain's addend fold with the carry flag handled per the Turing word's own Pu
+/// and Pp: the first word writes the flag only when the Turing word writes a carry
+/// (`write_cc`) and reads it only when the word has the X carry-in (`xcarry`); the second
+/// reads it into the high word. The shapes are lower_imad_wide's own (the anchors
+/// `IADD.CC R11, R11, R4` = 0x5c10800000470b0b and `IADD.X R4, R12, R22` =
+/// 0x5c10080001670c04): the earlier unconditional write carried a carry the Turing code
+/// never wrote, and a consumer reading the flag read the wrong chain's carry.
+pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool, guard: u64) -> Vec<u64> {
+    // (the guard carries Pg at [16-18] and Pg@not at [19]: the words run under the
+    // source instruction's own guard, inversion included)
+    vec![
+        0x5c10_0000_0000_0000u64
+            | guard
+            | dest as u64
+            | (dest as u64) << 8
+            | (addend as u64) << 20
+            | ((write_cc as u64) << 47)
+            | ((xcarry as u64) << 43),
+        0x5c10_0000_0000_0000u64 | guard | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43),
+    ]
+}
+
+/// The source instruction's guard bits (Pg [16-18], Pg@not [19]) forced onto every word of
+/// a sequence: the chain lowerings carry the predicate but not its inversion, and their
+/// final words hardcode PT - a guarded wide multiply-add came out with its chain guarded by
+/// the plain predicate (the inversion lost) and its last two words unguarded.
+pub fn carry_the_guard(words: &mut [u64], pg: u32, pg_not: u32) {
+    let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64) & 1) << 19;
+    for w in words.iter_mut() {
+        *w = (*w & !0xf_0000) | guard;
+    }
+}
+
 // ---- The SM61 assembly: the templates of crates/vf-tables/src/pascal.rs consumed ----
 
 /// Assemble an sm_61 instruction from its target class name and the (field-name, value)
