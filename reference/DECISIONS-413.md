@@ -78,3 +78,12 @@
 - **bmov 族（bmov_clear__Rd 等）**：Turing 微架构的 barrier-move，Maxwell 无该助记符（unmapped 清单已载）——atomicAdd 序列的屏障簿记，需要族级序列（同"超出规则表"类）
 - **MOV32I 真实锚**：`MOV32I R5, 0x3fbb7c` = `0x010003fbb7c7f005`、`S2R R0, SR_CTAID.X` = `0xf0c8000002570000`（nvdisasm -hex 校准，const32.sm61.cubin）
 - 规则路径 vf-sass 侧落地：`rule::apply_61`/`find_rule_61`/`rule_of_target_61`（SM61 表 + SM61 字段空间——与 stock 的字段 ID 空间不相交）；translate_one 的第 9 步按 target_sm 分路；wrap body 的错误 apply（stock 索引进 SM61 表会越界 panic）已改 apply_61
+
+## G1 第二轮（同日续）：const 族降低落地
+
+- **IMAD 硬件定性（决定性）**：把 nvdisasm 认可的 `IMAD.U32.U32 R10, R7, R6, R9`（0x5a0 编码）补进真 cubin 在 GP104 上执行——nvdisasm 按文档解码、硬件算出的却是错的积（0x3cf8b2ec ≠ 0x353e3191）。**GP104 不执行文档形态的 IMAD**；XMAD 分解是唯一被硬件证明的路径（nvcc 自己的惯用法，原版 XMAD 链在 1070 上 MATCH）。补丁实验法与结果已归档。
+- **XMAD 链降低落地（锚点验证）**：`lower_imad_xmad`——寄存器源与 const-bank 源两条三指令链（MRG/core/PSL），逐词复现 8 个 nvcc 锚（0x5b007fa800670700 等，含 k8_int 的 bank 形 0x4f107f8005370900）；PSL 的第 4 操作数是 core 的 Rd（低结果回读），不是原加数。`lower_mov_const`（bank MOV，0x4c98 系）/`lower_mov32i`（0x010 系）同锚。字段布局：XMAD Rd[0-7]/Ra[8-15]/Pg[16-18]/Rb[20-27]/bsel[35]/psl[36]/mrg[37]/Rc[39-46]/cop[50-52]/asel[53]；bank 形 mrg[56]/bsel[52]；MOV bank[34-38]/off[20-33]（字单位）/quadMask[39-42]=F。
+- **接线**：mov__RC→bank MOV、mov__RI→MOV32I、imad__RCR_RCR→bank 链、imad__RRC_RRC→MOV+寄存器链（bank 是加数，XMAD 加数位只收寄存器——先 MOV 进 pool 第二寄存器）。scratch 走 `ctx.pool`（placement 的 pool 槽）；`needs_pool` 对含这些类的函数置位（parse 后，target_sm==61 门）。
+- **规则表新增 13 行**：ldg/ld/stg/st 的 sImmOffset/uImmOffset（寄存器寻址普通形——此前只有 uniform 变体）全部机械预计算成功（220 预计算）；`exit_ → EXIT` 经 AUTO_DROP `no_atexit`（语料全 0，注释载明理由）；AUTO_DROP 增 `fmt`（32 位结果与符号无关；WIDE/HILO 各自拒绝）。
+- **G1 仍拒的四波**（各带已知路）：①`imad__RRsI_RRI/RsIR_RIR→Imm_IMAD`——Volta 垫片缺第三源；正确形是 XMAD 立即数链（`BSource::Immediate`，待校准立即数 XMAD 词）②`ffma__RCR_RCR→Const1_FFMA`——fmz→FMZ/sat→SAT 改名 + PSignFFMA function 步（DECISIONS 已录的"目标侧 function 步容忍"能力）+ ConstBankAddress2 内名配对 ③`iadd3_imm__RsIR_RIR`/`ushf__*`——Pu 包裹族（u 前缀类的 wrap 门未覆盖）④`bmov_clear__Rd`——Turing barrier-move 序列。
+- 582 测试全绿（钉住拒绝种类的测试更新为当前波）。

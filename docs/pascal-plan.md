@@ -140,3 +140,17 @@ workspace 581 测试全绿。
 **下一步**(按序):const-IMAD 的 XMAD 分解降低(const32.sm61.cubin 可校准)→
 G1 复测 → capability 决策验证(1070 上 cudaDeviceGetAttribute 实测)→ bmov 族 →
 规则表调试组 → 阶段二运行时 → HMMA。
+
+### 2026-11-28(续):const 族降低落地,IMAD 硬件定性
+
+**已通**:const-bank MOV/literal MOV32I/32 位 const-IMAD 的 XMAD 链三类降低
+(逐词锚点验证,nvcc 自己的 sm_61 惯用法);ldg/ld/stg/st 普通寻址形 12 对规则;
+exit_/no_atexit、imad/fmt 的 AUTO_DROP;pool 槽接线(needs_pool 置位 + ctx.pool)。
+**IMAD 硬件定性**:GP104 不执行文档形态的 IMAD(补丁 cubin 实测错积)——XMAD 链
+是唯一被硬件证明的路径。基础算术/装载/参数读取的翻译已通,G1 拒绝收窄到四波:
+立即数 IMAD 链、FFMA const(PSignFFMA function 步)、Pu 包裹族(iadd3-imm/ushf)、bmov。
+
+**下一步**:立即数 XMAD 链(校准立即数形 XMAD 词)→ WIDE 链(PSL 语义
+hi=merge+Rc>>16,5 指令,IADD.X bank 锚 0x4c10080005370303 已采)→ 规则机制的
+function 步容忍(PSignFFMA)+ ConstBankAddress2 内名配对 → Pu wrap 门扩展到
+u 前缀/RsI 类 → bmov 族 → G1 复测(1070 实机对照)。

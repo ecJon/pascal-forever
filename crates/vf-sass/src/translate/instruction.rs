@@ -130,11 +130,60 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .find(|t| t.0 == "FADD")
                 .ok_or_else(|| Refused("the SM61 FADD template is missing".into()))?
                 .1 as u64;
-            let tmp = ctx.pool_at.unwrap_or(60);
+            let tmp = ctx.pool(1)?;
             let words = super::pascal::lower_fadd3(d, base, tmp)?;
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "fadd3->2xFADD", true))
+                .collect());
+        }
+        // The constant-bank and immediate families: the Maxwell forms the anchor-verified
+        // lowerings build (docs/pascal-plan.md, the runs of 2026-11-28). The Turing `fmt`
+        // drops: the 32-bit product is the same signed and unsigned.
+        if name == "mov__RC" {
+            let w = super::pascal::lower_mov_const(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_SB_BANK, 0),
+                d.op_or(OP_SB_ADDR, 0),
+            );
+            return Ok(vec![Item::new(w as u128, i, "mov->bank MOV", true)]);
+        }
+        if name == "mov__RI" {
+            let w = super::pascal::lower_mov32i(d.op_or(OP_RD, 255), d.op_or(OP_PG, 7), d.op_or(OP_SB, 0));
+            return Ok(vec![Item::new(w as u128, i, "mov->MOV32I", true)]);
+        }
+        if name == "imad__RCR_RCR" || name == "imad__RRC_RRC" {
+            // RCR: Rd = Ra * c[bank] + Rc (the multiply's second source is the bank word);
+            // RRC: Rd = Ra * Rb + c[bank] (the bank is the addend, which the Maxwell XMAD's
+            // register-only addend position first moves into the pool's second register).
+            // The merge takes the pool's first. The Turing `fmt` drops: the 32-bit product
+            // is the same signed and unsigned.
+            let pg = d.op_or(OP_PG, 7);
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let mut words: Vec<u64> = Vec::with_capacity(4);
+            let (rc, rt, b) = if name == "imad__RCR_RCR" {
+                (
+                    d.op_or(OP_RC, 255),
+                    ctx.pool(1)?,
+                    super::pascal::BSource::Bank(d.op_or(OP_SB_BANK, 0), d.op_or(OP_SB_ADDR, 0)),
+                )
+            } else {
+                let pair = ctx.pool(2)?;
+                words.push(super::pascal::lower_mov_const(
+                    pair + 1,
+                    pg,
+                    d.op_or(OP_SC_BANK, 0),
+                    d.op_or(OP_SC_ADDR, 0),
+                ));
+                (pair + 1, pair, super::pascal::BSource::Register(d.op_or(OP_RB, 255)))
+            };
+            let chain = super::pascal::lower_imad_xmad(rd, ra, rc, rt, pg, b);
+            words.extend(chain);
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
     }

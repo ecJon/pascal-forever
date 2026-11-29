@@ -53,6 +53,103 @@ pub fn refuse_arity(decoded: &Decoded) -> Option<Refused> {
     }
 }
 
+// ---- the constant-bank and immediate families ----
+//
+// The Turing const forms the Maxwell ISA takes in other clothes: the parameter loads
+// (mov__RC), the literal moves (mov__RI) and the 32-bit multiply-add against a constant-bank
+// word (imad__RCR_RCR, imad__RRC_RRC). Every word shape here is anchored: the Maxwell MOV
+// and the XMAD chain are nvcc's own idiom for sm_61, hardware-executed on the GP104 of this
+// machine (the runs of 2026-11-28: the native const32/imad_test cubins); the field spans are
+// the SM61 decode tables'. The Turing IMAD32I/IMAD forms exist in NVIDIA's disassembler but
+// the GP104 does not execute them as documented (the patched-cubin run gave a wrong product)
+// - the XMAD chain is the proven lowering.
+
+/// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
+/// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in.
+pub fn lower_mov_const(rd: u32, pg: u32, bank: u32, word: u32) -> u64 {
+    0x4c98000000000000u64
+        | rd as u64
+        | ((pg as u64 & 7) << 16)
+        | (((word as u64) & 0x3fff) << 20)
+        | ((bank as u64 & 0x1f) << 34)
+        | (0xfu64 << 39)
+}
+
+/// The Maxwell MOV32I (`Rd = imm32`, the literal moves).
+pub fn lower_mov32i(rd: u32, pg: u32, imm: u32) -> u64 {
+    0x0100000000000000u64 | rd as u64 | (0xfu64 << 12) | ((pg as u64 & 7) << 16) | (imm as u64) << 20
+}
+
+/// The Maxwell 32-bit multiply-add `Rd = Ra * B + Rc` as the three XMADs nvcc emits: the
+/// merge (`XMAD.MRG` into the scratch `rt`), the low product-add, and the combine
+/// (`XMAD.PSL.CBCC`), the low result re-read as the combine's addend. `b` is the second
+/// multiply source: a register, or a constant-bank word (`bank`, `word` in words).
+pub fn lower_imad_xmad(rd: u32, ra: u32, rc: u32, rt: u32, pg: u32, b: BSource) -> [u64; 3] {
+    let pg = (pg as u64 & 7) << 16;
+    let mrg;
+    let core;
+    match b {
+        BSource::Register(rb) => {
+            // the corpus anchors: 0x5b007fa800670700 / 0x5b0004800067070a
+            mrg = 0x5b00000000000000u64
+                | rt as u64
+                | (ra as u64) << 8
+                | pg
+                | (rb as u64) << 20
+                | (1 << 35)   // bsel: the high half of B
+                | (1 << 37)   // mrg
+                | (255 << 39); // Rc = RZ
+            core = 0x5b00000000000000u64 | rd as u64 | (ra as u64) << 8 | pg | (rb as u64) << 20 | (rc as u64) << 39;
+        }
+        BSource::Bank(bank, word) => {
+            // the corpus anchors: 0x4f107f8005370900 (MRG, bank.H1) /
+            // 0x4e00010000270002 (core, bank)
+            mrg = 0x4f00000000000000u64
+                | rt as u64
+                | (ra as u64) << 8
+                | pg
+                | (((word as u64) & 0x3fff) << 20)
+                | ((bank as u64 & 0x1f) << 34)
+                | (255 << 39)
+                | (1 << 52)   // bsel of the bank form
+                | (1 << 56); // mrg of the bank form
+            core = 0x4e00000000000000u64
+                | rd as u64
+                | (ra as u64) << 8
+                | pg
+                | (((word as u64) & 0x3fff) << 20)
+                | ((bank as u64 & 0x1f) << 34)
+                | (rc as u64) << 39;
+        }
+    }
+    // the combine, of the register form on both sides (the anchors:
+    // 0x5b3005180007070a register / 0x5b30011800070902 bank source): the scratch's high half
+    // merges, the low result re-reads as the addend
+    let psl = 0x5b00000000000000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | pg
+        | (rt as u64) << 20
+        | (rd as u64) << 39
+        | (1 << 35)   // bsel: the scratch's high half
+        | (1 << 36)   // psl
+        | (4 << 50)   // cop of the PSL.CBCC
+        | (1 << 53); // asel: the high half of Ra
+    [mrg, core, psl]
+}
+
+/// The second multiply source of the XMAD chain.
+#[derive(Clone, Copy, Debug)]
+pub enum BSource {
+    Register(u32),
+    /// (const-bank, word offset)
+    Bank(u32, u32),
+}
+
+/// The Turing `fmt` field does not lower: the 32-bit result of the product is the same
+/// signed and unsigned (the difference is the high half only, which the 32-bit chain does
+/// not produce). The chain refuses nothing for it.
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,5 +570,39 @@ mod pt_gate_tests {
         // rules-sm61-relaxed.tsv work - the body generation consumes them as they land.
         let row = SM61_RULE_OF.iter().find(|&&(_, t)| t == "ATOM" || t == "I_LD");
         assert!(row.is_some(), "the uniform variants' targets are in SM61_RULE_OF");
+    }
+}
+
+#[cfg(test)]
+mod const_family_tests {
+    use super::*;
+
+    /// The anchors nvdisasm read off native sm_61 cubins and the GP104 executed (the runs of
+    /// 2026-11-28): the parameter load, the literal move, and the multiply-add chain.
+    #[test]
+    fn the_const_lowerings_reproduce_the_anchors() {
+        // MOV R2, c[0x0][0x140] = 0x4c98078005070002 (0x140 = 0x50 words)
+        assert_eq!(lower_mov_const(2, 7, 0, 0x50), 0x4c98078005070002);
+        // MOV R1, c[0x0][0x20] = 0x4c98078000870001 (0x20 = 8 words)
+        assert_eq!(lower_mov_const(1, 7, 0, 8), 0x4c98078000870001);
+        // MOV32I R5, 0x3fbb7c = 0x010003fbb7c7f005
+        assert_eq!(lower_mov32i(5, 7, 0x3fbb7c), 0x010003fbb7c7f005);
+        // the register chain: R10 = R7*R6 + R9, scratch R0 (the imad_test kernel nvcc built
+        // and the 1070 ran right)
+        let [w1, w2, w3] = lower_imad_xmad(10, 7, 9, 0, 7, BSource::Register(6));
+        assert_eq!(w1, 0x5b007fa800670700, "the merge");
+        assert_eq!(w2, 0x5b0004800067070a, "the low product-add");
+        assert_eq!(w3, 0x5b3005180007070a, "the combine");
+        // the bank-source chain, of the k8_int corpus (XMAD.MRG R0, R9, c[0x0][0x14c].H1, RZ
+        // = 0x4f107f8005370900; 0x14c = 0x53 words) and the const32 core
+        let [w1, _, _] = lower_imad_xmad(0, 9, 2, 0, 7, BSource::Bank(0, 0x53));
+        assert_eq!(w1, 0x4f107f8005370900, "the bank merge");
+        // the bank combine of the corpus: XMAD.PSL.CBCC R2, R9.H1, R0.H1, R2
+        // = 0x5b30011800070902 (rd=2, ra=9, rt=0)
+        let [_, _, w3] = lower_imad_xmad(2, 9, 2, 0, 7, BSource::Bank(0, 2));
+        assert_eq!(w3, 0x5b30011800070902, "the bank-source combine");
+        // the bank core: XMAD R2, R0, c[0x0][0x8], R2 = 0x4e00010000270002 (0x8 = 2 words)
+        let [_, w2, _] = lower_imad_xmad(2, 0, 2, 4, 7, BSource::Bank(0, 2));
+        assert_eq!(w2, 0x4e00010000270002, "the bank core");
     }
 }

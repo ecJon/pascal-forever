@@ -1641,15 +1641,23 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
     assert!(!result.report.is_empty());
     for f in &result.report {
         if let Some(refused) = &f.refused {
+            // The const-bank families translate now (the XMAD-chain and bank-MOV lowerings);
+            // what still refuses is the next wave, each with its known block: the immediate
+            // IMAD (the Maxwell Imm_IMAD needs the immediate-chain lowering), the Turing
+            // IADD3 arity and the uniform shift (the Pu wrap and the u-class rules), the
+            // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
+            // PSignFFMA function-step correspondence).
+            let documented = [
+                "imad__RRsI_RRI to Imm_IMAD",
+                "imad__RsIR_RIR to Imm_IMAD",
+                "iadd3_imm__RsIR_RIR",
+                "ushf__URuIUR_URIR",
+                "bmov_clear__Rd",
+                "ffma__RCR_RCR to Const1_FFMA",
+            ];
             assert!(
-                refused.contains("Const1_IMAD")
-                    || refused.contains("Const_MOV")
-                    || refused.contains("MOV32I")
-                    || refused.contains("IMAD32I")
-                    // the Turing microarchitecture's barrier-move, of which Maxwell has no
-                    // mnemonic (the atomicAdd sequence carries it; rules-sm61-unmapped.txt)
-                    || refused.contains("bmov_clear__Rd"),
-                "{} refuses for something new: {refused}",
+                documented.iter().any(|k| refused.contains(k)),
+                "{} refuses for something undocumented: {refused}",
                 f.name
             );
         }

@@ -216,7 +216,19 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             Ok(fd)
         });
         match parsed {
-            Ok(fd) => {
+            Ok(mut fd) => {
+                // The Pascal lowerings that take registers of the pool: the multiply-add
+                // chains (the merge scratch, and the addend's when it comes from the constant
+                // bank) and the three-input FADD. Without the pool the sequences have nowhere
+                // to go, and the placement does not know to leave any.
+                if opts.target_sm == 61
+                    && fd
+                        .src
+                        .iter()
+                        .any(|d| matches!(d.name, "imad__RCR_RCR" | "imad__RRC_RRC" | "fadd__RRR_RR"))
+                {
+                    fd.needs_pool = true;
+                }
                 functions.insert(si, fd);
                 report.push((name, None));
             }
@@ -588,8 +600,18 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 let usual = |attempt: &mut AttemptFn<'_>| {
                     let r = if opts.borrow > 0 && alone {
                         attempt(true, 2, None, &[])
-                            .or_else(|_| attempt(true, 1, None, &[]))
-                            .or_else(|_| attempt(true, 0, None, &[]))
+                            .or_else(|e2| {
+                                if std::env::var("VF_PASCAL_PROBE").is_ok() {
+                                    eprintln!("probe: level 2 refused: {e2}");
+                                }
+                                attempt(true, 1, None, &[])
+                            })
+                            .or_else(|e1| {
+                                if std::env::var("VF_PASCAL_PROBE").is_ok() {
+                                    eprintln!("probe: level 1 refused: {e1}");
+                                }
+                                attempt(true, 0, None, &[])
+                            })
                     } else {
                         attempt(true, 0, None, &[])
                     };

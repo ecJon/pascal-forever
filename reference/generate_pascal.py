@@ -360,7 +360,18 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
 AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
              'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc',
              'cop', 'sem', 'sco', 'private', 'depth',
-             'iswzA', 'iswzB', 'iswzB_as_C', 'iswz_Ra', 'iswz_Rb'}
+             'iswzA', 'iswzB', 'iswzB_as_C', 'iswz_Ra', 'iswz_Rb',
+             # no_atexit: the Turing EXIT's hint of skipping the driver's atexit-registered
+             # teardown on exit. Maxwell's EXIT has no such bit. The kernels' exit is a thread
+             # exit: no atexit handler runs of the kernel's own, and the module teardown is
+             # not driven by this bit. Every EXIT of the corpus and of the sm_75 test kernels
+             # carries 0 (nvdisasm, 2026-11-28).
+             'no_atexit',
+             # fmt: the Turing IMAD's signedness of the product. The 32-bit result is the
+             # same signed and unsigned (the difference is the high half, which the 32-bit
+             # rules do not produce); the Maxwell default (unsigned lanes) gives it. The
+             # WIDE and HILO forms refuse on their own when the width matters.
+             'fmt'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):

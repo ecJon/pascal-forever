@@ -376,6 +376,18 @@ ldg_uniform__Ra64	I_LDG	corpus 0/7
 ldg_zd_uniform__RaRZ	I_LDG	corpus 0/7
 ldg_zd_uniform__Ra32	I_LDG	corpus 0/7
 ldg_zd_uniform__Ra64	I_LDG	corpus 0/7
+ldg__sImmOffset	LDG	0
+ldg__uImmOffset	LDG	0
+ldg_zd__sImmOffset	LDG	0
+ldg_zd__uImmOffset	LDG	0
+ld__sImmOffset	LD	0
+ld__uImmOffset	LD	0
+ld_zd__sImmOffset	LD	0
+ld_zd__uImmOffset	LD	0
+stg__sImmOffset	STG	0
+stg__uImmOffset	STG	0
+st__sImmOffset	ST	0
+st__uImmOffset	ST	0
 ldl_uniform_	I_LDL	0
 membar_	MEMBAR	corpus 2/2
 red__RaRZ	I_RED	0
