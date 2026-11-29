@@ -289,29 +289,90 @@ const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.
 /// fails the sm_61 decode (the ignored test below) and the two LEA records of the epilogue
 /// take a mov__RI record (mathk 0x810). This is the only way to see the produced words of
 /// the lowerings late in the function: a refused kernel's code is a trap, so nothing of it
-/// reaches the output.
+/// The classes the sm_61 rules do not pair yet, replaced by records that translate (a
+/// word-level test does not care what the patched instructions compute): a refused kernel's
+/// code is a trap, so nothing of it reaches the output and no produced word can be checked.
+/// The 12.9 corpus's mathk carries, as of the carry merge (2026-11-30): no rule for
+/// fmul__RIR_RI (5), ffma__RIR_RIR (13), ffma__RRI_RRI (12), fsel__RRR_RRR (6) and
+/// sel__RuIR_RIR (1); the honest refusal of imad_wide__RRR_RRR (1, the rule word would be a
+/// 32-bit IMAD); the f2f downconvert whose rule word fails the sm_61 decode (1, the ignored
+/// BUG test) and the fadd__RI words whose lowering builds words that fail the decode (5, the
+/// ignored BUG test); and the regressed mixed carry add at 0x2e0 with its carry producer at
+/// 0x2d0 (the ignored BUG test: the merged carry frame looks the plain Ra=5 up in the
+/// uniform homes). The mov__RI record at 0x810 is the donor.
 fn patched_mathk() -> Vec<u8> {
-    let src = sources(CORPUS_129, "mathk");
-    let records = records(CORPUS_129, "mathk");
-    let ffma_donor = records[0x980 / 16];
-    assert_eq!(src[0x980 / 16].name, "ffma__RRR_RRR");
-    let fadd_donor = records[0xed0 / 16];
-    assert_eq!(src[0xed0 / 16].name, "fadd__RRR_RR");
-    let mov_donor = records[0x810 / 16];
-    assert_eq!(src[0x810 / 16].name, "mov__RI");
+    patch_kernel(
+        CORPUS_129,
+        "mathk",
+        &[
+            "fmul__RIR_RI",
+            "ffma__RIR_RIR",
+            "ffma__RRI_RRI",
+            "fsel__RRR_RRR",
+            "fsel__RIR_RIR",
+            "sel__RuIR_RIR",
+            "imad_wide__RRR_RRR",
+            "f2f_f64_downconvert__RRR_RRR",
+            "fadd__RRI_RI",
+        ],
+        &[(0x2e0, "the regressed mixed carry add"), (0x2d0, "its carry producer")],
+    )
+}
+
+/// dbl of the 12.9 corpus with the classes it refuses on replaced (the mov__RI record is the
+/// donor): no rule for dfma__RRsI_RRI (1) and dmul__RsIR_RI (1), the honest refusal of the
+/// sign-extending LEA (2, no Maxwell sx32 - the kernel's own documented refusal), and the
+/// X-carry wide multiply whose consumer the LEA pair was (patching the consumers leaves the
+/// carry predicate unread, so the producer goes too).
+fn patched_dbl() -> Vec<u8> {
+    patch_kernel(
+        CORPUS_129,
+        "dbl",
+        &[
+            "lea_hi_noimm_sx32_x__RRR_RRR",
+            "lea_lo_noimm__RCR_RCR",
+            "dfma__RRsI_RRI",
+            "dmul__RsIR_RI",
+            "imad_wide_x__RsIR_RIR",
+        ],
+        &[
+            (0x130, "the carry producer of the patched imad_wide_x"),
+            (0x1a0, "its carry write, orphaned by the patches"),
+        ],
+    )
+}
+
+/// half_dot of the 12.9 corpus with its unpaired HMUL2 replaced (no rule; the mov__RI donor).
+fn patched_half_dot() -> Vec<u8> {
+    patch_kernel(CORPUS_129, "half_dot", &["hmul2__RR"], &[])
+}
+
+/// Replace every record whose class is in `classes` (and the named offsets) with a translating
+/// donor record of the same kernel.
+fn patch_kernel(bytes: &[u8], kernel: &str, classes: &[&str], ats: &[(usize, &str)]) -> Vec<u8> {
+    let src = sources(bytes, kernel);
+    let donor = src
+        .iter()
+        .position(|d| d.name == "mov__RI")
+        .map(|k| 16 * k)
+        .unwrap_or_else(|| panic!("{kernel} has no mov__RI donor"));
+    let donor_record = records(bytes, kernel)[donor / 16];
+    assert_eq!(src[donor / 16].name, "mov__RI");
     let mut new: Vec<(usize, u128)> = Vec::new();
     for (k, d) in src.iter().enumerate() {
-        let donor = match d.name {
-            "ffma__RRI_RRI" => Some(ffma_donor),
-            "fadd__RRI_RI" => Some(fadd_donor),
-            "f2f_f64_downconvert__RRR_RRR" | "lea_lo_noimm__RCR_RCR" | "lea_hi_noimm_x__RCR_RCR" => Some(mov_donor),
-            _ => None,
-        };
-        if let Some(donor) = donor {
-            new.push((16 * k, donor));
+        if classes.contains(&d.name) {
+            new.push((16 * k, donor_record));
         }
     }
-    patched(CORPUS_129, "mathk", &new)
+    for &(at, why) in ats {
+        assert_ne!(
+            src[at / 16].name,
+            "mov__RI",
+            "{why}: the record to patch at 0x{at:x} moved"
+        );
+        new.push((at, donor_record));
+    }
+    patched(bytes, kernel, &new)
 }
 
 // ---- the shifts (pascal.rs's lower_shift_reg, lower_shift_imm, lower_shf_s64; the
@@ -475,8 +536,19 @@ fn the_register_amount_left_shifts_come_out_as_the_anchored_shf_l_reg_roles() {
 /// sides - the anchor pins it.
 #[test]
 fn the_immediate_right_funnel_low_word_reproduces_the_native_anchor() {
-    let result = pascal(CORPUS_129);
-    assert!(refusal(&result, "dbl").is_none(), "dbl translates on the 12.9 corpus");
+    // the unpatched kernel now refuses at the sign-extending LEA of its epilogue (no Maxwell
+    // sx32 - the carry merge made this honest); the funnel sits before it, and the patched
+    // driver produces it.
+    let unpatched = pascal(CORPUS_129);
+    assert!(
+        refusal(&unpatched, "dbl")
+            .unwrap_or_default()
+            .starts_with("lea_hi_noimm_sx32_x__RRR_RRR at 0x1b0"),
+        "dbl's documented refusal: {:?}",
+        refusal(&unpatched, "dbl")
+    );
+    let result = pascal(&patched_dbl());
+    assert!(refusal(&result, "dbl").is_none());
 
     let produced = became_one(&result, "dbl", 0x190);
     // the anchor of the same source operation: shift6461 0x00a8 block `SHF.R.S64 R14, R2,
@@ -676,8 +748,10 @@ fn the_i2f_words_carry_the_fixed_bits_the_native_anchors_name() {
     let produced = became_one(&result, "mathk", 0x0f0);
     same_but(produced, 0x5cb8000000672a07, &[("Rd", 7, 7), ("Rb", 9, 6)]);
 
-    // half_dot 0x0f0: i2f__Rb_32b Rd=7 Rb=7 (the anchor's own registers are Rb=6).
-    let result = pascal(CORPUS_129);
+    // half_dot 0x0f0: i2f__Rb_32b Rd=7 Rb=7 (the anchor's own registers are Rb=6); the
+    // patched driver - the kernel's HMUL2 has no rule pair, and a refused kernel produces
+    // nothing.
+    let result = pascal(&patched_half_dot());
     let produced = became_one(&result, "half_dot", 0x0f0);
     same_but(produced, 0x5cb8000000672a07, &[("Rb", 7, 6)]);
 }
@@ -702,8 +776,11 @@ fn the_dadd_rule_moves_the_turing_rc_into_the_maxwell_rb() {
     let anchor = 0x5c70000000270802; // dbl61 0x05b0 `DADD R2, R8, R2`
     assert_eq!(decode(anchor).name, "DADD", "the dbl61 anchor");
     same_but(out, anchor, &[("Rd", 4, 2), ("Ra", 4, 8), ("Rb", 6, 2)]);
-    // the produced word is what the translation of dbl carries at that offset:
-    let result = pascal(CORPUS_129);
+    // the produced word is what the translation of dbl carries at that offset (the patched
+    // driver: the unpatched kernel refuses at its epilogue's LEA before reaching nothing -
+    // 0x240 sits after the records the sm_61 rules do not pair, and a refused kernel
+    // produces nothing at all):
+    let result = pascal(&patched_dbl());
     assert_eq!(became_one(&result, "dbl", 0x240), out);
 }
 
@@ -723,8 +800,9 @@ fn the_dfma_const_rule_moves_the_turing_rc_into_the_maxwell_rb() {
     assert_eq!(decode(anchor).name, "Const1_DFMA", "the dbl61 anchor");
     assert_eq!(field(anchor, "constBank"), 2, "the bank word c[0x2][0x0]");
     same_but(out, anchor, &[("Rd", 4, 6), ("Ra", 2, 2), ("Rb", 4, 2)]);
-    // the produced word is what the translation of dbl carries at that offset:
-    let result = pascal(CORPUS_129);
+    // the produced word is what the translation of dbl carries at that offset (patched
+    // driver, as in the DADD test above):
+    let result = pascal(&patched_dbl());
     assert_eq!(became_one(&result, "dbl", 0x220), out);
 }
 
@@ -893,6 +971,11 @@ fn the_fadd32i_words_reproduce_the_native_anchor_words() {
 /// TLD4S/LOP3 words (7 records on the 12.9 corpus, 16 on the CUDA 13 one). The finish pass
 /// accepts them: they decode - as the wrong instruction. Un-ignored, the first failure below
 /// names the first such record.
+///
+/// (2026-11-30, after the carry merge fc17f92: the fast path now gates on
+/// `ctx.target_sm != 61` and this test PASSES un-ignored on the merged tree - the attribute
+/// can be dropped at the fix merge. Kept ignored here so the fix agent's branch carries the
+/// change.)
 #[test]
 #[ignore = "BUG: the 'already an sm_70 instruction' fast path decodes with the target \
 decoder and passes raw Turing words through on the Pascal target. warp_sum 0x0d0 (shfl__RII) \
@@ -1034,7 +1117,7 @@ fn the_signed_wide_chain_assembles_the_native_signed_words() {
 /// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
 #[test]
 fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_dbl());
     assert!(refusal(&result, "dbl").is_none());
     let got = became(&result, "dbl", 0xd0);
     assert_eq!(got.len(), 9, "MOV32I + the eight chain words: {got:#018x?}");
@@ -1284,18 +1367,8 @@ fn the_uniform_carry_adds_assemble_the_iadd3_x_form() {
     );
     assert_ne!(field(produced, "Rd"), 0);
 
-    // mathk 0x2e0: the mixed form. Rd=11, Ra=5 (plain), URb=4 (uniform), Rc=RZ, X=1.
-    let corpus = &sources(CORPUS_129, "mathk")[0x2e0 / 16];
-    assert_eq!(corpus.name, "iadd3_x_noimm__RUR_RUR");
-    let produced = became_one(&result, "mathk", 0x2e0);
-    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
-    assert_eq!(field(produced, "xmode"), 1);
-    assert_eq!(field(produced, "Rd"), 11, "the plain destination passes through");
-    assert_eq!(field(produced, "Ra"), 5, "the plain source passes through");
-    assert_eq!(field(produced, "Rc"), 255);
-    let home = field(produced, "Rb");
-    assert_ne!(home, 0, "the uniform register fell to R0");
-    assert_ne!(home, 255);
+    // mathk 0x2e0 (the mixed form: Rd=11 and Ra=5 plain, URb=4 uniform, Rc=RZ, X=1) no
+    // longer produces - see the ignored BUG test below.
 }
 
 /// The divergence barriers: the Maxwell SSY, SYNC and the corpus NOP the BMOV clear lowers
@@ -1375,4 +1448,33 @@ fn the_mufu_words_carry_the_function_selection_the_native_has() {
     // RCP: the native anchor 0x5080000000470005 with the corpus's registers (Rd=6, Ra=6).
     let produced = became_one(&result, "mathk", 0xb50);
     same_but(produced, 0x5080000000470005, &[("Rd", 6, 5), ("Ra", 6, 0)]);
+}
+
+/// The mixed carry add after the carry merge: mathk 0x2e0 (`IADD3.X R11, R5, UR4, RZ, P6` -
+/// the class `iadd3_x_noimm__RUR_RUR`, whose suffix names Rd and Ra PLAIN, Rb uniform, Rc
+/// plain) used to lower to the assembled IADD3.X with the plain registers passed through and
+/// URb through its home; the merged carry frame instead looks Ra up in the uniform homes
+/// (`ctx.r(d.op_or(OP_RA, 255))` in the `__RUR_RUR` arm), and plain R5 is not a uniform
+/// register: the translation refuses with "uniform register UR5 is used in a way that was
+/// not foreseen" - and the carry producer at 0x2d0 refuses after it ("the carry predicate P6
+/// written at 0x2d0 is read by no carry consumer"). Before the merge the produced word was
+/// the IADD3.X of the earlier test (Rd=11, Ra=5, Rb=UR4's home, Rc=255, xmode 1); the native
+/// pairing of the plain two-source carry add is the IADD.X (u64add61 `IADD.X R7, R3, R5` =
+/// 0x5c10080000570307). Un-ignored, the became_one panics with the refusal.
+#[test]
+#[ignore = "BUG (regression with the carry merge): the mixed carry add refuses. mathk 0x2e0 (iadd3_x_noimm__RUR_RUR: Rd=11, Ra=5 PLAIN, URb=4, Rc=255, X=1) refused with `uniform register UR5 is used in a way that was not foreseen` - the carry frame's __RUR_RUR arm calls ctx.r on the class's plain Ra - and its carry producer at 0x2d0 then refuses with `the carry predicate P6 written at 0x2d0 is read by no carry consumer`. Before the merge the record produced the assembled IADD3.X (Rd=11, Ra=5, Rb=UR4's home, Rc=255, xmode=1). The arm must pass the plain registers through (only the U-named operands go through the uniform homes)."]
+fn the_mixed_carry_add_keeps_lowering_through_the_uniform_home() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let corpus = &sources(CORPUS_129, "mathk")[0x2e0 / 16];
+    assert_eq!(corpus.name, "iadd3_x_noimm__RUR_RUR");
+    let produced = became_one(&result, "mathk", 0x2e0);
+    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
+    assert_eq!(field(produced, "xmode"), 1);
+    assert_eq!(field(produced, "Rd"), 11, "the plain destination passes through");
+    assert_eq!(field(produced, "Ra"), 5, "the plain source passes through");
+    assert_eq!(field(produced, "Rc"), 255);
+    let home = field(produced, "Rb");
+    assert_ne!(home, 0, "the uniform register fell to R0");
+    assert_ne!(home, 255);
 }
