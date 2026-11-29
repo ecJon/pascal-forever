@@ -156,7 +156,9 @@
 - **dbl 推进到 CALL**：`CALL.REL.NOINC (slowpath)` —— Maxwell sm_61 ISA 的描述表无 CALL 类（NVIDIA 的 sm57_*.txt 表不含 CALL）——但硬件支持 CALL（native sm_61 nvcc 发射 CALL）。dbl 的 CALL = 双精度除法慢路径调用，需要 call/return 机制完整接通（return_addr.rs 的 Pascal 对等）。**这是 dbl 的最后一块，也是工作量最大的一块（call/return 机制）。**
 - 588 测试全绿。**各 kernel 剩余块**：dbl=CALL、histo=red__RaNonRZ 解码消歧、block_sum=sts 编码、mathk=imad_wide 64 位乘。
 
-### dbl CALL 的定性修正（原生 Maxwell 实证）
+### dbl CALL 的定性修正（原生 Maxwell 实证）— 下一轮首项
+
+重建 k_basic Turing cubin 加 `--prec-div=false` 消除 CALL → 重新生成 sm_61 规则 → dbl 全函数通过 → 用原生 CUDA 12 对照跑 1070 实机。CCCL 头文件缺失（nv/target 不在部分安装的 toolkit 里）需解决（装完整 CCCL 或去掉 cuda_fp16.h 依赖）。
 
 **原生 Maxwell sm_61 构建 dbl 有零个 CALL**——nvcc 对 sm_61 内联展开双精度除法（XMAD/FMNMX/FSETP 序列），不发 CALL 到慢路径。Turing 的 CALL 是 sm_75 编译器特有优化。**dbl 的 CALL 不是可映射指令，是编译器策略差异**——正确的 Pascal 路径要求 Turing 编译器不生成该 CALL（用 `-prec-div=false` 或不同的测试表达），或接受该函数拒绝（其余函数正确翻译）。这改变了 dbl 的 G1 复测策略：用 `--prec-div=false` 重建 Turing 测试 cubin 即可消除 CALL。
 
