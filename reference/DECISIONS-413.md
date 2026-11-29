@@ -320,3 +320,18 @@ mathk 的四个 SHF RRR 词分两形:
 - **lower_fadd_imm 落地**:fadd__RRI_RI → Maxwell FADD32I——浮点位直载 [20-51](锚 `FADD R8, R7, 1.0` = 0x3858403f80070207 系,基词 0x3858000000000000 验证);ftz/rnd/sat/neg/abs 修饰从源词原始位([80]/[78-79]/[77]/[72]/[73])读,raw 映射到 Maxwell 位([44]/[39-40]/[50]/[48]/[46])。**注意:此分支暂无独立词级测试**(锚公式经推导验证),下一轮补。
 - **mathk 状态**:过 fadd-imm——**现钉 call_rel__RIR(CALL,与 dbl 同一阻塞)**:sinf/expf/powf 的多项式也调慢路径除法。**一个 CALL 修复(或 prec-div=false 语料重建)同时推进 dbl + mathk → 7/7**。
 - **重建路线的语料自由度**:计划判据是"一条 CUDA 13 kernel 经 vf 翻译与原生 CUDA 12 build 逐位一致"——语料不必是现 k_basic.135;重建(--prec-div=false,绕 CCCL nv/target:fp16 头缺,可在 /tmp 本地 stub,不入仓库)即可。
+
+### CALL 收尾的两条路线(本轮核实,下一轮的决策入口)
+
+**现状**:dbl(0x190)与 mathk(0x8f0)钉同一 call_rel__RIR—— Turing 编译器对一般精度除法发慢路径 CALL;Maxwell 无 CALL(原生 sm_61 build 零 CALL,编译器内联除法序列)。
+
+**路线 A:CALL 机制(return_addr.rs 的 Pascal 分支)**
+- stock 机制已处理 call_rel(返回地址 MOV 直线检查 + fixup),但那是 Volta 原生 CALL 的 1:1 直译;Pascal 需要把被调函数(除法慢路径)**内联**到调用点(函数体拼接 + 寄存器重命名 + 返回簿记)——stage-two 框架级工作。
+- 优点:语料不动(全部锚测试常量保留);解决"任意 CUDA 13 cubin 里的 CALL"这一类问题(AGENTS.md 的"修复一类问题"标准)。
+
+**路线 B:语料重建(--prec-div=false)**
+- `nvcc -prec-div=false -arch=sm_75` 重建测试语料 → 编译期就不发 CALL(与原生 Maxwell 同策);CCCL nv/target 缺口用 /tmp 本地 stub 绕开(不入仓库)。
+- 代价:重建=新编译器(CUDA 12.9)+新词形 → ①5 个已通过 kernel 的新 codegen 可能踩新形(需逐个重过);②全部词级测试常量(histo RED 词、warp_sum record、block_sum STS 词、s2r 断言词)失效需按新语料重推导(锚验证流程照旧:原生对照 + nvdisasm)。
+- 优点:机制工作量小;判据语料自由(计划明文)。
+
+**建议**:先 B(快到达 7/7 与 G1),A 作为后续的类修复(任何真实 CUDA 13 cubin 都可能带 CALL,B 只覆盖测试语料)。**两路都做完才是完整答案:B 达 gate,A 补类覆盖。**
