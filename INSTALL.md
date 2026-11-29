@@ -207,7 +207,8 @@ eval "$(vf env)"
   TileLang through nvcc; NVIDIA's CuTe DSL, CUTLASS kernels written in Python, without it): such
   compilers target the capability they are told and keep machine code only, of which the layer can
   translate little when it is for sm_80 or later. With line information they also keep each
-  cubin's PTX, which the layer compiles again for sm_70. The machine code is the same; the cubins
+  cubin's PTX, which the layer compiles again for the GPU it targets (sm_70 on a V100, sm_61 on
+  a Pascal device). The machine code is the same; the cubins
   grow by 60 to 120 %. NVRTC (PyTorch's jiterator, CuPy) reads neither. Caches keyed without the
   environment (PyTorch extensions, FlashInfer, TileLang, ccache) keep what they built before:
   clear them once. `vf doctor` suggests it when `VF_CAPABILITY` is 8.0 or later. It is not set by

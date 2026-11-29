@@ -857,6 +857,54 @@ else
     pass "$name"
 fi
 
+# 17c. doctor says what is true of a Pascal machine: the measured capability, the sm_61 target,
+# the no-Volta notice naming the Pascal GPU (it did not, before the branch targeted Pascal), the
+# bf16 cuBLAS variants said to be Volta-built, and the Triton line with its all-Volta condition.
+# A stand-in for nvidia-smi answers what the case sets, so nothing here asks a device.
+
+smi=$tmp/fake-smi
+mkdir -p "$smi" "$arch_ok/forward/bf16tc"
+# (The three stand-ins of the bf16 cuBLAS variants: the launcher looks at their names only, and
+# the ok line of the doctor is the one this case checks.)
+for _f in libcublas.so.13 libcublasLt.so.13 libvf_cublas_bf16.so; do : >"$arch_ok/forward/bf16tc/$_f"; done
+# (And the four files of the Triton hook: the doctor names them only when they are all there
+# and VF_TRITON_TC is on, which is the line this case checks.)
+mkdir -p "$arch_ok/python"
+for _f in sitecustomize.py volta_forever_triton.py volta_forever_triton_client.py volta_forever_triton_helper.py; do
+    : >"$arch_ok/python/$_f"
+done
+cat >"$smi/nvidia-smi" <<'SMI'
+#!/bin/sh
+case $1 in
+    --query-gpu=compute_cap) printf '%s\n' "${VF_TEST_GPU_CAPS-}" ;;
+    --query-gpu=name) printf '%s\n' "${VF_TEST_GPU_NAME-}" ;;
+    *) : ;;
+esac
+SMI
+chmod +x "$smi/nvidia-smi"
+
+name="doctor-pascal"
+out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+if [ "$(printf '%s\n' "$out" | grep -c 'compute capability: 1 6.1')" = 1 ] \
+    && printf '%s\n' "$out" | grep -qF "ok    target: sm_61 (Pascal), of the GPU(s) the launcher measured" \
+    && printf '%s\n' "$out" | grep -q "a Pascal GPU is there, which this branch targets" \
+    && printf '%s\n' "$out" | grep -q "built for Volta: the kernels of the variants are sm_70 only" \
+    && printf '%s\n' "$out" | grep -q "on a machine whose GPUs are not all Volta it declines and says so" \
+    && ! printf '%s\n' "$out" | grep -q "^NOTICE no Volta GPU found$"; then
+    pass "$name"
+else
+    fail "$name" "got: $out"
+fi
+
+name="doctor-no-pascal"
+out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=8.6 VF_TEST_GPU_NAME="NVIDIA GeForce RTX 3060" "$arch_ok/bin/vf" doctor 2>&1) || true
+if printf '%s\n' "$out" | grep -q "^NOTICE no Volta GPU found$" \
+    && printf '%s\n' "$out" | grep -q "a translation target: the GPU's compute capability is 8.6"; then
+    pass "$name"
+else
+    fail "$name" "got: $out"
+fi
+
 # 18. fetch: the command line passed to python3 (stub python3).
 
 name="fetch-cmdline"

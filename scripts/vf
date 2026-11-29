@@ -1,5 +1,6 @@
 #!/bin/sh
-# vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100
+# vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100 (this branch:
+# also on a Pascal GPU, sm_61)
 #
 #   vf [OPTIONS] [--] COMMAND [ARGS...]   run COMMAND through the layer (also: vf run ...)
 #   vf env [OPTIONS]                      print the environment as export lines, for
@@ -940,16 +941,22 @@ cmd_doctor() {
 
     # GPUs.
     if command -v nvidia-smi >/dev/null 2>&1; then
+        _caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' ') || _caps=
         _smi=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null) || _smi=
         if [ -n "$_smi" ]; then
             echo "$_smi" | while IFS= read -r _name; do
                 echo "ok    GPU: $_name"
             done
-            # (The Volta cards: Tesla V100 and V100S, Titan V, Quadro GV100. Run on the first.)
+            # (The Volta cards: Tesla V100 and V100S, Titan V, Quadro GV100. Run on the first.
+            # This branch targets Pascal as well: where the machine has no Volta card but a
+            # Pascal one, the notice says so instead of only what is missing.)
             case $_smi in
                 *V100*) ;;
                 *"TITAN V"*|*"Titan V"*) echo "NOTICE a Volta card other than the Tesla V100: not tried" ;;
-                *) echo "NOTICE no Volta GPU found" ;;
+                *) case $_caps in
+                    *6.1*) echo "NOTICE no Volta GPU found; a Pascal GPU is there, which this branch targets" ;;
+                    *) echo "NOTICE no Volta GPU found" ;;
+                   esac ;;
             esac
         else
             echo "NOTICE nvidia-smi found but returned no GPU"
@@ -962,7 +969,6 @@ cmd_doctor() {
         _doctor=1
         setup_device
         _doctor=$_doctor_kept
-        _caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' ') || _caps=
         if [ -n "$_caps" ]; then
             echo "$_caps" | sort | uniq -c | while IFS= read -r _line; do
                 echo "ok    compute capability: $_line" | tr -s ' '
@@ -1079,7 +1085,7 @@ cmd_doctor() {
     # the files that libcublas.so.13 and libcublasLt.so.13 will be (the first entry of each in
     # the map, which the audit library takes), or why the launcher refuses to run.
     if [ "$_bf16_absent_n" = 0 ]; then
-        echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so)"
+        echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)"
     elif [ "$_bf16_absent_n" = 3 ]; then
         echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused"
     else
@@ -1194,7 +1200,7 @@ cmd_doctor() {
                     [ -f "$python_dir/$_f" ] || _py_missing="${_py_missing:+$_py_missing, }$_f"
                 done
                 if [ -z "$_py_missing" ]; then
-                    echo "ok    $_py_how: a Python started through the launcher has Triton compile its products of these types for sm_80 ($python_dir first in PYTHONPATH)"
+                    echo "ok    $_py_how: a Python started through the launcher has Triton compile its products of these types for sm_80 ($python_dir first in PYTHONPATH; on a machine whose GPUs are not all Volta it declines and says so)"
                 else
                     echo "MISSING $python_dir: $_py_missing, which $_py_how needs"
                     _ok=0
@@ -1207,7 +1213,7 @@ cmd_doctor() {
         [89].* | [1-9][0-9].*)
             if [ "${VF_JIT_LINEINFO:-}" != 1 ]; then
                 echo "NOTICE VF_CAPABILITY is $VF_CAPABILITY: a program that compiles CUDA while it runs (PyTorch extensions, FlashInfer, TileLang, CuTe DSL) builds machine code for that capability, of which the layer can translate little"
-                echo "       VF_JIT_LINEINFO=1 makes those compilers keep the PTX of what they build, which the layer compiles for the V100 (not for a build with -G: INSTALL.md)"
+                echo "       VF_JIT_LINEINFO=1 makes those compilers keep the PTX of what they build, which the layer compiles for the GPU it targets (not for a build with -G: INSTALL.md)"
             fi ;;
     esac
 
@@ -1334,7 +1340,8 @@ HOOK
 
 usage() {
     cat <<'USAGE'
-vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100
+vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100 (this branch:
+also on a Pascal GPU)
 
   vf [OPTIONS] [--] COMMAND [ARGS...]   run COMMAND through the layer (also: vf run ...)
   vf env [OPTIONS]                      print the environment as export lines, for
@@ -1373,8 +1380,8 @@ Environment:
   VF_JIT_LINEINFO=1
                  run-time CUDA compilers keep the PTX of what they build (nvcc gets
                  -lineinfo, CuTe DSL CUTE_DSL_LINEINFO=1), which the layer compiles for
-                 the V100: for a program told 8.0 or later (VF_CAPABILITY) that compiles
-                 kernels while it runs. Not for a build with -G (see INSTALL.md)
+                 the GPU it targets: for a program told 8.0 or later (VF_CAPABILITY) that
+                 compiles kernels while it runs. Not for a build with -G (see INSTALL.md)
   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
                  forward/bf16tc; refused when they are not installed (0 or 1; unset: 0)
