@@ -553,6 +553,24 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
+        // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell FADD32I carries
+        // the float bits directly - the anchor-verified base in lower_fadd_imm. The
+        // modifiers read off the source word's own bit positions (the corpus words carry
+        // 0; the enums the float rules already transfer).
+        if name == "fadd__RRI_RI" {
+            let w = super::pascal::lower_fadd_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_SC, 0) as u32,
+                ((d.word >> 80) & 1) as u64,
+                ((d.word >> 78) & 3) as u64,
+                ((d.word >> 77) & 1) as u64,
+                ((d.word >> 72) & 1) as u64,
+                ((d.word >> 73) & 1) as u64,
+            );
+            return Ok(vec![Item::new(w as u128, i, "fadd->FADD32I", true)]);
+        }
         // The carry-chained add (`IADD3 R9, RZ, R9, RZ` with the X carry-in - the Turing
         // carry pair's consumer half): the Maxwell IADD3 has the same carry form - the
         // xmode bit reads the CC carry the producer's writeCC writes. The corpus words

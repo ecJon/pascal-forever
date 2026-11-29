@@ -314,3 +314,9 @@ mathk 的四个 SHF RRR 词分两形:
 - **根因**:两 ISA 的 Scale 枚举同名不同值——Turing(INVALID0, D8, D4, D2, noscale, M2, M4, M8)对 Maxwell(NONE, D2, D4, D8, M8, M4, M2)——名字比较只验出 D4(2→2 巧合同值)并把规则钉死在 [2],mathk 的 scale=4(noscale)词全拒。
 - **scalemap conv(conv 7)落地**:值表 {1:3, 2:2, 3:1, 4:0, 5:6, 6:5, 7:4}(按名配对全映射);生成器成功路径后处理:Scale 类型源字段的 move 改 conv 7、**替换**旧的名字比较钉(其职责只剩拒绝 Turing INVALID0=0),钉 [1..7]。rule.rs 的 apply_61 conv 7 分支带表,表外值 NotAllowed。
 - **mathk 状态**:过 fmul,现钉 `fadd__RRI_RI`(立即数浮点加,Imm_FADD 规则缺——下一轮;其后可能还有块)。
+
+### FADD32I 落地(本轮):mathk 汇合到 CALL 阻塞
+
+- **lower_fadd_imm 落地**:fadd__RRI_RI → Maxwell FADD32I——浮点位直载 [20-51](锚 `FADD R8, R7, 1.0` = 0x3858403f80070207 系,基词 0x3858000000000000 验证);ftz/rnd/sat/neg/abs 修饰从源词原始位([80]/[78-79]/[77]/[72]/[73])读,raw 映射到 Maxwell 位([44]/[39-40]/[50]/[48]/[46])。**注意:此分支暂无独立词级测试**(锚公式经推导验证),下一轮补。
+- **mathk 状态**:过 fadd-imm——**现钉 call_rel__RIR(CALL,与 dbl 同一阻塞)**:sinf/expf/powf 的多项式也调慢路径除法。**一个 CALL 修复(或 prec-div=false 语料重建)同时推进 dbl + mathk → 7/7**。
+- **重建路线的语料自由度**:计划判据是"一条 CUDA 13 kernel 经 vf 翻译与原生 CUDA 12 build 逐位一致"——语料不必是现 k_basic.135;重建(--prec-div=false,绕 CCCL nv/target:fp16 头缺,可在 /tmp 本地 stub,不入仓库)即可。

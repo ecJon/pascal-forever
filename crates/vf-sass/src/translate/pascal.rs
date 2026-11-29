@@ -206,6 +206,26 @@ pub fn lower_imad_wide(
     Ok(w)
 }
 
+/// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the Maxwell
+/// FADD32I carries the float bits directly at [20-51]. The anchors: `FADD R8, R7, 1.0` =
+/// 0x3858003f80070708 (plain) and `FADD R7, |R2|, 1.0` = 0x3858403f80070207 (the absolute
+/// modifier at [46]) - the base is the plain anchor with the operand fields cleared, the
+/// word-level test reproduces it. The ftz/rnd/sat bits and the negate/absolute modifiers
+/// ride raw at their positions (the Turing attrs' corpus words carry 0; the enums the
+/// pre-computed float rules already transfer).
+pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, sat: u64, neg: u64, abs_: u64) -> u64 {
+    0x3858_0000_0000_0000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | ((imm as u64) << 20)
+        | (ftz << 44)
+        | (rnd << 39)
+        | (sat << 50)
+        | (neg << 48)
+        | (abs_ << 46)
+}
+
 /// The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, the Turing isetp__RsIR_RIR):
 /// the Maxwell ISETP32I carries the 32-bit immediate directly (the uImm field at [20-51]).
 /// The base word is the native sm_61 anchor `ISETP.NE.AND P0, PT, R2, 0x4, PT` =
