@@ -518,6 +518,17 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 if r is not None:
                     for fld, vals in extra_allowed:
                         r['allowed'].append((fld, sorted(vals)))
+                    # The reduction's size rides to the Maxwell RedSize raw, but only the
+                    # nvdisasm-anchored values translate: U32 (0) and F32.FTZ.RN (3) - the
+                    # native sm_61 anchors RED.E.ADD [R2], R4 = 0xebf9000000000204 and
+                    # RED.E.ADD.F32.FTZ.RN [R2], R7 = 0xebf9000000370207. S32 (1) and
+                    # F16x2.RN (4) have no anchor, the 64-bit sizes no Maxwell RED at all:
+                    # the pin refuses them at application. (Whatever path moved sz - the
+                    # greedy alias or a handler - the pin rides on the rule.)
+                    if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS') and 'sz' in sa:
+                        sz_fid = fc.add(sa['sz'][0][0])
+                        if not any(f == sz_fid for f, _ in r['allowed']):
+                            r['allowed'].append((sz_fid, [0, 3]))
                     strategy = tag + ''.join('+' + n for n in notes)
                     return [r], strategy or 'stock'
                 # The probe mirrors analyze_rule's construction exactly (the reg_relax
@@ -579,6 +590,19 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     continue
                 if key and key in drop:
                     break
+                # The reduction's size: the Maxwell SQInteger step (the RedSize picture
+                # field) carries the Turing sz raw - U32 0 -> 0, F32.FTZ.RN 3 -> 3, the
+                # native sm_61 anchors RED.E.ADD [R2], R4 = 0xebf9000000000204 and
+                # RED.E.ADD.F32.FTZ.RN [R2], R7 = 0xebf9000000370207 (nvdisasm). The two
+                # descriptions' enums name their members differently, so the structural
+                # matcher never pairs the fields; the alias here moves them, and the pin to
+                # the anchored values (added on success below) keeps S32/F16x2 refusing -
+                # the 64-bit sizes have no Maxwell RED at all.
+                if key == 'sz' and a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS') \
+                        and 'sz' in sa and 'SQInteger' in sb_keys and 'sz' not in alias_r:
+                    alias_s = {**alias_s, 'sz': 'SQInteger'}
+                    alias_r = {**alias_r, 'sz': 'SQInteger'}
+                    continue
                 if key and key in sa:
                     sf, kind, sop = sa[key]
                     fld = sf[0]
@@ -595,7 +619,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                             continue
                         # b. The 64-bit selectors: the Maxwell IMAD/SHF are 32-bit instructions;
                         #    the 64-bit values refuse (NotAllowed) at application time.
-                        if key in ('fmt', 'sz') and e is not None:
+                        # The reduction's size is excluded: the Maxwell RedSize carries the
+                        # Turing sz raw (U32 0 -> 0, F32.FTZ.RN 3 -> 3 - the native sm_61
+                        # anchors 0xebf9000000000204 and 0xebf9000000370207), and dropping it
+                        # here turned every float atomicAdd into an integer ADD. The pin to
+                        # the anchored values rides on the rule's success below.
+                        if key in ('fmt', 'sz') and e is not None \
+                                and not (key == 'sz' and a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS')):
                             vals32 = [x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')]
                             if vals32:
                                 drop = drop + (key,)

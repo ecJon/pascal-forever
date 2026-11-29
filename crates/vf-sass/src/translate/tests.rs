@@ -1700,6 +1700,38 @@ fn the_register_address_red_rule_moves_the_slots_the_anchor_names() {
     assert_eq!(d.name, "RED");
 }
 
+/// The float RED (atomicAdd(float*)): the Turing sz rides to the Maxwell RedSize raw - the
+/// native sm_61 anchor `RED.E.ADD.F32.FTZ.RN [R2], R7` = 0xebf9000000370207 carries RedSize=3
+/// where the integer anchor carries 0 - so sz=3 must land as RedSize=3. An earlier rule dropped
+/// sz (the fmt32 path), which produced an INTEGER ADD for a float atomicAdd: silently wrong
+/// sums. The pinned set {0, 3} covers only the anchored values; sz=1 (S32) refuses.
+#[test]
+fn the_float_red_rule_moves_the_size_the_native_anchor_carries() {
+    let rule_idx = crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the rule is pre-computed");
+    // histo's corpus record with sz 0 -> 3 (the F32.FTZ.RN the Turing word of warp_sum's
+    // float atomicAdd carries at the same bits of red_uniform's record).
+    let integer_record: u128 = 0x000fe20000114100000000070400798e;
+    let sz_bits = 7u128 << 73;
+    let float_record = (integer_record & !sz_bits) | (3 << 73);
+    let out = match crate::rule::apply_61(rule_idx, float_record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the float record did not apply: {:?}", other),
+    };
+    let red_size = ((out >> 20) & 7) as u32; // the Maxwell RedSize field
+    assert_eq!(red_size, 3, "RedSize does not carry the float type");
+    let int_out = match crate::rule::apply_61(rule_idx, integer_record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the integer record did not apply: {:?}", other),
+    };
+    assert_eq!((int_out >> 20) & 7, 0, "the integer RED does not carry RedSize 0");
+    // an unanchored size refuses: sz=1 (S32) has no native anchor
+    let s32_record = (integer_record & !sz_bits) | (1 << 73);
+    assert!(matches!(
+        crate::rule::apply_61(rule_idx, s32_record, &|u| Some(u), &Some),
+        crate::rule::Applied::NotAllowed
+    ));
+}
+
 /// The uniform-address RED (warp_sum's corpus form, `[UR4]`): Pascal has no uniform registers,
 /// and a rule that drops the uniform address reduces at R0 - the class refuses, honestly.
 #[test]
