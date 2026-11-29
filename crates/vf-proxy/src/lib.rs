@@ -303,6 +303,9 @@ extern "C" fn init() {
     if let Err(problem) = vf_adapt::requested_capability() {
         log::warn(format_args!("{problem}"));
     }
+    if let Err(problem) = vf_adapt::requested_device_sm() {
+        log::warn(format_args!("{problem}"));
+    }
     if let Some(said) = &config.safe_said {
         log::warn(format_args!("{said}"));
     }

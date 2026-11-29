@@ -170,6 +170,60 @@ is_library() {
     esac
 }
 
+# Sets $_device_sm (61 when the GPUs the program will use are Pascal and the layer targets
+# them, else empty: the layer's default, the V100) and $_device_why (what was measured and
+# how it was chosen, which vf doctor says).
+#
+# The layer translates for one target, the V100 by default and Pascal (6.1) when the machine
+# has Pascal GPUs. Which GPU a program uses decides: CUDA numbers its devices fastest-first
+# unless CUDA_DEVICE_ORDER=PCI_BUS_ID, and CUDA_VISIBLE_DEVICES narrows the set. When the GPUs
+# disagree and nothing says which one the program uses, the launcher refuses: a wrong target
+# makes the driver refuse the translation of every kernel (209), and a right one for the wrong
+# GPU cannot be seen from here.
+setup_device() {
+    _device_sm=
+    _device_why=
+    # A value the user gave passes as it is: the layer says what it does not take.
+    [ -n "${VF_DEVICE_SM-}" ] && return 0
+    command -v nvidia-smi >/dev/null 2>&1 || return 0
+    _caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' ') || _caps=
+    [ -n "$_caps" ] || return 0
+    # CUDA_DEVICE_ORDER=PCI_BUS_ID makes CUDA's device order nvidia-smi's (the PCI order);
+    # CUDA_VISIBLE_DEVICES then names the same GPUs by the same numbers (or by UUID, which
+    # nvidia-smi takes with -i).
+    if [ "$(echo "$_caps" | sort -u | wc -l)" -gt 1 ]; then
+        if [ -n "${CUDA_VISIBLE_DEVICES-}" ] && [ "${CUDA_DEVICE_ORDER-}" = PCI_BUS_ID ]; then
+            _pick=$(nvidia-smi -i "$(echo "$CUDA_VISIBLE_DEVICES" | cut -d, -f1)" --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' ')
+            if [ -z "$_pick" ]; then
+                _device_why="the GPUs are of more than one compute capability ($(echo "$_caps" | sort -u | tr '\n' ' ')), and the first of CUDA_VISIBLE_DEVICES did not answer nvidia-smi; set VF_DEVICE_SM to the target"
+                if [ "${_doctor:-0}" != 1 ]; then
+                    echo "vf: $_device_why" >&2
+                    exit 2
+                fi
+                return 0
+            fi
+        else
+            _device_why="the GPUs are of more than one compute capability ($(echo "$_caps" | sort -u | tr '\n' ' ')), and nothing says which one the program uses; set CUDA_DEVICE_ORDER=PCI_BUS_ID and CUDA_VISIBLE_DEVICES to the GPU to use, or VF_DEVICE_SM to the target"
+            if [ "${_doctor:-0}" != 1 ]; then
+                echo "vf: $_device_why" >&2
+                exit 2
+            fi
+            return 0
+        fi
+    else
+        _pick=$(echo "$_caps" | head -1)
+    fi
+    case $_pick in
+        6.1) _device_sm=61 ;;
+        7.0) ;;
+        *)   _device_why="the GPU's compute capability is $_pick: the layer has machine-code translation for 7.0 (V100) and 6.1 (Pascal) only, and refuses rather than translate for another"
+             if [ "${_doctor:-0}" != 1 ]; then
+                 echo "vf: $_device_why" >&2
+                 exit 2
+             fi ;;
+    esac
+}
+
 # Sets $_cuda12 (the directory, or empty when none is found), $_cuda12_why (how it was chosen,
 # which vf doctor says) and $_cuda12_left (files of the installation's directory that look
 # like libraries and are not, left out).
@@ -468,6 +522,7 @@ path_prepend() {
 
 setup_env() {
     find_cuda12
+    setup_device
     # A tree into which vf fetch is putting a component, file by file, or was stopped while it
     # did, has its journal (scripts/fetch-redist.py): its files may be of two versions until the
     # next vf fetch completes it. Refused, in the tree of the CUDA 12.9.2 directory and in the
@@ -661,6 +716,9 @@ cmd_env() {
     if safe_mode; then
         printf 'export VF_SAFE=%s\n' "$(quoted 1)"
     fi
+    # The device the layer targets, when it is not the V100: a shell that reads these lines
+    # runs its programs against the same target the launcher's prefix form picks.
+    [ -z "$_device_sm" ] || printf 'export VF_DEVICE_SM=%s\n' "$(quoted "$_device_sm")"
     printf 'export VOLTA_FOREVER=%s\n' "$(quoted "$_version")"
     printf 'export VOLTA_FOREVER_HOME=%s\n' "$(quoted "$home")"
     setup_jit
@@ -809,6 +867,7 @@ cmd_run() {
     fi
     export VOLTA_FOREVER="$_version"
     export VOLTA_FOREVER_HOME="$home"
+    [ -z "$_device_sm" ] || export VF_DEVICE_SM="$_device_sm"
     [ -z "$_runfiles_view" ] || exec "$_compiler" --vf-runfiles "$_runfiles_view" "$_cache" "$@"
     exec "$@"
 }
@@ -894,6 +953,29 @@ cmd_doctor() {
             esac
         else
             echo "NOTICE nvidia-smi found but returned no GPU"
+        fi
+        # What the GPUs are, and what the layer targets: the machine may be a Pascal one, whose
+        # translation is this branch's work. ($_device_why says why no target was picked.
+        # setup_device is called here because setup_env runs later in doctor; it must not
+        # refuse a report away, so doctor asks in its own mode for the call.)
+        _doctor_kept=${_doctor:-0}
+        _doctor=1
+        setup_device
+        _doctor=$_doctor_kept
+        _caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' ') || _caps=
+        if [ -n "$_caps" ]; then
+            echo "$_caps" | sort | uniq -c | while IFS= read -r _line; do
+                echo "ok    compute capability: $_line" | tr -s ' '
+            done
+        fi
+        if [ -n "$_device_sm" ]; then
+            echo "ok    target: sm_61 (Pascal), of the GPU(s) the launcher measured"
+        elif [ -n "$_device_why" ]; then
+            echo "MISSING a translation target: $_device_why"
+        elif [ -n "${VF_DEVICE_SM-}" ]; then
+            echo "NOTICE VF_DEVICE_SM=$VF_DEVICE_SM is given as it is (the layer accepts 6.1)"
+        else
+            echo "NOTICE target: the layer's default, sm_70 (V100)"
         fi
     else
         echo "NOTICE nvidia-smi not found (cannot check GPUs)"

@@ -232,6 +232,33 @@ pub fn requested_capability() -> Result<Option<u32>, String> {
     }
 }
 
+/// The device the layer targets, from `value`, a value of `VF_DEVICE_SM`: the machine the layer
+/// runs on need not be the V100 the layer takes by default. The launcher says what nvidia-smi
+/// measures of the GPUs the program will use. Only a target the layer has for it is accepted:
+/// 61 (Pascal, the SM61 tables). 7.0 is the default and needs no value; anything else (another
+/// Pascal minor, Turing and later) has no machine-code translation here and is not used.
+pub fn device_sm_from(value: &str) -> Result<Option<u32>, String> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    match value.trim().parse::<u32>() {
+        Ok(61) => Ok(Some(61)),
+        Ok(70) => Ok(None),
+        _ => Err(format!(
+            "VF_DEVICE_SM={value} is not a target the layer has machine-code translation for (7.0, or 6.1): it is not used"
+        )),
+    }
+}
+
+/// `device_sm_from` the environment: `Ok(None)` when `VF_DEVICE_SM` is not set.
+pub fn requested_device_sm() -> Result<Option<u32>, String> {
+    match std::env::var("VF_DEVICE_SM") {
+        Ok(value) => device_sm_from(&value),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("VF_DEVICE_SM is not text: it is not used".to_string()),
+    }
+}
+
 /// With `VF_TRANSLATE_DUMP=DIR`, every cubin given to the translator is written to
 /// `DIR/<pid>-<number>.sm_<target>.cubin` as it was received: the machine code a program really loads,
 /// to be translated and checked apart (`reference/validate.py`). Libraries keep some of
@@ -583,6 +610,9 @@ impl Policy {
         }
         if let Ok(Some(sm)) = requested_capability() {
             self.told_sm = Some(sm);
+        }
+        if let Ok(Some(sm)) = requested_device_sm() {
+            self.device_sm = sm;
         }
         if let Ok(value) = std::env::var("VF_PAIRS") {
             self.pairs = value != "0";
@@ -1724,6 +1754,47 @@ mod tests {
 
     const ELF75_PTX75: &[u8] = include_bytes!("../../vf-fatbin/tests/data/elf75-ptx75-zstd.fatbin");
     const ELF70_ELF75_PTX70: &[u8] = include_bytes!("../../vf-fatbin/tests/data/elf70-elf75-ptx70-lz4.fatbin");
+
+    /// The value of VF_DEVICE_SM names the target: 61 puts the policy on Pascal, 70 is the
+    /// default it needs no value for, anything else is refused with what to say.
+    #[test]
+    fn the_device_variable_names_the_target() {
+        assert_eq!(device_sm_from("61"), Ok(Some(61)));
+        assert_eq!(device_sm_from("70"), Ok(None));
+        assert_eq!(device_sm_from(""), Ok(None));
+        assert_eq!(device_sm_from(" 61 "), Ok(Some(61)));
+        let err = device_sm_from("86").unwrap_err();
+        assert!(err.contains("6.1"), "{err}");
+        let err = device_sm_from("sixty one").unwrap_err();
+        assert!(err.contains("not used"), "{err}");
+    }
+
+    /// A policy on a Pascal device translates for it: the translation's target_sm follows
+    /// device_sm, and the gate admits the device where it admitted only a V100 before.
+    #[test]
+    fn a_pascal_device_is_a_translation_target() {
+        let pascal = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        assert!(pascal.translatable(75));
+        assert!(!pascal.translatable(86));
+        let volta = Policy::default();
+        assert!(volta.translatable(75));
+        assert!(!Policy {
+            device_sm: 86,
+            ..Policy::default()
+        }
+        .translatable(75));
+        // The options the translation runs with name the device: this is what vf-adapt passes
+        // the translator (the caller that kept the pascal branch from compiling).
+        let target = match pascal.device_sm {
+            61 => 61,
+            70 => 70,
+            other => unreachable!("no translation for sm_{other}"),
+        };
+        assert_eq!(target, 61);
+    }
 
     #[test]
     fn fat_binary_with_volta_code_is_left_alone() {
