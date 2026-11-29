@@ -608,3 +608,16 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
   - block_sum: **sync=716 (CUDA_ERROR_MISALIGNED_ADDRESS)** —— 共享内存寻址错
   - half_dot/dbl/mathk: lookup=218 —— 已知缺规则(hmul2/dfma/fmul),另轮
 - 下一轮:两个代理并行——①saxpy+histo 算术路径(词级 diff vs 原生);②warp_sum+block_sum(uniform/共享内存,716 是锐利信号)
+
+### 语义轮 ①(wt/sem2 合入):谓词与共享内存——warp_sum/histo 转 IDENTICAL,block_sum 残留
+
+**七个缺陷修复(全部 fail-first + 原生锚)**:
+1. bra_/bra_rel_ 把图灵 Pp(恒 PT)写进 Maxwell Pg → 守卫分支全被无条件化(warp_sum 全零的直接根因);exit_ 同款修法补齐:Pp 按 PT 钉住丢弃
+2. isetp 谓词框架错位:Pr(=PT)写进 Pd → 每条比较丢弃写;修后语料 Const_ISETP 词产出与原生 saxpy61 锚词逐字节一致(寄存器除外)
+3. 带谓词写的 LOP3 lowered 成无谓词 LOP32I,写丢失 → LOP.AND.NZ / LOP32I+ISETP.NE 双原生形(均锚定)
+4. 共享 LDS 丢 sz(Maxwell 步键是 size 不是 LDInteger);存储 sz 走 ÷4 conv → **S8 8 位存储**;[R7.X4] 缩放形式丢 stride → size 别名 + conv 9(LDSInteger 对应表)+ 缩放形式手降,X8/X16 拒绝
+5. SHL→共享访问 stall floor 6→11(原生 u=11)
+6. bar__SYNC 产出 BAR.SYNC+MEMBAR.CTA(原生两对)
+7. 含 BAR 的函数 .text 节带 OS 旗标 0x00100000(原生只有 block_sum 带)
+
+**结果**:warp_sum IDENTICAL(3/3)、histo IDENTICAL(2/2,同批谓词缺陷的意外收获)、saxpy 控制流已对(1994/2000 仍错——算术残留属 sem1 轮)、**block_sum 未解决**:词级逐字审计对原生(循环指令/分支目标/控制组/寄存器数 21≥18/节旗标/属性全过),探针穷尽(存 /tmp/sem2-logs/、/tmp/sem2-work/bisect*.py),唯一干净条件"LDG NOP 且循环共享地址同时 RZ",700/716 交替+偶发 sync 0 错值=竞争样。**下一轮假设**(探针未覆盖):层给驱动的该函数**共享内存大小**是否随翻译保留(查 cuFuncSetAttribute/driver 读的 SMEM 大小 vs 原生;分配不足→循环内越界→非确定故障,症状吻合)。
