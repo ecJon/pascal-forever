@@ -1253,6 +1253,159 @@ pub fn lower_lop32i(rd: u32, ra: u32, rc: u32, pg: u32, imm: u32, lut: u32) -> R
     Ok(0x0400000000000000u64 | rd as u64 | (ra as u64) << 8 | ((pg as u64 & 7) << 16) | (imm as u64) << 20 | lop << 53)
 }
 
+/// The Turing predicate-write LOP3 - `LOP3.LUT P0, RZ, R9, 0x1f, RZ, 0xc0, !PT` (warp_sum
+/// 0xe0 of the CUDA 13 build: `P0 = (R9 & 31) != 0`, the lane mask; mathk 0x6e0: `P1, R8 =
+/// R2 & 0x80000000`, the sign bit). LOP32I has no predicate destination, and the earlier
+/// lowering took that route for every word: the predicate write was dropped, the following
+/// `@P0 EXIT` read what the register held, and the kernel's reduction either ran on every
+/// lane or on none (the G1 rerun: warp_sum ALL ZERO).
+///
+/// Two native forms, both of the k_basic.sm61 builds:
+/// - the small immediate without a data destination: the single `LOP.AND.NZ P0, RZ, R7,
+///   0x1f` = 0x3840300001f707ff (the warp_sum word at 0xa8) - the Imm_LOP class with the
+///   .NZ predicate mode (POP=3);
+/// - everything else: `LOP32I.AND R8, R2, 0x80000000` (0x0408000000070208, mathk61 0x538)
+///   then `ISETP.NE.AND Pd, PT, Rd, RZ, PT` (the anchor 0x5b6b03800ff7040f is the same
+///   ISETP word with its own registers) - the Imm_LOP immediate is 20 signed bits, and a
+///   data destination must hold the masked value anyway. `temp` stands in for the result
+///   register when the source writes none (RZ) and the immediate does not fit; the caller
+///   takes it from the placement pool.
+///
+/// The LUT folds into the op as in lower_lop32i; a three-input LOP3 refuses as there.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_lop_pred(
+    pd: u32,
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    pg: u32,
+    pg_not: u32,
+    imm: u32,
+    lut: u32,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if rc != 255 {
+        return Err(Refused(
+            "the three-input LOP3: the predicate form takes two sources".into(),
+        ));
+    }
+    let lop = match lut & 0x55 {
+        0x40 => 0u64, // AND
+        0x54 => 1,    // OR
+        0x14 => 2,    // XOR
+        0x50 => 3,    // PASS_B
+        _ => {
+            return Err(Refused(format!(
+                "the LOP3 truth table {lut:#04x} is not AND/OR/XOR/PASS_B for the predicate form"
+            )));
+        }
+    };
+    let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64) & 1) << 19;
+    if rd == 255 && imm < 1 << 19 {
+        // The Imm_LOP.NZ form: POP [44..45] = 3 (the predicate takes `result != 0`, the
+        // anchor's own mode), Pd [48..50] = the write destination.
+        let w = 0x3840_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | guard
+            | (imm as u64) << 20
+            | lop << 41
+            | 3 << 44
+            | ((pd as u64) & 7) << 48;
+        return Ok(vec![w]);
+    }
+    // The two-word form: the masked value lands in a real register (the source's own data
+    // destination, else the pool temp) and the compare reads it. The ISETP.NE word is the
+    // anchor 0x5b6b03800ff7040f with the registers and the destination swapped in: the
+    // compare is equality (the signedness bit cannot matter), the source RZ.
+    let holder = if rd != 255 { rd } else { temp };
+    if holder == 255 {
+        return Err(Refused(
+            "the predicate LOP3 has no register for its masked value".into(),
+        ));
+    }
+    let lop32i = 0x0400_0000_0000_0000u64 | holder as u64 | (ra as u64) << 8 | guard | (imm as u64) << 20 | lop << 53;
+    let isetp = 0x5b60_0000_0000_0000u64
+        | (5 << 49)      // ICmpAll = 5 (NE), the anchor's own compare
+        | (1 << 48)      // IsSigned, the anchor's own bit
+        | (7 << 39)      // Pa = PT, the anchor's trailing predicate
+        | (255 << 20)    // Rb = RZ
+        | ((pd as u64) & 7) << 3
+        | 7 // nPd = PT, the second written predicate the native words carry
+        | (holder as u64) << 8
+        | guard;
+    Ok(vec![lop32i, isetp])
+}
+
+/// The Turing shared-memory size in the Maxwell encoding, for the hand lowering of the
+/// scaled forms (the rule path carries the same mapping as conv 9). The loads map: the
+/// two LDSInteger enums number the widths differently, the corpus's U.32 = 12 becomes the
+/// Maxwell's U.32 = 9 (the anchor `LDS.U.32 R2, [R5]` = 0xef4c100000090502, the U bit at
+/// 44). The stores need no map - the Turing SZ_U8.. and the Maxwell CInteger name the
+/// same values (the anchor `STS [R5], R0` = 0xef5c000000070500 carries 4, the earlier
+/// scale-by-4 put 1 = S8 there). Every other width has no native anchor and refuses.
+pub fn shared_size(sz: u32, load: bool) -> Result<u64, Refused> {
+    if load {
+        match sz {
+            12 => Ok(9), // U.32 -> U.32 (the corpus form)
+            _ => Err(Refused(format!(
+                "the shared load size {sz} has no anchored Maxwell form (the 32-bit U.32 is the anchored one)"
+            ))),
+        }
+    } else {
+        match sz {
+            4 => Ok(4), // 32 -> 32 (the corpus form)
+            _ => Err(Refused(format!(
+                "the shared store size {sz} has no anchored Maxwell form (the 32-bit form is the anchored one)"
+            ))),
+        }
+    }
+}
+
+/// The scaled shared access - the `[R7.X4]` forms, every `__shared__` array indexed by
+/// threadIdx. The Maxwell word has no stride field, and the earlier rules dropped the
+/// scaling: the address register went in raw and the 32-bit access landed at `t` bytes
+/// into the window (the G1 rerun: block_sum's CUDA_ERROR_MISALIGNED_ADDRESS). Here a temp
+/// takes `Ra << 2` under the source word's own guard and the access addresses the temp -
+/// the shape of the native build of the same source, which computes `4*tid` once (`SHL
+/// R5, R7, 0x2` = 0x3848000000270705, the k_basic.sm61 block_sum word at 0xb0; the shift
+/// immediate rides SImm(20) at [20..21]) and addresses its LDS/STS with it. The sImm
+/// offset rides raw (24 bits of byte offset on both sides).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_shared_scaled(
+    load: bool,
+    rd: u32,
+    rb: u32,
+    ra: u32,
+    pg: u32,
+    pg_not: u32,
+    offset: u64,
+    sz: u32,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if ra == 255 {
+        return Err(Refused("the scaled shared access addresses RZ".into()));
+    }
+    let size = shared_size(sz, load)?;
+    let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64) & 1) << 19;
+    let shl = 0x3848_0000_0000_0000u64 | temp as u64 | (ra as u64) << 8 | guard | 2 << 20;
+    let access = if load {
+        // LDS: the 4-bit LDSInteger sits scattered at [50,49,48,44] MSB-first (the
+        // LDSSize field's own bit list); the anchor's 9 = 0b1001 puts bits at 50 and 44.
+        let size_bits = ((size >> 3) & 1) << 50 | ((size >> 2) & 1) << 49 | ((size >> 1) & 1) << 48 | (size & 1) << 44;
+        0xef4c_0000_0000_0000u64 | rd as u64 | (temp as u64) << 8 | guard | (offset & 0xff_ffff) << 20 | size_bits
+    } else {
+        // STS: CInteger [48..50], Rb [0..7] the data.
+        0xef58_0000_0000_0000u64
+            | rb as u64
+            | (temp as u64) << 8
+            | guard
+            | (offset & 0xff_ffff) << 20
+            | (size & 7) << 48
+    };
+    Ok(vec![shl, access])
+}
+
 #[cfg(test)]
 mod lop32i_tests {
     use super::*;

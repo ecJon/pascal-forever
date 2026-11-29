@@ -442,6 +442,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and remap.operand_of(a, op) is not None
                 and remap.operand_of(a, op).type == 'UniformPredicate')
+    # The isetp's trailing-predicate inversion (the FORMAT's `[!]Predicate:Pp`, the
+    # attribute key `Pp@not`): the greedy first-fit pairs it to the Maxwell Pa@not, but
+    # the two operands are different animals - the Turing Pp is a second WRITE slot
+    # (targeting PT, so either polarity lands nowhere) and the Maxwell Pa a READ slot of
+    # the boolean op. The native words carry Pa@not = 0 while the corpus's Pp@not carries
+    # both 0 and 1 (the saxpy61 anchor against saxpy 0x40 of the CUDA 13 build): the
+    # inversion drops, the moved Pp (to Pa) stays.
+    if a.mnemonic.upper() == 'ISETP':
+        ups = ups + ('Pp@not',)
     sa = remap.steps(mc.md75, mc.d75, a)
     sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
     # The hsetp2/hset2 predicate frame: the two predicate writes map to the Maxwell's Pd/nPd
@@ -450,9 +459,22 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     extra_alias = {}
     if a.mnemonic.upper() in ('HSETP2', 'HSET2'):
         extra_alias = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd', 'Rc': 'Rb'}
-    # The isetp predicate frame: the same two-predicate write mapping (Pr -> Pd, Pr@not -> nPd).
+    # The isetp predicate frame: the two predicate writes map to the Maxwell's Pd/nPd pair
+    # (the same frame hsetp2 uses), the trailing predicate Pp - PT on every corpus word -
+    # rides to the Maxwell's one trailing predicate Pa, and the Turing fmt (FMT S32) to
+    # the Maxwell IsSigned function step. The earlier frame (Pr -> Pd, Pr@not -> nPd) put
+    # PT in the destination-predicate field of every produced ISETP - the compare wrote PT
+    # (discarded) and every branch read what the register held (the G1 rerun: warp_sum's
+    # skip unconditional, block_sum's loop guard broken; nvdisasm of the native words:
+    # `ISETP.GE.AND P0, PT, R2, c[0x0][0x150], PT` - the first operand is the destination
+    # and the FORMAT names it Pu). Pr, the FORMAT's own second trailing predicate (default
+    # PT, PT on every corpus word), drops with its pin like the EXIT's Pp below; Pr@not
+    # drops with the 0 pin (the corpus words carry none). Pp@not drops unpin: Pp writes to
+    # PT either way, so the inversion changes nothing observable, and the native words
+    # carry Pa@not = 0 (the saxpy61 anchor).
     if a.mnemonic.upper() == 'ISETP':
-        extra_alias = {'Pr': 'Pd', 'Pr@not': 'nPd'}
+        extra_alias = {'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa',
+                       'fmt': 'IsSigned(Integer32)'}
     # The bar reduction frame: the barrier operator and the participant registers rename.
     if a.mnemonic.upper() == 'BAR':
         extra_alias = {'op': 'Red', 'barmode': 'BarRED'}
@@ -506,6 +528,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         extra_alias.update({'sco': 'StoreCacheOp', 'sz': 'CInteger'})
     if 'LDInteger' in sb_keys:
         extra_alias.update({'sco': 'LoadCacheOp', 'sz': 'LDInteger'})
+    # The shared loads: the Maxwell LDS/I_LDS name their size step `size` (the ENCODING
+    # word), where the global families' ENCODING names (above) do not exist - without the
+    # alias the Turing sz dropped and every shared load took the Maxwell default '32',
+    # missing the U bit the native words carry (LDS.U.32 R2, [R5] =
+    # 0xef4c100000090502: LDInteger 9; the produced 8 nvdisasm cannot name). The values
+    # themselves map by the shared-size conv 9 below (the two LDSInteger enums number
+    # the widths differently). The stores need no alias: the STS sb key IS CInteger.
+    if sm61_name in ('LDS', 'I_LDS'):
+        extra_alias['sz'] = 'size'
     # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
     # can pick the wrong register slot (the atomics' address and value are both registers).
     alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
@@ -545,18 +576,44 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     # 0xeed4200000070202 and STG.E [R6], R0 = 0xeedc200000070600 carry
                     # LDInteger/CInteger 4 for the 32-bit form and LDG.E.64 R2, [R2] =
                     # 0xeed5200000070202 and STG.E.64 [R12], R2 = 0xeedd200000070c02 carry
-                    # 5 for the 64-bit one - the Turing sz's own values), the shared
-                    # families by the scale4 arithmetic (STS [R5], R0 = 0xef5c000000070500
-                    # and LDS.U.32 R2, [R5] = 0xef4c100000090502 carry CInteger 1) - pinned
-                    # to the anchored values until the others are anchored (the fmt32 drop
-                    # made every 16-bit load a 32-bit one).
-                    if 'sz' in sa and ('CInteger' in sb_keys or 'LDInteger' in sb_keys):
+                    # 5 for the 64-bit one - the Turing sz's own values; the shared STS
+                    # moves raw the same way, the Turing SZ_U8.. and the Maxwell CInteger
+                    # name the same values, STS [R5], R0 = 0xef5c000000070500 carries
+                    # CInteger 4 - the earlier scale-by-4 conv put 1 = S8 there, an 8-bit
+                    # store), the shared LOADS by the shared-size conv 9: the Turing
+                    # LDSInteger numbers the U. forms above the plain ones (U.32 = 12),
+                    # the Maxwell interleaves them (U.32 = 9, the U bit at 44) -
+                    # LDS.U.32 R2, [R5] = 0xef4c100000090502. The conv refuses every
+                    # value no anchor covers (12 only, until the 8/16/64-bit shared
+                    # forms are anchored).
+                    if 'sz' in sa and ('CInteger' in sb_keys or 'LDInteger' in sb_keys
+                                       or sm61_name in ('LDS', 'I_LDS')):
                         sz_fid = fc.add(sa['sz'][0][0])
-                        shared = sm75_name.startswith(('lds', 'sts'))
-                        r['moves'] = [(s, d, 5 if shared else c) if s == [sz_fid] else (s, d, c)
-                                      for s, d, c in r['moves']]
-                        if not any(f == sz_fid for f, _ in r['allowed']):
-                            r['allowed'].append((sz_fid, [4] if shared else [2, 4, 5]))
+                        if sm61_name in ('LDS', 'I_LDS'):
+                            r['moves'] = [(s, d, 9) if s == [sz_fid] else (s, d, c)
+                                          for s, d, c in r['moves']]
+                            # The remap's enum-name intersection pinned the sz field to the
+                            # values the two LDSInteger enums name alike (U8 only): that pin
+                            # refuses the corpus's U.32 (12) before conv 9 ever runs. Replace
+                            # it - conv 9 carries the mapping and refuses what no anchor
+                            # covers (the 12 pin: the anchored form, until the 8/16/64-bit
+                            # shared loads are anchored).
+                            r['allowed'] = [(f, vals) for f, vals in r['allowed'] if f != sz_fid]
+                            r['allowed'].append((sz_fid, [12]))
+                        elif not any(f == sz_fid for f, _ in r['allowed']):
+                            r['allowed'].append((sz_fid, [2, 4, 5]))
+                    # The barrier sync: the plan steps' defaults gave a fixed the hardware
+                    # does not take - nvdisasm refused the produced word
+                    # (`Unrecognized operation for functional unit 'uC'`) where the native
+                    # words decode: BAR.SYNC 0x0 = 0xf0a81b8000070000 (the native
+                    # k_basic.sm61 block_sum words at 0xc8 and 0x148) - the mode bits 0x1b
+                    # at [40..47], the no-count marker 0x80 at [32..39] (barmode 0), the
+                    # immediate and the address register at 0 (the barrier id rides the
+                    # dropped Sb, pinned 0: the only form the corpus reaches). The fixed
+                    # below is that anchor with the moved fields (Pred [16..18], PredNot
+                    # [19]) cleared - the guard rides the moves.
+                    if sm61_name == 'BAR_Sync':
+                        r['fixed'] = 0xf0a81b8000000000
                     # The conversion formats: the single-value dstfmt operands skip the
                     # moves and the fixed carried neither the dstfmt nor the IntSize
                     # source-type encoding - the produced words failed the class's own
@@ -662,13 +719,20 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # in). The observed words carry 0 (nvdisasm, the block_sum words); a non-zero
                 # barrier refuses at application time.
                 # The shared load/store's scaled addressing: the Turing LDS/STS carry a
-                # stride field (the [R7.X4] forms) the Maxwell has none of. The unscaled
-                # words carry 1; they lower, the scaled ones refuse at application time.
+                # stride field (the [R7.X4] forms) the Maxwell has none of. The STRIDE enum
+                # is X1=0, X4=1, X8=2, X16=3: the unscaled words carry 0 and lower here -
+                # their address register is already the byte offset. The scaled forms (the
+                # corpus's X4 = 1: the s[tid] accesses of every __shared__ array indexed by
+                # threadIdx) do not pass this rule at all: translate/instruction.rs lowers
+                # them by hand (a temp register, the SHL by 2, the access on it - the
+                # Maxwell word has no stride to carry the scale). The pin refuses the
+                # scaled values should a word ever reach the rule directly (refuse rather
+                # than silently drop a scaling the produced word would not have).
                 if why.startswith('nothing on sm_70 for stride') and sm75_name.startswith(('lds', 'sts')):
                     sf, kind, sop = sa['stride']
                     drop = drop + ('stride',)
-                    extra_allowed.append((fc.add(sf[0]), [1]))
-                    notes.append('lds-stride1')
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('lds-stride0')
                     continue
                 # The register-addressed atomics (red__RaNonRZ's form): the address offset
                 # (the observed words carry 0) drops; the non-zero offsets refuse at
@@ -844,20 +908,41 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), vals))
                     notes.append('rnd-vals')
                     continue
-                # The branch predicate: the Maxwell BRA carries it in its Pg field - the move,
-                # not the drop (dropping a branch predicate makes the branch unconditional).
-                # The EXIT's second predicate: the corpus's exit words carry Pp = PT (7)
-                # with the real guard in Pg (the `@P0 EXIT` words: Pg = P0). The Maxwell
-                # EXIT has one guard; Pp drops with the PT pin - the alias to Pg below
-                # (right for BRA's branch predicate) would overwrite the guard with PT and
-                # turn every guarded exit unconditional.
-                if key == 'Pp' and a.mnemonic.upper() == 'EXIT' and 'Pp' in sa:
+                # The trailing second predicate of the Turing EXIT and BRA (the FORMAT's
+                # `[!]Predicate("PT"):Pp` after the sources): the corpus words carry
+                # Pp = PT (7) there with the real guard in Pg (the `@P0 EXIT` and `@P0 BRA`
+                # words: Pg = P0; block_sum's `@!P1 BRA`: Pg = 1 with the inversion). The
+                # Maxwell EXIT and BRA have one guard; Pp drops with the PT pin. The alias
+                # to Pg below would overwrite the moved guard with PT and turn every
+                # guarded branch or exit unconditional - that was the warp_sum/bra_ state
+                # the G1 rerun ran with (the `@P0 BRA` of warp_sum 0x80 produced a PT
+                # guard: the load was skipped for every thread and the output read zero).
+                if key == 'Pp' and a.mnemonic.upper() in ('EXIT', 'BRA') and 'Pp' in sa \
+                        and a.mnemonic.upper() != 'ISETP':
                     sf, kind, sop = sa['Pp']
                     drop = drop + ('Pp',)
                     extra_allowed.append((fc.add(sf[0]), [7]))
                     notes.append('pexit-PT')
                     continue
-                if key == 'Pp' and 'Pg' in sb_keys:
+                # The isetp's own trailing predicate frame: Pp rides to Pa (the alias
+                # above); Pp@not drops unpinned - Pp targets PT either way, the inversion
+                # changes nothing observable (the native words carry Pa@not = 0, the
+                # saxpy61 anchor, while the corpus's Pp@not carries both 0 and 1); Pr and
+                # Pr@not, the FORMAT's second trailing pair (default PT, PT and 0 on every
+                # corpus word), drop with their pins - the Maxwell ISETP has no second
+                # trailing predicate.
+                if key == 'Pp@not' and a.mnemonic.upper() == 'ISETP' and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    notes.append('isetp-Pp@not-drop')
+                    continue
+                if key in ('Pr', 'Pr@not') and a.mnemonic.upper() == 'ISETP' and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [7] if key == 'Pr' else [0]))
+                    notes.append('isetp-Pr-PT' if key == 'Pr' else 'isetp-Pr@not-0')
+                    continue
+                if key == 'Pp' and 'Pg' in sb_keys and 'Pp' not in extra_alias:
                     alias_s = {**alias_s, 'Pp': 'Pg'}
                     alias_r = {**alias_r, 'Pp': 'Pg'}
                     notes.append('Pp-Pg')

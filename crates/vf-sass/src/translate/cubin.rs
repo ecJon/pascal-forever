@@ -1049,6 +1049,23 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             }
             e.sections[si].data = tr.code.clone();
             e.sections[si].info = (tr.count << 24) | (e.sections[si].info & 0xffffff);
+            // The barrier state: the native sm_61 build marks the functions whose machine
+            // code carries a BAR word with the OS bit 0x00100000 on the .text section
+            // (readelf, the k_basic.sm61 words: block_sum, the one barrier user of its
+            // seven kernels, carries sh_flags 0x00100006; the other six, whose words carry
+            // no BAR, carry 0x00000006). The Turing marks the same privately in sh_info,
+            // which the retag does not translate; without the flag the driver sets no CTA
+            // barrier state up and the kernel's __syncthreads fails
+            // nondeterministically (the G1 round's block_sum: sync 700/716, the shared
+            // window read while a later stage wrote it).
+            if opts.target_sm == 61
+                && tr
+                    .items
+                    .iter()
+                    .any(|item| dec70.decode(item.word).is_some_and(|d| d.name.starts_with("BAR")))
+            {
+                e.sections[si].flags |= 0x0010_0000;
+            }
             counts.insert(name.clone(), tr.count);
             if tr.frame_bytes > 0 {
                 frames.insert(name.clone(), tr.frame_bytes);
