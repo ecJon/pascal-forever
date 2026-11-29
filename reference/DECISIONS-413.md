@@ -533,3 +533,19 @@ llama.cpp v1.1.0(CUDA 13.5 nvcc,compute_75 PTX 150 条、0 SASS)在 1070 上经 
 - **const-bank 参数区重映射端到端落地**:conv 8(`value ≥ 0x58 词 → −8 词`,即字节域 ≥0x160 → −0x20;之下系统区原样——原生 Maxwell 在 0x8 读 blockDim 与 Turing 词一致);生成器成功路径命中全部 44 条 const-bank 规则(88 行 move conv 0→8,表 diff 仅有此);`cbank_addr61` 单一助手接入 lower_mov_const、BSource::Bank 臂和五个 carry 发射点。一个诚实折衷已记录:conv 只见地址不见 bank,bank≠0 的窗口内词会在规则路径移位而 lowerings 保原样(语料无此形)。
 - **独立验证(协调者)**:合并树上 VF_DEVICE_SM=61 适配 k_basic.135,产出被 control61.py 完整解析(32 字节块、控制字合法、NOP u=0 填充);648 测试全过。
 - **至此 SASS 路线的输出阶段完整**:词级降低(fix6 六修复后)+ 进位链(cons)+ 参数区偏移(cbank)+ 属性偏移(param)+ 出口卫词 + 发射器(emit)。剩余已知缺口:①launch 级验证(GPU 被 g2 占用,结束后用 G1 harness 跑);②translate_uldc 小尺寸分支无 target_sm==61 门(会向 sm_61 图像发 Volta 词,语料无此形,cbank 代理报);③Pp→Pg 泄漏排查;④发射器的家族地板细化与 pair 发射(性能项)。
+
+### G2 判定(收尾实验定案,协调者复核合并):两条路线、三个维度全部有结论
+
+g2 代理的收尾实验(59bb513):同源 llama.cpp 以 12.9 nvcc 编 **compute_61 PTX**(150 条、0 SASS、全 fatbin 无 mma/ldmatrix——Pascal 语义的编译器产物)经 vf:层**零适配零仿真直通**(fatbin 已带 sm_61 代码),驱动 JIT 编译,与**原生 sm_61 SASS 构建逐字节一致**于全部 greedy 比较。
+
+**四列对照(Q8_0 prompt1 / prompt2、Q4_K_M prompt1)**:
+- CPU 参照 vs 原生 sm_61:Q8_0 两 prompt 一致;Q4_K_M **原生构建自身在 120 字符处分叉**(llama.cpp 的 CUDA 后端对 CPU 后端属性,与层无关)。
+- compute_61 PTX 经 vf:**= 原生 = CPU**(Q8_0 逐字节;Q4_K_M = 原生)。
+- CUDA 13.5 compute_75 PTX 经 vf:Q8_0 prompt2 = CPU;prompt1 因 **CUDA 13.5 编译器下限**(compute_75 是其 floor)末位舍入翻转近似平局——同层同驱动同 harness 下 compute_61 PTX 不分叉,归因完整切割。
+- 速度:61ptx-vf 196-240 t/s,与原生 SASS 全程持平。
+
+**G2 判定(协调者)**:
+1. **严格口径达成**:compute_61-PTX 经 vf 与 CPU 参照逐字节一致(Q8_0 双 prompt)——层的 PTX 直通 + 驱动 JIT 在 Pascal-true 代码上精确。
+2. **意图口径达成**:CUDA 13 构建(llama.cpp v1.1.0 + CUDA 13.5 nvcc)在 1070 经 vf 出 token(210 t/s,TC 仿真正确)。
+3. **Q4_K_M 的分叉超出层与 gate 的范围**(原生构建同样分叉——llama.cpp 自身 CUDA-vs-CPU 后端的近似平局,三 GPU 路径输出完全相同)。
+4. SASS 翻译路线的启动验证独立进行(发射器 + 参数区 + 属性偏移已齐,待 GPU 空闲即跑)。
