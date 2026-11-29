@@ -561,3 +561,23 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 4. **6.3 vs 691 的可比性**:691 t/s 是 Q8_0 原生构建的 prefill,不同量化不同模型,不可直接比——先补 Q4_K_M 的原生 sm_61 prefill 基线再下结论。
 
 **对比矩阵(下一步)**:Q4_K_M prefill,{原生 61、61ptx-vf、75ptx-vf(告知7.5 仿真)、75ptx-vf(告知6.1 dp4a)} × {FA 开、FA 关},同 prompt 同 token 数;每格记 t/s 与被仿真的指令计数(VF_LOG_LEVEL=2)。GPU 空闲后跑(启动验证代理之后)。
+
+### SASS 路线首次真卡执行(启动验证代理交付):4 个代码缺陷 + 2 个 ELF 缺陷,全部精确定位
+
+**结果**:参数偏移修复确认有效(查找 0,此前 801);4 个可译 kernel 全部**启动成功(cuLaunchKernel→0)**后在首次同步即 **715 CUDA_ERROR_ILLEGAL_INSTRUCTION**;3 个 kernel 在查找被拒(218:dfma/hmul2/fmul 无规则)。GPU 每次故障后健康(上下文随进程消亡,~20 次故障启动无一 hang)。
+
+**解剖(全部由 1070 上的直接启动证明,日志 g1-logs/launch-verify/)**:层自身的输出图像不经层直接加载——加载 0、查找 0、启动 0、同步 715,症状相同(缺陷在翻译内容,非层的管道)。e_flags 无关(驱动忽略);原生 .nv.info + 翻译代码仍 715(词本身被硬件拒,尽管 nvdisasm 能解码 saxpy/histo)。
+
+**缺陷清单**:
+1. **流控制词缺 Test/低半字节**:exit_ 规则产出 `0xe300000000070000`,原生 `0xe30000000007000f`(Test [0-4]=15);BRA 同(…0000 对 …000f)。**每个 kernel 都在执行自己的 EXIT 时即故障**——这解释了为何无论函数体如何全部故障。系统性根因:**规则的 fixed 不含目标类单值操作数的非零默认值**(Test=15、MOV 的 quadMask=15 等)——单值操作数被跳过既无 move 也无 fixed 位。修复:生成器的规则装配须把非移操作数的 default_raw 烘进 fixed(装配分析已有 setters+defaults 机制可复用)。
+2. **XMAD.MRG/PSL.CBCC 银行形编码含 nvcc 从不设置的位**:saxpy 翻译 `0x4f107f8000040408`/`0x5b30021800870404` 对原生形状 `0x4f107f8000270003`/`0x5b30011800370000`——nvdisasm 容忍,硬件不容。lower_imad_xmad 的 Bank 臂与 lower_imad_wide 的词需对 ConstB_XMAD 原生锚重推。
+3. **系统常量未重映射**:翻译的索引算术读 `c[0x0][0x0]`(Turing 源),原生 sm_61 读 blockDim.x 在 `c[0x0][0x8]`;栈金丝雀 `c[0x0][0x28]`(Turing)vs `c[0x0][0x20]`(Maxwell)。系统区并非全兼容——需要 Turing→Maxwell 系统偏移小映射表(参数区 −0x20 映射已对:参数在 0x140/0x148/0x150/0x158 与原生精确一致)。
+4. **FUNC 符号 st_value=0x8**:nvcc 写 0x0(入口含控制字块首)。ELF 级修复(cubin.rs)。
+5. **FUNC st_size 陈旧**:被拒 kernel 的段缩为 trap 但符号尺寸保留(驱动容忍,nvdisasm 拒文件)。
+6. 另见:block_sum 有一词 nvdisasm 无法解码(0x168 处 STS.S8 之后);warp_sum 段 nvdisasm "falls through" 警告后段错误(nvdisasm 侧;段确实以 EXIT+BRA+NOP 结尾)。
+
+**二分锚点(全部保留在 g1-logs/launch-verify/)**:全 NOP + 原生 EXIT + 原生控制字 = **sync 0**(无 op 执行正确);单条普通 XMAD 词 = **sync 0**(可执行);XMAD.MRG/XMAD.PSL 词 = **715**——非法位定位于 IMAD 仿真进位序列。
+
+**工具链回归(启动代理已修)**:共享 toolkit include 缺 fatbinary_section.h/nvPTXCompiler.h(nvcc 归档有)导致 nvcc-host 探针失败——已从 toolkits/cuda_nvcc archive 逐字节恢复。我此前重建 include 目录时删掉了它们,教训:toolkit include 必须合并而非替换。
+
+**修复轮次(下一波)**:①规则的 fixed 烘入目标非移操作数默认值(系统性,修 EXIT/BRA 及一切流控制词);②XMAD 银行形词对原生锚重推;③系统常量映射表(0x28→0x20 等,逐个锚验证);④FUNC st_value=0 + st_size 刷新(ELF 级)。
