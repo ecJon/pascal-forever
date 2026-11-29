@@ -1648,8 +1648,13 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                // dbl: the CALL to the slow-path division (the Maxwell sm_61 tables carry no CALL)
-                "call_rel__RIR",
+                // dbl: the true funnel (both halves real - the SHF_reg direct assembly
+                // is the next dbl work; the CALL the old corpus blocked on is gone from
+                // the rebuilt corpus)
+                "funnel shift",
+                // mathk: the float round-to-integral (the powf's FRND - the sequence
+                // lowering is the next mathk work)
+                "frnd__f32_R",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
                 // mathk: the CALL to the slow-path division (the same block as dbl's;

@@ -1144,8 +1144,12 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         }
     }
 
-    // Retag for the target (sm_70, or sm_61 on a Pascal device)
-    if e.header[7] == 0x41 {
+    // Retag for the target (sm_70, or sm_61 on a Pascal device). The input ABIs the
+    // CUDA releases carry: 0x41 for the CUDA 13 builds, 0x33 for the CUDA 12 ones -
+    // the retag fires whenever the image is not already the target's (a CUDA-12-built
+    // sm_75 image translating for sm_61 carried 0x33/7 and used to pass through
+    // unretagged, leaving the target ABI saying 7).
+    if e.header[7] == 0x41 || e.header[8] != (target_sm / 10) as u8 {
         e.header[7] = 0x33;
         e.header[8] = (target_sm / 10) as u8;
         e.header[0x14..0x18].copy_from_slice(&0x80u32.to_le_bytes());

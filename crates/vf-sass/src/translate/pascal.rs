@@ -166,6 +166,8 @@ pub fn lower_imad_wide(
     pg: u32,
     signed: bool,
     temps: [u32; 9],
+    addend: u32,
+    xcarry: bool,
 ) -> Result<Vec<u64>, Refused> {
     let [t0, tc, m, t1, t3, sign, t4, t5, mid] = temps;
     let xm = |base: u64, rd: u32, rra: u32, rb: u32, rc: u32| -> u64 {
@@ -202,6 +204,22 @@ pub fn lower_imad_wide(
     } else {
         // hi = t0 + t1 + t3, straight into dest+1 (the native's IADD3.RS)
         w.push(0x5cc00020_00070000 | (dest as u64 + 1) | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
+    }
+    // The addend: the 64-bit product plus Rc - the IADD.CC carries the low add with the
+    // carry flag out (writeCC [47]), the IADD.X folds it into the high word (xmode [43]).
+    // The Maxwell carry model the iadd3_x lowering already relies on.
+    if addend != 255 {
+        // the X variant reads the incoming carry as well (xmode) and writes the fresh
+        // one for the next chain word
+        w.push(
+            0x5c10_0000_0007_0000u64
+                | dest as u64
+                | (dest as u64) << 8
+                | (addend as u64) << 16
+                | (1 << 47)
+                | ((xcarry as u64) << 43),
+        );
+        w.push(0x5c10_0000_0007_0000u64 | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 16) | (1 << 43));
     }
     Ok(w)
 }
@@ -300,7 +318,7 @@ mod asm_tests {
     /// the merge, the IADD3 writing dest+1).
     #[test]
     fn the_wide_chain_assembles_the_native_anchor_words() {
-        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0]).unwrap();
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
         let expect = [
             0x5b007f8000570209, // plain: t0 = a.lo * s.lo
             0x5b007f8000570207, // plain: tc = a.lo * s.lo (the PSL's addend; the native anchor word)

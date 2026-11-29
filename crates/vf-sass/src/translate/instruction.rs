@@ -480,21 +480,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // with the bank operand as the ADDEND, a different shape). The unsigned fmt is
         // mathk's (the FMT enum's U32 = 0); the signed one adds the sign-extension terms
         // the native signed build carries.
-        if name == "imad_wide__RsIR_RIR" {
+        let wide_x = name == "imad_wide_x__RsIR_RIR";
+        if wide_x || name == "imad_wide__RsIR_RIR" {
             let pg = d.op_or(OP_PG, 7);
             let rd = d.op_or(OP_RD, 255);
             let ra = d.op_or(OP_RA, 255);
             if ra == 255 {
                 return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
             }
-            let rc = d.op_or(crate::generated::fields::OP_RC, 255);
-            if rc != 255 {
-                return Err(Refused(format!(
-                    "{} at 0x{:x} carries an addend - the anchor chain has no slot for one",
-                    d.name,
-                    16 * i
-                )));
-            }
+            // the addend folds through the IADD.CC/X pair (lower_imad_wide)
             let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
             if fmt > 1 {
                 return Err(Refused(format!(
@@ -519,7 +513,10 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             ];
             let s = ctx.pool(1)?;
             let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
-            words.extend(super::pascal::lower_imad_wide(rd, ra, s, pg, signed, temps9)?);
+            let addend = d.op_or(crate::generated::fields::OP_RC, 255);
+            words.extend(super::pascal::lower_imad_wide(
+                rd, ra, s, pg, signed, temps9, addend, wide_x,
+            )?);
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad.wide->XMAD chain", true))

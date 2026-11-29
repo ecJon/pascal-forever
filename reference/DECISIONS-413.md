@@ -343,3 +343,10 @@ mathk 的四个 SHF RRR 词分两形:
 - **mathk 新语料推进**:过 uniform-LDG、uiadd3、uiadd3_x、RUR 进位加——钉 **frnd__f32_R**(powf 的取整,序列降低)。
 - **回退决定**:新语料暴露 `the_retag_names` 测试红(新编译器的 ELF 布局,retag 未覆盖其 ABI/字段差异——真实缺口,涉装载路径)——上下文不足修 retag,**回退语料至旧版**(5/7 验证态,594 绿);五拦截代码保留(旧语料下惰性,类名门控零回归)。新语料与 stub 保存于 /tmp/native61/(k_basic_pd.cubin)。
 - **下一轮**:修 retag 对新编译器 ELF 的覆盖 → 换回新语料 → mathk 的 FRND 序列降低 + dbl 的加数 WIDE(IADD.CC/X 对锚)→ 7/7 → G1。
+
+### retag 修复 + 加数折叠落地(本轮):新语料 5/7 常驻
+
+- **retag 缺口修复**:旧语料 header[7]=0x41(CUDA 13 ABI)、新语料 **0x33**(CUDA 12.9)——retag 条件漏接新编译器输入,sm_75 图像转 sm_61 后 ABI 仍说 7。条件改为 `0x41 || header[8] != target`(非目标态即重打),retag 测试绿。
+- **加数 WIDE 折叠**:lower_imad_wide 加 addend/xcarry 参数——链后 `IADD.CC dest, dest, Rc`(writeCC[47] 出进位)+ `IADD.X dest+1, dest+1, RZ`(xmode[43] 入进位);X 变体(imad_wide_x)第一折叠词带双位。dbl 过全部 WIDE 链。
+- **新语料 5/7 常驻**:saxpy/histo/warp_sum/half_dot/block_sum 全过;钉 **dbl 真漏斗**(双半实 SHF——SHF_L_reg 锚已录,SHF_R_reg 需 fun_r 原生锚)与 **mathk FRND**(powf 取整序列——原生 roundf 序列锚待采)。
+- **下一轮两锚**:①SHF_R_reg(fun_l 同型 kernel 的 __funnelshift_r)→ dbl 的双半漏斗直装 → 6/7;②roundf 的原生序列(mathk61 或最小 kernel)→ FRND 序列降低 → 7/7 → G1。
