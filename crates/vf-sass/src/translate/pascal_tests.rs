@@ -1077,7 +1077,7 @@ fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
         same_but_masked(produced, *anchor, &named);
         // and the register flow: the multiply source is the MOV32I's register wherever the
         // anchor's word reads its constant copy
-        if matches!(k, 0 | 1 | 2 | 3 | 4 | 5) {
+        if (0..=5).contains(&k) {
             assert_eq!(
                 field(produced, "Rb"),
                 s,
