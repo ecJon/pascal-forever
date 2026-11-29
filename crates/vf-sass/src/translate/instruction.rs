@@ -219,6 +219,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else {
                 urc
             };
+            let ra = if ura == 63 {
+                255
+            } else if is_uniform {
+                ctx.r(ura)?
+            } else {
+                ura
+            };
             let pg = if upg == 7 {
                 7
             } else if is_uniform {
@@ -226,13 +233,36 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else {
                 upg
             };
+            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
+            if !is_uniform && fmt == 1 {
+                // the 64-bit funnel: the pair (high = Rc, low = Ra) shifted by the immediate,
+                // the Maxwell SHF_R_imm (the native dbl pairing anchors it)
+                let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, d.op_or(OP_SB, 0))?;
+                return Ok(vec![Item::new(w as u128, i, "shf->SHF_R_imm", true)]);
+            }
+            // The funnel pair (low = Ra, high = Rc): with either half at RZ the instruction
+            // is the plain shift of the other (the .L form carries the shifted in Ra, the
+            // .HI right form in Rc). Both halves real: the true funnel refuses.
+            let shifted = if ra == 255 {
+                if rc == 255 {
+                    return Err(Refused("the shift of RZ".into()));
+                }
+                rc
+            } else if rc == 255 {
+                ra
+            } else {
+                return Err(Refused(
+                    "the funnel shift with both halves in registers: the Maxwell SHF's \
+                     register roles are not calibrated"
+                        .into(),
+                ));
+            };
             // the signedness: the Turing fmt bit (the observed words: U32.HI carries 3,
             // S32.HI carries 2 - bit 1 clear is signed)
-            let signed = d.op_or(crate::generated::fields::OP_FMT, 0) & 2 == 0;
+            let signed = fmt & 2 == 0;
             let w = super::pascal::lower_shift_imm(
                 rd,
-                ura,
-                rc,
+                shifted,
                 pg,
                 d.op_or(crate::generated::fields::OP_DIR, 0),
                 signed,

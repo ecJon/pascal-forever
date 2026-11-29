@@ -111,6 +111,14 @@
 - ** dbl/histo 全函数通过；warp_sum/mathk 卡 bmov（Turing barrier-move）；block_sum 卡 S64 漏斗；half_dot 卡 hmul2；saxpy 卡 ffma/PSignFFMA。**
 - 585 测试全绿。
 
+## G1 第七轮：block_sum 全函数通过（第三个）
+
+- **LEA 行修正**：lea_lo_noimm 四行的目标从 LEA_HI_CONST（错，HI 形）改为 **LEA_LO_REG**（Maxwell 的低地址计算寄存器形）——四行全部预计算成功。
+- **LDS/STS 行落地**：lds/sts 的 sImmOffset/uImmOffset 四行，目标 Maxwell LDS/STS；`stride` 字段（Turing 的 [R7.X4] 缩放寻址）drop+allowed 钉 1——非缩放词降低、缩放词 apply 时拒绝。
+- **常量移位重构**：漏斗对（低=Ra，高=Rc）任一半为 RZ 时即另一操作数的普通移位（.L 形被移操作数在 Ra、.HI 右移形在 Rc）；lower_shift_imm 收敛为 (rd, shifted, pg, dir, signed, shift)。
+- **block_sum 全函数通过**（继 dbl、histo 后第三个）。剩余：warp_sum/mathk 的 bmov、half_dot 的 hmul2、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
+- 586 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

@@ -757,13 +757,9 @@ mod iadd32i_tests {
 /// against Maxwell `SHR.U32 R4, R4, 0x1` for the same `w >>= 1`; the signed `SHF.R.S32.HI
 /// R13, RZ, 0x1f, R0` against `SHR R6, R0, 0x1f` of the IsSigned bit). The true funnel (a
 /// low half that is a register) refuses: the Maxwell SHF's register roles are uncalibrated.
-pub fn lower_shift_imm(rd: u32, ra: u32, rc: u32, pg: u32, dir: u32, signed: bool, shift: u32) -> Result<u64, Refused> {
-    if ra != 63 {
-        return Err(Refused(
-            "the funnel shift with a register low half: the Maxwell SHF's operand roles are \
-             not calibrated"
-                .into(),
-        ));
+pub fn lower_shift_imm(rd: u32, shifted: u32, pg: u32, dir: u32, signed: bool, shift: u32) -> Result<u64, Refused> {
+    if shifted == 255 {
+        return Err(Refused("the shift of RZ".into()));
     }
     if shift > 32 {
         return Err(Refused("a shift over 32 on the clamp-less lowering".into()));
@@ -774,7 +770,7 @@ pub fn lower_shift_imm(rd: u32, ra: u32, rc: u32, pg: u32, dir: u32, signed: boo
             0x3828000000000000u64 | (u64::from(signed) << 48) // IsSigned(Integer32)
         }
     };
-    Ok(base | rd as u64 | (rc as u64) << 8 | ((pg as u64 & 7) << 16) | (shift as u64) << 20)
+    Ok(base | rd as u64 | (shifted as u64) << 8 | ((pg as u64 & 7) << 16) | (shift as u64) << 20)
 }
 
 #[cfg(test)]
@@ -784,15 +780,45 @@ mod ushf_tests {
     #[test]
     fn the_shift_lowering_reproduces_the_anchors() {
         // SHR.U32 R4, R4, 0x1 (the block_sum native word)
-        let w = lower_shift_imm(4, 63, 4, 7, 1, false, 1).unwrap();
+        let w = lower_shift_imm(4, 4, 7, 1, false, 1).unwrap();
         assert_eq!(w, 0x3828000000170404);
         // SHL R4, R0, 0x2 (the iadd_test native word)
-        let w = lower_shift_imm(4, 63, 0, 7, 0, false, 2).unwrap();
+        let w = lower_shift_imm(4, 0, 7, 0, false, 2).unwrap();
         assert_eq!(w, 0x3848000000270004);
         // SHR R6, R0, 0x1f of the signed bit (the sar_test native word for `x >> 31`)
-        let w = lower_shift_imm(6, 63, 0, 7, 1, true, 31).unwrap();
+        let w = lower_shift_imm(6, 0, 7, 1, true, 31).unwrap();
         assert_eq!(w, 0x3829000001f70006);
-        // the true funnel refuses
-        assert!(lower_shift_imm(4, 5, 4, 7, 1, false, 1).is_err());
+    }
+}
+
+/// The Maxwell SHF_R_imm (base 0x38f8): the 64-bit signed funnel shift right by an
+/// immediate, of the pair (high = `rc`, low = `ra`). The Turing `SHF.R.S64 R7, R6, 0x7,
+/// R10` pairs with the native Maxwell `SHF.R.S64 R6, R6, 0x7, R11` =
+/// 0x38f805e000770606 (the maxshift field 3 of the 64-bit clamp). Only the signed
+/// right form the corpus carries lowers; the rest refuses.
+pub fn lower_shf_s64(rd: u32, ra: u32, rc: u32, pg: u32, shift: u32) -> Result<u64, Refused> {
+    if shift > 63 {
+        return Err(Refused("a 64-bit shift over 63".into()));
+    }
+    Ok(0x38f8000000000000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | ((pg as u64 & 7) << 16)
+        | (shift as u64) << 20
+        | (3u64 << 37) // maxshift: the 64-bit clamp code
+        | (rc as u64) << 39)
+}
+
+#[cfg(test)]
+mod shf64_tests {
+    use super::*;
+
+    #[test]
+    fn the_shf_s64_lowering_reproduces_the_anchor() {
+        // SHF.R.S64 R6, R6, 0x7, R11 (the native dbl word, same C source as the Turing
+        // `SHF.R.S64 R7, R6, 0x7, R10`)
+        let w = lower_shf_s64(6, 6, 11, 7, 7).unwrap();
+        assert_eq!(w, 0x38f805e000770606);
+        assert!(lower_shf_s64(6, 6, 11, 7, 64).is_err());
     }
 }

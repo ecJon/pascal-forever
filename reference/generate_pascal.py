@@ -444,6 +444,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # 32-bit Sb, the Maxwell BAR_Sync takes no id (the default barrier 0 bakes
                 # in). The observed words carry 0 (nvdisasm, the block_sum words); a non-zero
                 # barrier refuses at application time.
+                # The shared load/store's scaled addressing: the Turing LDS/STS carry a
+                # stride field (the [R7.X4] forms) the Maxwell has none of. The unscaled
+                # words carry 1; they lower, the scaled ones refuse at application time.
+                if why.startswith('nothing on sm_70 for stride') and sm75_name.startswith(('lds', 'sts')):
+                    sf, kind, sop = sa['stride']
+                    drop = drop + ('stride',)
+                    extra_allowed.append((fc.add(sf[0]), [1]))
+                    notes.append('lds-stride1')
+                    continue
                 if why in ('nothing on sm_70 for Sb', 'nothing on sm_70 for Sc') and sm75_name.startswith('bar__SYNC'):
                     # The barrier id (Sb) and the optional thread count (Sc): the Maxwell
                     # BAR_Sync takes neither (the default barrier 0, all threads). The

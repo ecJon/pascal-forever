@@ -12,12 +12,9 @@ ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeho
 ld_zd_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_zd_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_zd_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-lds_uniform_	I_LDS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
-lds_zd_uniform_	I_LDS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 st_uniform__RaRZ	I_ST	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 st_uniform__Ra32	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 st_uniform__Ra64	I_ST	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-sts_uniform_	I_STS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
 brx_	BRX	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ide_	IDE_DI	refused: Pg (the IDE hardware does not exist on Maxwell) - DECISIONS-413 three
 jmp_imm_	JMP	nothing on sm_70 for Sa SCALE 4
@@ -159,8 +156,6 @@ imnmx__RsIR_RIR	Imm_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit u
 imnmx__RCxR_RCxR	Const_IMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 isetp__RsIR_RIR	Imm_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-lea_lo_noimm__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
-lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
 lop3_lut__RuIR_RIR	LOP3_LUT_BImm	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 mov__RI	Imm_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 mov__RCx	Const_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

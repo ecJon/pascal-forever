@@ -303,10 +303,10 @@ isetp__RsIR_RIR	Imm_ISETP	corpus 3/14
 isetp__RCR_RCR	Const_ISETP	corpus 4/14
 isetp__RCxR_RCxR	Const_ISETP	corpus 4/14
 isetp__RUR_RUR	ISETP	corpus 7/14
-lea_lo_noimm__RRR_RRR	LEA_HI_CONST	corpus 0/2
-lea_lo_noimm__RUR_RUR	LEA_HI_CONST	corpus 0/2
-lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	corpus 0/2
-lea_lo_noimm_x__RUR_RUR	LEA_HI_CONST	corpus 0/2
+lea_lo_noimm__RRR_RRR	LEA_LO_REG	0
+lea_lo_noimm__RUR_RUR	LEA_LO_REG	0
+lea_lo_noimm_x__RRR_RRR	LEA_LO_REG	0
+lea_lo_noimm_x__RUR_RUR	LEA_LO_REG	0
 lea_hi_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
@@ -382,6 +382,10 @@ ldg_zd_uniform__RaRZ	I_LDG	corpus 0/7
 ldg_zd_uniform__Ra32	I_LDG	corpus 0/7
 ldg_zd_uniform__Ra64	I_LDG	corpus 0/7
 ldg__sImmOffset	LDG	0
+lds__sImmOffset	LDS	0
+lds__uImmOffset	LDS	0
+sts__sImmOffset	STS	0
+sts__uImmOffset	STS	0
 ldg__uImmOffset	LDG	0
 ldg_zd__sImmOffset	LDG	0
 ldg_zd__uImmOffset	LDG	0

@@ -190,3 +190,12 @@ ffma(PSignFFMA function 步)、dbl 的 LDG 修饰值。
 
 **下一步**:S64 漏斗(Turing Rc 描述符 + Maxwell maxshift)→ bmov 族 → ffma function
 步容忍 → LDG 修饰值 → hmul2 → G1 复测(1070 实机对照)。
+
+### 2026-11-29(续二):block_sum 全函数通过(第三个)
+
+**已通**:LEA_LO_REG 目标修正(4 行预计算);LDS/STS 四行(stride 钉 1);常量移位
+重构(漏斗对任一半 RZ 即普通移位)。**dbl、histo、block_sum 三个 kernel 全函数通过。**
+
+**剩余**:warp_sum/mathk 的 bmov(Turing barrier-move → Maxwell 序列待设计)、
+half_dot 的 hmul2(半算术两步)、saxpy 的 ffma(PSignFFMA)、dbl 的 LDG 修饰值
+→ G1 复测。
