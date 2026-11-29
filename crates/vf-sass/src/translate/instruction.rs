@@ -382,29 +382,32 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                             16 * i
                         )));
                     }
-                    let mut ra = d.op_or(OP_RA, 255);
+                    // the mixed class iadd3_x_noimm__RUR_RUR names its first source with
+                    // the plain R (a program register, passed through as it is; RZ stays
+                    // RZ) and its second with the U (a uniform register, through its home)
+                    let ra = d.op_or(OP_RA, 255);
                     let mut rb = d.op_or(OP_RB, 255);
                     if name.ends_with("__RUR_RUR") {
                         let urb = d.op_or(OP_URB, 63);
-                        ra = if d.op_or(OP_RA, 255) == 255 {
-                            255
-                        } else {
-                            ctx.r(d.op_or(OP_RA, 255))?
-                        };
                         rb = if urb == 63 { 255 } else { ctx.r(urb)? };
                     }
-                    if ra != 255 && rb != 255 {
-                        return Err(Refused(format!(
-                            "{} at 0x{:x}: the two-source carry add has no native Maxwell anchor",
-                            name,
-                            16 * i
-                        )));
-                    }
+                    // Both sources real: `IADD.X Rd, Ra, Rb` - the native anchor
+                    // `IADD.X R7, R3, R5` = 0x5c10080000570307 (u64add61's 64-bit integer
+                    // add, its high word reading the carry the IADD.CC low word wrote).
+                    // One source real: `IADD.X Rd, RZ, Rb` - the mathk61 anchor
+                    // 0x5c1008000097ff09.
+                    let (rd, value, other) = if ra == 255 {
+                        (d.op_or(OP_RD, 255), rb, 255u32)
+                    } else if rb == 255 {
+                        (d.op_or(OP_RD, 255), ra, 255u32)
+                    } else {
+                        (d.op_or(OP_RD, 255), ra, rb)
+                    };
                     let w = 0x5c10_0000_0000_0000u64
-                        | d.op_or(OP_RD, 255) as u64
-                        | (255u64) << 8
+                        | rd as u64
+                        | (value as u64) << 8
                         | guard
-                        | (if ra == 255 { rb } else { ra } as u64) << 20
+                        | (other as u64) << 20
                         | (1 << 43);
                     return Ok(vec![Item::new(w as u128, i, "iadd3.x.carry->IADD.X", true)]);
                 }
