@@ -549,3 +549,15 @@ g2 代理的收尾实验(59bb513):同源 llama.cpp 以 12.9 nvcc 编 **compute_6
 2. **意图口径达成**:CUDA 13 构建(llama.cpp v1.1.0 + CUDA 13.5 nvcc)在 1070 经 vf 出 token(210 t/s,TC 仿真正确)。
 3. **Q4_K_M 的分叉超出层与 gate 的范围**(原生构建同样分叉——llama.cpp 自身 CUDA-vs-CPU 后端的近似平局,三 GPU 路径输出完全相同)。
 4. SASS 翻译路线的启动验证独立进行(发射器 + 参数区 + 属性偏移已齐,待 GPU 空闲即跑)。
+
+### 追踪项:Q4_K_M 经 vf 的 prefill 6.3 t/s(单次测量,疑似实现问题)
+
+G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s**(单次、未调优;解码 210 t/s 正常)。用户判断:prefill 不应这么慢,实现有问题的可能性大。**待跟踪对比**。
+
+**假设排序(按可能性)**:
+1. **仿真 TC kernel 在 compute-bound 阶段暴露成本**(首要嫌疑):告知 7.5 时 llama.cpp 的 prefill 也走 int8-TC MMQ kernel——那些是被层仿真的 mma.sync(每 mul_mat 192 次仿真积)。解码是访存受限,仿真成本被隐藏;**prefill 是算力受限,仿真开销全额显现**。对照实验:同模型同 prompt,`VF_CAPABILITY=6.1 VF_CAPABILITY_ALL=1`(dp4a 路径,零仿真)测 prefill——若显著快,即坐实。
+2. **发射器停顿地板**:仿真序列是层插入的指令流,发射器的保守 u 地板(家族最大值)在长算力段可能串联放大——对照原生 compute_61 PTX 路线(驱动 JIT 自己排)的 prefill 可分离。
+3. **flash attention 未启动**:FA 换 prefill kernel 形态;G2 从未测过 FA。
+4. **6.3 vs 691 的可比性**:691 t/s 是 Q8_0 原生构建的 prefill,不同量化不同模型,不可直接比——先补 Q4_K_M 的原生 sm_61 prefill 基线再下结论。
+
+**对比矩阵(下一步)**:Q4_K_M prefill,{原生 61、61ptx-vf、75ptx-vf(告知7.5 仿真)、75ptx-vf(告知6.1 dp4a)} × {FA 开、FA 关},同 prompt 同 token 数;每格记 t/s 与被仿真的指令计数(VF_LOG_LEVEL=2)。GPU 空闲后跑(启动验证代理之后)。
