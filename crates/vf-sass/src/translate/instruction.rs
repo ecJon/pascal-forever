@@ -186,6 +186,37 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
+        // The wide-immediate LOP3: the LUT folds into the LOP32I op (the even-bit map of
+        // lower_lop32i); a three-input LOP3 or a table beyond AND/OR/XOR/PASS_B refuses.
+        if name == "lop3_lut__RuIR_RIR" {
+            let w = super::pascal::lower_lop32i(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RC, 255),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_SB, 0),
+                d.op_or(OP_IMM8, 0),
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "lop3->LOP32I", true)]);
+        }
+        // The immediate three-input add: the third source at RZ (the observed words) lowers
+        // to the single IADD32I; a real third source refuses until the register-IADD3 wiring.
+        if name == "iadd3_imm__RsIR_RIR" {
+            let rt = ctx.pool(1)?;
+            let words = super::pascal::lower_iadd3_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RC, 255),
+                d.op_or(OP_RA_AT_NEGATE, 0),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_SB, 0),
+                rt,
+            );
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "iadd3->IADD32I", true))
+                .collect());
+        }
         // The immediate multiply-adds: RRsI carries the immediate as the addend (Sc), RsIR as
         // the second multiply source (Sb). The multiplication commutes: both lower with the
         // immediate in the XMAD's B position and the register addend in Rc. A small immediate

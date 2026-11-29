@@ -94,6 +94,14 @@
 - 余下阻塞：Sb 32 位立即数 vs Maxwell uImm 20 位——正确目标是 **LOP32I**（const32 语料锚 0x0400003fffc70404），需要 LUT(imm8)→逻辑 op 的值映射（imm8 真值表解码：AND=0x80/OR=0xE0/XOR=0x6C 等 → LOP32I 的 op 枚举；rnd-vals 同型的值映射机制）。下一子块。
 - 583 测试全绿。
 
+## G1 第五轮：LOP32I 值映射与 iadd3-imm 落地
+
+- **LOP32I 值映射落地**：`lower_lop32i`——LUT 真值表位序从 nvdisasm 自己的 (词,op) 对经验校准：位 = `(b<<2)|(a<<1)|c`（saxpy 的 AND 词 0xC0 证实）；Rc=RZ 时函数读偶位掩码 `&0x55`：0x40 AND / 0x54 OR / 0x14 XOR / 0x50 PASS_B（mathk 词的 XOR 携带 0x3c，被正确映射）。其余真值表与三输入 LOP3 拒绝（LOP32I 无 LUT）。锚：const32 的 `LOP32I.AND R4, R4, 0x3fffc` = 0x0400003fffc70404。
+- **iadd3-imm 落地**：`lower_iadd3_imm`——Maxwell **IADD32I 存在**（nvcc 原生发射：`IADD32I R6, R2, 0x300402` = 0x1c00030040270206，iadd32i_test 校准）；Rc=RZ 的词直降一条；带负源（half_dot 的 `-R8`，nvdisasm 从补丁 cubin 读回 `-Ra`，位 51）或真第三源的走 pool（MOV32I 立即数 + 寄存器 IADD3，寄存器 IADD3 基座 0x5cc 锚 = 0x5cc0000000670706）。规则侧：Pu/Pv-PT 约束机制扩展到 Pv（观测词全 PT；真谓词在 apply 时诚实拒绝）；iadd3_noimm__RUR_RUR / __RCR_RCR 规则行预计算成功。
+- **cw→CWMode 别名框**（SHF/USHF：同一枚举 C 0/W 1）。ushf 行落地但预计算仍拒：`ushf` 是**漏斗移位**（URc:URa 对），Maxwell 对应 SHF_R/L_reg 的操作数角色需专门校准（下一块）。
+- **histo 成为第二个全函数通过的 kernel**（dbl 之后）。剩余：half_dot 的 hmul2（半算术两步）、ushf 漏斗、bmov、ffma/PSignFFMA、LDG 修饰值。
+- 584 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

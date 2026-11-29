@@ -1648,8 +1648,8 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                "iadd3_imm__RsIR_RIR",
-                "lop3_lut__RuIR_RIR",
+                // half_dot: the scalar fp16 multiply (the two-step half arithmetic, stage two)
+                "hmul2__RR",
                 "ushf__URuIUR_URIR",
                 "bmov_clear__Rd",
                 "ffma__RCR_RCR to Const1_FFMA",

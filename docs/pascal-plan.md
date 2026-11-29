@@ -167,3 +167,12 @@ bmov、ffma(PSignFFMA)。WIDE 链的校准数据齐(PSL 语义 + IADD.X bank 锚
 
 **下一步**:lop3 行 + pop/Pu 定性 → iadd3 拆解 → WIDE 链 → LDG 修饰值逐词 →
 ushf → bmov → ffma(function 步容忍)→ G1 复测。
+
+### 2026-11-29:LOP32I 值映射与 iadd3-imm 落地
+
+**已通**:LOP32I 值映射(位序经验校准 `(b<<2)|(a<<1)|c`,偶位掩码映射 AND/OR/XOR/
+PASS_B);IADD32I(存在!nvcc 原生发射)+ 寄存器 IADD3(负源位 51 nvdisasm 验证);
+Pv-PT 约束;iadd3_noimm 两行;cw→CWMode 别名。**histo 全函数通过**(第二个)。
+
+**剩余**(每块已知路):ushf 漏斗移位语义(SHF_R/L_reg 操作数角色待校准)、
+half_dot 的 hmul2(半算术两步)、bmov、ffma/PSignFFMA、LDG 修饰值 → G1 复测。

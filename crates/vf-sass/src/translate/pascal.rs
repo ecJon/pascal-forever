@@ -642,3 +642,122 @@ mod const_family_tests {
         // 0x3620031000570400 - the same instruction with the registers nvcc chose)
     }
 }
+
+/// The Maxwell LOP32I (`Rd = Ra <op> imm32`): the wide-immediate LOP3. The Turing LUT's
+/// truth table folds into the op: with `Rc` = RZ (the observed words; a three-input LOP3
+/// refuses), the function of (a, b) is the LUT's even bits (the LUT's bit is
+/// `(b<<2)|(a<<1)|c`, read off nvdisasm's own pairs: the AND of saxpy carries 0xC0), masked
+/// `& 0x55`: 0x40 AND, 0x54 OR, 0x14 XOR, 0x50 PASS_B. Any other table refuses: LOP32I has
+/// no LUT. The anchor is const32's `LOP32I.AND R4, R4, 0x3fffc` = 0x0400003fffc70404.
+pub fn lower_lop32i(rd: u32, ra: u32, rc: u32, pg: u32, imm: u32, lut: u32) -> Result<u64, Refused> {
+    if rc != 255 {
+        return Err(Refused(
+            "the three-input LOP3: LOP32I takes two sources".into(),
+        ));
+    }
+    let lop = match lut & 0x55 {
+        0x40 => 0u64, // AND
+        0x54 => 1,    // OR
+        0x14 => 2,    // XOR
+        0x50 => 3,    // PASS_B (Rd = the immediate)
+        _ => {
+            return Err(Refused(format!(
+                "the LOP3 truth table {lut:#04x} is not AND/OR/XOR/PASS_B for LOP32I"
+            )))
+        }
+    };
+    Ok(
+        0x0400000000000000u64 | rd as u64 | (ra as u64) << 8 | ((pg as u64 & 7) << 16)
+            | (imm as u64) << 20
+            | lop << 53,
+    )
+}
+
+#[cfg(test)]
+mod lop32i_tests {
+    use super::*;
+
+    #[test]
+    fn the_lop32i_lowering_reproduces_the_anchor() {
+        // LOP32I.AND R4, R4, 0x3fffc (the const32 word nvdisasm read, the 1070 executed)
+        let w = lower_lop32i(4, 4, 255, 7, 0x3fffc, 0xc0).unwrap();
+        assert_eq!(w, 0x0400003fffc70404);
+        // the saxpy mask: LOP3.LUT R6, R5, 0x7fffffff, RZ, 0xc0 -> AND with the immediate
+        let w = lower_lop32i(6, 5, 255, 7, 0x7fffffff, 0xc0).unwrap();
+        assert_eq!(w & 0x3fffc0000000, 0x7fffffffu64 << 20 & 0x3fffc0000000, "the immediate lands");
+        assert_eq!((w >> 53) & 3, 0, "AND");
+        // OR, XOR and PASS_B (the full tables 0xfc / 0x3c / 0xf0; the mathk word's XOR
+        // carries 0x3c, nvdisasm-confirmed)
+        assert_eq!((lower_lop32i(6, 5, 255, 7, 1, 0xfc).unwrap() >> 53) & 3, 1, "OR");
+        assert_eq!((lower_lop32i(6, 5, 255, 7, 1, 0x3c).unwrap() >> 53) & 3, 2, "XOR");
+        assert_eq!((lower_lop32i(6, 5, 255, 7, 1, 0xf0).unwrap() >> 53) & 3, 3, "PASS_B");
+        // a three-input LOP3 and a table LOP32I cannot express refuse
+        assert!(lower_lop32i(6, 5, 3, 7, 1, 0xc0).is_err());
+        assert!(lower_lop32i(6, 5, 255, 7, 1, 0x32).is_err());
+    }
+}
+
+/// The Maxwell IADD32I (`Rd = Ra + imm32`, base 0x1c0, the iadd32i_test word
+/// `IADD32I R6, R2, 0x300402` = 0x1c00030040270206) and the register IADD3 (base 0x5cc,
+/// the iadd_test word `IADD3 R6, R7, R6, R0` = 0x5cc0000000670706, whose negate bit 51
+/// nvdisasm reads back as `-Ra` from the patched cubin). The Turing `iadd3_imm` lowers:
+/// a plain word with its third source at RZ takes the single IADD32I; a negated source or
+/// a real third source takes the pool (the immediate moves in, the register IADD3 adds
+/// the rest).
+pub fn lower_iadd3_imm(
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    ra_neg: u32,
+    pg: u32,
+    imm: u32,
+    rt: u32,
+) -> Vec<u64> {
+    let pgbits = (pg as u64 & 7) << 16;
+    if ra_neg == 0 && rc == 255 {
+        return vec![0x1c00000000000000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | pgbits
+            | (imm as u64) << 20];
+    }
+    let mut words = Vec::with_capacity(2);
+    words.push(lower_mov32i(rt, pg, imm));
+    words.push(
+        0x5cc0000000000000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | pgbits
+            | (rt as u64) << 20
+            | (rc as u64) << 39
+            | (u64::from(ra_neg != 0) << 51), // Ra@negate, nvdisasm-verified
+    );
+    words
+}
+
+#[cfg(test)]
+mod iadd32i_tests {
+    use super::*;
+
+    #[test]
+    fn the_iadd32i_lowering_reproduces_the_anchors() {
+        // IADD32I R6, R2, 0x300402 (the iadd32i_test word nvdisasm read)
+        let words = lower_iadd3_imm(6, 2, 255, 0, 7, 0x300402, 60);
+        assert_eq!(words, vec![0x1c00030040270206u64]);
+        // the negated form through the pool: IADD3 R9, -R8, R10, RZ - the patched-cubin
+        // word nvdisasm read back (the immediate rides the B register, the negate on Ra)
+        let words = lower_iadd3_imm(9, 8, 255, 1, 7, 0x1f, 10);
+        assert_eq!(
+            words,
+            vec![
+                0x0100000001f7f00au64, // MOV32I R10, 0x1f
+                0x5cc87f8000a70809u64, // IADD3 R9, -R8, R10, RZ
+            ]
+        );
+        // a real third source: the IADD32I computes into the scratch, the register IADD3
+        // adds the third source
+        let words = lower_iadd3_imm(4, 2, 3, 0, 7, 0x10, 60);
+        assert_eq!(words[0], 0x010000000107f03cu64, "the immediate into the scratch");
+        assert_eq!(words[1], 0x5cc0018003c70204u64, "the register IADD3 with the third source");
+    }
+}

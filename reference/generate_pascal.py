@@ -409,6 +409,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # (rules-sm61.tsv s2r_ corpus 3/3, cs2r_ corpus 1/1).
     if a.mnemonic.upper() in ('S2R', 'CS2R'):
         extra_alias = {'SRa': 'SR'}
+    # The shift's clamp/wrap modifier: the Turing shift classes name it cw, the Maxwell SHF
+    # names it CWMode - the same enum (C 0, W 1) on both sides (the descriptions agree).
+    if a.mnemonic.upper() in ('SHF', 'USHF'):
+        extra_alias = {'cw': 'CWMode'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
@@ -469,7 +473,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         # (instruction.rs's uniform entry) translate the Pu==PT words through
                         # the ordinary rules - the rule constrains itself to PT (7), the
                         # non-PT words take the wrap path.
-                        if e is not None and key == 'Pu':
+                        if e is not None and key in ('Pu', 'Pv'):
+                            # Pv: the iadd3's second predicate write. The observed words
+                            # carry PT (7) - the write is unused; a real-predicate carry
+                            # (the X-form chains) refuses here at application time, the
+                            # same honesty the Pu pinning carries.
                             pt = [x for n, x in e.items() if n.upper() in ('PT',) and not n.startswith('INVALID')]
                             if pt:
                                 drop = drop + (key,)
