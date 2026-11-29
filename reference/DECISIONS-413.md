@@ -150,6 +150,15 @@
 2. **解码歧义**：I_RED 的 RedOp 枚举全为 INVALIDREDOP0-7（描述未命名真值）→ 域检查被 `if valid:` 跳过 → RED/I_RED 都接受同一词。修复 = analyze_class_decode 的域分支：同 mnemonic 的兄弟类（RED）对该字段已有域（did=28）时借用其值列表（RED 的 dc 第三检查 fid=2/did=28 正是区分约束）；或 RedOp 值从实证采（ADD 的域值从 native 词读出）。
 3. 完成后 red_uniform__RaRZ 规则恢复，warp_sum 应全函数通过。
 
+### RED 配对错误的精确定位（下一轮调试入口）
+
+analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
+
+- 5 条 move：Pg[12-14]→[16-18]✓、Pg@not[15]→[19]✓、e[72]→E[48]、op[87-89]→RedOp[23-25]✓、**Sb_offset[32-39]→Rb值槽[0-7]（错配！）**
+- **Ra（地址）与 Rb（值）完全没有 move**——寄存器对应整体缺失
+- 根因层：remap.Rule 的配对（reference/remap.py，Python/Rust 一致性的权威源）——它把 Sb_offset 立即数配到了 Rb 寄存器槽、把 Ra/Rb 两个寄存器丢掉；别名 {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'} 已在 alias_s/alias_r 且优先级已修正（`{**pair_alias, **extra_alias}`），但 remap 内层的配对仍未走到——下一轮从 remap.Rule 的 steps 匹配循环入手（打印每对 source key 的匹配结果），核对 'Ra'→'Register@RZ' 是否进入 remap.ALIAS 的生效路径
+- 另注：mc.md70 在 machine61 中已经是 Maxwell 描述（M.load(57, maxwell=True)）——此前的"Volta 垫片"怀疑不成立，目标侧描述正确
+
 ### RED 修复的进展（本轮）
 
 - 别名框扩展落地：{'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'} + Ra_offset 钉 0 + Ra_URc 钉 0 处理器——red_uniform__RaRZ 重新预计算（236 条）。
