@@ -488,3 +488,10 @@ mathk 的四个 SHF RRR 词分两形:
 - **根因**:exit_ 规则把 Turing Pp 与 Pg 都映射进 Maxwell 同一个 Pg 字段([16-18]),Pp 的移动在后——`@P0 EXIT`(源 Pg=P0、Pp=PT=7)的产出 Pg 被 PT 覆盖,**每个带卫词的提前退出变成无条件**。语料 10/10 条 exit 词 Pp 恒 PT(第二谓词默认),真卫词在 Pg。
 - **修复**:生成器的 exit_ 专版处理器——Pp 按 PT(7) 钉住丢弃(`pexit-PT`),不再走 Pp→Pg 别名(BRA 的分支谓词别名对 EXIT 是错的);Pp@not 走 attr0。规则只剩 Pg→Pg、Pg@not→Pg@not 两条移动。
 - **测试**:`the_exits_keep_their_guards`(cons_tests)——saxpy 的两条真语料 exit 记录(0x50 `@P0`、0xd0 无卫)过 apply_61,断言产出 Pg 分别为 0 与 7。旧表会双双产出 7(测试先见失败)。
+
+### 转发器在本机建成(本轮,协调者):库路由落地完成
+
+- **转发器 23 件产出**(dist/forward/:20 个 .so.13 转发库 + bf16tc + gen + REPORT.txt)。REPORT:cuBLAS 756 导出 746 转发(cuBLASLt 同理)、cuFFT 75/57、cuSOLVER 860/828、cuSPARSE 450/423、cuRAND 27/27、NPP 家族(部分带 adapted 重编号)、nvJPEG——全部 serve 到 12.9 对应库。NVRTC 两个转发器缺(libcuda-local 仓库无 NVRTC 组件,程序保留 CUDA 13 NVRTC 经翻译,文档化行为)。
+- **本机 toolkit 布局(关键,勿删)**:toolkits/cuda-12.9.2/{lib,include} 现为**真目录**——lib 内是逐文件符号链接指到 /home/ecjon/code/cuda-local/12.9.2/root/usr/local/cuda-12.9/lib64(fwdgen 用 `lib/../include` 解析,lib 为目录符号链接时会绕出合并树);include 为合并树(targets 树 + 顶层树 + crt/,crt 来自 dl/ 的 nvcc 归档——解包树的 host_defines.h 是转发壳会自递归)。toolkits/cuda-13.5.0/{lib,include} 符号链接指 13.5 解包树。
+- **构建清单修正**(unpack.sh):补 libcublas-dev 等 dev 包(fwdgen 要读两头文件)、libcurand-dev-12-9、cuda-cudart-dev-12-9(driver_types.h)。NVRTC 组件两个仓库都没有。
+- **启动器接入**:VF_CUDA12=/home/ecjon/code/cuda-local/12.9.2/root/usr/local/cuda-12.9/lib64 + dist/forward 进 LD_LIBRARY_PATH(vf env 生成);doctor 的 cuBLAS 检查应转绿。
