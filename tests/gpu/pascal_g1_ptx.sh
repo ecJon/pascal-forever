@@ -84,6 +84,7 @@ feature_of() {
         dp4a) echo 'dp4a|dp2a' ;;
         half2) echo '(mul|add|max|min)(\.rn|\.tz)?\.f16x2|fma(\.rn|\.tz)?\.f16x2|ex2\.approx(\.ftz)?\.f16x2|(mul|add|max)(\.rn|\.tz)?\.f16$|fma(\.rn|\.tz)?\.f16$|ex2\.approx(\.ftz)?\.f16$|cvt\.(rn|rz)[^;]*f16' ;;
         half_div) echo 'div\.rn\.f16|rcp\.rn\.f16|rsqrt\.approx(\.ftz)?\.f16|rcp\.approx(\.ftz)?\.f16|div\.rn\.f32|div\.approx|rsqrt\.approx(\.ftz)?\.f32|rcp\.approx(\.ftz)?\.f32|sqrt\.rn\.f32' ;;
+        half_div_asm) echo 'div\.rn\.f16|rsqrt\.approx\.f16|rcp\.approx\.f16' ;;
         atomics) echo 'atom(\.[a-z_]+)*\.(add|cas|exch)\.(f32|f64|u64|noftz)(\.[a-z_]+)*' ;;
         printf) echo 'vprintf|\bcall\b' ;;
         named_barrier) echo 'bar\.sync 1' ;;
