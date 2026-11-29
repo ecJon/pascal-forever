@@ -481,6 +481,26 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
+        // The carry-chained add (`IADD3 R9, RZ, R9, RZ` with the X carry-in - the Turing
+        // carry pair's consumer half): the Maxwell IADD3 has the same carry form - the
+        // xmode bit reads the CC carry the producer's writeCC writes. The corpus words
+        // carry RZ in Ra and Rc (the plain carry add of one register); anything wider
+        // goes through the iadd3_noimm rule instead.
+        if name == "iadd3_x_noimm__RRR_RRR" {
+            let word = super::pascal::assemble_sm61(
+                "IADD3",
+                &[
+                    ("Rd", d.op_or(OP_RD, 255)),
+                    ("Ra", d.op_or(OP_RA, 255)),
+                    ("Rb", d.op_or(OP_RB, 255)),
+                    ("Rc", d.op_or(OP_RC, 255)),
+                    ("Pg", d.op_or(OP_PG, 7)),
+                    ("xmode", 1),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble IADD3.X for the carry add".into()))?;
+            return Ok(vec![Item::new(word as u128, i, "iadd3.x->IADD3.X", true)]);
+        }
     }
 
     // Matrix instructions: Turing's LDSM and HMMA.1688.

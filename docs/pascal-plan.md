@@ -289,3 +289,15 @@ MOV32I,加数词拒绝,RRC 形保留规则路径);`lower_isetp_imm`(ISETP32I 基
 
 **下一步**:mathk 的 iadd3_x → 全函数通过 → 6/7 → dbl 的 prec-div=false 重建 →
 7/7 → G1 复测(1070 实机对照)。
+
+### 2026-11-29(续九):IADD3.X 落地,mathk 推进第三块
+
+**已通**:iadd3_x_noimm__RRR_RRR → Maxwell IADD3 同类直装(xmode=1 读 CC 进位)。
+mathk 过 imad_wide、isetp-imm、iadd3-x——现钉漏斗移位(SHF 双寄存器,S64 漏斗校准,
+stage-two)。
+
+**待查**:进位链生产者的 writeCC(规则词是否写 CC 标志——Maxwell 进位模型的
+生产者半边)。
+
+**下一步**:mathk 的 S64 漏斗校准 → 全函数通过 → 6/7 → dbl 的 prec-div=false 重建 →
+7/7 → G1 复测(1070 实机对照)。

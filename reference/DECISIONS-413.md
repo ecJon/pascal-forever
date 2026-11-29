@@ -281,3 +281,8 @@ STG.E.64 [R4], R2                   ; 存 lo(R2):hi(R3)
 - **lower_isetp_imm 落地**:`ISETP.EQ.AND P4, PT, R12, 0x4, PT`(dest = Pu 字段!Pr/Pp=PT)→ Maxwell ISETP32I——基词 = isetp61 原生锚 `ISETP.NE.AND P0, PT, R2, 0x4, PT` = 0x366b038000470207 清字段,nPd=PT(原生禁用形 ✓),比较/布尔op/符号位(fmt S32=1=有符号比较)raw 随行;词级测试以锚自身操作数复现 0x366b038000470207。Imm_ISETP 无装配模板(非规则目标)——直接建词。
 - **mathk 状态**:过 imad_wide、过 isetp-imm,现钉 `iadd3_x_noimm__RRR_RRR`(64 位地址算术的进位链——Maxwell IADD.X 对,下一轮;其后可能还有块,逐词推进)。
 - **发现**:FMT 枚举 U32=0、S32=1(此前 signed 假设反了)——wide_imm61 锚实为 signed 形(fmt=1)的参照、wide_uns61 为 unsigned;两链词均已采。
+
+### mathk 推进第三块(本轮):IADD3.X 落地
+
+- **iadd3_x_noimm__RRR_RRR 降低**:消费词(`IADD3 R9, RZ, R9, RZ` 带 X 进位入)→ Maxwell IADD3 同类直装(assemble_sm61,xmode=1)——Maxwell IADD3 类自带 xmode/writeCC(原生 IADD3.RS 同类);Ra=Rc=RZ 的进位加词直译,宽形走 iadd3_noimm 规则。**待查**:进位链的生产者(iadd3_noimm 规则词)是否带 writeCC=1——Maxwell 进位模型 = 生产者 writeCC 写 CC 标志、消费者 xmode 读——若规则词 writeCC=0 则进位读旧标志(下一轮先核,涉及进位链正确性)。
+- **mathk 状态**:过 imad_wide、isetp-imm、iadd3-x——现钉**漏斗移位**(SHF 双寄存器形,S64 漏斗的 SHF 寄存器角色校准,stage-two 定性项,与 dbl 的 S64 漏斗同源)。

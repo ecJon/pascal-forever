@@ -1652,10 +1652,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
                 "call_rel__RIR",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
-                // mathk: the carry-chained register IADD3 (the 64-bit address
-                // arithmetic after the WIDE chain lowered - the Maxwell IADD.X pair
-                // is the next mathk work)
-                "iadd3_x_noimm__RRR_RRR",
+                // mathk: the funnel shift with both halves in registers (the S64
+                // funnel - the SHF register-role calibration is stage two)
+                "funnel shift",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),
