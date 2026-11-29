@@ -291,8 +291,18 @@ impl Decoder {
             }
             matches.push(i as u16);
         }
-        if matches.len() != 1 {
+        if matches.is_empty() {
             return None;
+        }
+        // The same-mnemonic families (the RED and I_RED forms share the opcode window: one
+        // carries the address register, the other the immediate offset): the semantics are
+        // identical, the operand packaging differs - the first candidate stands. Different
+        // mnemonics matching one word stay ambiguous (None), as before.
+        if matches.len() > 1 {
+            let first_mnemonic = SM61_CLASSES[matches[0] as usize].1;
+            if !matches.iter().all(|&m| SM61_CLASSES[m as usize].1 == first_mnemonic) {
+                return None;
+            }
         }
         let idx = matches[0] as usize;
         let (name, mnemonic, _alternate, _opcode_fid, _opcode_value, _cco, _ccl, _dco, _dcl, op_off, op_len, _ul, _uh) =

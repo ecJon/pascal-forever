@@ -84,7 +84,15 @@ def analyze_class_decode(md, dec, c, fc, onc):
         if step_kind == 'operand':
             nid = onc.add(data)
             fid = fc.add(fields[0])
-            operand_entries.append((nid, fid, 0, 0))
+            # The relative targets (the RSImm types): the relocation machinery needs kind 2
+            # with the scale 1 (the Maxwell branch fields carry the signed byte distance,
+            # the nvdisasm -8 = one 8-byte instruction back).
+            import remap as _R
+            o = _R.operand_of(c, data)
+            if o is not None and 'RSImm' in o.type:
+                operand_entries.append((nid, fid, 1, 2))
+            else:
+                operand_entries.append((nid, fid, 0, 0))
         elif step_kind == 'attribute':
             nid = onc.add('%s@%s' % data)
             fid = fc.add(fields[0])

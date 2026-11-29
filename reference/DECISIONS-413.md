@@ -137,6 +137,13 @@
 - **I_RED 类表格 bug（定位，待修）**：native 锚 `RED.E.ADD [R4], R6` = 0xebf9000000070406 在 Rust sm61 解码器中失败——analyze_class_decode 的输出正确（domain fid=1 含 PT=7、fid=2 全 0..255），但生成的 SM61_DOMAIN_CHECKS 在 I_RED 的 (dco=2499) 处切片错位（读到别的类的 fid/did）——emit_classes 的 dc 偏移计算与实际发射顺序存在错位（下一轮的精确调试）。
 - 587 测试全绿（warp_sum 停在 RED 词的解码拒绝上，钉住）。
 
+## G1 第十一轮：warp_sum 与 half_dot 全函数通过（5/7！）
+
+- **RED uniform 地址序列化落地**：red__RaRZ/red_uniform__RaRZ 两类统一拦截——URc 位（[64-69]，red_uniform 类经操作数读、red__RaRZ 类从记录裸读）→ pool 对（IADD3 两条拷贝，0x5cc 基座硬件验证）→ I_RED 规则词的地址槽 [8-15] = pool 首寄存器（field::put61）。**warp_sum 全函数通过（第四个）**。
+- **解码消歧落地**：decode_sm61 的多候选（RED/I_RED 同助记符族共享 opcode 窗口）→ 同助记符取首个，异助记符仍拒绝——native 锚与产出词均通过解码检查。
+- **RSImm 相对目标贯通**：生成器对 RSImm 类型操作数发 kind 2 / scale 1（Maxwell 分支字段 = 有符号字节距离，nvdisasm -8 = 一条指令后已证）；find_relative_61 的 kind/scale 条件随之满足；**finish 的目标字段写按 dec70.sm() 分路（width61/put61）**。**half_dot 全函数通过（第五个，hmul2 的规则经 reg_relax 直通）**。
+- 587 测试全绿。剩余：mathk 的 fsetp-imm、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
+
 ## G1 第十轮：RED 规则回退（字段角色互换——拒绝优于错译）
 
 - red_uniform→I_RED 规则预计算后的实测：生成词把**地址放进 Maxwell 的值槽、值放进地址槽**（nvdisasm 判读 `[R0], R4`，正确应为 `[R4], R7`——native2 锚 `RED.E.ADD [R2], R4` = 0xebf9000000000204 确立 Maxwell RED 的槽位：**值在 [0-7]、地址在 [16-23]**，与 Turing 相反）。生成器的 I_RED 字段对应把两槽接反——**静默错译风险，规则已回退为拒绝**（AGENTS.md：拒绝优于错译）。

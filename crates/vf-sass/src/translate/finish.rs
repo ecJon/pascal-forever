@@ -51,8 +51,14 @@ pub(super) fn finish(
             };
             let new_target = new_of[&target];
             let new_offset = (new_target as i64 - 16 * k as i64 - 16).div_euclid(scale as i64);
-            let mask = (1u64 << field::width(rel_fid)) - 1;
-            item.word = field::put(rel_fid, item.word, (new_offset as u64) & mask);
+            // the Pascal target's field ids index the SM61 field tables (width61/put61)
+            let (width, put) = if dec70.sm() == 61 {
+                (field::width61(rel_fid), field::put61 as fn(u16, u128, u64) -> u128)
+            } else {
+                (field::width(rel_fid), field::put as fn(u16, u128, u64) -> u128)
+            };
+            let mask = (1u64 << width) - 1;
+            item.word = put(rel_fid, item.word, (new_offset as u64) & mask);
         }
         if let Some(fix) = item.fix {
             item.word = put_operand_by_class(d.name, item.word, "Sb", new_of[&fix], dec70.sm())?;
