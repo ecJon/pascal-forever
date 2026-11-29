@@ -26,7 +26,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         && !d.reads.iter().any(|&(l, _, _)| l == LETTER_U || l == LETTER_Q)
         && !d.writes.iter().any(|&(l, _)| l == LETTER_U || l == LETTER_Q)
     {
-        return Ok(vec![Item::new(w, i, "same", false)]);
+        if ctx.target_sm != 61 {
+            return Ok(vec![Item::new(w, i, "same", false)]);
+        }
+        // (The Pascal target takes no Volta word on faith: Turing and Volta share these
+        // encodings, Turing and Maxwell do not - the corpus's SHFL decodes as a Maxwell
+        // FADD32I, its IADD3.X as a TLD4S, its IMAD.WIDE as an LD. The word falls through
+        // to the sm_61 rules and lowerings, which refuse it when they have none.)
     }
 
     let guard = if d.has_op(OP_PG) {
@@ -123,6 +129,346 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
         if let Some(r) = super::pascal::refuse_arity(d) {
             return Err(r);
+        }
+        // The const-bank wide multiply-add `Rd:Rd+1 = Ra * Rb + c[0x0][off]`: the XMAD
+        // chain (lower_imad_wide's register-form, the wide_uns61/wide_imm61 anchor words)
+        // plus the const-bank fold of the native pairing (the u64add61 words
+        // `IADD R2.CC, R8, c[0x0][0x148]` = 0x4c10800005270802 and
+        // `IADD.X R3, R0, c[0x0][0x14c]` = 0x4c10080005370003). The earlier sm_61 rule
+        // produced ONE 32-bit Maxwell IMAD here (nvdisasm: `IMAD.U32.U32`, one
+        // destination) - the high word of the product was never computed, and the address
+        // every kernel of the corpus computes through this form was silently wrong in its
+        // upper half. The other const-bank forms refuse: no anchor carries them.
+        if name == "imad_wide__RRC_RRC" {
+            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
+            if fmt > 1 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} carries an unknown fmt {}",
+                    d.name,
+                    16 * i,
+                    fmt
+                )));
+            }
+            let rb = d.op_or(OP_RB, 255);
+            if rb == 255 {
+                return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
+            }
+            if d.op_or(OP_SC_BANK, 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: the addend reads const bank {} - only bank 0 is anchored",
+                    d.name,
+                    16 * i,
+                    d.op_or(OP_SC_BANK, 0)
+                )));
+            }
+            let rd = d.op_or(OP_RD, 255);
+            let pg = d.op_or(OP_PG, 7);
+            let pgb = ((pg as u64) & 7) << 16;
+            let temps_base = ctx.pool(9)?;
+            let temps9 = [
+                temps_base,
+                temps_base + 1,
+                temps_base + 2,
+                temps_base + 3,
+                temps_base + 4,
+                temps_base + 5,
+                temps_base + 6,
+                temps_base + 7,
+                temps_base + 8,
+            ];
+            let mut words =
+                super::pascal::lower_imad_wide(rd, d.op_or(OP_RA, 255), rb, pg, fmt == 1, temps9, 255, false)?;
+            let addr = d.op_or(OP_SC_ADDR, 0) as u64;
+            words.push(0x4c10_0000_0000_0000u64 | rd as u64 | (rd as u64) << 8 | pgb | (addr << 20) | (1 << 47));
+            words.push(
+                0x4c10_0000_0000_0000u64
+                    | (rd as u64 + 1)
+                    | ((rd as u64 + 1) << 8)
+                    | pgb
+                    | ((addr + 1) << 20)
+                    | (1 << 43),
+            );
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad.wide.rrc->XMAD chain+fold", true))
+                .collect());
+        }
+        if name.starts_with("imad_wide") && name != "imad_wide__RsIR_RIR" && name != "imad_wide_x__RsIR_RIR" {
+            return Err(Refused(format!(
+                "{} at 0x{:x}: the sm_61 rule word is a 32-bit IMAD - the high word of the wide product is not computed",
+                d.name,
+                16 * i
+            )));
+        }
+        // The Turing predicate-carry pairs (a producer's Pu, a consumer's Pp with the X
+        // flag): Maxwell has no predicate carry - the native pairing writes the carry flag
+        // (writeCC) and reads it back (xmode); see pascal.rs's carry section for the
+        // anchors and for what the scan refuses.
+        if let Some(form) = super::pascal::carry_role(d) {
+            super::pascal::carry_scan(ctx.src, i, &form)?;
+            use super::pascal::Carry;
+            let guard = (((d.op_or(OP_PG, 7) as u64) & 7) << 16) | (((d.op_or_name("Pg@not", 0) as u64) & 1) << 19);
+            match (&form, name) {
+                // The WIDE chain's own fold handles its producer's Pu and consumer's Pp.
+                (Carry::Producer(_), "imad_wide__RsIR_RIR") | (Carry::Consumer(_), "imad_wide_x__RsIR_RIR") => {}
+                // `IADD3 Rd, Pq, Ra, c[0x0][off], RZ` -> `IADD Rd.CC, Ra, c[0x0][off]`
+                // (the u64add61 anchor 0x4c10800005270802).
+                (Carry::Producer(_), "iadd3_noimm__RCR_RCR") => {
+                    if d.op_or(OP_RC, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (Rc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or(OP_SB_BANK, 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry add reads const bank {} - only bank 0 is anchored",
+                            name,
+                            16 * i,
+                            d.op_or(OP_SB_BANK, 0)
+                        )));
+                    }
+                    let w = 0x4c10_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | (1 << 47);
+                    return Ok(vec![Item::new(w as u128, i, "iadd3.carry->IADD.CC", true)]);
+                }
+                // `IADD3 Rd, Pq, Ra, Rb, RZ` -> `IADD Rd.CC, Ra, Rb` (the u64add61 anchor
+                // 0x5c10800000470206; the carry-only form `IADD RZ.CC, R7, R8` is
+                // patch-checked against nvdisasm on a native-layout cubin).
+                (Carry::Producer(_), "iadd3_noimm__RRR_RRR") => {
+                    if d.op_or(OP_RC, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (Rc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let w = 0x5c10_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | (d.op_or(OP_RB, 255) as u64) << 20
+                        | (1 << 47);
+                    return Ok(vec![Item::new(w as u128, i, "iadd3.carry->IADD.CC", true)]);
+                }
+                // `IADD3 Rd, Pq, Ra, imm, RZ` -> `IADD32I Rd.CC, Ra, imm` (the u64cadd61
+                // anchor 0x1c12345678970204).
+                (Carry::Producer(_), "iadd3_imm__RsIR_RIR") => {
+                    if d.op_or(OP_RC, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (Rc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or_name("Ra@negate", 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the negated carry-producing add has no anchor of its own",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let w = 0x1c00_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SB, 0) as u64) << 20)
+                        | (1 << 52);
+                    return Ok(vec![Item::new(w as u128, i, "iadd3.carry->IADD32I.CC", true)]);
+                }
+                // `LEA Rd, Pq, Ra, c[0x0][off], scale` -> `LEA Rd.CC, Ra, c[0x0][off], scale`
+                // (the native mathk61 word 0x4bd7810005270002).
+                (Carry::Producer(_), "lea_lo_noimm__RCR_RCR") => {
+                    if d.op_or(OP_SB_BANK, 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry LEA reads const bank {} - only bank 0 is anchored",
+                            name,
+                            16 * i,
+                            d.op_or(OP_SB_BANK, 0)
+                        )));
+                    }
+                    let w = 0x4bd0_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | ((d.op_or(OP_SCALEU5, 0) as u64) << 39)
+                        | (1 << 47)
+                        | (7 << 48);
+                    return Ok(vec![Item::new(w as u128, i, "lea.carry->LEA.CC", true)]);
+                }
+                // `LEA.HI Rd, Pq, Ra, Rb, Rc, scale` -> `LEA.HI Rd.CC, Ra, Rb, Rc, scale`
+                // (the LEA_HI_REG class's own writeCC field, patch-checked against
+                // nvdisasm on a native-layout cubin; Pd, the Maxwell predicate-write
+                // field, stays PT).
+                (Carry::Producer(_), "lea_hi_noimm__RRR_RRR") => {
+                    let w = 0x5bd8_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | (d.op_or(OP_RB, 255) as u64) << 20
+                        | ((d.op_or(OP_SCALEU5, 0) as u64) << 28)
+                        | (d.op_or(OP_RC, 255) as u64) << 39
+                        | (1 << 47)
+                        | (7 << 48);
+                    return Ok(vec![Item::new(w as u128, i, "lea.carry->LEA.HI.CC", true)]);
+                }
+                // `IMAD.X Rd, Ra, Rb, c[0x0][off], Pq` with a zero product ->
+                // `IADD.X Rd, RZ, c[0x0][off]` (the u64add61 anchor 0x4c10080005370003; the
+                // Ra = RZ form is patch-checked). The rule this replaces put the carry-in
+                // predicate into the guard (@P0) and read no carry at all.
+                (Carry::Consumer(_), "imad_x__RRC_RRC") => {
+                    if d.op_or(OP_RA, 255) != 255 && d.op_or(OP_RB, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry consumer multiplies two registers - the Maxwell carry form has one const-bank source",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or(OP_SC_BANK, 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry consumer reads const bank {} - only bank 0 is anchored",
+                            name,
+                            16 * i,
+                            d.op_or(OP_SC_BANK, 0)
+                        )));
+                    }
+                    let w = 0x4c10_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (255u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SC_ADDR, 0) as u64) << 20)
+                        | (1 << 43);
+                    return Ok(vec![Item::new(w as u128, i, "imad.x.carry->IADD.X", true)]);
+                }
+                // `IMAD.X Rd, Ra, Rb, Rc, Pq` with a zero product -> `IADD.X Rd, RZ, Rc`
+                // (the native mathk61 word 0x5c1008000097ff09).
+                (Carry::Consumer(_), "imad_x__RRR_RRR") => {
+                    let (ra, rb) = (d.op_or(OP_RA, 255), d.op_or(OP_RB, 255));
+                    if ra != 255 && rb != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry consumer multiplies two registers - the Maxwell carry form has one register source",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let w = 0x5c10_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (255u64) << 8
+                        | guard
+                        | (if ra == 255 { rb } else { ra } as u64) << 20
+                        | (1 << 43);
+                    return Ok(vec![Item::new(w as u128, i, "imad.x.carry->IADD.X", true)]);
+                }
+                // `IADD3.X Rd, Ra, Rb, Rc, Pq` with one register source -> `IADD.X Rd, RZ,
+                // Rb` (the native mathk61 word 0x5c1008000097ff09); the two-source and
+                // three-source forms have no native Maxwell carry anchor.
+                (Carry::Consumer(_), "iadd3_x_noimm__RRR_RRR") | (Carry::Consumer(_), "iadd3_x_noimm__RUR_RUR") => {
+                    if d.op_or(OP_RC, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (Rc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let mut ra = d.op_or(OP_RA, 255);
+                    let mut rb = d.op_or(OP_RB, 255);
+                    if name.ends_with("__RUR_RUR") {
+                        let urb = d.op_or(OP_URB, 63);
+                        ra = if d.op_or(OP_RA, 255) == 255 {
+                            255
+                        } else {
+                            ctx.r(d.op_or(OP_RA, 255))?
+                        };
+                        rb = if urb == 63 { 255 } else { ctx.r(urb)? };
+                    }
+                    if ra != 255 && rb != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the two-source carry add has no native Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let w = 0x5c10_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (255u64) << 8
+                        | guard
+                        | (if ra == 255 { rb } else { ra } as u64) << 20
+                        | (1 << 43);
+                    return Ok(vec![Item::new(w as u128, i, "iadd3.x.carry->IADD.X", true)]);
+                }
+                // `IADD3.X Rd, Ra, imm, Rc, Pq` with Rc = RZ -> `IADD32I.X Rd, Ra, imm`
+                // (the u64cadd61 anchor 0x1c20000000170305).
+                (Carry::Consumer(_), "iadd3_x_imm__RIR_RIR") => {
+                    if d.op_or(OP_RC, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (Rc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or_name("Ra@invert", 0) != 0 || d.op_or_name("Rc@invert", 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the inverted carry-consuming add has no anchor of its own",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let w = 0x1c00_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SB, 0) as u64) << 20)
+                        | (1 << 53);
+                    return Ok(vec![Item::new(w as u128, i, "iadd3.x.carry->IADD32I.X", true)]);
+                }
+                // `LEA.HI.X Rd, Ra, c[0x0][off], Rc, scale, Pq` -> the native mathk61 word
+                // 0x1a17018005370003's class and fields.
+                (Carry::Consumer(_), "lea_hi_noimm_x__RCR_RCR") => {
+                    if d.op_or(OP_SB_BANK, 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry LEA reads const bank {} - only bank 0 is anchored",
+                            name,
+                            16 * i,
+                            d.op_or(OP_SB_BANK, 0)
+                        )));
+                    }
+                    let w = 0x1800_0000_0000_0000u64
+                        | d.op_or(OP_RD, 255) as u64
+                        | (d.op_or(OP_RA, 255) as u64) << 8
+                        | guard
+                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | (d.op_or(OP_RC, 255) as u64) << 39
+                        | (7 << 48)
+                        | ((d.op_or(OP_SCALEU5, 0) as u64) << 51)
+                        | (1 << 57);
+                    return Ok(vec![Item::new(w as u128, i, "lea.x.carry->LEA.HI.X", true)]);
+                }
+                // Maxwell has no sign-extending LEA (the sm_57 description has no sx32):
+                // the rule's word drops the sign extension.
+                (Carry::Consumer(_), "lea_hi_noimm_sx32_x__RRR_RRR") => {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x}: the sign-extending LEA has no Maxwell form - the sm_61 rule word would drop the sign extension",
+                        name,
+                        16 * i
+                    )));
+                }
+                (_, _) => {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x} carries a predicate carry (P{}) with no Maxwell lowering",
+                        name,
+                        16 * i,
+                        match form {
+                            Carry::Producer(p) | Carry::Consumer(p) => p,
+                        }
+                    )));
+                }
+            }
         }
         // The constant-bank and immediate families: the Maxwell forms the anchor-verified
         // lowerings build (docs/pascal-plan.md, the runs of 2026-11-28). The Turing `fmt`
@@ -522,6 +868,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             if ra == 255 {
                 return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
             }
+            if wide_x && d.op_or(OP_PP, 7) == 7 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: the X carry-in predicate is PT - there is no carry to read",
+                    d.name,
+                    16 * i
+                )));
+            }
             // the addend folds through the IADD.CC/X pair (lower_imad_wide)
             let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
             if fmt > 1 {
@@ -547,10 +900,21 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             ];
             let s = ctx.pool(1)?;
             let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
+            // The chain only; the fold's carry flag follows the Turing word's own Pu/Pp:
+            // the fold's first word writes the flag only when the word writes a carry (Pu)
+            // and reads it only when the word has the X carry-in (Pp) - the earlier
+            // unconditional write left the flag holding a carry the Turing code never
+            // wrote, and a later consumer read the wrong chain's carry. The fold runs
+            // whenever the word adds an addend, reads a carry, or writes one (the carry of
+            // product + RZ is 0: the flag must say so, not keep an older value).
             let addend = d.op_or(crate::generated::fields::OP_RC, 255);
+            let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7);
             words.extend(super::pascal::lower_imad_wide(
-                rd, ra, s, pg, signed, temps9, addend, wide_x,
+                rd, ra, s, pg, signed, temps9, 255, false,
             )?);
+            if wide_x || addend != 255 || write_cc {
+                words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc));
+            }
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad.wide->XMAD chain", true))
@@ -674,31 +1038,17 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 | (((d.op_or(OP_SB, 0) as u32) as u64) << 20);
             return Ok(vec![Item::new(w as u128, i, "uiadd3->IADD32I", true)]);
         }
-        // The uniform-register flavor of the carry add (the iadd3_x_noimm__RUR_RUR -
-        // the plain class with uniform-register operands): the homes arithmetic, the
-        // same IADD3.X. The RZ half (UR 63) passes through as the Maxwell RZ (255).
+        // The uniform-register flavor of the carry add (the iadd3_x_noimm__RUR_RUR): the
+        // carry forms live in the carry section above (the Pp read as the flag). What
+        // reaches here has the X flag with no carry-in predicate, or no X at all: both
+        // refuse - the earlier lowering set the Maxwell xmode bit unconditionally, reading
+        // a carry flag nobody wrote for the purpose.
         if name == "iadd3_x_noimm__RUR_RUR" {
-            // the class's mixed shape (the corpus word IADD3 UR-add: Rd and Ra plain,
-            // URb the uniform register, Rc RZ - verified field by field): the plain
-            // operands pass through, the uniform one through its home
-            let rd = d.op_or(OP_RD, 255);
-            let ra = d.op_or(OP_RA, 255);
-            let rc = d.op_or(OP_RC, 255);
-            let urb = d.op_or(OP_URB, 63);
-            let rb = if urb == 63 { 255 } else { ctx.r(urb)? };
-            let word = super::pascal::assemble_sm61(
-                "IADD3",
-                &[
-                    ("Rd", rd),
-                    ("Ra", ra),
-                    ("Rb", rb),
-                    ("Rc", rc),
-                    ("Pg", d.op_or(OP_PG, 7)),
-                    ("xmode", 1),
-                ],
-            )
-            .ok_or_else(|| Refused("cannot assemble IADD3.X for the uniform carry add".into()))?;
-            return Ok(vec![Item::new(word as u128, i, "iadd3.x.rur->IADD3.X", true)]);
+            return Err(Refused(format!(
+                "{} at 0x{:x}: the X carry-in predicate is PT, or the X flag is clear - no carry form applies",
+                d.name,
+                16 * i
+            )));
         }
         // The uniform carry-chained add (the UIADD3 x form, the Turing carry pair's
         // consumer half on the uniform homes): the Maxwell IADD3 with the xmode bit,
@@ -762,25 +1112,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(w as u128, i, "fadd->FADD32I", true)]);
         }
-        // The carry-chained add (`IADD3 R9, RZ, R9, RZ` with the X carry-in - the Turing
-        // carry pair's consumer half): the Maxwell IADD3 has the same carry form - the
-        // xmode bit reads the CC carry the producer's writeCC writes. The corpus words
-        // carry RZ in Ra and Rc (the plain carry add of one register); anything wider
-        // goes through the iadd3_noimm rule instead.
+        // The register carry-chained add (the iadd3_x_noimm__RRR_RRR): the carry forms live
+        // in the carry section above. What reaches here has the X flag with no carry-in
+        // predicate, or no X at all: both refuse - the earlier lowering set the Maxwell
+        // xmode bit unconditionally, and its IADD3-with-xmode has no native word against it.
         if name == "iadd3_x_noimm__RRR_RRR" {
-            let word = super::pascal::assemble_sm61(
-                "IADD3",
-                &[
-                    ("Rd", d.op_or(OP_RD, 255)),
-                    ("Ra", d.op_or(OP_RA, 255)),
-                    ("Rb", d.op_or(OP_RB, 255)),
-                    ("Rc", d.op_or(OP_RC, 255)),
-                    ("Pg", d.op_or(OP_PG, 7)),
-                    ("xmode", 1),
-                ],
-            )
-            .ok_or_else(|| Refused("cannot assemble IADD3.X for the carry add".into()))?;
-            return Ok(vec![Item::new(word as u128, i, "iadd3.x->IADD3.X", true)]);
+            return Err(Refused(format!(
+                "{} at 0x{:x}: the X carry-in predicate is PT, or the X flag is clear - no carry form applies",
+                d.name,
+                16 * i
+            )));
         }
     }
 

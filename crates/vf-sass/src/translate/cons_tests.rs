@@ -111,3 +111,213 @@ fn the_sm75_decoder_takes_the_words_ptxas_writes_with_the_size_bit() {
     assert_eq!(d.name, "red__RaNonRZ");
     assert_eq!((d.op(OP_RA), d.op(OP_RB)), (Some(4), Some(7)), "[R4], R7");
 }
+
+/// What the Pascal path emits today for the functions of the corpora, per source instruction:
+/// `EMIT section old_off what produced_word produced_class` (the words of one source instruction
+/// follow their EMIT line as `WORD`). The dump of the correctness investigations.
+#[test]
+fn dump_pascal_emission_of_the_corpora() {
+    for (name, bytes) in [("135", CORPUS_135), ("129", CORPUS_129)] {
+        let opts = Options {
+            target_sm: 61,
+            ..Options::default()
+        };
+        let result = match translate_with_options(bytes, true, &opts) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("EMIT {name} TRANSLATE REFUSED {e}");
+                continue;
+            }
+        };
+        let image = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let map = result.map.clone().unwrap();
+        let mut dec = Decoder::new(61);
+        for f in &result.report {
+            let section = format!(".text.{}", f.name);
+            let Some(si) = image.sections.iter().position(|s| s.name == section) else {
+                continue;
+            };
+            let data = &image.sections[si].data;
+            let rows: Vec<_> = map.iter().filter(|(fun, _, _, _)| fun == &f.name).collect();
+            println!(
+                "EMIT {name} {} {} functions of {} (refused: {:?})",
+                section,
+                f.name,
+                result.report.len(),
+                f.refused
+            );
+            for (k, (_, new_off, old_off, what)) in rows.iter().enumerate() {
+                let next = rows.get(k + 1).map_or(data.len(), |(_, n, _, _)| *n as usize);
+                let at = *new_off as usize;
+                if at + 16 > data.len() || next > data.len() {
+                    continue;
+                }
+                let word = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+                let class = dec.decode(word as u128).map_or("-".to_string(), |d| d.name.to_string());
+                if *old_off as usize % 16 == 0 {
+                    println!("EMIT {name} {section} {old_off:#05x} {what} {word:#018x} {class}");
+                } else {
+                    println!("WORD {name} {section} old {old_off:#05x} {what} {word:#018x} {class}");
+                }
+            }
+        }
+    }
+}
+
+// ---- the predicate-carry chains (investigation 2) ----
+
+use crate::decode::Kind;
+use crate::generated::fields::{OP_PG, OP_PP, OP_PU};
+
+fn dec(name: &'static str, ops: Vec<(u16, u32)>) -> Decoded {
+    Decoded {
+        word: 0,
+        class_id: 0,
+        kind: Kind::OTHER,
+        mnemonic: "",
+        name,
+        ops,
+        reads: Vec::new(),
+        writes: Vec::new(),
+    }
+}
+
+/// The Turing carry pair of histo (.text.histo 0xc0 producer, 0xd0 consumer) lowers to the
+/// native sm_61 pairing nvcc emits for the same source (the u64add61 build's const forms,
+/// patch-checked against nvdisasm with these very registers):
+///   `IADD3 R4, P0, R0, c[0x0][0x168], RZ` -> `IADD R4.CC, R0, c[0x0][0x168]` = 0x4c10800005a70004
+///   `IMAD.X R5, RZ, RZ, c[0x0][0x16c], P0` -> `IADD.X R5, RZ, c[0x0][0x16c]` = 0x4c10080005b7ff05
+/// The earlier words were a BConst_IADD3 with writeCC 0 (the carry written nowhere) and a
+/// Const1_IMAD with X 0 and the carry-in predicate P0 in the guard (@P0 - the instruction
+/// ran only when the carry was set, and added none of it).
+#[test]
+fn the_histo_carry_pair_produces_the_native_words() {
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    let result = translate_with_options(CORPUS_135, true, &opts).unwrap();
+    let histo = result.report.iter().find(|f| f.name == "histo").unwrap();
+    assert!(histo.refused.is_none(), "histo translates: {:?}", histo.refused);
+    let image = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let data = &image.sections[image.section(".text.histo").unwrap()].data;
+    let map = result.map.unwrap();
+    let word_of = |old: u64| -> u64 {
+        let row = map.iter().find(|(fun, _, o, _)| fun == "histo" && *o == old).unwrap();
+        let at = row.1 as usize;
+        u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+    };
+    assert_eq!(
+        word_of(0xc0),
+        0x4c10800005a70004,
+        "the producer: IADD R4.CC, R0, c[0x0][0x168]"
+    );
+    assert_eq!(
+        word_of(0xd0),
+        0x4c10080005b7ff05,
+        "the consumer: IADD.X R5, RZ, c[0x0][0x16c]"
+    );
+    let mut d61 = Decoder::new(61);
+    assert_eq!(d61.decode(word_of(0xc0) as u128).unwrap().name, "Const_IADD");
+    assert_eq!(d61.decode(word_of(0xd0) as u128).unwrap().name, "Const_IADD");
+    assert_eq!((word_of(0xc0) >> 47) & 1, 1, "the producer writes the carry flag");
+    assert_eq!((word_of(0xd0) >> 43) & 1, 1, "the consumer reads the carry flag");
+    assert_eq!(
+        (word_of(0xd0) >> 16) & 7,
+        7,
+        "the consumer is not guarded by the carry predicate"
+    );
+}
+
+/// The carry scan refuses the chains the single Maxwell carry flag cannot carry: a
+/// producer with no consumer, a consumer with no producer, another carry form between a
+/// producer and its consumer, and a plain read of the carry predicate inside the
+/// producer's window (the translation writes the flag, not the predicate).
+#[test]
+fn the_carry_scan_refuses_the_chains_the_flag_cannot_carry() {
+    use super::pascal::{Carry, carry_scan};
+    let producer = |pu: u32| dec("iadd3_noimm__RRR_RRR", vec![(OP_PU, pu), (OP_PG, 7)]);
+    let producer2 = |pu: u32| dec("iadd3_noimm__RRR_RRR", vec![(OP_PU, pu), (OP_PG, 7)]);
+    let consumer = |pp: u32| dec("imad_x__RRR_RRR", vec![(OP_PP, pp), (OP_PG, 7), (154, 1)]);
+    let reader = dec("sel__RRR_RRR", vec![(46, 0), (OP_PG, 7)]); // a plain read of P0
+    // a clean pair passes
+    let clean = vec![producer(0), consumer(0)];
+    assert!(carry_scan(&clean, 0, &Carry::Producer(0)).is_ok());
+    assert!(carry_scan(&clean, 1, &Carry::Consumer(0)).is_ok());
+    // a producer whose carry nobody reads refuses
+    let orphan = vec![producer(0)];
+    assert!(carry_scan(&orphan, 0, &Carry::Producer(0)).is_err());
+    // a consumer with no producer before it refuses
+    let orphaned = vec![consumer(0)];
+    assert!(carry_scan(&orphaned, 0, &Carry::Consumer(0)).is_err());
+    // another carry form between the producer and its consumer refuses (the flag is one)
+    let inter = vec![producer(0), producer2(2), consumer(0)];
+    assert!(carry_scan(&inter, 0, &Carry::Producer(0)).is_err());
+    // a plain read of the carry predicate inside the window refuses
+    let read = vec![producer(0), reader, consumer(0)];
+    assert!(carry_scan(&read, 0, &Carry::Producer(0)).is_err());
+}
+
+/// The WIDE chain's addend fold writes the carry flag only when the Turing word writes a
+/// carry (Pu) and reads it only when the word has the X carry-in (Pp): the earlier
+/// unconditional write left the flag holding a carry the Turing code never wrote (dbl's
+/// second chain), and the next consumer read the wrong chain's carry. The shapes are the
+/// native anchors `IADD.CC R11, R11, R4` and `IADD.X R4, R12, R22`, guarded PT.
+#[test]
+fn the_wide_fold_writes_and_reads_the_flag_only_as_the_turing_word_does() {
+    use super::pascal::wide_carry_fold;
+    // Pu set, X set: the fold writes and reads
+    let w = wide_carry_fold(12, 6, true, true);
+    assert_eq!((w[0] >> 47) & 1, 1, "writes the carry");
+    assert_eq!((w[0] >> 43) & 1, 1, "reads the incoming carry");
+    assert_eq!((w[1] >> 43) & 1, 1, "the high word reads the carry");
+    assert_eq!((w[1] >> 47) & 1, 0, "the high word writes none");
+    assert_eq!(w[0] & 0xff, 12);
+    assert_eq!((w[0] >> 20) & 0xff, 6);
+    assert_eq!((w[0] >> 16) & 7, 7, "guarded PT");
+    // the X variant of a word that writes no carry (dbl's IMAD.WIDE.U32.X with Pu = PT):
+    // the flag is read, not written
+    let w = wide_carry_fold(6, 10, true, false);
+    assert_eq!((w[0] >> 47) & 1, 0, "no spurious write");
+    assert_eq!((w[0] >> 43) & 1, 1, "the carry-in is still read");
+    // no X, no addend, no Pu: no fold at all (the caller emits none)
+}
+
+/// The const-bank wide multiply-add (`IMAD.WIDE R2, R2, R3, c[0x0][0x160]`, the address
+/// arithmetic of every kernel of the corpus) lowers to the XMAD chain plus the const-bank
+/// fold: the earlier sm_61 rule produced ONE 32-bit Maxwell IMAD (nvdisasm:
+/// `IMAD.U32.U32`, one destination) - the high word of the product was never computed and
+/// the address was wrong in its upper half.
+#[test]
+fn the_const_bank_wide_multiply_add_computes_both_words() {
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    let result = translate_with_options(CORPUS_135, true, &opts).unwrap();
+    let histo = result.report.iter().find(|f| f.name == "histo").unwrap();
+    assert!(histo.refused.is_none(), "histo translates: {:?}", histo.refused);
+    let image = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let data = &image.sections[image.section(".text.histo").unwrap()].data;
+    let map = result.map.unwrap();
+    // the words of the source instruction at 0x70 (the wide multiply-add), last two first
+    let mut rows: Vec<&(String, u64, u64, String)> = map
+        .iter()
+        .filter(|(fun, _, o, _)| fun == "histo" && *o == 0x70)
+        .collect();
+    rows.sort_by_key(|r| r.1);
+    // the signed chain of 13 words (histo's wide multiply-add carries the signed fmt;
+    // the unsigned chain is 8 words) plus the two const-bank fold words
+    assert_eq!(rows.len(), 15, "the XMAD chain plus the const-bank fold");
+    let word =
+        |r: &(String, u64, u64, String)| u64::from_le_bytes(data[r.1 as usize..r.1 as usize + 8].try_into().unwrap());
+    let cc = word(rows[rows.len() - 2]);
+    let x = word(rows[rows.len() - 1]);
+    let mut d61 = Decoder::new(61);
+    assert_eq!(d61.decode(cc as u128).unwrap().name, "Const_IADD");
+    assert_eq!(d61.decode(x as u128).unwrap().name, "Const_IADD");
+    assert_eq!((cc >> 47) & 1, 1, "the low fold writes the carry");
+    assert_eq!((cc >> 20) & 0x7ffff, 88, "the addend is c[0x0][0x160] (88 words)");
+    assert_eq!((x >> 43) & 1, 1, "the high fold reads the carry");
+    assert_eq!((x >> 20) & 0x7ffff, 89, "the high addend is c[0x0][0x164]");
+}

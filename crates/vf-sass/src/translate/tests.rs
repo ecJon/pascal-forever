@@ -1659,13 +1659,18 @@ fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
 }
 
 #[test]
-fn the_cuda_13_corpus_translates_five_kernels_and_refuses_the_rest_documented() {
-    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. dbl and mathk call nvcc's
-    // slow-path division (a CALL, which the sm_61 tables do not carry).
+fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
+    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. The counts moved from 5 to 4
+    // with the carry investigations (2026-11-30): the Volta-word passthrough ("same") is off
+    // on the Pascal target - it wrote Turing words into the sm_61 stream, where they decode
+    // as other Maxwell instructions (the SHFL as an FADD32I, the IADD3.X as a TLD4S) - and
+    // the words now fall to the sm_61 rules, of which DFMA's, HMUL2's and FMUL's have no
+    // pre-computed pair (the passthrough had hidden that). dbl refuses at the DFMA; mathk
+    // still carries its CALL further down.
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
-        5,
-        &["call_rel__RIR"],
+        4,
+        &["dfma__RRsI_RRI", "hmul2__RR", "fmul__RIR_RI"],
     );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
@@ -1677,13 +1682,18 @@ fn the_cuda_13_corpus_translates_five_kernels_and_refuses_the_rest_documented() 
 }
 
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
-/// mathk stops at the immediate FFMA - no rule pairs it with the Maxwell FFMA32I yet.
+/// The counts moved from 6 to 4 with the carry investigations (2026-11-30): dbl now walks
+/// its whole carry chain (the IADD3.X / IMAD.WIDE.X pairs lower to the native IADD.CC/X
+/// words) and refuses at the sign-extending LEA - Maxwell has no sx32 (the earlier state
+/// "translated" dbl by passing its IADD3.X through as a Volta word that decodes as a
+/// Maxwell TLD4S); half_dot's HMUL2 and mathk's FMUL have no pre-computed rule pair (their
+/// words had gone out as the Volta passthrough).
 #[test]
-fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
+fn the_cuda_12_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
-        6,
-        &["ffma__RRI_RRI"],
+        4,
+        &["lea_hi_noimm_sx32_x__RRR_RRR", "hmul2__RR", "fmul__RIR_RI"],
     );
 }
 
