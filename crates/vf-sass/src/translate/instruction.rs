@@ -21,18 +21,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     let w = d.word;
     let name = d.name;
 
-    // 1. Already an sm_70 instruction with no uniform operands
-    if ctx.dec70.decode(w).is_some()
+    // 1. Already an sm_70 instruction with no uniform operands: the stock target takes the
+    // word as it is. The Pascal target does not - Turing and Volta share most encodings,
+    // Turing and Maxwell do not (the corpus's SHFL decodes as a Maxwell FADD32I, its
+    // IADD3.X as a TLD4S, its IMAD.WIDE as an LD) - so its word falls through to the sm_61
+    // rules and lowerings, which refuse it when they have none.
+    let same = ctx.dec70.decode(w).is_some()
         && !d.reads.iter().any(|&(l, _, _)| l == LETTER_U || l == LETTER_Q)
-        && !d.writes.iter().any(|&(l, _)| l == LETTER_U || l == LETTER_Q)
-    {
-        if ctx.target_sm != 61 {
-            return Ok(vec![Item::new(w, i, "same", false)]);
-        }
-        // (The Pascal target takes no Volta word on faith: Turing and Volta share these
-        // encodings, Turing and Maxwell do not - the corpus's SHFL decodes as a Maxwell
-        // FADD32I, its IADD3.X as a TLD4S, its IMAD.WIDE as an LD. The word falls through
-        // to the sm_61 rules and lowerings, which refuse it when they have none.)
+        && !d.writes.iter().any(|&(l, _)| l == LETTER_U || l == LETTER_Q);
+    if same && ctx.target_sm != 61 {
+        return Ok(vec![Item::new(w, i, "same", false)]);
     }
 
     let guard = if d.has_op(OP_PG) {
@@ -178,13 +176,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             ];
             let mut words =
                 super::pascal::lower_imad_wide(rd, d.op_or(OP_RA, 255), rb, pg, fmt == 1, temps9, 255, false)?;
+            super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
             let addr = d.op_or(OP_SC_ADDR, 0) as u64;
-            words.push(0x4c10_0000_0000_0000u64 | rd as u64 | (rd as u64) << 8 | pgb | (addr << 20) | (1 << 47));
+            let pgi = pgb | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
+            words.push(0x4c10_0000_0000_0000u64 | rd as u64 | (rd as u64) << 8 | pgi | (addr << 20) | (1 << 47));
             words.push(
                 0x4c10_0000_0000_0000u64
                     | (rd as u64 + 1)
                     | ((rd as u64 + 1) << 8)
-                    | pgb
+                    | pgi
                     | ((addr + 1) << 20)
                     | (1 << 43),
             );
@@ -912,8 +912,10 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             words.extend(super::pascal::lower_imad_wide(
                 rd, ra, s, pg, signed, temps9, 255, false,
             )?);
+            super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
             if wide_x || addend != 255 || write_cc {
-                words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc));
+                let guard = ((pg as u64) & 7) << 16 | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
+                words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc, guard));
             }
             return Ok(words
                 .into_iter()

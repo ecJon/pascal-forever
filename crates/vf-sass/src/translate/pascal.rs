@@ -517,16 +517,30 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
 /// `IADD.CC R11, R11, R4` = 0x5c10800000470b0b and `IADD.X R4, R12, R22` =
 /// 0x5c10080001670c04): the earlier unconditional write carried a carry the Turing code
 /// never wrote, and a consumer reading the flag read the wrong chain's carry.
-pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool) -> Vec<u64> {
+pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool, guard: u64) -> Vec<u64> {
+    // (the guard carries Pg at [16-18] and Pg@not at [19]: the words run under the
+    // source instruction's own guard, inversion included)
     vec![
-        0x5c10_0000_0007_0000u64
+        0x5c10_0000_0000_0000u64
+            | guard
             | dest as u64
             | (dest as u64) << 8
             | (addend as u64) << 20
             | ((write_cc as u64) << 47)
             | ((xcarry as u64) << 43),
-        0x5c10_0000_0007_0000u64 | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43),
+        0x5c10_0000_0000_0000u64 | guard | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43),
     ]
+}
+
+/// The source instruction's guard bits (Pg [16-18], Pg@not [19]) forced onto every word of
+/// a sequence: the chain lowerings carry the predicate but not its inversion, and their
+/// final words hardcode PT - a guarded wide multiply-add came out with its chain guarded by
+/// the plain predicate (the inversion lost) and its last two words unguarded.
+pub fn carry_the_guard(words: &mut [u64], pg: u32, pg_not: u32) {
+    let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64) & 1) << 19;
+    for w in words.iter_mut() {
+        *w = (*w & !0xf_0000) | guard;
+    }
 }
 
 // ---- The SM61 assembly: the templates of crates/vf-tables/src/pascal.rs consumed ----

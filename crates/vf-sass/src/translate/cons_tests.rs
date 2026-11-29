@@ -154,7 +154,7 @@ fn dump_pascal_emission_of_the_corpora() {
                 }
                 let word = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
                 let class = dec.decode(word as u128).map_or("-".to_string(), |d| d.name.to_string());
-                if *old_off as usize % 16 == 0 {
+                if old_off.is_multiple_of(16) {
                     println!("EMIT {name} {section} {old_off:#05x} {what} {word:#018x} {class}");
                 } else {
                     println!("WORD {name} {section} old {old_off:#05x} {what} {word:#018x} {class}");
@@ -267,7 +267,7 @@ fn the_carry_scan_refuses_the_chains_the_flag_cannot_carry() {
 fn the_wide_fold_writes_and_reads_the_flag_only_as_the_turing_word_does() {
     use super::pascal::wide_carry_fold;
     // Pu set, X set: the fold writes and reads
-    let w = wide_carry_fold(12, 6, true, true);
+    let w = wide_carry_fold(12, 6, true, true, 7 << 16);
     assert_eq!((w[0] >> 47) & 1, 1, "writes the carry");
     assert_eq!((w[0] >> 43) & 1, 1, "reads the incoming carry");
     assert_eq!((w[1] >> 43) & 1, 1, "the high word reads the carry");
@@ -277,7 +277,7 @@ fn the_wide_fold_writes_and_reads_the_flag_only_as_the_turing_word_does() {
     assert_eq!((w[0] >> 16) & 7, 7, "guarded PT");
     // the X variant of a word that writes no carry (dbl's IMAD.WIDE.U32.X with Pu = PT):
     // the flag is read, not written
-    let w = wide_carry_fold(6, 10, true, false);
+    let w = wide_carry_fold(6, 10, true, false, 7 << 16);
     assert_eq!((w[0] >> 47) & 1, 0, "no spurious write");
     assert_eq!((w[0] >> 43) & 1, 1, "the carry-in is still read");
     // no X, no addend, no Pu: no fold at all (the caller emits none)
