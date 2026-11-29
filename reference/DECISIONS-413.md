@@ -144,6 +144,12 @@
 - 附带产出（本轮有效）：ULDC Pascal 路径、step-6 门控、apply_61 调度位修正、SM61_OP_TYPES/重定位贯通、stock u128 截断回归修复——全部保留。
 - 587 测试全绿。
 
+### RED 对的精确修复路径（下一轮首项）
+
+1. **槽位互换**：生成器的 I_RED 对应把 Turing Ra（地址）接到了 Maxwell 值槽 [0-7]、Rb（值）接到地址槽 [16-23]。修复 = explicit alias 框架（fadd Rc→Rb 同型）：`{'Ra': 'Register@RZ', 'Rb': 'Rb'}`——Maxwell I_RED 的步骤名：Rb=[0-7]=值、Register@RZ=[16-23]=地址（native2 锚 [R2], R4 判读）。
+2. **解码歧义**：I_RED 的 RedOp 枚举全为 INVALIDREDOP0-7（描述未命名真值）→ 域检查被 `if valid:` 跳过 → RED/I_RED 都接受同一词。修复 = analyze_class_decode 的域分支：同 mnemonic 的兄弟类（RED）对该字段已有域（did=28）时借用其值列表（RED 的 dc 第三检查 fid=2/did=28 正是区分约束）；或 RedOp 值从实证采（ADD 的域值从 native 词读出）。
+3. 完成后 red_uniform__RaRZ 规则恢复，warp_sum 应全函数通过。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**
