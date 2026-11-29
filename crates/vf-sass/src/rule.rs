@@ -205,6 +205,8 @@ pub fn apply_61(
             3 => crate::field::signed61(src_fid, word) as u64,
             4 => crate::field::get61(src_fid, word) + 4,
             5 => crate::field::get61(src_fid, word) / 4,
+            // the FSETP's float immediate: the top 20 bits of the 32-bit float (>> 12)
+            6 => crate::field::get61(src_fid, word) >> 12,
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);

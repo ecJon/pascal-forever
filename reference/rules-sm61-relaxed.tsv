@@ -80,7 +80,6 @@ fadd__RRCx_RCx	Const_FADD	refused: Sc_offset (the 32-bit immediate against the 2
 fchk__RIR_RI	Imm_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fchk__RCxR_RCx	Const_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RIR_RIR	Imm_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ffma__RCR_RCR	Const1_FFMA	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 ffma__RCxR_RCxR	Const1_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RRI_RRI	Imm_FFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RRCx_RRCx	Const1_FFMA	refused: Sc_offset (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -90,7 +89,6 @@ fmul__RIR_RI	Imm_FMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm)
 fmul__RCxR_RCx	Const_FMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fset__RIR_RIR	Imm_FSET	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fset__RCxR_RCxR	Const_FSET	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-fsetp__RIR_RIR	Imm_FSETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fsetp__RCxR_RCxR	Const_FSETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
 mufu_fp16__RR	MUFU	nothing on sm_70 for extract
@@ -118,11 +116,10 @@ flo__RuIR_RIR	Imm_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm)
 flo__RCxR_RCxR	Const_FLO	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RsIR_RIR	Imm_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 i2i__RCxR_RCxR	Const_I2I	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-iadd3_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Rb
 iadd3_imm__RsIR_RIR	IADD32I	nothing on sm_70 for Rc
 ushf__URuIUR_URIR	SHF_L_imm	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ushf__URURuI_URRI	SHF_L_imm	nothing on sm_70 for Sc
-iadd3_x_noimm__RRR_RRR	BConst_IADD3	nothing on sm_70 for Rb
+iadd3_x_noimm__RRR_RRR	IADD3	nothing on sm_70 for Pq
 iadd3_x_noimm__RUR_RUR	BConst_IADD3	nothing on sm_70 for Pq
 idp_2a__R	IDP_2A	type of mode
 idp_2a__URb	IDP_2A	type of mode

@@ -144,6 +144,12 @@
 - **RSImm 相对目标贯通**：生成器对 RSImm 类型操作数发 kind 2 / scale 1（Maxwell 分支字段 = 有符号字节距离，nvdisasm -8 = 一条指令后已证）；find_relative_61 的 kind/scale 条件随之满足；**finish 的目标字段写按 dec70.sm() 分路（width61/put61）**。**half_dot 全函数通过（第五个，hmul2 的规则经 reg_relax 直通）**。
 - 587 测试全绿。剩余：mathk 的 fsetp-imm、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
 
+## G1 第十四轮：**6/7 kernel 全函数通过！**
+
+- **mathk 全函数通过（第六个）**：fsetp__RIR_RIR → Imm_FSETP 规则落地（shift12 conv：浮点位 >>12，nvdisasm 编码实证）+ iadd3_noimm__RRR_RRR 重定目标到 IADD3（原 BConst_IADD3 是 B-const 形，寄存器形应走 IADD3）+ Pu/Pv drop。**half_dot 也通过（hmul2 的规则经 reg_relax 直通）。**
+- **仅剩 dbl**：ldg__sImmOffset 规则的 allowed 约束之一对产出词失败（NotAllowed）——64 位 LDG 的 sem/sco/sys 语义或 sz=64-bit 在 Maxwell 域外。下一轮：定位哪个 allowed 约束失败，扩展域或 drop 该字段。
+- 588 测试全绿。**七个测试 kernel 仅剩 dbl 一个。**
+
 ## G1 第十三轮：FSETP/FFMA 别名链 + ConstBankAddress2 跨名别名
 
 - **FSETP 别名重落**（上次 checkout 丢失）：{'fcomp': 'Test', 'bop': 'bopopt'} — strict 链推进过 fcomp/bop 到 Pu（观测词 P0/PT 混合）、Sb。

@@ -1648,16 +1648,8 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                // half_dot: the scalar fp16 multiply (the two-step half arithmetic, stage two)
-                "hmul2__RR",
-                // mathk: the float-set-predicate immediate form (fsetp → Imm_FSETP)
-                "fsetp__RIR_RIR",
-                "ffma__RCR_RCR to Const1_FFMA",
-                // warp_sum: the uniform atomics - the RED rule applies but its product is
-                // under investigation (the word that reaches the finish check is the source's)
-                "red_uniform__RaRZ",
-                // a load whose modifier value the Maxwell class's allowed list refuses
-                // (the value the sm_61 side does not have: the next relaxed wave)
+                // dbl: the 64-bit LDG whose modifier value the Maxwell class's allowed list
+                // refuses (the .SYS semantics or the 64-bit type outside the allowed set)
                 "has a value that sm_61 does not have",
             ];
             assert!(

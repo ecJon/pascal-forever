@@ -232,13 +232,13 @@ i2i__RCR_RCR	Const_I2I	corpus 1/1
 i2i__RsIR_RIR	Imm_I2I	corpus 0/1
 i2i__RUR_RUR	I2I	corpus 0/1
 i2i__RCxR_RCxR	Const_I2I	corpus 1/1
-iadd3_noimm__RRR_RRR	BConst_IADD3	corpus 2/10
+iadd3_noimm__RRR_RRR	IADD3	0
 iadd3_imm__RsIR_RIR	IADD32I	0
 iadd3_noimm__RCR_RCR	BConst_IADD3	0
 ushf__URuIUR_URIR	SHF_L_imm	0
 ushf__URURuI_URRI	SHF_L_imm	0
 iadd3_noimm__RUR_RUR	BConst_IADD3	corpus 2/10
-iadd3_x_noimm__RRR_RRR	BConst_IADD3	corpus 2/10
+iadd3_x_noimm__RRR_RRR	IADD3	0
 iadd3_x_noimm__RUR_RUR	BConst_IADD3	corpus 2/10
 idp_4a__R	IDP_4A	corpus 3/3
 idp_4a__URb	IDP_4A	corpus 3/3

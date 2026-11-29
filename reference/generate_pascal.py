@@ -461,9 +461,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # names it CWMode - the same enum (C 0, W 1) on both sides (the descriptions agree).
     if a.mnemonic.upper() in ('SHF', 'USHF'):
         extra_alias = {'cw': 'CWMode'}
-    # The two-register FADD: the Turing names the second source Rc, the Maxwell FADD names
-    # it Rb - the same operand (the rules-sm61.tsv row carries corpus 6/7).
-    if a.mnemonic.upper() == 'FADD':
+    # The two-register FADD and the const-bank FFMA: the Turing names the add-operand Rc,
+    # the Maxwell names it Rb - the same operand (the fadd rules-sm61.tsv row carries
+    # corpus 6/7; the ffma__RCR_RCR's third source pairs the same way).
+    if a.mnemonic.upper() in ('FADD', 'FFMA'):
         extra_alias = {'Rc': 'Rb'}
     # The atomics: the Maxwell I_RED names the value slot Rb ([0-7]) and the address slot
     # Ra ([8-15], typed ZeroRegister = the assembler default RZ); the Turing register form
@@ -473,10 +474,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
         extra_alias = {'Ra_URc': 'Ra', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
     # The float set-predicate: the comparison operator renames (the Turing fcomp, the
-    # Maxwell Test) and the boolean op renames (the Turing bop, the Maxwell bopopt) - the
-    # same shape the hsetp2 frame carries for cmp/bop.
+    # Maxwell Test), the boolean op renames (the Turing bop, the Maxwell bopopt), and the
+    # 32-bit float immediate renames (the Turing Sb, the Maxwell uImm - both carry the
+    # float bits identically, 32 bits each side).
     if a.mnemonic.upper() == 'FSETP':
-        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt'}
+        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt', 'Sb': 'uImm'}
     # The const-bank address: the same function step, the inner field names differ (the
     # Turing Sb_bank/Sb_addr, the Maxwell constBank/immConstOffset) - the full step keys
     # alias across (the sa keys carry the actual Turing inner names).

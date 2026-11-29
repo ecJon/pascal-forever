@@ -138,6 +138,11 @@ class Rule:
             if target is None:
                 self.ok, self.why = False, 'nothing on sm_70 for %s' % key
                 return
+            # The FSETP's float immediate: the Turing Sb carries the 32-bit float bits, the
+            # Maxwell uImm the top 20 (the low 12 lost — the nvdisasm-verified encoding:
+            # 0x7f800000 >> 12 = 0x7f800). Set the conv before the width checks.
+            if conv == 'raw' and a.mnemonic.upper() == 'FSETP' and key == 'Sb':
+                conv = 'shift12'
             if conv == 'raw' and [len(f) for f in fields] != [len(f) for f in target[0]]:
                 other = operand_of(b, ordinary(operand)) if operand else None
                 if (kind == 'operand' and o is not None and other is not None and o.type == other.type == 'SImm'
