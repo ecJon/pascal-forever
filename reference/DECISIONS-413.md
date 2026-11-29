@@ -239,6 +239,30 @@ analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
 - **状态**：**5/7 全函数通过**（saxpy、histo、warp_sum、half_dot、block_sum）。剩两处钉住：dbl（CALL——prec-div=false 重建路线已定性）、mathk（imad_wide__RsIR_RIR 的 64 位立即数乘——Maxwell 无 IMAD.WIDE，原生配对是 XMAD.MRG/CHI/PSL 六指令链（native mathk61.cubin /*01f8*/ 的 reg×reg 形采齐），逐词校准下一轮）。
 - **Python/Rust 解码分歧待查**：warp_sum 的 RED 全 record（0x000fe2000c11470400000004ff00798e）Rust 解码 red_uniform__RaRZ（与 nvdisasm 一致）、python M.load(75) 无匹配——两侧 sm75 表/解码器的 RED 家族约束不一致，入下一轮审计（validate_pascal_corpus 同型）。
 
+### WIDE 链的原生锚（下一轮的逐词校准入口，本轮采齐）
+
+mathk 的 `IMAD.WIDE Rd, Ra, imm32, RZ`（signed，((long long)i × 2654435761)）的原生 Maxwell 配对是**寄存器装载 + reg×reg 链**：native `wide_imm61.cubin`（/tmp 下，最小 kernel `(long long)x[i] * 3680671129LL`）逐词：
+
+```
+MOV32I R5, 0xdb629599        ; s 进寄存器（已落地的 mov32i 降低）
+SHR    R0, R2, 0x1f          ; 符号位（signed 形有此项；fmt 位决定）
+XMAD      R7, R2,    R5,    RZ    ; 0x5b007f8000570207  t0 = a.lo*s.lo
+XMAD      R6, R2,    R5.H1, RZ    ; 0x5b007f8800570206  t1 = a.lo*s.hi
+XMAD.CHI  R8, R2.H1, R5,    R7    ; 0x5b28038000570208  t2 = chi(a.hi*s.lo)+t0
+XMAD      R7, R2.H1, R5.H1, RZ    ; 0x5b207f8800570207  t3 = a.hi*s.hi
+XMAD      R10, R0,   R9,    RZ    ; 0x5b007f800097000a  t4 = sign*s.lo
+XMAD.MRG  R9, R0,    R9.H1, RZ    ; 0x5b007fa800970009  t5 = mrg(sign*s.hi)
+IADD3.RS  R6, R8, R6, R7          ;                     mid = t2+t1+t3
+XMAD      R3, R2,    R5,    RZ    ; 0x5b007f8000570203  t0' = a.lo*s.lo
+XMAD.MRG  R5, R2,    R5.H1, RZ    ; 0x5b007fa800570205  m = mrg(a.lo*s.hi)
+XMAD.PSL.CBCC R0, R0.H1, R9.H1, R10 ; 0x5b30051800970000  sign 侧 PSL 合并
+XMAD.PSL.CBCC R2, R2.H1, R5.H1, R3  ; 0x5b30019800570202  主 PSL 合并（产出 lo）
+IADD   R3, R6, R0                   ; hi = mid + sign 侧
+STG.E.64 [R4], R2                   ; 存 lo(R2):hi(R3)
+```
+
+要点：①修饰位在词的 [16-23] 区（0x7f8=普通、0x038=CHI、0x7a8=MRG、0x198/0x518=PSL——SM61 解码器把变体都读作 XMAD，修饰位在类未建模区，降低器按这些锚词直接装配）；②`.H1` 后缀 = 操作数高 16 位（同一 XMAD 类，寄存器位 +16 编码差）；③signed 形有 sign=s>>31 项——mathk 的词 fmt=0（signed）✓；④SM61 解码器对这些词全解码为 XMAD 类（constraint 覆盖 ✓），降低器装配后经 decode 自检即可。**下一轮**：pascal.rs 的 lower_imad_wide（immediate 形 + ConstBankAddress2 形各一），MOV32I 装载立即数进 pool，链按上表逐词装配，词级测试以数学期望（a×imm 的 64 位积）断言 lo/hi。
+
 ### RED 槽位的最终定位（本轮收尾）
 
 - **op 值验证**：ADD 两侧编码一致（Turing op 位 [87-89]=0、Maxwell RedOp 位 [23-25]=0）——裸拷贝对 ADD 成立；其余 op 已钉 0 拒绝。
