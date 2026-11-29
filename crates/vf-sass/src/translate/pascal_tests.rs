@@ -1,0 +1,1378 @@
+//! The Pascal lowerings against native sm_61 words (tests only).
+//!
+//! Every lowering of `pascal.rs` and every Pascal interceptor of `instruction.rs` builds its
+//! words by hand. A word that decodes is not a right word: the session before these tests
+//! shipped several that decoded and computed something else, and each was caught only by
+//! comparison with a native anchor (reference/DECISIONS-413.md, "the baseline"). So each test
+//! here drives the real code path (the lowering, the rule through `rule::apply_61`, or the
+//! translation of a cubin), decodes what comes out with the sm_61 decoder and compares it field
+//! by field with the same instruction as nvcc emits it for sm_61: a word read off a cubin built
+//! from the same source operation with
+//! `toolkits/cuda-12.9.2/bin/nvcc -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -isystem
+//! ANCHORS/stub` (the cubins live outside the repository, under `~/code/pascal-forever-anchors`,
+//! their source beside them; `python3 -I reference/anchor61.py native FILE` prints a cubin's
+//! words with nvdisasm's text and the fields). The literal of each anchor is copied from that
+//! output, never derived by hand, and each test pins what nvdisasm says of it (class, operands),
+//! so that a mistyped digit fails there.
+//!
+//! `same_but` is the comparison: two words are the same instruction when their classes agree and
+//! they differ in no bit outside the fields the test names - the base of one is the base of the
+//! other, the operand and attribute fields masked out - and each named field carries on both
+//! sides the value the test states. A register that lands in another field, a modifier on
+//! another bit, another class: each fails.
+//!
+//! The Turing words the tests translate come from the two corpora and from small kernels built
+//! with the CUDA 12.9 nvcc for sm_75 (`tests/kernels/k_pascal_*.cu`, the build command in each
+//! source): the forms the corpora have no instance of.
+//!
+//! On reading decoded sm_61 words: `decode_sm61` keys its `ops` by the ids of
+//! `vf_tables::pascal::SM61_OP_NAMES` (the sm_61 descriptions' operand names), which are NOT
+//! the sm_75 `OP_*` ids of `vf_tables::fields` - `Decoded::op(OP_RD)` on a word decoded for 61
+//! reads another operand or none (the baseline's reported disagreement: an IADD word with
+//! Rd=12, Ra=12, Rb=6 reported (0, 12, 255) through the `OP_*` ids). These tests therefore
+//! never use `op`/`op_or` on an sm_61 decode: `fields` reads the class's rows of
+//! `SM61_OPERANDS` directly, and `field`/`get`/`describe` name fields the way the sm_61
+//! description (and `reference/anchor61.py`) names them. The same mixing of the two id spaces
+//! sits in `util.rs`'s `put_operand_by_class_61` (it looks the operand name up in the sm_75
+//! `OP_NAMES` and matches the result against the `SM61_OP_NAMES` ids of `SM61_OPERANDS`), and
+//! `assemble_sm61` names its operands in the sm_61 space correctly.
+
+use super::{Options, TranslateResult, translate_with_options};
+use crate::decode::{Decoded, Decoder};
+use crate::elf::Elf;
+use vf_tables::pascal::{SM61_CLASSES, SM61_FIELD_BITS, SM61_FIELDS, SM61_OP_NAMES, SM61_OPERANDS};
+
+// ---- helpers ---------------------------------------------------------------------------------------
+
+/// One field of a decoded sm_61 word: its name in the sm_61 description and its bits.
+struct Field {
+    name: &'static str,
+    mask: u64,
+}
+
+impl Field {
+    fn value(&self, word: u64) -> u64 {
+        (word & self.mask) >> self.mask.trailing_zeros()
+    }
+}
+
+/// The operands and modifiers of a decoded sm_61 word, by the names the sm_61 description gives
+/// them. (The decoder keys its `ops` by the ids of `SM61_OP_NAMES`, which are not the sm_75
+/// `OP_*` ids: `Decoded::op` reads another operand of a word decoded for 61.)
+fn fields(d: &Decoded) -> Vec<Field> {
+    let cls = SM61_CLASSES[d.class_id as usize];
+    (0..cls.10 as usize)
+        .map(|k| {
+            let (nid, fid, _scale, _kind) = SM61_OPERANDS[cls.9 as usize + k];
+            let (offset, len, ..) = SM61_FIELDS[fid as usize];
+            let mut mask = 0u64;
+            for &bit in &SM61_FIELD_BITS[offset as usize..offset as usize + len as usize] {
+                assert!(
+                    bit < 64,
+                    "the field {} sits in the control word",
+                    SM61_OP_NAMES[nid as usize]
+                );
+                mask |= 1u64 << bit;
+            }
+            Field {
+                name: SM61_OP_NAMES[nid as usize],
+                mask,
+            }
+        })
+        .collect()
+}
+
+/// A word of the target, decoded; the panic says when it decodes as nothing.
+fn decode(word: u64) -> Decoded {
+    Decoder::new(61)
+        .decode(u128::from(word))
+        .unwrap_or_else(|| panic!("0x{word:016x} is no sm_61 instruction"))
+}
+
+/// `0x...`, the class, and the fields that are set, as `reference/anchor61.py` prints a word.
+fn describe(word: u64) -> String {
+    match Decoder::new(61).decode(u128::from(word)) {
+        None => format!("0x{word:016x} (no class)"),
+        Some(d) => {
+            let set: Vec<String> = fields(&d)
+                .iter()
+                .filter_map(|f| {
+                    let value = f.value(word);
+                    (value != 0).then(|| format!("{}={}", f.name, value))
+                })
+                .collect();
+            format!("0x{word:016x} {} {}", d.name, set.join(" "))
+        }
+    }
+}
+
+/// The value of the field `name` of a decoded word; the panic says when the class has no such
+/// field.
+fn get(d: &Decoded, name: &str) -> u64 {
+    let word = (d.word & ((1u128 << 64) - 1)) as u64;
+    let field = fields(d)
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{} has no field {name}: {}", d.name, describe(word)));
+    field.value(word)
+}
+
+/// `produced` and `anchor` are the same instruction: the same class; the same bits wherever
+/// `differing` names no field (the base - opcode and constants - and every operand and modifier
+/// the test does not name); and each named field carries the value the test states for each
+/// side, `(field, in the produced word, in the anchor)`. The names are the sm_61 description's
+/// (`describe` prints them).
+fn same_but(produced: u64, anchor: u64, differing: &[(&str, u64, u64)]) {
+    let (a, b) = (decode(produced), decode(anchor));
+    assert_eq!(
+        a.name,
+        b.name,
+        "the produced word is a {} and the anchor a {}: {} against {}",
+        a.name,
+        b.name,
+        describe(produced),
+        describe(anchor)
+    );
+    let mut mask = 0u64;
+    for &(name, in_produced, in_anchor) in differing {
+        let fa = fields(&a)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", a.name));
+        let fb = fields(&b)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", b.name));
+        assert_eq!(fa.mask, fb.mask, "the field {name} sits on other bits in the anchor");
+        assert_eq!(
+            fa.value(produced),
+            in_produced,
+            "the produced word: {}",
+            describe(produced)
+        );
+        assert_eq!(fb.value(anchor), in_anchor, "the anchor: {}", describe(anchor));
+        mask |= fa.mask;
+    }
+    let named: Vec<&str> = differing.iter().map(|&(name, _, _)| name).collect();
+    assert_eq!(
+        produced & !mask,
+        anchor & !mask,
+        "outside {} the words differ: produced {}, anchor {}",
+        named.join(", "),
+        describe(produced),
+        describe(anchor)
+    );
+}
+
+/// Translate a cubin for sm_61, with the map.
+fn pascal(bytes: &[u8]) -> TranslateResult {
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    translate_with_options(bytes, true, &opts).unwrap()
+}
+
+/// A kernel's code in a cubin: one 16-byte record per instruction.
+fn records(bytes: &[u8], kernel: &str) -> Vec<u128> {
+    let elf = Elf::parse(bytes).unwrap();
+    let section = &elf.sections[elf.section(&format!(".text.{kernel}")).expect("the kernel's section")];
+    assert!(section.data.len().is_multiple_of(16));
+    (0..section.data.len() / 16)
+        .map(|i| u128::from_le_bytes(section.data[16 * i..16 * i + 16].try_into().unwrap()))
+        .collect()
+}
+
+/// A cubin whose kernel has `new` in place of its records: (offset, record).
+fn patched(bytes: &[u8], kernel: &str, new: &[(usize, u128)]) -> Vec<u8> {
+    let mut elf = Elf::parse(bytes).unwrap();
+    let si = elf.section(&format!(".text.{kernel}")).expect("the kernel's section");
+    for &(at, record) in new {
+        elf.sections[si].data[at..at + 16].copy_from_slice(&record.to_le_bytes());
+    }
+    elf.write()
+}
+
+/// A kernel's records, decoded as sm_75.
+fn sources(bytes: &[u8], kernel: &str) -> Vec<Decoded> {
+    let mut dec = Decoder::new(75);
+    records(bytes, kernel)
+        .into_iter()
+        .map(|r| {
+            dec.decode(r)
+                .unwrap_or_else(|| panic!("the record {r:032x} is no sm_75 instruction"))
+        })
+        .collect()
+}
+
+/// The translated kernel's words: the low 8 bytes of each record of the output.
+fn words(result: &TranslateResult, kernel: &str) -> Vec<u64> {
+    records(&result.bytes, kernel)
+        .iter()
+        .map(|r| (r & ((1u128 << 64) - 1)) as u64)
+        .collect()
+}
+
+/// What the instruction at source offset `at` of `kernel` became: (its offset in the output,
+/// its word, what the map calls it).
+fn became(result: &TranslateResult, kernel: &str, at: usize) -> Vec<(usize, u64, String)> {
+    let words = words(result, kernel);
+    result
+        .map
+        .as_ref()
+        .expect("the translation with its map")
+        .iter()
+        .filter_map(|entry| {
+            let (name, new, old, what) = entry;
+            (name == kernel && *old == at as u64).then(|| (*new as usize, words[*new as usize / 16], what.clone()))
+        })
+        .collect()
+}
+
+/// The one word the instruction at source offset `at` became; the panic says when it became
+/// another number.
+fn became_one(result: &TranslateResult, kernel: &str, at: usize) -> u64 {
+    let all = became(result, kernel, at);
+    assert_eq!(
+        all.len(),
+        1,
+        "the instruction at 0x{at:x} became {} words, not one: {:016x?}",
+        all.len(),
+        all.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    all[0].1
+}
+
+/// Why the kernel refused.
+fn refusal(result: &TranslateResult, kernel: &str) -> Option<String> {
+    result
+        .report
+        .iter()
+        .find(|f| f.name == kernel)
+        .expect("the kernel's report")
+        .refused
+        .clone()
+}
+
+/// The value of the field `name` of a word; the class and the field from the word's own decode.
+fn field(word: u64, name: &str) -> u64 {
+    get(&decode(word), name)
+}
+
+/// `word` with the field `name` cleared (its mask comes from the word's own decode).
+fn clear(word: u64, name: &str) -> u64 {
+    let f = fields(&decode(word))
+        .into_iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| panic!("{name} is no field of {}", describe(word)));
+    word & !f.mask
+}
+
+/// The sm_75 record of the kernel at `at`, with the operand `name` (an sm_75 operand name) set
+/// to `value` - a word of a form the corpus has no instance of, the rest of it the corpus's.
+fn with_operand(bytes: &[u8], kernel: &str, at: usize, name: &str, value: u64) -> u128 {
+    let d = &sources(bytes, kernel)[at / 16];
+    let nid = crate::generated::fields::OP_NAMES
+        .iter()
+        .position(|&n| n == name)
+        .unwrap_or_else(|| panic!("no sm_75 operand {name}"));
+    super::util::put_operand(d, nid as u16, value, 75).unwrap()
+}
+
+const CORPUS_129: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin");
+const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+
+/// mathk of the 12.9 corpus with the classes its sm_61 rules do not pair yet replaced by
+/// records that translate (word-level tests do not care what the patched instructions
+/// compute): the immediate FFMAs take a register-FFMA record (mathk 0x980), the immediate
+/// float adds a register-fadd record (mathk 0xed0), the f2f downconvert whose rule word
+/// fails the sm_61 decode (the ignored test below) and the two LEA records of the epilogue
+/// take a mov__RI record (mathk 0x810). This is the only way to see the produced words of
+/// the lowerings late in the function: a refused kernel's code is a trap, so nothing of it
+/// reaches the output.
+fn patched_mathk() -> Vec<u8> {
+    let src = sources(CORPUS_129, "mathk");
+    let records = records(CORPUS_129, "mathk");
+    let ffma_donor = records[0x980 / 16];
+    assert_eq!(src[0x980 / 16].name, "ffma__RRR_RRR");
+    let fadd_donor = records[0xed0 / 16];
+    assert_eq!(src[0xed0 / 16].name, "fadd__RRR_RR");
+    let mov_donor = records[0x810 / 16];
+    assert_eq!(src[0x810 / 16].name, "mov__RI");
+    let mut new: Vec<(usize, u128)> = Vec::new();
+    for (k, d) in src.iter().enumerate() {
+        let donor = match d.name {
+            "ffma__RRI_RRI" => Some(ffma_donor),
+            "fadd__RRI_RI" => Some(fadd_donor),
+            "f2f_f64_downconvert__RRR_RRR" | "lea_lo_noimm__RCR_RCR" | "lea_hi_noimm_x__RCR_RCR" => Some(mov_donor),
+            _ => None,
+        };
+        if let Some(donor) = donor {
+            new.push((16 * k, donor));
+        }
+    }
+    patched(CORPUS_129, "mathk", &new)
+}
+
+// ---- the shifts (pascal.rs's lower_shift_reg, lower_shift_imm, lower_shf_s64; the
+// interceptors' plain-shift and register-amount paths) ----------------------------------------------
+
+/// The sign extraction and the plain shifts of mathk (12.9 corpus) against native words of the
+/// same source operations (the mathk61 build, the same C source): the `SHF.R.S32.HI Rd, RZ,
+/// 0x1f, Ra` of `i >> 31` is the native `SHR R3, R0, 0x1f` (arithmetic, the IsSigned bit), the
+/// `SHF.L.U32` of `x << 8` the native `SHL R6, R2, 0x8`, the `SHF.R.U32.HI Rd, RZ, imm, Rc`
+/// of an unsigned `>> imm` the native `SHR.U32`. The bases match the anchors in every bit the
+/// registers and the amounts do not carry - an earlier reading of the Turing fmt turned the
+/// sign extraction into a logical shift; this is its anchor.
+#[test]
+fn the_plain_shift_words_match_the_native_shr_and_shl() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // mathk 0x0b0: SHF.R.S32.HI R3, RZ, 0x1f, R0 (i >> 31). Native mathk61 0x0098:
+    // `SHR R3, R0, 0x1f` = 0x3829000001f70003 - the same registers, the same word.
+    let produced = became_one(&result, "mathk", 0x0b0);
+    same_but(produced, 0x3829000001f70003, &[]);
+
+    // mathk 0x180: SHF.L.U32 R5, R2, 0x8, RZ (x << 8). Native mathk61 0x0118:
+    // `SHL R6, R2, 0x8` = 0x3848000000870206.
+    let produced = became_one(&result, "mathk", 0x180);
+    same_but(produced, 0x3848000000870206, &[("Rd", 5, 6)]);
+
+    // mathk 0x160: SHF.R.U32.HI R4, RZ, 0x17, R2. Native mathk61 0x0178:
+    // `SHR.U32 R7, R5, 0x5` = 0x3828000000570507 (the logical right of the same form).
+    let produced = became_one(&result, "mathk", 0x160);
+    same_but(
+        produced,
+        0x3828000000570507,
+        &[("Rd", 4, 7), ("Ra", 2, 5), ("uImm", 0x17, 5)],
+    );
+
+    // mathk 0x200: SHF.R.U32.HI R8, RZ, 0x5, R6 - the same form once more.
+    let produced = became_one(&result, "mathk", 0x200);
+    same_but(
+        produced,
+        0x3828000000570507,
+        &[("Rd", 8, 7), ("Ra", 6, 5), ("uImm", 5, 5)],
+    );
+}
+
+/// The register-amount shifts of mathk (12.9 corpus, the four `shf__RRR_RRR` records): the
+/// lowering the interceptor carries for them (`lower_shift_reg`) is the native plain shift
+/// with the register B (`SHL R7, R5, R10` = 0x5c48000000a70507 and `SHR.U32 R5, R9, R6` =
+/// 0x5c28000000670905, the mathk61 words of the same source lines). This test states what the
+/// produced words must be for the words to be right.
+///
+/// IGNORED: the interceptor branch is dead code. Its gate (`instruction.rs`) admits only
+/// `ushf__URuIUR_URIR` and `shf__RuIR_RIR`, never `shf__RRR_RRR`, so the four records fall to
+/// the rule path, whose single row (`rules-sm61.tsv`: `shf__RRR_RRR SHF_L_reg corpus 1/2`)
+/// targets SHF_L_reg for both directions. The left words come out as SHF_L_reg funnels - the
+/// native is a plain SHL, and the low word of (Ra:RZ) << Rb equals Ra << Rb, so they compute
+/// the right value - but the two right words (`SHF.R.U32.HI Rd, RZ, Rb, Rc`, the high word of
+/// a 64-bit right shift) come out as the same SHF_L_reg: `R7 >> R4` is translated into the
+/// funnel (RZ:R7) << R4, whose low word is 0 for any amount in 1..=32. Un-ignored, the first
+/// assertion below fails with produced 0x5bf803800047ff07 (SHF_L_reg) against the native
+/// 0x5c28000000670808 (SHR.U32 with the register B).
+#[test]
+#[ignore = "BUG: the register-amount right shifts lower to SHF_L_reg left funnels. The \
+interceptor's shf__RRR_RRR branch is dead (its gate names only shf__RuIR_RIR and \
+ushf__URuIUR_URIR), and the rule table's single row targets SHF_L_reg for both directions. \
+mathk 0x640 (`SHF.R.U32.HI R7, RZ, R4, R7` = R7 >> R4) produced 0x5bf803800047ff07 (SHF_L_reg \
+Rd=7 Ra=255 Rb=4 Rc=7: the low word of (RZ:R7) << R4, i.e. 0); native mathk61 0x04c8 \
+`SHR.U32 R8, R8, R6` = 0x5c28000000670808 is the native pairing's form (Rc >> Rb). Likewise \
+mathk 0x690 produced 0x5bf802800047ff05 against the native 0x5c28000000670905."]
+fn the_register_amount_right_shifts_lower_to_the_native_shr_form() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // mathk 0x640: SHF.R.U32.HI R7, RZ, R4, R7 (fmt 3, U32 - logical). Native: SHR.U32 with
+    // the register B, the base of mathk61 0x04c8 `SHR.U32 R8, R8, R6` = 0x5c28000000670808.
+    let produced = became_one(&result, "mathk", 0x640);
+    let expected = super::pascal::lower_shift_reg(7, 7, 4, 7, 0, 1, false);
+    same_but(produced, expected, &[]);
+    same_but(
+        expected,
+        0x5c28000000670808,
+        &[("Rd", 7, 8), ("Ra", 7, 8), ("Rb", 4, 6)],
+    );
+
+    // mathk 0x690: SHF.R.U32.HI R5, RZ, R4, R5. Native mathk61 0x04b8:
+    // `SHR.U32 R5, R9, R6` = 0x5c28000000670905.
+    let produced = became_one(&result, "mathk", 0x690);
+    let expected = super::pascal::lower_shift_reg(5, 5, 4, 7, 0, 1, false);
+    same_but(produced, expected, &[]);
+    same_but(expected, 0x5c28000000670905, &[]);
+}
+
+/// The register-amount left shifts of mathk (12.9 corpus): what is produced today is the rule
+/// table's SHF_L_reg funnel (`SHF.L.W R11, R2, R11, R4` = 0x5bfc020000b7020b is the native
+/// fun_l61 word that pins the class's roles: Ra the low word, Rb the amount, Rc the high word
+/// flowing in). For the corpus's forms (Rc at RZ) the funnel's low word equals the native
+/// pairing's plain SHL (`SHL R7, R5, R10` = 0x5c48000000a70507, mathk61 0x0498), so the words
+/// compute right - but they are not the native instruction, and the direction the rule drops
+/// is exactly what makes the right shifts wrong (the ignored test above). This test pins the
+/// produced words field by field: a change of the rule, of the roles, or a fall to another
+/// class fails here.
+#[test]
+fn the_register_amount_left_shifts_come_out_as_the_anchored_shf_l_reg_roles() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // The fun_l61 anchor pins the roles: decode it and name them.
+    let funnel = 0x5bfc020000b7020b;
+    assert_eq!(
+        decode(funnel).name,
+        "SHF_L_reg",
+        "the fun_l61 anchor `SHF.L.W R11, R2, R11, R4`"
+    );
+    assert_eq!(field(funnel, "Ra"), 2, "the low word");
+    assert_eq!(field(funnel, "Rb"), 11, "the amount register");
+    assert_eq!(field(funnel, "Rc"), 4, "the high word flowing in");
+
+    // mathk 0x610: SHF.L.U32 R8, R9, R6, RZ -> the low word of (R9:RZ) << R6.
+    let produced = became_one(&result, "mathk", 0x610);
+    assert_eq!(decode(produced).name, "SHF_L_reg", "0x{produced:016x}");
+    same_but(
+        produced,
+        funnel,
+        &[
+            ("Rd", 8, 11),
+            ("Ra", 9, 2),
+            ("Rb", 6, 11),
+            ("Rc", 255, 4),
+            ("CWMode", 0, 1),
+        ],
+    );
+    // and the native pairing of the same source line (mathk61 0x0498 `SHL R7, R5, R10`)
+    // carries the same (dest, value, amount) triple:
+    let shl = 0x5c48000000a70507;
+    assert_eq!(decode(shl).name, "SHL", "the mathk61 anchor");
+    assert_eq!(field(shl, "Rd"), 7);
+    assert_eq!(field(shl, "Ra"), 5);
+    assert_eq!(field(shl, "Rb"), 10);
+
+    // mathk 0x630: SHF.L.U32 R6, R7, R6, RZ.
+    let produced = became_one(&result, "mathk", 0x630);
+    assert_eq!(decode(produced).name, "SHF_L_reg", "0x{produced:016x}");
+    same_but(
+        produced,
+        funnel,
+        &[
+            ("Rd", 6, 11),
+            ("Ra", 7, 2),
+            ("Rb", 6, 11),
+            ("Rc", 255, 4),
+            ("CWMode", 0, 1),
+        ],
+    );
+}
+
+/// The immediate right funnel's low word (dbl of the 12.9 corpus, 0x190: `SHF.R` dir 1, hilo
+/// 0, fmt 0 - the signed 64-bit form, both halves real: Ra=9, Rc=6, Sb=7): the Maxwell
+/// SHF_R_imm computes it directly, and the native build of the same source line is
+/// shift6461's `SHF.R.S64 R14, R2, 0x7, R3` = 0x38f801e00077020e. The maxshift field carries
+/// the 64-bit clamp code 3 (the S64 member of `maxShift "32"=0, .., U64=2, S64=3`) on both
+/// sides - the anchor pins it.
+#[test]
+fn the_immediate_right_funnel_low_word_reproduces_the_native_anchor() {
+    let result = pascal(CORPUS_129);
+    assert!(refusal(&result, "dbl").is_none(), "dbl translates on the 12.9 corpus");
+
+    let produced = became_one(&result, "dbl", 0x190);
+    // the anchor of the same source operation: shift6461 0x00a8 block `SHF.R.S64 R14, R2,
+    // 0x7, R3` (maxshift 3 = the S64 clamp).
+    let anchor = 0x38f801e00077020e;
+    assert_eq!(decode(anchor).name, "SHF_R_imm", "the shift6461 anchor");
+    assert_eq!(field(anchor, "maxshift"), 3, "the S64 clamp code");
+    assert_eq!(field(anchor, "uImm"), 7);
+    same_but(
+        produced,
+        anchor,
+        &[("Rd", 9, 14), ("Ra", 9, 2), ("Rc", 6, 3), ("uImm", 7, 7)],
+    );
+    // the produced word is the pure lowering's own:
+    assert_eq!(produced, super::pascal::lower_shf_s64(9, 9, 6, 7, 7).unwrap());
+}
+
+/// The unsigned form of the same funnel (fmt 3): nvcc's native word is the U64 member
+/// (shift6461 0x0088 `SHF.R.U64 R10, R2, 0x7, R3` = 0x38f801c00077020a, maxshift 2), the
+/// lowering emits the signed clamp 3 for every form. For amounts below 32 the low word is
+/// unaffected (the fill bits of a right funnel live above bit 32), so the value is right;
+/// this test pins what is emitted, and the gate that keeps the unsigned forms below 32.
+#[test]
+fn the_unsigned_funnel_form_takes_the_signed_clamp_below_32() {
+    // the anchor: shift6461 0x0088 `SHF.R.U64 R10, R2, 0x7, R3`, maxshift 2 (U64).
+    let anchor = 0x38f801c00077020a;
+    assert_eq!(decode(anchor).name, "SHF_R_imm");
+    assert_eq!(field(anchor, "maxshift"), 2, "the U64 clamp code");
+    // the lowering always emits 3 (the S64 member); the low word of the shift is the same
+    // while the amount stays below 32.
+    let produced = super::pascal::lower_shf_s64(10, 2, 3, 7, 7).unwrap();
+    assert_eq!(field(produced, "maxshift"), 3);
+    same_but(produced, anchor, &[("maxshift", 3, 2)]);
+
+    // the gate: an unsigned form of 32 and up refuses (the low word of an unsigned funnel
+    // from 32 up fills with zeros where the signed one fills with the high word's sign - the
+    // anchored class has no native word for it). dbl 0x190 is the signed fmt 0; patched to
+    // the unsigned fmt 3 with Sb 40 it must refuse.
+    let bytes = patched(
+        CORPUS_129,
+        "dbl",
+        &[(
+            0x190,
+            with_operand(CORPUS_129, "dbl", 0x190, "fmt", 3).set_bit(0x190, "Sb", 40),
+        )],
+    );
+    let result = pascal(&bytes);
+    assert!(
+        refusal(&result, "dbl")
+            .unwrap_or_default()
+            .contains("only the signed form has a native anchor for amounts of 32 and above"),
+        "the unsigned funnel of 40 refused: {:?}",
+        refusal(&result, "dbl")
+    );
+}
+
+/// A u128 with the sm_75 operand `name` set: the helper's two-step shape (put_operand gives a
+/// word, this sets the field of the record's low word) is what the patched-record tests need.
+trait SetBit {
+    fn set_bit(self, at: usize, name: &str, value: u64) -> u128;
+}
+impl SetBit for u128 {
+    fn set_bit(mut self, _at: usize, name: &str, value: u64) -> u128 {
+        let nid = crate::generated::fields::OP_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .unwrap_or_else(|| panic!("no sm_75 operand {name}"));
+        let d = Decoder::new(75)
+            .decode(self)
+            .unwrap_or_else(|| panic!("the record is no sm_75 instruction"));
+        self = super::util::put_operand(&d, nid as u16, value, 75).unwrap();
+        self
+    }
+}
+
+// ---- the .HI-left funnel (the reversed-amount SHF_R_imm) -------------------------------------------
+
+/// The .HI-left funnel of mathk (12.9 corpus, 0x6c0: `SHF.L.U32.HI R4, R7, 0x2, R9` - the
+/// high word of (R7:R9) << 2): the lowering emits the Maxwell SHF_R_imm with the REVERSED
+/// amount (the high word of a left shift by s is the low word of the right shift by 32-s on
+/// the same pair), while nvcc's native word for the same source line is a SHF_L with the
+/// amount as given (shift6461 0x0068 `SHF.L.U64 R7, R2, 0x7, R3` = 0x36f801c000770207,
+/// maxshift 2 = the U64 member). The two compute the same 32 bits for the covered amounts
+/// (1..=32, i.e. reversed 0..=31: the fill bits of the right funnel live above the low
+/// word), but the emitted instruction is not the native one and its clamp says S64 where
+/// the native says U64. This test pins the relation field by field.
+#[test]
+fn the_hi_left_funnel_lowers_to_the_reversed_amount_of_the_native_l_form() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // the corpus record's own operands (the sm_75 decoder reads them):
+    let d = &sources(CORPUS_129, "mathk")[0x6c0 / 16];
+    assert_eq!(d.name, "shf__RuIR_RIR");
+    let (ra, rc, sb) = (
+        u64::from(d.op_or_name("Ra", 255)),
+        u64::from(d.op_or_name("Rc", 255)),
+        u64::from(d.op_or_name("Sb", 0)),
+    );
+    assert_eq!(
+        (ra, rc, sb),
+        (7, 9, 2),
+        "the corpus record SHF.L.U32.HI R4, R7, 0x2, R9"
+    );
+
+    let produced = became_one(&result, "mathk", 0x6c0);
+    assert_eq!(decode(produced).name, "SHF_R_imm", "0x{produced:016x}");
+    assert_eq!(field(produced, "Rd"), 4);
+    assert_eq!(field(produced, "Ra"), ra, "the pair's low word");
+    assert_eq!(field(produced, "Rc"), rc, "the pair's high word");
+    assert_eq!(field(produced, "Pg"), 7);
+
+    // the native anchor: shift6461 0x0068 `SHF.L.U64 R7, R2, 0x7, R3` (the same source
+    // operation, a 64-bit left shift's high word, native amount 7):
+    let native = 0x36f801c000770207;
+    assert_eq!(decode(native).name, "SHF_L_imm", "the shift6461 anchor");
+    assert_eq!(field(native, "uImm"), 7, "the native carries the amount as given");
+    assert_eq!(field(native, "maxshift"), 2, "the native says U64");
+    // the relation: the emitted right funnel carries 32 minus the record's amount (the
+    // native anchor demonstrates the direction nvcc takes - the amount as given - with its
+    // own source's amount 7), and the S64 clamp where the native carries the U64 one.
+    assert_eq!(field(produced, "uImm"), 32 - sb, "the reversed amount");
+    assert_eq!(field(produced, "maxshift"), 3, "the lowering emits the S64 clamp");
+    // and the produced word is the pure lowering's own:
+    assert_eq!(
+        produced,
+        super::pascal::lower_shf_s64(4, ra as u32, rc as u32, 7, (32 - sb) as u32).unwrap()
+    );
+}
+
+// ---- the Scale map (rule.rs's conv 7) --------------------------------------------------------------
+
+/// The Scale value map: every Turing Scale member must land on the Maxwell member of the same
+/// name. The two descriptions number them differently - Turing `Scale "D8"=1, "D4"=2, "D2"=3,
+/// "noscale"=4, "M2"=5, "M4"=6, "M8"=7, "INVALID0"=0` (sm75_1.txt) against Maxwell `Scale
+/// NONE, D2, D4, D8, M8, M4, M2, INVALIDSCALE37` (sm57_1.txt: 0..6) - and a name-blind move
+/// put the Maxwell D4 where the Turing noscale belongs (the DECISIONS-413 ruling that added
+/// conv 7). The rule fmul__RRR_RR -> FMUL is applied to the corpus's own record (mathk 0x820,
+/// which carries noscale) with each member patched in; the produced words must decode (the
+/// Maxwell domain excludes 7) and carry the name-matched value.
+#[test]
+fn the_scale_map_lands_every_turing_member_on_the_maxwell_one() {
+    // (Turing raw, Maxwell raw of the same name)
+    let map = [(1u64, 3u64), (2, 2), (3, 1), (4, 0), (5, 6), (6, 5), (7, 4)];
+    let rule_idx = crate::rule::find_rule_61("fmul__RRR_RR", "FMUL").expect("the fmul rule");
+    let record = records(CORPUS_129, "mathk")[0x820 / 16];
+    assert_eq!(sources(CORPUS_129, "mathk")[0x820 / 16].name, "fmul__RRR_RR");
+    for (turing, maxwell) in map {
+        let word = with_operand(CORPUS_129, "mathk", 0x820, "scale", turing);
+        let out = match crate::rule::apply_61(rule_idx, word, &|u| Some(u), &Some) {
+            crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
+            other => panic!("scale {turing} did not apply: {other:?}"),
+        };
+        assert_eq!(decode(out).name, "FMUL", "scale {turing} -> 0x{out:016x}");
+        assert_eq!(
+            field(out, "Scale"),
+            maxwell,
+            "Turing scale {turing} must land on the Maxwell member of the same name"
+        );
+    }
+    // Turing INVALID0 (0) has no Maxwell member: the rule refuses it.
+    let word = with_operand(CORPUS_129, "mathk", 0x820, "scale", 0);
+    assert!(
+        matches!(
+            crate::rule::apply_61(rule_idx, word, &|u| Some(u), &Some),
+            crate::rule::Applied::NotAllowed
+        ),
+        "Turing INVALID0 must refuse"
+    );
+    // the corpus's own words carry noscale and come out as Maxwell NONE (0):
+    let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
+        other => panic!("the corpus record did not apply: {other:?}"),
+    };
+    assert_eq!(field(out, "Scale"), 0, "noscale -> NONE");
+}
+
+// ---- the i2f conversions ---------------------------------------------------------------------------
+
+/// The i2f fixed-word patch: the rule rows carry neither the destination format nor the
+/// source-type encoding - the generator's success pass patches them per target class and
+/// source width from the native anchors (DECISIONS-413, "i2f 修复落地"). The anchors:
+/// `I2F.F64.S64 R6, R6` = 0x5cb8000000672f06 (I2F_F64: dstfmt 3, the source type 11 at bits
+/// [10-13]) and `I2F.F32.S32 R7, R6` = 0x5cb8000000672a07 (I2F: dstfmt 2, the source type
+/// 10). The corpus's own words (mathk 0x780 the 64-bit one, mathk 0x0f0 and half_dot 0x0f0
+/// the 32-bit ones) must come out as those anchors with the registers alone different.
+#[test]
+fn the_i2f_words_carry_the_fixed_bits_the_native_anchors_name() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // mathk 0x780: i2f_Rd64__Rb_64b Rd=4 Rb=6 (I2F.F64.S64 R4, R6).
+    let produced = became_one(&result, "mathk", 0x780);
+    same_but(produced, 0x5cb8000000672f06, &[("Rd", 4, 6)]);
+
+    // mathk 0x0f0: i2f__Rb_32b Rd=7 Rb=9 (I2F.F32.S32 R7, R9).
+    let produced = became_one(&result, "mathk", 0x0f0);
+    same_but(produced, 0x5cb8000000672a07, &[("Rd", 7, 7), ("Rb", 9, 6)]);
+
+    // half_dot 0x0f0: i2f__Rb_32b Rd=7 Rb=7 (the anchor's own registers are Rb=6).
+    let result = pascal(CORPUS_129);
+    let produced = became_one(&result, "half_dot", 0x0f0);
+    same_but(produced, 0x5cb8000000672a07, &[("Rb", 7, 6)]);
+}
+
+// ---- the DADD and DFMA alias rules -----------------------------------------------------------------
+
+/// The DADD alias: the Turing three-input form's Rc is the second source pair, which the
+/// Maxwell DADD names Rb (DECISIONS-413, "DADD 别名落地": the corpus word `DADD R4 = R4 + R6`
+/// checked field by field). The rule dadd__RRR_RR -> DADD applied to dbl's own record (12.9
+/// corpus 0x240: Ra=4, Rc=6, Rd=4) must come out as the native dbl61 word
+/// `DADD R2, R8, R2` = 0x5c70000000270802 with the registers alone different - Ra rides,
+/// Rc lands in Rb.
+#[test]
+fn the_dadd_rule_moves_the_turing_rc_into_the_maxwell_rb() {
+    let rule_idx = crate::rule::find_rule_61("dadd__RRR_RR", "DADD").expect("the dadd rule");
+    let record = records(CORPUS_129, "dbl")[0x240 / 16];
+    assert_eq!(sources(CORPUS_129, "dbl")[0x240 / 16].name, "dadd__RRR_RR");
+    let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
+        other => panic!("the rule did not apply: {other:?}"),
+    };
+    let anchor = 0x5c70000000270802; // dbl61 0x05b0 `DADD R2, R8, R2`
+    assert_eq!(decode(anchor).name, "DADD", "the dbl61 anchor");
+    same_but(out, anchor, &[("Rd", 4, 2), ("Ra", 4, 8), ("Rb", 6, 2)]);
+    // the produced word is what the translation of dbl carries at that offset:
+    let result = pascal(CORPUS_129);
+    assert_eq!(became_one(&result, "dbl", 0x240), out);
+}
+
+/// The DFMA const-bank alias: the same Rc-to-Rb frame on the Const1_DFMA target. The corpus
+/// record (dbl 0x220: `DFMA R4, R2, c[0x2][0x0], R4`) against the native dbl61 word
+/// `DFMA R6, R2, R2, c[0x2][0x0]` = 0x5370010800070206.
+#[test]
+fn the_dfma_const_rule_moves_the_turing_rc_into_the_maxwell_rb() {
+    let rule_idx = crate::rule::find_rule_61("dfma__RCR_RCR", "Const1_DFMA").expect("the dfma const rule");
+    let record = records(CORPUS_129, "dbl")[0x220 / 16];
+    assert_eq!(sources(CORPUS_129, "dbl")[0x220 / 16].name, "dfma__RCR_RCR");
+    let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
+        other => panic!("the rule did not apply: {other:?}"),
+    };
+    let anchor = 0x5370010800070206; // dbl61 0x00b0 `DFMA R6, R2, R2, c[0x2][0x0]`
+    assert_eq!(decode(anchor).name, "Const1_DFMA", "the dbl61 anchor");
+    assert_eq!(field(anchor, "constBank"), 2, "the bank word c[0x2][0x0]");
+    same_but(out, anchor, &[("Rd", 4, 6), ("Ra", 2, 2), ("Rb", 4, 2)]);
+    // the produced word is what the translation of dbl carries at that offset:
+    let result = pascal(CORPUS_129);
+    assert_eq!(became_one(&result, "dbl", 0x220), out);
+}
+
+/// The DFMA immediate form (dbl 0x200: `DFMA R4, R2, R2, 1.0`): `rules-sm61.tsv` carries the
+/// row `dfma__RRsI_RRI Imm_DFMA corpus 1/18`, but the generated `SM61_RULES` table has no
+/// such row (the generator emitted the DFMA-family rules except the two Imm_DFMA ones) - the
+/// rule cannot be found, and no anchor cubin carries an Imm_DFMA word for calibration. The
+/// corpus record does not reach this gap today: its raw word decodes on the sm_61 tables and
+/// the "same" fast path passes it through (the ignored BUG test pins that). When the
+/// pass-through is fixed, this class must refuse until the rule is generated and anchored.
+#[test]
+fn the_dfma_immediate_rule_is_absent_and_unanchored() {
+    assert!(
+        crate::rule::find_rule_61("dfma__RRsI_RRI", "Imm_DFMA").is_none(),
+        "the Imm_DFMA rule row the tsv carries is not in the generated tables"
+    );
+    assert!(
+        crate::rule::find_rule_61("dfma__RsIR_RIR", "Imm_DFMA").is_none(),
+        "the second Imm_DFMA row is missing too"
+    );
+}
+
+// ---- the retag -------------------------------------------------------------------------------------
+
+/// The retag condition (`cubin.rs`: `e.header[7] == 0x41 || e.header[8] != target / 10`) must
+/// fire on the CUDA 12 corpus too: its images carry header[7] = 0x33 with header[8] = 7 (the
+/// CUDA 12 ABI), and an sm_75 image translated for sm_61 must not go out saying ABI 7. The
+/// earlier condition matched only the 0x41, which left every CUDA-12-built image unretagged.
+/// Each corpus's output says 0x33/6 and carries sm_61 in its ELF flags.
+#[test]
+fn the_retag_fires_on_the_cuda_12_corpus() {
+    for (corpus, name) in [(CORPUS_129, "k_basic.129"), (CORPUS_135, "k_basic.135")] {
+        let result = pascal(corpus);
+        let out = Elf::parse(&result.bytes).unwrap();
+        assert_eq!(out.header[7], 0x33, "{name}: the ABI byte");
+        assert_eq!(out.header[8], 6, "{name}: the ABI major says 6.1");
+        let flags = u32::from_le_bytes(out.header[0x30..0x34].try_into().unwrap());
+        assert_eq!(flags & 0xff, 61, "{name}: sm_61 in the ELF flags");
+    }
+}
+
+// ---- the f2f downconvert (BUG) ---------------------------------------------------------------------
+
+/// The f2f_f64_downconvert rule (F2F_2_64): the produced word carries no source-format code
+/// (fmts 0) where the native F2F.F32.F64 carries 14 - the produced word matches no class of
+/// the sm_61 tables and the finish pass refuses the whole function (mathk of the 12.9 corpus
+/// cannot translate past it; the ignored shift tests above run on a patched mathk for this
+/// reason). The generator's success pass patches the i2f rows per target class and source
+/// width from the native anchors; the f2f rows got no such patch. Un-ignored, the same_but
+/// panics: produced 0x5ca8000000470004 (no class) against the native mathk61 0x0578
+/// `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07 (F2F_2_64, fmts 14).
+#[test]
+#[ignore = "BUG: the f2f_f64_downconvert rule word has no source-format code. The corpus \
+record (mathk 0x780, `F2F.F32.F64 R4, R6`) produced 0x5ca8000000470004 (Rd=4, fmts=0), which \
+decodes as nothing on the sm_61 tables - the translation of the function is refused at the \
+finish pass (`the translation of the instruction at 0x7b0 is not an sm_70 instruction`). \
+Native mathk61 0x0578 `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07 (F2F_2_64, fmts=14): the \
+differing field is fmts at bits [8-11], the same family as the fixed i2f rows."]
+fn the_f2f_downconvert_rule_word_carries_the_source_format_the_native_has() {
+    let rule_idx = crate::rule::find_rule_61("f2f_f64_downconvert__RRR_RRR", "F2F_2_64").expect("the f2f rule");
+    let record = records(CORPUS_129, "mathk")[0x780 / 16];
+    assert_eq!(
+        sources(CORPUS_129, "mathk")[0x780 / 16].name,
+        "f2f_f64_downconvert__RRR_RRR"
+    );
+    let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
+        other => panic!("the rule did not apply: {other:?}"),
+    };
+    let anchor = 0x5ca8000000670e07; // mathk61 0x0578 `F2F.F32.F64 R7, R6`
+    assert_eq!(decode(anchor).name, "F2F_2_64", "the mathk61 anchor");
+    assert_eq!(field(anchor, "fmts"), 14);
+    same_but(out, anchor, &[("Rd", 4, 7)]);
+}
+
+// ---- the immediate float add (BUG) -----------------------------------------------------------------
+
+/// The FADD32I lowering against its native anchors. The immediate-float encodings of sm_61
+/// are two classes: Imm_FADD (base 0x3858, the immediate as the float's top 20 bits scattered
+/// over bits [56, 38..20] - `uImm` of the sm_61 tables - with Round1 at [39-40], FTZ at [44],
+/// Ra@absolute at [46], Ra@negate at [48], SAT at [50]) and FADD32I (base 0x0800, the raw
+/// 32-bit float at [20-51]) for the floats Imm_FADD cannot carry (their low 12 bits are not
+/// stored). The lowering builds the Imm_FADD base with `imm << 20`, which is neither layout.
+/// The anchors (all nvdisasm words of native sm_61 builds; sources under
+/// pascal-forever-anchors: faddimm.cu, faddftz.cu built with -ftz=true, and k_basic's mathk):
+/// plain `FADD R8, R7, 1` 0x3858003f80070708; `FADD R7, |R2|, 1` 0x3858403f80070207;
+/// -ftz=true `FADD.FTZ R6, R0, 1` 0x3858103f80070006 and `FADD.FTZ.RZ R7, R0, 1`
+/// 0x385811bf80070007; `FADD.RZ R11, R4, 1` 0x385801bf8007040b; `FADD.RP R12, R4, 1`
+/// 0x3858013f8007040c; `FADD.RM R4, R4, 1` 0x385800bf80070404; `FADD R5, -R4, 1`
+/// 0x3859003f80070405; mathk's `FADD R5, R6, -12583039` emitted natively as the FADD32I word
+/// 0x080cb40007f70407; mathk's `FADD R8, R8, -2` as the small-float Imm_FADD 0x3958004000070408.
+/// Un-ignored, the first assertion fails (produced 0x385bf80000070708).
+#[test]
+#[ignore = "BUG: lower_fadd_imm puts the 32-bit float immediate with `imm << 20` on the \
+Imm_FADD base 0x3858. The Imm_FADD immediate is the float's top 20 bits scattered over bits \
+[56, 38..20] (the tables' uImm), and arbitrary floats take the FADD32I class (base 0x0800, \
+raw float at [20-51]) - nvcc's own pairing for k_basic's -12583039 is 0x080cb40007f70407. \
+Produced against native: plain 0x385bf80000070708 vs 0x3858003f80070708; abs \
+0x385bf80000070207 vs 0x3858403f80070207; ftz 0x385bf80000070006 vs 0x3858103f80070006; \
+ftz.rz 0x385bf98000070007 vs 0x385811bf80070007; rz 0x385bf9800007040b vs 0x385801bf8007040b; \
+rp 0x385bf9000007040c vs 0x3858013f8007040c; rm 0x385bf88000070404 vs 0x385800bf80070404; \
+neg 0x385bf80000070405 vs 0x3859003f80070405; -12583039 0x385cb40007f70605 (decodes as \
+nothing) vs 0x080cb40007f70407 (FADD32I); -2.0f 0x385bf80000070808 vs 0x3958004000070808 \
+(the small-float Imm_FADD). Every produced word differs in the immediate bits; the modifier \
+positions Round1 [39-40], FTZ [44], absolute [46], negate [48] agree with the anchors."]
+fn the_fadd32i_words_reproduce_the_native_anchor_words() {
+    // plain 1.0f: the cited anchor.
+    assert_eq!(
+        super::pascal::lower_fadd_imm(8, 7, 7, 0x3f800000, 0, 0, 0, 0, 0),
+        0x3858003f80070708
+    );
+    // the absolute-value anchor.
+    assert_eq!(
+        super::pascal::lower_fadd_imm(7, 2, 7, 0x3f800000, 0, 0, 0, 0, 1),
+        0x3858403f80070207
+    );
+    // the ftz bit (the -ftz=true build's word).
+    assert_eq!(
+        super::pascal::lower_fadd_imm(6, 0, 7, 0x3f800000, 1, 0, 0, 0, 0),
+        0x3858103f80070006
+    );
+    // ftz and the roundings together.
+    assert_eq!(
+        super::pascal::lower_fadd_imm(7, 0, 7, 0x3f800000, 1, 3, 0, 0, 0),
+        0x385811bf80070007
+    );
+    assert_eq!(
+        super::pascal::lower_fadd_imm(11, 4, 7, 0x3f800000, 0, 3, 0, 0, 0),
+        0x385801bf8007040b
+    );
+    assert_eq!(
+        super::pascal::lower_fadd_imm(12, 4, 7, 0x3f800000, 0, 2, 0, 0, 0),
+        0x3858013f8007040c
+    );
+    assert_eq!(
+        super::pascal::lower_fadd_imm(4, 4, 7, 0x3f800000, 0, 1, 0, 0, 0),
+        0x385800bf80070404
+    );
+    // the negated source.
+    assert_eq!(
+        super::pascal::lower_fadd_imm(5, 4, 7, 0x3f800000, 0, 0, 0, 1, 0),
+        0x3859003f80070405
+    );
+    // k_basic's own immediates: mathk 0x8c0 (Sc = 0xcb40007f) and mathk 0xb40 (-2.0f), as
+    // nvcc pairs them natively for the same source lines.
+    assert_eq!(
+        super::pascal::lower_fadd_imm(5, 6, 7, 0xcb40007f, 0, 0, 0, 0, 0),
+        0x080cb40007f70605
+    );
+    assert_eq!(
+        super::pascal::lower_fadd_imm(8, 8, 7, 0xbf800000, 0, 0, 0, 0, 0),
+        0x3958004000070808
+    );
+}
+
+// ---- the "same" fast path (BUG) --------------------------------------------------------------------
+
+/// `translate_one`'s first step ("Already an sm_70 instruction with no uniform operands")
+/// decodes the word with the TARGET decoder - for the Pascal target, the sm_61 tables. A
+/// Turing record whose low 64 bits happen to match a Maxwell class pattern therefore passes
+/// through UNCHANGED as "same": the output is that Maxwell class, not the Turing instruction.
+/// 74 records of the 12.9 corpus and 95 of the CUDA 13 corpus do this - among them words of
+/// the kernels the layer reports as fully translated: the five SHFLs of warp_sum go out as
+/// FADD32I words (0x0a001f0003007f89 ...), half_dot's HMUL2 as an Imm_VADD (0x2000000502067232),
+/// dbl's wide multiply, immediate adds, immediate DFMA and immediate DMUL as LD/IADD32I/
+/// TLD4S/LOP3 words (7 records on the 12.9 corpus, 16 on the CUDA 13 one). The finish pass
+/// accepts them: they decode - as the wrong instruction. Un-ignored, the first failure below
+/// names the first such record.
+#[test]
+#[ignore = "BUG: the 'already an sm_70 instruction' fast path decodes with the target \
+decoder and passes raw Turing words through on the Pascal target. warp_sum 0x0d0 (shfl__RII) \
+produced 0x0a001f0003007f89 ('same', FADD32I on the sm_61 tables); half_dot 0x120 (hmul2__RR) \
+produced 0x2000000502067232 (Imm_VADD); dbl 0x0a0 (imad_wide__RsIR_RIR) produced \
+0x9e3779b100047825 (LD) - 74 records of the 12.9 corpus and 95 of the CUDA 13 corpus in all, \
+seven of them in dbl and six in warp_sum/half_dot, whose translations the corpora report as \
+complete. The fast path must not fire for a target that does not share the source's \
+encodings (or must decode with the SOURCE tables and re-emit)."]
+fn no_turing_word_passes_through_as_an_sm61_class_it_is_not() {
+    const WIDE_SIGNED: &[u8] = include_bytes!("../../../../tests/kernels/k_pascal_wide_signed.129.sm75.cubin");
+    for (name, corpus) in [("129", CORPUS_129), ("135", CORPUS_135), ("wide_signed", WIDE_SIGNED)] {
+        let result = pascal(corpus);
+        let elf = Elf::parse(corpus).unwrap();
+        let kernels: Vec<String> = elf
+            .sections
+            .iter()
+            .filter(|s| s.name.starts_with(".text."))
+            .map(|s| s.name[6..].to_string())
+            .collect();
+        let mut dec61 = Decoder::new(61);
+        for k in &kernels {
+            for (i, d) in sources(corpus, k).iter().enumerate() {
+                let low = (d.word & ((1u128 << 64) - 1)) as u64;
+                let Some(t) = dec61.decode(u128::from(low)) else {
+                    continue;
+                };
+                let got = became(&result, k, i * 16);
+                let passthrough = got.iter().any(|(_, w, what)| *what == "same" && *w == low);
+                assert!(
+                    !passthrough,
+                    "{name} {k} 0x{:03x} ({}) decodes on the sm_61 tables as {} and went \
+                     out unchanged as 0x{low:016x}",
+                    i * 16,
+                    d.name,
+                    t.name
+                );
+            }
+        }
+    }
+}
+
+// ---- the WIDE chain (lower_imad_wide) --------------------------------------------------------------
+
+/// The WIDE chain's SIGNED form against the native signed build: wide_imm61.cubin is nvcc's
+/// own pairing of `(long long)x[i] * 3680671129LL` (the same source this test's registers are
+/// named after), and its chain - the sign-extension SHR, the plain and MRG products of the
+/// sign, the sign PSL fold, the IADD3.RS of the middle terms, the PSL producing the low word
+/// and the final IADD - is what `lower_imad_wide(signed: true)` must assemble. The lowering
+/// keeps its own temporaries where the native reuses registers (the native recomputes a.lo *
+/// s.lo into R7 and R3, and holds the constant in R5, R8 and R9), so every comparison names
+/// the register fields; every other bit (the XMAD modifiers mrg/bsel/asel/cop/psl, the SHR's
+/// IsSigned, the IADD3's dir=.RS, the IADD's plain form) must match the anchors.
+///
+/// No corpus record drives this form: the CUDA 12.9 compiler splits the sign correction of a
+/// signed 64-bit multiply into separate words itself (SHF.R.S32.HI for the sign, an IMAD for
+/// the correction, an IADD3 folding it - k_pascal_wide_signed.129.sm75.cubin shows the
+/// shape), so every imad_wide the corpora carry is the unsigned fmt.
+#[test]
+#[ignore = "BUG: the signed WIDE chain's sign extension is a LOGICAL shift. lower_imad_wide calls lower_shift_imm(sign, ra, pg, 1, false, 31) - the signed argument false - and produced 0x3828000001f70200 (Imm_SHR, IsSigned=0), where the native signed chain's word (wide_imm61 0x00b0 `SHR R0, R2, 0x1f`) is 0x3829000001f70200 (IsSigned=1 at [48]). For a negative Ra the produced word computes 1 instead of -1, and every sign term after it carries the wrong sign: the high word of the product is wrong for negative a. The corpus cannot show it today (the CUDA 12.9 compiler splits the sign correction itself and no imad_wide record carries the signed fmt), which is why the exact-literal tests of asm_tests did not cover the signed chain's first word."]
+fn the_signed_wide_chain_assembles_the_native_signed_words() {
+    // the lowering's registers, chosen beside wide_imm61's: dest lo=R2 hi=R3, Ra=R2, s=R4,
+    // t0=R7, tc=R3, m=R5, t1=R6, t3=R8, sign=R0, t4=R9, t5=R11, mid=R12.
+    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, true, [7, 3, 5, 6, 8, 0, 9, 11, 12], 255, false).unwrap();
+    assert_eq!(
+        words.len(),
+        13,
+        "SHR + 2 sign products + 5 products + fold + PSL + IADD3 + IADD"
+    );
+
+    // wide_imm61 0x00b0 `SHR R0, R2, 0x1f` = 0x3829000001f70200 - the sign extension, the
+    // same registers and the same word.
+    same_but(words[0], 0x3829000001f70200, &[]);
+
+    // wide_imm61 0x00e8 `XMAD R10, R0, R9, RZ` = 0x5b007f800097000a - sign * s.lo.
+    same_but(
+        words[1],
+        0x5b007f800097000a,
+        &[("Rd", 9, 10), ("Ra", 0, 0), ("Rb", 4, 9)],
+    );
+    // wide_imm61 0x00f0 `XMAD.MRG R9, R0, R9.H1, RZ` = 0x5b007fa800970009 - mrg(sign * s.hi).
+    same_but(
+        words[2],
+        0x5b007fa800970009,
+        &[("Rd", 11, 9), ("Ra", 0, 0), ("Rb", 4, 9)],
+    );
+    // wide_imm61 0x00a8 `XMAD R7, R2, R5, RZ` = 0x5b007f8000570207 - a.lo * s.lo (the CHI's
+    // addend).
+    same_but(words[3], 0x5b007f8000570207, &[("Rd", 7, 7), ("Rb", 4, 5)]);
+    // wide_imm61 0x0108 `XMAD R3, R2, R5, RZ` = 0x5b007f8000570203 - the PSL's addend.
+    same_but(words[4], 0x5b007f8000570203, &[("Rd", 3, 3), ("Rb", 4, 5)]);
+    // wide_imm61 0x0118 `XMAD.MRG R5, R2, R5.H1, RZ` = 0x5b007fa800570205.
+    same_but(words[5], 0x5b007fa800570205, &[("Rd", 5, 5), ("Rb", 4, 5)]);
+    // wide_imm61 0x00b8 `XMAD R6, R2, R5.H1, RZ` = 0x5b007f8800570206.
+    same_but(words[6], 0x5b007f8800570206, &[("Rd", 6, 6), ("Rb", 4, 5)]);
+    // wide_imm61 0x00c8 `XMAD.CHI R8, R2.H1, R5, R7` = 0x5b28038000570208 - the carry folds
+    // into the low product in place.
+    same_but(
+        words[7],
+        0x5b28038000570208,
+        &[("Rd", 7, 8), ("Rb", 4, 5), ("Rc", 7, 7)],
+    );
+    // wide_imm61 0x00d0 `XMAD R7, R2.H1, R5.H1, RZ` = 0x5b207f8800570207.
+    same_but(words[8], 0x5b207f8800570207, &[("Rd", 8, 7), ("Rb", 4, 5)]);
+    // wide_imm61 0x0130 `XMAD.PSL.CBCC R0, R0.H1, R9.H1, R10` = 0x5b30051800970000 - the sign
+    // fold (the PSL reads the sign's high half, which a 0/1 sign reduces to its addend).
+    same_but(
+        words[9],
+        0x5b30051800970000,
+        &[("Rd", 0, 0), ("Ra", 0, 0), ("Rb", 11, 9), ("Rc", 9, 10)],
+    );
+    // wide_imm61 0x0138 `XMAD.PSL.CBCC R2, R2.H1, R5.H1, R3` = 0x5b30019800570202 - the low
+    // word, the addend re-read.
+    same_but(
+        words[10],
+        0x5b30019800570202,
+        &[("Rd", 2, 2), ("Ra", 2, 2), ("Rb", 5, 5), ("Rc", 3, 3)],
+    );
+    // wide_imm61 0x00f8 `IADD3.RS R6, R8, R6, R7` = 0x5cc003a000670806 - the middle terms.
+    same_but(
+        words[11],
+        0x5cc003a000670806,
+        &[("Rd", 12, 6), ("Ra", 7, 8), ("Rb", 6, 6), ("Rc", 8, 7)],
+    );
+    // wide_imm61 0x0150 `IADD R3, R6, R0` = 0x5c10000000070603 - hi = mid + the sign side.
+    same_but(
+        words[12],
+        0x5c10000000070603,
+        &[("Rd", 3, 3), ("Ra", 12, 6), ("Rb", 0, 0)],
+    );
+}
+
+/// The WIDE chain in the real path: dbl of the 12.9 corpus carries `IMAD.WIDE.U32.U32 R6,
+/// R5, -0x1cac0831, RZ` at 0xd0 (imad_wide__RsIR_RIR, no addend) - the unsigned chain the
+/// interceptor lowers. The produced sequence (the MOV32I of the constant, then the eight
+/// words) must match wide_uns61.cubin's own chain - nvcc's pairing of the same source line
+/// (wide_uns.cu) - in every non-register bit. (dbl's other wide records - 0xa0, 0x100, 0x140
+/// - pass through the "same" fast path today; the ignored scan below covers them. The same
+/// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
+#[test]
+fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
+    let result = pascal(CORPUS_129);
+    assert!(refusal(&result, "dbl").is_none());
+    let got = became(&result, "dbl", 0xd0);
+    assert_eq!(got.len(), 9, "MOV32I + the eight chain words: {got:#018x?}");
+
+    // wide_uns61 0x0090 `MOV32I R8, 0xdb629599` = 0x010db6295997f008.
+    // the MOV32I (registers named, the constant equal):
+    let (_, mov, ref mov_what) = got[0];
+    assert_eq!(mov_what, "imad.wide->XMAD chain", "the map names the chain");
+    same_but(
+        mov,
+        0x010db6295997f008,
+        &[("Rd", field(mov, "Rd"), 8), ("uImm", 3813930959, 0xdb629599)],
+    );
+    let s = field(mov, "Rd");
+    // the chain words against wide_uns61 0x00b8..0x0110 (the anchors in source order):
+    let anchors = [
+        0x5b007f8000870209u64, // XMAD R9, R2, R8, RZ      (t0)
+        0x5b007f8000570207,    // XMAD R7, R2, R5, RZ      (tc, the PSL's addend)
+        0x5b007fa800570205,    // XMAD.MRG R5, R2, R5.H1   (m)
+        0x5b007f8800870206,    // XMAD R6, R2, R8.H1       (t1)
+        0x5b28048000870209,    // XMAD.CHI R9, R2.H1, R8, R9 (in place)
+        0x5b207f8800870208,    // XMAD R8, R2.H1, R8.H1    (t3)
+        0x5b30039800570202,    // XMAD.PSL.CBCC R2, R2.H1, R5.H1, R7
+        0x5cc0042000670903,    // IADD3.RS R3, R9, R6, R8
+    ];
+    // the register flow the roles carry: t0's register, tc's register
+    let mut t0_rd = 0u64;
+    let mut tc_rd = 0u64;
+    for (k, anchor) in anchors.iter().enumerate() {
+        let (_, produced, ref what) = got[k + 1];
+        assert!(what.starts_with("imad.wide"), "the map names the chain: {what}");
+        // the anchor's Ra/Rb/Rc are wide_uns61's own registers; the produced words carry the
+        // pool's. Everything but the four register fields must match the anchor.
+        let named = [
+            ("Rd", field(produced, "Rd"), field(*anchor, "Rd")),
+            ("Ra", field(produced, "Ra"), field(*anchor, "Ra")),
+            ("Rb", field(produced, "Rb"), field(*anchor, "Rb")),
+            ("Rc", field(produced, "Rc"), field(*anchor, "Rc")),
+        ];
+        same_but_masked(produced, *anchor, &named);
+        // and the register flow: the multiply source is the MOV32I's register wherever the
+        // anchor's word reads its constant copy
+        if (0..=5).contains(&k) {
+            assert_eq!(
+                field(produced, "Rb"),
+                s,
+                "word {k}: the multiply source is not the constant's register"
+            );
+        }
+        match k {
+            0 => t0_rd = field(produced, "Rd"),
+            1 => tc_rd = field(produced, "Rd"),
+            4 => assert_eq!(field(produced, "Rc"), t0_rd, "the CHI's addend is not t0"),
+            6 => {
+                assert_eq!(field(produced, "Rc"), tc_rd, "the PSL's addend is not tc");
+                assert_eq!(field(produced, "Rb"), field(got[3].1, "Rd"), "the PSL's merge is not m");
+                assert_eq!(
+                    field(produced, "Ra"),
+                    u64::from(sources(CORPUS_129, "dbl")[0xd0 / 16].op_or_name("Ra", 255)),
+                    "the PSL's low half is not Ra"
+                );
+            }
+            7 => assert_eq!(field(produced, "Ra"), t0_rd, "the IADD3 does not add t0"),
+            _ => {}
+        }
+    }
+}
+
+/// `same_but` for two words whose register fields carry different allocations: names each
+/// field with both sides' values (so a register landing in the wrong field still fails -
+/// Ra=Rb mismatches are visible) but does not demand them equal.
+fn same_but_masked(produced: u64, anchor: u64, named: &[(&str, u64, u64)]) {
+    let (a, b) = (decode(produced), decode(anchor));
+    assert_eq!(a.name, b.name, "{} against {}", describe(produced), describe(anchor));
+    let mut mask = 0u64;
+    for &(name, in_produced, in_anchor) in named {
+        let fa = fields(&a)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", a.name));
+        let fb = fields(&b)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", b.name));
+        assert_eq!(fa.mask, fb.mask, "the field {name} sits on other bits in the anchor");
+        assert_eq!(
+            fa.value(produced),
+            in_produced,
+            "the produced word: {}",
+            describe(produced)
+        );
+        assert_eq!(fb.value(anchor), in_anchor, "the anchor: {}", describe(anchor));
+        mask |= fa.mask;
+    }
+    assert_eq!(
+        produced & !mask,
+        anchor & !mask,
+        "the words differ outside the named fields: produced {}, anchor {}",
+        describe(produced),
+        describe(anchor)
+    );
+}
+
+/// The unsigned chain's own words, at unit level against wide_uns61 (the role-named form of
+/// `asm_tests`'s exact-literal test, through the pure function): every modifier bit the
+/// anchors carry must be produced.
+#[test]
+fn the_unsigned_wide_chain_carries_the_native_modifiers() {
+    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, false, [9, 8, 5, 6, 10, 0, 0, 0, 0], 255, false).unwrap();
+    let named = |produced: u64, anchor: u64| {
+        [
+            ("Rd", field(produced, "Rd"), field(anchor, "Rd")),
+            ("Ra", field(produced, "Ra"), field(anchor, "Ra")),
+            ("Rb", field(produced, "Rb"), field(anchor, "Rb")),
+            ("Rc", field(produced, "Rc"), field(anchor, "Rc")),
+        ]
+    };
+    // wide_uns61's chain words (0x00b8..0x0110), in the lowering's order:
+    let anchors = [
+        0x5b007f8000870209u64, // t0  (XMAD R9, R2, R8, RZ)
+        0x5b007f8000570207,    // tc  (XMAD R7, R2, R5, RZ)
+        0x5b007fa800570205,    // m   (XMAD.MRG R5)
+        0x5b007f8800870206,    // t1  (XMAD R6, R2, R8.H1)
+        0x5b28048000870209,    // CHI (XMAD.CHI R9, R2.H1, R8, R9)
+        0x5b207f8800870208,    // t3  (XMAD R8, R2.H1, R8.H1)
+        0x5b30039800570202,    // PSL (XMAD.PSL.CBCC R2, R2.H1, R5.H1, R7)
+        0x5cc0042000670903,    // IADD3.RS R3, R9, R6, R8
+    ];
+    for (produced, anchor) in words.iter().zip(anchors.iter()) {
+        same_but_masked(*produced, *anchor, &named(*produced, *anchor));
+    }
+}
+
+// ---- the uniform family (the homes arithmetic) -----------------------------------------------------
+
+/// The uniform move (`UMOV UR4, URZ`, mathk of the 12.9 corpus at 0x1b0): the home register
+/// takes the zero through the plain MOV32I. Native anchor: wide_imm61 0x0090
+/// `MOV32I R5, 0xdb629599` = 0x010db6295997f005 (the same class and modifiers, the immediate
+/// the only difference that matters, quadMask 15 and Pg 7 equal).
+#[test]
+fn the_uniform_move_lowers_to_the_zero_mov32i() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x1b0);
+    assert_eq!(decode(produced).name, "MOV32I", "0x{produced:016x}");
+    assert_eq!(field(produced, "uImm"), 0, "the zero");
+    assert_eq!(field(produced, "quadMask"), 15);
+    same_but(
+        produced,
+        0x010db6295997f005,
+        &[("Rd", field(produced, "Rd"), 5), ("uImm", 0, 0xdb629599)],
+    );
+    // the produced destination is a register of the pool (not one of the program's own):
+    // mathk's own live registers are the ones its other words read - the home here is new.
+}
+
+/// The uniform-addressed load (`LDG.E.CONSTANT.SYS R4, [UR6]`, mathk 0x210): the plain
+/// sibling rule carries the word and the address slot (field 2, bits [8-15] - the anchor
+/// `LDG.E R3, [R2]` = 0xeed4200000070203 names Ra there) is overwritten with the uniform
+/// register's home. Native anchor of the same source load: ldgc61 0x0048 `LDG.E.CI R2, [R2]`
+/// = 0xeed4a00000070202 (`__ldg`, LoadCacheOp 2 = .CI). The produced word carries
+/// LoadCacheOp 3 (.CV) where the native says .CI - the rule rides the Turing sco (3, the SYS
+/// scope) raw into the Maxwell LoadCacheOp, and CV=3 happens to be a legal member. The
+/// values read are the same (a modifier of caching, not of addressing); the difference is
+/// named here so the pairing is on record.
+#[test]
+fn the_uniform_load_takes_the_sibling_rule_and_the_home_register() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x210);
+    assert_eq!(decode(produced).name, "LDG", "0x{produced:016x}");
+    // the size and the enable the memory-size box pins (the DECISIONS-413 ruling):
+    assert_eq!(field(produced, "E"), 1);
+    assert_eq!(field(produced, "LDInteger"), 4, "the 32-bit load");
+    // the address slot: the home of UR6, never R0 (the silent drop the earlier rule made).
+    let home = field(produced, "Ra");
+    assert_ne!(home, 0, "the address fell to R0");
+    assert_ne!(home, 255);
+    // against the native anchor: everything but the registers and the cache op equal.
+    same_but_masked(
+        produced,
+        0xeed4a00000070202,
+        &[
+            ("Rd", field(produced, "Rd"), 2),
+            ("Ra", home, 2),
+            ("LoadCacheOp", field(produced, "LoadCacheOp"), 2),
+        ],
+    );
+    assert_eq!(
+        field(produced, "LoadCacheOp"),
+        3,
+        "the Turing sco rides raw (.CV where the native __ldg says .CI)"
+    );
+}
+
+/// The uniform home add (`UIADD3 UR6, UR6, 0x4, URZ`, mathk 0x230): the plain IADD32I into
+/// the home. Native anchor: mathk61 0x0198 `IADD32I R23, R23, 0x1` = 0x1c00000000171717.
+#[test]
+fn the_uniform_home_add_lowers_to_the_iadd32i() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x230);
+    assert_eq!(decode(produced).name, "IADD32I", "0x{produced:016x}");
+    assert_eq!(field(produced, "sImm"), 4);
+    let home = field(produced, "Rd");
+    assert_eq!(field(produced, "Ra"), home, "the home adds to itself");
+    same_but(
+        produced,
+        0x1c00000000171717,
+        &[("Rd", home, 23), ("Ra", home, 23), ("sImm", 4, 1)],
+    );
+}
+
+/// The uniform carry adds assemble the Maxwell IADD3 with the xmode bit (the homes
+/// arithmetic): mathk 0x260 (`UIADD3.X UR7, URZ, UR7, URZ` - URd = URb, both RZ elsewhere)
+/// and mathk 0x2e0 (`IADD3 R11, R5, UR4, RZ` with the X - the mixed form, Rd and Ra plain,
+/// URb uniform, Rc RZ). The produced words must decode as IADD3, carry xmode 1, and place
+/// every register in the role the corpus record names. The native pairing of a carry add is
+/// the two-source IADD.X (u64add61: `IADD R6.CC, R2, R4` = 0x5c10800000470206, `IADD.X R7,
+/// R3, R5` = 0x5c10080000570307; mathk61 0x02a8 `IADD.X R9, RZ, R9` = 0x5c1008000097ff09) -
+/// a different class from the assembled IADD3. The sm_61 description's IADD3 carries the
+/// xmode field and the decoder accepts the words; that they run right on a GP104 is not
+/// verified by anything here (no anchor cubin carries an IADD3 with xmode).
+#[test]
+fn the_uniform_carry_adds_assemble_the_iadd3_x_form() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // the anchor that pins the native carry-add shape:
+    let native = 0x5c10800000470206u64; // u64add61 `IADD R6.CC, R2, R4`
+    assert_eq!(decode(native).name, "IADD", "the u64add61 anchor");
+    assert_eq!(field(native, "Ra"), 2);
+    assert_eq!(field(native, "Rb"), 4);
+    assert_eq!(field(native, "writeCC"), 1);
+
+    // mathk 0x260: the home carry add. URd = URb = 7 (one home), URa = URc = URZ.
+    let produced = became_one(&result, "mathk", 0x260);
+    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
+    assert_eq!(field(produced, "xmode"), 1, "the carry reads");
+    assert_eq!(field(produced, "Pg"), 7);
+    assert_eq!(field(produced, "Ra"), 255, "URZ passes through as RZ");
+    assert_eq!(field(produced, "Rc"), 255);
+    assert_eq!(
+        field(produced, "Rd"),
+        field(produced, "Rb"),
+        "URd = URb: the home adds to itself"
+    );
+    assert_ne!(field(produced, "Rd"), 0);
+
+    // mathk 0x2e0: the mixed form. Rd=11, Ra=5 (plain), URb=4 (uniform), Rc=RZ, X=1.
+    let corpus = &sources(CORPUS_129, "mathk")[0x2e0 / 16];
+    assert_eq!(corpus.name, "iadd3_x_noimm__RUR_RUR");
+    let produced = became_one(&result, "mathk", 0x2e0);
+    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
+    assert_eq!(field(produced, "xmode"), 1);
+    assert_eq!(field(produced, "Rd"), 11, "the plain destination passes through");
+    assert_eq!(field(produced, "Ra"), 5, "the plain source passes through");
+    assert_eq!(field(produced, "Rc"), 255);
+    let home = field(produced, "Rb");
+    assert_ne!(home, 0, "the uniform register fell to R0");
+    assert_ne!(home, 255);
+}
+
+/// The divergence barriers: the Maxwell SSY, SYNC and the corpus NOP the BMOV clear lowers
+/// to, against the native words (warp_sum61: `SSY `(.L_x_0)` = 0xe290000008000000 at 0x0018,
+/// `SYNC` = 0xf0f800000007000f at 0x0098, `NOP` = 0x50b0000000070f00 at 0x0148). The SSY's
+/// target rides item.target and the finish pass rewrites its sImm (found through the SM61
+/// tables' RSImm type), so the test compares the word with the sImm cleared and checks the
+/// target landed: the raw field counts words of 4 bytes, as the native's 128 does.
+#[test]
+fn the_barrier_words_are_the_native_ones() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "warp_sum").is_none());
+    let find = |name: &str| {
+        sources(CORPUS_129, "warp_sum")
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == name)
+            .map(|(k, _)| 16 * k)
+            .unwrap_or_else(|| panic!("warp_sum has no {name}"))
+    };
+    // the SSY: the same base as the native, the target in words of four bytes.
+    let ssy_at = find("bssy_");
+    let produced = became_one(&result, "warp_sum", ssy_at);
+    assert_eq!(decode(produced).name, "SSY", "0x{produced:016x}");
+    let native_ssy = 0xe290000008000000u64; // warp_sum61 0x0018
+    assert_eq!(
+        field(native_ssy, "sImm"),
+        128,
+        "the native's raw field: 128 words of 4 bytes"
+    );
+    assert_eq!(
+        clear(produced, "sImm"),
+        clear(native_ssy, "sImm"),
+        "the SSY word without its target"
+    );
+    assert_ne!(field(produced, "sImm"), 0, "the target landed");
+
+    // the SYNC: the native word itself, unmodified.
+    let sync_at = find("bsync_");
+    assert_eq!(became_one(&result, "warp_sum", sync_at), 0xf0f800000007000f);
+
+    // the barrier-state clear: the native NOP the pairing emits (the native build of the
+    // same source has no BMOV at all - it is only a NOP keeping the instruction count).
+    let bmov_at = find("bmov_clear__Rd");
+    assert_eq!(became_one(&result, "warp_sum", bmov_at), 0x50b0000000070f00);
+    assert_eq!(
+        decode(0x50b0000000070f00).name,
+        "NOP",
+        "the native NOP (warp_sum61 0x0148)"
+    );
+}
+
+// ---- the MUFU function selection (BUG) -------------------------------------------------------------
+
+/// The MUFU lowering: the Maxwell MUFU selects the function with the MufuOp field (the
+/// description's `MufuOp COS, SIN, EX2, LG2, RCP, RSQ, RCP64H, RSQ64H, SQRT` - 0..8), and
+/// mathk of the 12.9 corpus carries three MUFU words (EX2 at 0x970, SQRT at 0x9b0, RCP at
+/// 0xb50). `lower_mufu` masks its template base with 0xffffff0000ffff00, which clears bits
+/// [32-47] where the op lives, and the base carries none - so every MUFU comes out as op 0
+/// (COS). The native anchors (mufu61.cubin, built from mufu.cu under the anchors directory;
+/// mathk61 carries the same source's own words): EX2 = 0x5080000000270807 (MufuOp 2), RCP =
+/// 0x5080000000470005 (MufuOp 4). No anchor word carries MufuOp 8 (precise sqrtf lowers to
+/// a CAL slowpath natively; the description's enum names SQRT = 8). Un-ignored, the first
+/// assertion fails: produced 0x5080000000000707 (MufuOp 0) against the native EX2 form
+/// 0x5080000000270707 (the corpus's registers Rd=7, Ra=7).
+#[test]
+#[ignore = "BUG: the MUFU lowering drops the function selection. mathk 0x970 (MUFU.EX2, mufuop=2) produced 0x5080000000000707 (MufuOp=0 = COS) where the native form is 0x5080000000270707 (MufuOp=2, the mufu61 anchor 0x5080000000270807 with the corpus's registers); mathk 0xb50 (MUFU.RCP, mufuop=4) produced 0x5080000000000606 against the native 0x5080000000470606 (MufuOp=4, mufu61 0x5080000000470005); mathk 0x9b0 (MUFU.SQRT, mufuop=8) produced 0x5080000000000a0a against the description's SQRT=8 form (no anchor word: native precise sqrtf goes to a CAL slowpath). The differing field is MufuOp at bits [32-38], which lower_mufu's mask 0xffffff0000ffff00 clears; the single MUFU template base cannot carry the op - the lowering must move the Turing mufuop into it."]
+fn the_mufu_words_carry_the_function_selection_the_native_has() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    // EX2: the native anchor 0x5080000000270807 (Rd=7, Ra=8) with the corpus's registers.
+    let produced = became_one(&result, "mathk", 0x970);
+    assert_eq!(decode(produced).name, "MUFU", "0x{produced:016x}");
+    assert_eq!(field(produced, "Rd"), 7);
+    assert_eq!(field(produced, "Ra"), 7, "the source register");
+    same_but(produced, 0x5080000000270807, &[("Rd", 7, 7), ("Ra", 7, 8)]);
+    // RCP: the native anchor 0x5080000000470005 with the corpus's registers (Rd=6, Ra=6).
+    let produced = became_one(&result, "mathk", 0xb50);
+    same_but(produced, 0x5080000000470005, &[("Rd", 6, 5), ("Ra", 6, 0)]);
+}
