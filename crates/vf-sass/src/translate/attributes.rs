@@ -129,3 +129,42 @@ pub(super) fn strip_attrs_by_kind(data: &[u8], drop: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// The parameter-bank offset a driver of `target_sm` accepts in attribute 0x0a
+/// (EIATTR_PARAM_CBANK), or `None` where the attribute keeps the source's word: the attribute
+/// tells the driver where in `c[0x0]` the kernel parameters sit, a fixed place per generation -
+/// Maxwell (sm_61) keeps them at 0x140, the Turing source (sm_75) carries 0x160.
+pub(super) fn param_cbank_offset(target_sm: u32) -> Option<u16> {
+    match target_sm {
+        61 => Some(0x140),
+        _ => None,
+    }
+}
+
+/// The parameter-bank offset of every attribute 0x0a becomes `target_sm`'s. The attribute is
+/// copied from the source image with the code rewritten around it, and the driver of the target
+/// refuses every function lookup of an image that declares the source's offset: on a GTX 1070
+/// (R580), the translated k_basic answered 801 (CUDA_ERROR_NOT_SUPPORTED) to all seven lookups
+/// with the sm_75 word 0x160, and 0 to all seven with 0x140 (the bisect variants 0x120, 0x150
+/// and 0x180 were refused likewise). Only the recorded shape is rewritten - format 4 of twelve
+/// bytes: the kind, the symbol index, then the word that pairs the offset with the bank index
+/// 0x1c - so a shape this does not know is left as it came, for its kernel to be refused at the
+/// lookup, not mis-patched.
+pub(super) fn retarget_param_cbank(data: &[u8], target_sm: u32) -> Vec<u8> {
+    let Some(offset) = param_cbank_offset(target_sm) else {
+        return data.to_vec();
+    };
+    let mut out = data.to_vec();
+    let mut pos = 0;
+    while pos + 4 <= out.len() {
+        let fmt = out[pos];
+        let attr = out[pos + 1];
+        let val = u16::from_le_bytes(out[pos + 2..pos + 4].try_into().unwrap()) as usize;
+        let size = if fmt == 4 { 4 + val } else { 4 };
+        if fmt == 4 && attr == 0x0a && size == 12 {
+            out[pos + 8..pos + 10].copy_from_slice(&offset.to_le_bytes());
+        }
+        pos += size;
+    }
+    out
+}

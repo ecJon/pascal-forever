@@ -8,7 +8,9 @@ use crate::decode::Decoder;
 use crate::elf::Elf;
 use crate::generated::special::*;
 
-use super::attributes::{check_attributes, find_exits, rewrite_attributes, strip_attributes, strip_attrs_by_kind};
+use super::attributes::{
+    check_attributes, find_exits, retarget_param_cbank, rewrite_attributes, strip_attributes, strip_attrs_by_kind,
+};
 use super::borrowed::Borrowed;
 use super::context::{Predicates, entries, stand_ins};
 use super::function::{follow, translate_function};
@@ -1167,7 +1169,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 s.data.clear();
                 s.size = 0;
             } else if s.name.starts_with(".nv.info") {
-                s.data = strip_attrs_by_kind(&s.data, &[0x5f, 0x66]);
+                s.data = retarget_param_cbank(&strip_attrs_by_kind(&s.data, &[0x5f, 0x66]), target_sm);
             }
         }
     } else {

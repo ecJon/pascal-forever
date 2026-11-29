@@ -1609,6 +1609,73 @@ fn the_retag_names_the_target_architecture() {
     }
 }
 
+/// The (section, offset, bank) of every attribute 0x0a (EIATTR_PARAM_CBANK) the image carries.
+fn param_cbank_of(data: &[u8]) -> Vec<(String, u16, u16)> {
+    let e = crate::elf::Elf::parse(data).unwrap();
+    let mut found = Vec::new();
+    for s in &e.sections {
+        if !s.name.starts_with(".nv.info") {
+            continue;
+        }
+        let d = &s.data;
+        let mut pos = 0;
+        while pos + 4 <= d.len() {
+            let fmt = d[pos];
+            let attr = d[pos + 1];
+            let val = u16::from_le_bytes(d[pos + 2..pos + 4].try_into().unwrap()) as usize;
+            let size = if fmt == 4 { 4 + val } else { 4 };
+            if fmt == 4 && attr == 0x0a && size == 12 {
+                let offset = u16::from_le_bytes(d[pos + 8..pos + 10].try_into().unwrap());
+                let bank = u16::from_le_bytes(d[pos + 10..pos + 12].try_into().unwrap());
+                found.push((s.name.clone(), offset, bank));
+            }
+            pos += size;
+        }
+    }
+    found
+}
+
+/// The retag moves the parameter-bank offset (attribute 0x0a, EIATTR_PARAM_CBANK) to the
+/// target's: the attribute comes along from the source image with the code rewritten around it,
+/// and the driver of the target refuses every function lookup of an image that declares the
+/// source's place for the kernel parameters (on a GTX 1070, R580: 801 to all seven lookups of
+/// the translated k_basic with the sm_75 word 0x160; the sm_61 driver takes only Maxwell's
+/// 0x140 - the bisect's variants 0x120, 0x150 and 0x180 were refused likewise). The sm_70
+/// output keeps the source's word, as the Volta driver expects it there too.
+#[test]
+fn the_param_bank_offset_follows_the_target() {
+    let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    // The premise: the sm_75 source names Maxwell's offset, so every kernel of the output
+    // carries a word to move (all seven of k_basic do, refused ones included - the driver
+    // visits the attribute at the lookup of each).
+    let from = param_cbank_of(original);
+    assert_eq!(from.len(), 7, "the source's attributes 0x0a: {from:#?}");
+    assert!(
+        from.iter().all(|(_, offset, _)| *offset == 0x160),
+        "the source's parameter-bank offsets: {from:#?}"
+    );
+    for (target_sm, offset) in [(61u32, 0x140u16), (70, 0x160)] {
+        let opts = Options {
+            target_sm,
+            ..Options::default()
+        };
+        let result = translate_with_options(original, false, &opts).unwrap();
+        let found = param_cbank_of(&result.bytes);
+        assert_eq!(found.len(), 7, "the output's attributes 0x0a for sm_{target_sm}");
+        assert!(
+            found.iter().all(|(_, at, _)| *at == offset),
+            "the parameter-bank offsets of the sm_{target_sm} output: {found:#?}"
+        );
+        // The bank index half of the word is the kernel's own (0x14 or 0x1c across k_basic):
+        // it comes along as it was.
+        assert_eq!(
+            found.iter().map(|(_, _, bank)| *bank).collect::<Vec<_>>(),
+            from.iter().map(|(_, _, bank)| *bank).collect::<Vec<_>>(),
+            "the bank indexes for sm_{target_sm}"
+        );
+    }
+}
+
 /// A target the translator has no tables for is refused, not translated to something else.
 #[test]
 fn an_unknown_target_is_refused() {
