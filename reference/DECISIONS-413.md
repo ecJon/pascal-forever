@@ -286,3 +286,11 @@ STG.E.64 [R4], R2                   ; 存 lo(R2):hi(R3)
 
 - **iadd3_x_noimm__RRR_RRR 降低**:消费词(`IADD3 R9, RZ, R9, RZ` 带 X 进位入)→ Maxwell IADD3 同类直装(assemble_sm61,xmode=1)——Maxwell IADD3 类自带 xmode/writeCC(原生 IADD3.RS 同类);Ra=Rc=RZ 的进位加词直译,宽形走 iadd3_noimm 规则。**待查**:进位链的生产者(iadd3_noimm 规则词)是否带 writeCC=1——Maxwell 进位模型 = 生产者 writeCC 写 CC 标志、消费者 xmode 读——若规则词 writeCC=0 则进位读旧标志(下一轮先核,涉及进位链正确性)。
 - **mathk 状态**:过 imad_wide、isetp-imm、iadd3-x——现钉**漏斗移位**(SHF 双寄存器形,S64 漏斗的 SHF 寄存器角色校准,stage-two 定性项,与 dbl 的 S64 漏斗同源)。
+
+### 漏斗移位的校准真相(本轮采齐,下一轮的入口)
+
+mathk 的四个 SHF RRR 词分两形:
+- **LEFT 低字形**(@0x4c0/0x540:Ra 实、Rc=RZ、hilo=0):(Ra:0) << Rb——现有 plain-shift 路径已按 (Ra<<amount) 正确服务;
+- **RIGHT .HI 高字形**(@0x4e0/0x550:Ra=RZ、Rc=被移值、hilo=1):64 位右移的高字 = Rc >> Rb(S64 带符号为算术移)。
+- **Maxwell SHF_R_reg 的角色是漏斗的**(Ra=低位、Rc=顶部流入的高位源——原生 mathk61 锚 `SHF.L R6, R9, 0x2, R5` = 0x36f8028000270906 钉死:Rd=(Ra:Rc)<<amount)——**不是** .HI 形的"被移值"角色。
+- ** lowering 路径**:.HI 词 = Rc 的**寄存器移量普通右移**(现有 lower_shift_imm 只收立即数移量——需寄存器移量形;Maxwell SHR 类的寄存器 B 形待锚);真漏斗(两半实)走 SHF_L_reg/SHF_R_reg 直装。
