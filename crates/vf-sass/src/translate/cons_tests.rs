@@ -356,3 +356,81 @@ fn the_exits_keep_their_guards() {
         assert_eq!(pg, want_pg, "{} lost its guard: 0x{produced:016x}", what);
     }
 }
+
+/// The pre-computed const-bank rules carry the parameter shift (conv 8) on the address
+/// half of the ConstBankAddress2 move: the Turing words read the kernel parameters at
+/// c[0x0][0x160..] (nvdisasm on this corpus: saxpy 0x40's isetp carries Sb_addr 94 words
+/// = 0x178 bytes, histo 0x40's 92 words = 0x170), the Maxwell at 0x140 - the raw move
+/// would have every executed kernel read its parameters 0x20 bytes off. The produced
+/// Const_ISETP words carry the address 8 words lower and are the pre-fix words with only
+/// that field moved (the immConstOffset at [20-38], the anchors' field positions).
+#[test]
+fn the_const_bank_rules_shift_the_parameter_area() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let idx = find_rule_61("isetp__RCR_RCR", "Const_ISETP").expect("the const isetp rule is pre-computed");
+    let reg = |u: u32| Some(100 + u);
+    let record = |section: &str, at: u64| {
+        let bytes = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+        let image = crate::elf::Elf::parse(bytes).unwrap();
+        let mut base = 0u64;
+        for s in &image.sections {
+            if s.name == section {
+                base = s.offset;
+                break;
+            }
+        }
+        u128::from_le_bytes(
+            bytes[(base + at) as usize..(base + at) as usize + 16]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    // saxpy 0x40: Sb_addr 94 words = 0x178 bytes -> 86 words = 0x158 bytes (0x178 - 0x20)
+    let produced = match apply_61(idx, record(".text.saxpy", 0x40), &reg, &Some) {
+        Applied::Word(w) => w,
+        other => panic!("the saxpy isetp did not apply: {other:?}"),
+    };
+    let produced = produced as u64;
+    assert_eq!(
+        (produced >> 20) & 0x7ffff,
+        86,
+        "saxpy's c[0x0][0x178] must come out c[0x0][0x158]: 0x{produced:016x}"
+    );
+    assert_eq!(produced, 0x4b6c080005670438, "only the address field moved");
+    // histo 0x40: Sb_addr 92 words = 0x170 bytes -> 84 words = 0x154 bytes
+    let produced = match apply_61(idx, record(".text.histo", 0x40), &reg, &Some) {
+        Applied::Word(w) => w,
+        other => panic!("the histo isetp did not apply: {other:?}"),
+    };
+    let produced = produced as u64;
+    assert_eq!(
+        (produced >> 20) & 0x7ffff,
+        84,
+        "histo's c[0x0][0x170] must come out c[0x0][0x154]: 0x{produced:016x}"
+    );
+    // Below the parameter area the address passes as it is: the system area is the two
+    // generations' shared one (the native Maxwell reads blockDim at c[0x0][0x8], where
+    // the Turing words read it too). The saxpy record with its address patched to the
+    // boundary and below - through the rule's own addr field id (the conv-8 move's second
+    // half: the generator emits the bank half first, the addr half second).
+    let r = crate::generated::pascal::SM61_RULES[idx];
+    let conv8: Vec<u16> = crate::generated::pascal::SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize]
+        .iter()
+        .filter(|&&(_, _, c)| c == 8)
+        .map(|&(s, _, _)| s)
+        .collect();
+    assert_eq!(conv8.len(), 2, "the const-bank move's two halves carry the conv");
+    let addr_fid = conv8[1];
+    let patch = |word: u128, addr: u64| crate::field::put61(addr_fid, word, addr);
+    for (addr, want, what) in [
+        (2u64, 2u64, "c[0x0][0x8], the system area"),
+        (87, 87, "c[0x0][0x15c], the word below the area"),
+        (88, 80, "c[0x0][0x160], the area's first word"),
+    ] {
+        let produced = match apply_61(idx, patch(record(".text.saxpy", 0x40), addr), &reg, &Some) {
+            Applied::Word(w) => w,
+            other => panic!("{what}: the patched isetp did not apply: {other:?}"),
+        };
+        assert_eq!(((produced as u64 >> 20) & 0x7ffff), want, "{what}: 0x{produced:016x}");
+    }
+}

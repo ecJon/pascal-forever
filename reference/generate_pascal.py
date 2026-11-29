@@ -603,6 +603,44 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         # keep the Turing INVALID0 (0) refusing
                         r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fid]
                         r['allowed'].append((fid, [1, 2, 3, 4, 5, 6, 7]))
+                    # The parameter bank: the Turing words read the kernel parameters at
+                    # c[0x0][0x160..] (nvdisasm on the corpus: saxpy's isetp carries
+                    # Sb_addr 94 words = 0x178 bytes), the Maxwell at c[0x0][0x140..]
+                    # (the native sm_61 anchors; the G1 bisect: the sm_61 driver takes
+                    # 0x140 in EIATTR_PARAM_CBANK and refuses the sm_75 0x160 with 801).
+                    # The raw move would have every executed kernel read its parameters
+                    # 0x20 bytes off. The ConstBankAddress2 move takes conv 8 (the param
+                    # shift: a value of 0x58 words = 0x160 bytes or above shifts down 8
+                    # words = 0x20 bytes; below is the system area, which the two
+                    # generations share - the native Maxwell reads blockDim at
+                    # c[0x0][0x8], where the Turing words read it too). The conv rides
+                    # both halves of the move (the bank's values are all far below the
+                    # area and pass unchanged); it cannot see the bank, but the corpora's
+                    # words of another bank (dbl's DFMA c[0x2][0x0], mathk's c[0x2] and
+                    # the uldc's c[0x4]) all read below the area and pass - a word of
+                    # another bank inside the window is unobserved, and the hand
+                    # lowerings keep such banks raw through cbank_addr61's bank argument
+                    # (the translator's pascal.rs, the shared implementation).
+                    if any(k2.startswith('ConstBankAddress2(') for k2 in sb_keys):
+                        for kk, (fields, kind, op) in sa.items():
+                            if not kk.startswith('ConstBankAddress2(') or kk in r['dropped']:
+                                continue
+                            inner = kk[kk.find('(') + 1:kk.rfind(')')]
+                            parts = [p.strip() for p in inner.split(',')]
+                            bank_i = next(i for i, p in enumerate(parts) if p.endswith('_bank'))
+                            addr_i = next(i for i, p in enumerate(parts) if p.endswith('_addr'))
+                            bank_fid = fc.add(fields[bank_i])
+                            addr_fid = fc.add(fields[addr_i])
+                            lst = []
+                            found = False
+                            for s, dst, c in r['moves']:
+                                if len(s) == 2 and set(s) == {bank_fid, addr_fid}:
+                                    lst.append((s, dst, 8))
+                                    found = True
+                                else:
+                                    lst.append((s, dst, c))
+                            if found:
+                                r['moves'] = lst
                     strategy = tag + ''.join('+' + n for n in notes)
                     return [r], strategy or 'stock'
                 # The probe mirrors analyze_rule's construction exactly (the reg_relax
