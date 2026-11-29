@@ -206,8 +206,8 @@ pub fn capability_sm(text: &str) -> Option<u32> {
 
 /// The capability that `value`, a value of `VF_CAPABILITY`, asks the programs to be told, as an
 /// SM number: `Ok(None)` for an empty value; `Err`, with what to say, for a value that is not a
-/// compute capability written `<major>.<minor>` and for one below the 7.0 of the GPU, which are
-/// not used.
+/// compute capability written `<major>.<minor>`, and for one below the 7.0 of the GPU that is
+/// not the 6.1 of the Pascal device this branch targets, which are not used.
 pub fn capability_from(value: &str) -> Result<Option<u32>, String> {
     if value.trim().is_empty() {
         return Ok(None);
@@ -216,8 +216,11 @@ pub fn capability_from(value: &str) -> Result<Option<u32>, String> {
         None => Err(format!(
             "VF_CAPABILITY={value} is not a compute capability (<major>.<minor>, such as 8.0): it is not used"
         )),
+        // The capability of the Pascal device this branch targets: told as it is, so that a
+        // program picks the device's own variants.
+        Some(61) => Ok(Some(61)),
         Some(sm) if sm < 70 => Err(format!(
-            "VF_CAPABILITY={value} is below the 7.0 of the GPU: it is not used"
+            "VF_CAPABILITY={value} is below the 7.0 of the GPU, and not the 6.1 of a Pascal device: it is not used"
         )),
         Some(sm) => Ok(Some(sm)),
     }
@@ -1769,6 +1772,24 @@ mod tests {
         assert!(err.contains("not used"), "{err}");
     }
 
+    /// VF_CAPABILITY=6.1 is the capability of the Pascal device the branch targets, and is
+    /// told as it is; capabilities of devices the layer cannot be are refused with what to
+    /// say, and the rest pass.
+    #[test]
+    fn the_pascal_capability_is_accepted_and_earlier_ones_are_not() {
+        assert_eq!(capability_from("6.1"), Ok(Some(61)));
+        assert_eq!(capability_from(" 6.1 "), Ok(Some(61)));
+        assert_eq!(capability_from(""), Ok(None));
+        let err = capability_from("6.0").unwrap_err();
+        assert!(err.contains("6.1"), "{err}");
+        assert!(capability_from("5.0").is_err());
+        assert_eq!(capability_from("7.0"), Ok(Some(70)));
+        assert_eq!(capability_from("7.5"), Ok(Some(75)));
+        assert_eq!(capability_from("8.0"), Ok(Some(80)));
+        let err = capability_from("80").unwrap_err();
+        assert!(err.contains("not a compute capability"), "{err}");
+    }
+
     /// A policy on a Pascal device translates for it: the translation's target_sm follows
     /// device_sm, and the gate admits the device where it admitted only a V100 before.
     #[test]
@@ -2226,7 +2247,7 @@ mod tests {
                 "{said}"
             );
         }
-        for value in ["6.1", "0.0"] {
+        for value in ["0.0"] {
             let said = capability_from(value).unwrap_err();
             assert!(said.contains("below the 7.0 of the GPU"), "{said}");
         }
