@@ -176,3 +176,17 @@ Pv-PT 约束;iadd3_noimm 两行;cw→CWMode 别名。**histo 全函数通过**(�
 
 **剩余**(每块已知路):ushf 漏斗移位语义(SHF_R/L_reg 操作数角色待校准)、
 half_dot 的 hmul2(半算术两步)、bmov、ffma/PSignFFMA、LDG 修饰值 → G1 复测。
+
+### 2026-11-29(续):常量移位族 + BAR 落地
+
+**已通**:`lower_shift_imm` 统一 shf/ushf 常量移位(编译器配对法立语义,三锚验证:
+`SHR.U32 R4, R4, 0x1`、`SHL R4, R0, 0x2`、带符号位的 `SHR R6, R0, 0x1f`);bar__SYNC→
+BAR_Sync(Sb/Sc 钉 0,非 0 apply 时拒绝);iadd3_noimm bank 形。**Maxwell SHF_R_imm
+校准数据已采**(dbl 的 S64 漏斗移位的原生配对词 0x38f805e000770606)。
+
+**剩余**(2 kernel 全函数通过:dbl、histo):dbl 的 S64 漏斗(Turing Rc=0xfd 描述符
+待解)、warp_sum/mathk 的 bmov、block_sum 的 S64 漏斗、half_dot 的 hmul2、saxpy 的
+ffma(PSignFFMA function 步)、dbl 的 LDG 修饰值。
+
+**下一步**:S64 漏斗(Turing Rc 描述符 + Maxwell maxshift)→ bmov 族 → ffma function
+步容忍 → LDG 修饰值 → hmul2 → G1 复测(1070 实机对照)。
