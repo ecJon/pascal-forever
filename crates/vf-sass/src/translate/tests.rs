@@ -1659,13 +1659,19 @@ fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
 }
 
 #[test]
-fn the_cuda_13_corpus_translates_five_kernels_and_refuses_the_rest_documented() {
-    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. dbl and mathk call nvcc's
-    // slow-path division (a CALL, which the sm_61 tables do not carry).
+fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
+    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. Since the "same" fast path
+    // stopped passing raw Turing words through on this target, four of the seven kernels
+    // translate (saxpy, warp_sum, histo, block_sum - the SHFL family's rules carry
+    // warp_sum's shuffles). mathk stops at the immediate FMUL, dbl at the immediate DFMA
+    // (the rule row the generator drops - `the_dfma_immediate_rule_is_absent_and_
+    // unanchored`), half_dot at the half multiply: the rules-sm61 table pairs none of
+    // them (the CALLs of nvcc's slow-path division sit behind those records in this
+    // build and are not reached).
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
-        5,
-        &["call_rel__RIR"],
+        4,
+        &["fmul__RIR_RI", "dfma__RRsI_RRI", "hmul2__RR"],
     );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
@@ -1677,13 +1683,16 @@ fn the_cuda_13_corpus_translates_five_kernels_and_refuses_the_rest_documented() 
 }
 
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
-/// mathk stops at the immediate FFMA - no rule pairs it with the Maxwell FFMA32I yet.
+/// Since the "same" fast path stopped passing raw Turing words through on this target,
+/// four of the seven kernels translate: mathk stops at the immediate FMUL, dbl at the
+/// immediate-carry three-input add, half_dot at the half multiply - the rules-sm61 table
+/// pairs none of them yet.
 #[test]
-fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
+fn the_cuda_12_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
-        6,
-        &["ffma__RRI_RRI"],
+        4,
+        &["fmul__RIR_RI", "iadd3_x_imm__RIR_RIR", "hmul2__RR"],
     );
 }
 

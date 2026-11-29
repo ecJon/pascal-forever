@@ -284,12 +284,15 @@ const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.
 
 /// mathk of the 12.9 corpus with the classes its sm_61 rules do not pair yet replaced by
 /// records that translate (word-level tests do not care what the patched instructions
-/// compute): the immediate FFMAs take a register-FFMA record (mathk 0x980), the immediate
-/// float adds a register-fadd record (mathk 0xed0), the f2f downconvert whose rule word
-/// fails the sm_61 decode (the ignored test below) and the two LEA records of the epilogue
-/// take a mov__RI record (mathk 0x810). This is the only way to see the produced words of
-/// the lowerings late in the function: a refused kernel's code is a trap, so nothing of it
-/// reaches the output.
+/// compute): the immediate FFMAs (both classes) take a register-FFMA record (mathk 0x980),
+/// the immediate float adds a register-fadd record (mathk 0xed0), the immediate FMUL the
+/// register-fmul record (mathk 0x820), and the f2f downconvert whose rule word fails the
+/// sm_61 decode, the two LEA records of the epilogue, the two FSELs and the immediate SEL
+/// take a mov__RI record (mathk 0x810). Most of these classes rode the "same" fast path
+/// before it stopped passing Turing words through on this target (the ignored BUG test
+/// below); the rules-sm61 table has no row for them and no native anchor calibrates one.
+/// This is the only way to see the produced words of the lowerings late in the function:
+/// a refused kernel's code is a trap, so nothing of it reaches the output.
 fn patched_mathk() -> Vec<u8> {
     let src = sources(CORPUS_129, "mathk");
     let records = records(CORPUS_129, "mathk");
@@ -299,12 +302,20 @@ fn patched_mathk() -> Vec<u8> {
     assert_eq!(src[0xed0 / 16].name, "fadd__RRR_RR");
     let mov_donor = records[0x810 / 16];
     assert_eq!(src[0x810 / 16].name, "mov__RI");
+    let fmul_donor = records[0x820 / 16];
+    assert_eq!(src[0x820 / 16].name, "fmul__RRR_RR");
     let mut new: Vec<(usize, u128)> = Vec::new();
     for (k, d) in src.iter().enumerate() {
         let donor = match d.name {
-            "ffma__RRI_RRI" => Some(ffma_donor),
+            "ffma__RRI_RRI" | "ffma__RIR_RIR" => Some(ffma_donor),
             "fadd__RRI_RI" => Some(fadd_donor),
-            "f2f_f64_downconvert__RRR_RRR" | "lea_lo_noimm__RCR_RCR" | "lea_hi_noimm_x__RCR_RCR" => Some(mov_donor),
+            "fmul__RIR_RI" => Some(fmul_donor),
+            "f2f_f64_downconvert__RRR_RRR"
+            | "lea_lo_noimm__RCR_RCR"
+            | "lea_hi_noimm_x__RCR_RCR"
+            | "fsel__RRR_RRR"
+            | "fsel__RIR_RIR"
+            | "sel__RuIR_RIR" => Some(mov_donor),
             _ => None,
         };
         if let Some(donor) = donor {
@@ -312,6 +323,44 @@ fn patched_mathk() -> Vec<u8> {
         }
     }
     patched(CORPUS_129, "mathk", &new)
+}
+
+/// dbl of the 12.9 corpus with the three classes its sm_61 rules do not pair (the
+/// immediate-carry three-input add `iadd3_x_imm__RIR_RIR`, the immediate DFMA whose rule
+/// row the generator drops, the immediate DMUL) replaced by dbl's own mov__RI record
+/// (0x60). All three rode the "same" fast path before it stopped passing Turing words
+/// through on this target; `the_dfma_immediate_rule_is_absent_and_unanchored` pins that
+/// the Imm_DFMA rule stays absent, so the records refuse rather than mistranslate.
+fn patched_dbl() -> Vec<u8> {
+    let src = sources(CORPUS_129, "dbl");
+    let records = records(CORPUS_129, "dbl");
+    let mov_donor = records[0x60 / 16];
+    assert_eq!(src[0x60 / 16].name, "mov__RI");
+    let mut new: Vec<(usize, u128)> = Vec::new();
+    for (k, d) in src.iter().enumerate() {
+        if matches!(d.name, "iadd3_x_imm__RIR_RIR" | "dfma__RRsI_RRI" | "dmul__RsIR_RI") {
+            new.push((16 * k, mov_donor));
+        }
+    }
+    patched(CORPUS_129, "dbl", &new)
+}
+
+/// half_dot of the 12.9 corpus with its `hmul2__RR` record (0x120 - the one the "same"
+/// fast path used to pass through; the sm_61 rules pair no half-multiply) replaced by
+/// dbl's mov__RI record, so the kernel translates and the records behind it keep being
+/// reachable for the word-level tests.
+fn patched_half_dot() -> Vec<u8> {
+    let src = sources(CORPUS_129, "half_dot");
+    let dbl = records(CORPUS_129, "dbl");
+    let mov_donor = dbl[0x60 / 16];
+    let mut new: Vec<(usize, u128)> = Vec::new();
+    for (k, d) in src.iter().enumerate() {
+        if d.name == "hmul2__RR" {
+            new.push((16 * k, mov_donor));
+        }
+    }
+    assert_eq!(new.len(), 1, "half_dot carries one hmul2__RR record");
+    patched(CORPUS_129, "half_dot", &new)
 }
 
 // ---- the shifts (pascal.rs's lower_shift_reg, lower_shift_imm, lower_shf_s64; the
@@ -475,7 +524,7 @@ fn the_register_amount_left_shifts_come_out_as_the_anchored_shf_l_reg_roles() {
 /// sides - the anchor pins it.
 #[test]
 fn the_immediate_right_funnel_low_word_reproduces_the_native_anchor() {
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_dbl());
     assert!(refusal(&result, "dbl").is_none(), "dbl translates on the 12.9 corpus");
 
     let produced = became_one(&result, "dbl", 0x190);
@@ -515,12 +564,13 @@ fn the_unsigned_funnel_form_takes_the_signed_clamp_below_32() {
     // from 32 up fills with zeros where the signed one fills with the high word's sign - the
     // anchored class has no native word for it). dbl 0x190 is the signed fmt 0; patched to
     // the unsigned fmt 3 with Sb 40 it must refuse.
+    let base = patched_dbl();
     let bytes = patched(
-        CORPUS_129,
+        &base,
         "dbl",
         &[(
             0x190,
-            with_operand(CORPUS_129, "dbl", 0x190, "fmt", 3).set_bit(0x190, "Sb", 40),
+            with_operand(&base, "dbl", 0x190, "fmt", 3).set_bit(0x190, "Sb", 40),
         )],
     );
     let result = pascal(&bytes);
@@ -677,7 +727,7 @@ fn the_i2f_words_carry_the_fixed_bits_the_native_anchors_name() {
     same_but(produced, 0x5cb8000000672a07, &[("Rd", 7, 7), ("Rb", 9, 6)]);
 
     // half_dot 0x0f0: i2f__Rb_32b Rd=7 Rb=7 (the anchor's own registers are Rb=6).
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_half_dot());
     let produced = became_one(&result, "half_dot", 0x0f0);
     same_but(produced, 0x5cb8000000672a07, &[("Rb", 7, 6)]);
 }
@@ -703,7 +753,7 @@ fn the_dadd_rule_moves_the_turing_rc_into_the_maxwell_rb() {
     assert_eq!(decode(anchor).name, "DADD", "the dbl61 anchor");
     same_but(out, anchor, &[("Rd", 4, 2), ("Ra", 4, 8), ("Rb", 6, 2)]);
     // the produced word is what the translation of dbl carries at that offset:
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_dbl());
     assert_eq!(became_one(&result, "dbl", 0x240), out);
 }
 
@@ -724,7 +774,7 @@ fn the_dfma_const_rule_moves_the_turing_rc_into_the_maxwell_rb() {
     assert_eq!(field(anchor, "constBank"), 2, "the bank word c[0x2][0x0]");
     same_but(out, anchor, &[("Rd", 4, 6), ("Ra", 2, 2), ("Rb", 4, 2)]);
     // the produced word is what the translation of dbl carries at that offset:
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_dbl());
     assert_eq!(became_one(&result, "dbl", 0x220), out);
 }
 
@@ -1034,7 +1084,7 @@ fn the_signed_wide_chain_assembles_the_native_signed_words() {
 /// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
 #[test]
 fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
-    let result = pascal(CORPUS_129);
+    let result = pascal(&patched_dbl());
     assert!(refusal(&result, "dbl").is_none());
     let got = became(&result, "dbl", 0xd0);
     assert_eq!(got.len(), 9, "MOV32I + the eight chain words: {got:#018x?}");

@@ -21,8 +21,18 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     let w = d.word;
     let name = d.name;
 
-    // 1. Already an sm_70 instruction with no uniform operands
-    if ctx.dec70.decode(w).is_some()
+    // 1. Already an sm_70 instruction with no uniform operands. A word rides only when
+    // the target decoder names it the class the source decoder named: on the Volta
+    // target the two ISA tables share the encodings. The Pascal target's sm_61 tables
+    // share none - a Turing word whose low bits "decode" there names some other class
+    // (warp_sum's shfl words came out as FADD32I, dbl's IMAD.WIDE as an LD), so on sm_61
+    // the fast path never passes a word through: every record takes its rule or lowering
+    // below, and what has neither refuses.
+    let rides = match ctx.dec70.decode(w) {
+        Some(t) => ctx.target_sm != 61 || t.name == name,
+        None => false,
+    };
+    if rides
         && !d.reads.iter().any(|&(l, _, _)| l == LETTER_U || l == LETTER_Q)
         && !d.writes.iter().any(|&(l, _)| l == LETTER_U || l == LETTER_Q)
     {
