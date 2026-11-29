@@ -749,19 +749,30 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0);
             return Ok(vec![Item::new(w as u128, i, "umov->MOV32I 0", true)]);
         }
-        // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell FADD32I carries
-        // the float bits directly - the anchor-verified base in lower_fadd_imm. The
-        // modifiers read off the source word's own bit positions (the corpus words carry
-        // 0; the enums the float rules already transfer).
+        // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell pairing picks
+        // Imm_FADD for the floats its low-12-bit-truncating immediate carries exactly,
+        // FADD32I for the rest - the anchor-verified forms in lower_fadd_imm. The
+        // modifiers read off the source word's own bit positions; FADD32I has no rounding
+        // or SAT field, so those refuse on it.
         if name == "fadd__RRI_RI" {
+            let imm = d.op_or(OP_SC, 0) as u32;
+            let rnd = ((d.word >> 78) & 3) as u64;
+            let sat = ((d.word >> 77) & 1) as u64;
+            if imm & 0xfff != 0 && (rnd != 0 || sat != 0) {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} rounds or saturates a float the FADD32I form has no field for",
+                    d.name,
+                    16 * i
+                )));
+            }
             let w = super::pascal::lower_fadd_imm(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
                 d.op_or(OP_PG, 7),
-                d.op_or(OP_SC, 0) as u32,
+                imm,
                 ((d.word >> 80) & 1) as u64,
-                ((d.word >> 78) & 3) as u64,
-                ((d.word >> 77) & 1) as u64,
+                rnd,
+                sat,
                 ((d.word >> 72) & 1) as u64,
                 ((d.word >> 73) & 1) as u64,
             );

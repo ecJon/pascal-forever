@@ -285,24 +285,44 @@ pub fn shf_fmt_signed(fmt: u32) -> Option<bool> {
     }
 }
 
-/// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the Maxwell
-/// FADD32I carries the float bits directly at [20-51]. The anchors: `FADD R8, R7, 1.0` =
-/// 0x3858003f80070708 (plain) and `FADD R7, |R2|, 1.0` = 0x3858403f80070207 (the absolute
-/// modifier at [46]) - the base is the plain anchor with the operand fields cleared, the
-/// word-level test reproduces it. The ftz/rnd/sat bits and the negate/absolute modifiers
-/// ride raw at their positions (the Turing attrs' corpus words carry 0; the enums the
-/// pre-computed float rules already transfer).
+/// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the two
+/// Maxwell classes the native pairing picks between. A float whose low 12 bits are zero
+/// takes Imm_FADD (base 0x3858): the 19 low bits of the float's top 20 (the exponent at
+/// [31..38], the mantissa's top 11 at [20..30]) sit at [20..38] and the sign rides alone
+/// at bit 56. The anchors (nvdisasm words of native sm_61 builds): `FADD R8, R7, 1` =
+/// 0x3858003f80070708 and `FADD R7, |R2|, 1` = 0x3858403f80070207 (mathk61), `FADD R7,
+/// R7, -1` = 0x3958003f80070707 (mathk61) against `FADD R8, R4, -2` = 0x3958004000070808
+/// (faddimm61) - the sign is the only bit the last two differ in below the opcode, and
+/// the exponent words 31..38 read 127 and 128 there. Every other float takes FADD32I
+/// (base 0x0800, the raw float at [20..51] - the anchor `FADD32I R7, R4, -12583039` =
+/// 0x080cb40007f70407), whose own modifier positions the sm_61 description names: FTZ
+/// [55], Ra@absolute [54], Ra@negate [56]. That class has no rounding or SAT field, so a
+/// caller refuses those on it (the corpora carry none; the Imm_FADD modifiers Round1
+/// [39..40], FTZ [44], Ra@absolute [46], Ra@negate [48], SAT [50] are the anchored
+/// positions).
 pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, sat: u64, neg: u64, abs_: u64) -> u64 {
-    0x3858_0000_0000_0000u64
-        | rd as u64
-        | (ra as u64) << 8
-        | (((pg as u64) & 7) << 16)
-        | ((imm as u64) << 20)
-        | (ftz << 44)
-        | (rnd << 39)
-        | (sat << 50)
-        | (neg << 48)
-        | (abs_ << 46)
+    if imm & 0xfff == 0 {
+        0x3858_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (((imm as u64) >> 12) & 0x7_ffff) << 20
+            | (((imm as u64) >> 31) & 1) << 56
+            | (ftz << 44)
+            | (rnd << 39)
+            | (sat << 50)
+            | (neg << 48)
+            | (abs_ << 46)
+    } else {
+        0x0800_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | ((imm as u64) << 20)
+            | (ftz << 55)
+            | (abs_ << 54)
+            | (neg << 56)
+    }
 }
 
 /// The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, the Turing isetp__RsIR_RIR):

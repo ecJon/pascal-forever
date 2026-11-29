@@ -854,19 +854,23 @@ fn the_f2f_downconvert_rule_word_carries_the_source_format_the_native_has() {
 // ---- the immediate float add (BUG) -----------------------------------------------------------------
 
 /// The FADD32I lowering against its native anchors. The immediate-float encodings of sm_61
-/// are two classes: Imm_FADD (base 0x3858, the immediate as the float's top 20 bits scattered
-/// over bits [56, 38..20] - `uImm` of the sm_61 tables - with Round1 at [39-40], FTZ at [44],
-/// Ra@absolute at [46], Ra@negate at [48], SAT at [50]) and FADD32I (base 0x0800, the raw
-/// 32-bit float at [20-51]) for the floats Imm_FADD cannot carry (their low 12 bits are not
-/// stored). The lowering builds the Imm_FADD base with `imm << 20`, which is neither layout.
-/// The anchors (all nvdisasm words of native sm_61 builds; sources under
-/// pascal-forever-anchors: faddimm.cu, faddftz.cu built with -ftz=true, and k_basic's mathk):
-/// plain `FADD R8, R7, 1` 0x3858003f80070708; `FADD R7, |R2|, 1` 0x3858403f80070207;
-/// -ftz=true `FADD.FTZ R6, R0, 1` 0x3858103f80070006 and `FADD.FTZ.RZ R7, R0, 1`
-/// 0x385811bf80070007; `FADD.RZ R11, R4, 1` 0x385801bf8007040b; `FADD.RP R12, R4, 1`
-/// 0x3858013f8007040c; `FADD.RM R4, R4, 1` 0x385800bf80070404; `FADD R5, -R4, 1`
-/// 0x3859003f80070405; mathk's `FADD R5, R6, -12583039` emitted natively as the FADD32I word
-/// 0x080cb40007f70407; mathk's `FADD R8, R8, -2` as the small-float Imm_FADD 0x3958004000070408.
+/// are two classes: Imm_FADD (base 0x3858 - the 19 low bits of the float's top 20 sit at
+/// [20..38], the exponent at [31..38] and the mantissa's top 11 at [20..30], the sign
+/// alone at bit 56 - with Round1 at [39-40], FTZ at [44], Ra@absolute at [46], Ra@negate
+/// at [48], SAT at [50]) and FADD32I (base 0x0800, the raw 32-bit float at [20-51], FTZ
+/// at [55], Ra@absolute at [54], Ra@negate at [56]) for the floats Imm_FADD cannot carry
+/// (their low 12 bits are not stored: nvcc pairs them by the low bits - zero takes
+/// Imm_FADD, anything else FADD32I). The old lowering built the Imm_FADD base with
+/// `imm << 20`, which is neither layout. The anchors (all nvdisasm words of native sm_61
+/// builds; sources under pascal-forever-anchors: faddimm.cu, faddftz.cu built with
+/// -ftz=true, and k_basic's mathk): plain `FADD R8, R7, 1` 0x3858003f80070708;
+/// `FADD R7, |R2|, 1` 0x3858403f80070207; -ftz=true `FADD.FTZ R6, R0, 1`
+/// 0x3858103f80070006 and `FADD.FTZ.RZ R7, R0, 1` 0x385811bf80070007; `FADD.RZ R11, R4, 1`
+/// 0x385801bf8007040b; `FADD.RP R12, R4, 1` 0x3858013f8007040c; `FADD.RM R4, R4, 1`
+/// 0x385800bf80070404; `FADD R5, -R4, 1` 0x3859003f80070405; mathk's `FADD R5, R6,
+/// -12583039` emitted natively as the FADD32I word 0x080cb40007f70407; faddimm's
+/// `FADD R8, R4, -2` 0x3958004000070408 and mathk's `FADD R7, R7, -1` 0x3958003f80070707
+/// as the small-float Imm_FADD words.
 /// Un-ignored, the first assertion fails (produced 0x385bf80000070708).
 #[test]
 #[ignore = "BUG: lower_fadd_imm puts the 32-bit float immediate with `imm << 20` on the \
@@ -919,15 +923,23 @@ fn the_fadd32i_words_reproduce_the_native_anchor_words() {
         super::pascal::lower_fadd_imm(5, 4, 7, 0x3f800000, 0, 0, 0, 1, 0),
         0x3859003f80070405
     );
-    // k_basic's own immediates: mathk 0x8c0 (Sc = 0xcb40007f) and mathk 0xb40 (-2.0f), as
-    // nvcc pairs them natively for the same source lines.
+    // k_basic's own immediates: mathk 0x8c0 (Sc = 0xcb40007f, the float Imm_FADD cannot
+    // carry) as nvcc pairs it natively for the same source line; and the small-float
+    // anchor (faddimm61 0x0088 `FADD R8, R4, -2` = 0x3958004000070408, Rd/Ra named):
+    // 0xc0000000's exponent 128 is the only immediate bit above 1.0f's.
     assert_eq!(
         super::pascal::lower_fadd_imm(5, 6, 7, 0xcb40007f, 0, 0, 0, 0, 0),
         0x080cb40007f70605
     );
     assert_eq!(
-        super::pascal::lower_fadd_imm(8, 8, 7, 0xbf800000, 0, 0, 0, 0, 0),
+        super::pascal::lower_fadd_imm(8, 8, 7, 0xc0000000, 0, 0, 0, 0, 0),
         0x3958004000070808
+    );
+    // mathk's own small float (0xb40, Sc = 0xbf800000 = -1.0f; the native mathk61 word
+    // 0x3958003f80070707 carries it with the test's registers):
+    assert_eq!(
+        super::pascal::lower_fadd_imm(8, 8, 7, 0xbf800000, 0, 0, 0, 0, 0),
+        0x3958003f80070808
     );
 }
 
