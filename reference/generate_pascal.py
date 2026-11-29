@@ -557,6 +557,31 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                                       for s, d, c in r['moves']]
                         if not any(f == sz_fid for f, _ in r['allowed']):
                             r['allowed'].append((sz_fid, [4] if shared else [2, 4, 5]))
+                    # The exponent scale: the two ISAs name the same members in different
+                    # orders - the Turing (INVALID0, D8, D4, D2, noscale, M2, M4, M8)
+                    # against the Maxwell's (NONE, D2, D4, D8, M8, M4, M2) - the
+                    # names-based comparison only ever verified D4 (2 -> 2, the same
+                    # value by accident) and pinned the rule to it, refusing the words
+                    # with any other scale. The scalemap conv carries the name-matched
+                    # map ({1:3, 2:2, 3:1, 4:0, 5:6, 6:5, 7:4}); the pin keeps the
+                    # Turing INVALID0 (0) refusing.
+                    for kk, (fields, kind, op) in sa.items():
+                        o = remap.operand_of(a, op) if op else None
+                        if o is None or kind != 'operand' or o.type != 'Scale' or kk in r['dropped']:
+                            continue
+                        fid = fc.add(fields[0])
+                        lst = []
+                        for mv in r['moves']:
+                            if mv[0] == [fid]:
+                                lst.append((mv[0], mv[1], 7))
+                            else:
+                                lst.append(mv)
+                        r['moves'] = lst
+                        # the earlier names-based pin (the D4-only subset) is replaced:
+                        # the conv carries every valid encoding, the pin's job is only to
+                        # keep the Turing INVALID0 (0) refusing
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fid]
+                        r['allowed'].append((fid, [1, 2, 3, 4, 5, 6, 7]))
                     strategy = tag + ''.join('+' + n for n in notes)
                     return [r], strategy or 'stock'
                 # The probe mirrors analyze_rule's construction exactly (the reg_relax

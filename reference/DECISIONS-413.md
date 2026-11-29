@@ -308,3 +308,9 @@ mathk 的四个 SHF RRR 词分两形:
 - **.HI-left 真漏斗**(RuIR @0x580:双半实、dir=0、hilo=1):高字 of <<S = 同对 >> (32-S) 的低字——SHF_R_imm 反转移量(dbl 已锚的类)——mathk 过。
 - **回归机制确认**:上轮回归的根因 = RuIR 形也走 ra==255 分支(其移量在 Sb 不在 Rb)——本轮 RRR 分支按类名门控(清单证实无他 kernel 带 RRR 形)+ .HI-left 只接 dir=0/hilo=1 双实形——5/7 全保持,无回归。
 - **mathk 状态**:过全部移位,现钉 `fmul__RRR_RR`("has a value that sm_61 does not have"——FMUL 规则的 allowed 拒绝,下一轮逐词)。**注意**:RRR/SHF 分支尚无独立词级测试(锚公式经 python 验证;补测试入下一轮)。
+
+### Scale 值映射落地(本轮):mathk 过 fmul
+
+- **根因**:两 ISA 的 Scale 枚举同名不同值——Turing(INVALID0, D8, D4, D2, noscale, M2, M4, M8)对 Maxwell(NONE, D2, D4, D8, M8, M4, M2)——名字比较只验出 D4(2→2 巧合同值)并把规则钉死在 [2],mathk 的 scale=4(noscale)词全拒。
+- **scalemap conv(conv 7)落地**:值表 {1:3, 2:2, 3:1, 4:0, 5:6, 6:5, 7:4}(按名配对全映射);生成器成功路径后处理:Scale 类型源字段的 move 改 conv 7、**替换**旧的名字比较钉(其职责只剩拒绝 Turing INVALID0=0),钉 [1..7]。rule.rs 的 apply_61 conv 7 分支带表,表外值 NotAllowed。
+- **mathk 状态**:过 fmul,现钉 `fadd__RRI_RI`(立即数浮点加,Imm_FADD 规则缺——下一轮;其后可能还有块)。

@@ -218,6 +218,20 @@ pub fn apply_61(
             5 => crate::field::get61(src_fid, word) / 4,
             // the FSETP's float immediate: the top 20 bits of the 32-bit float (>> 12)
             6 => crate::field::get61(src_fid, word) >> 12,
+            // the exponent scale: the two ISAs name the same members in different orders -
+            // the Turing (INVALID0, D8, D4, D2, noscale, M2, M4, M8) against the Maxwell's
+            // (NONE, D2, D4, D8, M8, M4, M2) - the name-matched map carries every valid
+            // encoding, the Turing INVALID0 (0) refuses (the rule's pin keeps it out)
+            7 => match crate::field::get61(src_fid, word) {
+                1 => 3,
+                2 => 2,
+                3 => 1,
+                4 => 0,
+                5 => 6,
+                6 => 5,
+                7 => 4,
+                _ => return Applied::NotAllowed,
+            },
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);

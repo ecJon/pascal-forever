@@ -1652,9 +1652,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
                 "call_rel__RIR",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
-                // mathk: the FMUL rule's modifier value (the next mathk block after
-                // the register-amount shifts and the .HI-left funnel landed)
-                "fmul__RRR_RR",
+                // mathk: the immediate float add (the Imm_FADD rule is the next
+                // mathk block after the scale map landed)
+                "fadd__RRI_RI",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),
