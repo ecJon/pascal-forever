@@ -422,6 +422,7 @@ static void run_kernel(const char* kernel, CUmodule mod, const char* dir, int co
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);  // a line at a time: a line of the layer's log on standard error cuts none of ours in a log holding both
     int ordinal = 0, a = 1, phase = 0;  // phase: 1 lookup, 2 launch
     const char *kernel = NULL, *dir = NULL, *compare_dir = NULL;
     for (; a < argc && argv[a][0] == '-'; a++) {

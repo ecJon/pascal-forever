@@ -69,6 +69,7 @@ static const char* ename(CUresult r) {
 #define WORDS 1024
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);  // a line at a time: a line of the layer's log on standard error cuts none of ours in a log holding both
     int ordinal = 0, a = 1;
     for (; a < argc && argv[a][0] == '-'; a++) {
         if (!strcmp(argv[a], "-d") && a + 1 < argc) ordinal = atoi(argv[++a]);
