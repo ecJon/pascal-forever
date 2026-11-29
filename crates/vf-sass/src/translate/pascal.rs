@@ -182,8 +182,12 @@ pub fn lower_imad_wide(
     if signed {
         // the sign extension: `sign = Ra >> 31`, its product terms against s, the PSL
         // fold (the anchor's own forms: the PSL reads the sign's high half, which a 0/1
-        // sign reduces to its addend - the plain would do, the PSL word is the anchor's)
-        w.push(lower_shift_imm(sign, ra, pg, 1, false, 31)?);
+        // sign reduces to its addend - the plain would do, the PSL word is the anchor's).
+        // The shift is the ARITHMETIC one (lower_shift_imm's signed=true, the IsSigned
+        // bit at [48]): the native signed chain's word wide_imm61 0x00b0
+        // `SHR R0, R2, 0x1f` = 0x3829000001f70200 carries it - a logical shift made the
+        // sign 1 for every negative Ra and the high word wrong.
+        w.push(lower_shift_imm(sign, ra, pg, 1, true, 31)?);
         w.push(xm(0x5b000000_00070000, t4, sign, s, 255));
         w.push(xm(0x5b000028_00070000, t5, sign, s, 255));
     }
