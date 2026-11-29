@@ -295,6 +295,78 @@ fn with_operand(bytes: &[u8], kernel: &str, at: usize, name: &str, value: u64) -
 const CORPUS_129: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin");
 const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
 
+/// The register count the ELF declares covers every register the translated words name. The
+/// GTX 1070 faults a kernel at its first sync (715) whose words touch a register above the
+/// count declared in the global `.nv.info` attribute 0x2f (the function named by the index
+/// of its FUNC symbol, the count the second word; the launch bisect of the anchors'
+/// g1-logs: the word `XMAD.MRG` `0x4f107f8000070408` with Rd=8 in a kernel of 7 declared
+/// registers syncs 715, the same word with Rd=3 or with the count raised syncs 0 - the
+/// bank-form modifier bits are not what the hardware rejects). The count was written by a
+/// section index the attr did not carry (one function's count landed in another's entry:
+/// the corpus's saxpy kept its source count of 10 under words naming R16), and the wide
+/// chain's temporaries were never counted (`ctx.pool(9)` against a reservation of two:
+/// saxpy's chain named R13-R16 under 12).
+#[test]
+fn the_declared_register_count_covers_every_register_the_words_name() {
+    for corpus in [CORPUS_129, CORPUS_135] {
+        let result = pascal(corpus);
+        let elf = Elf::parse(&result.bytes).unwrap();
+        // The declared counts: attr 0x2f of the global .nv.info, the function named by the
+        // index of its FUNC symbol (the emitter's own key).
+        let symbols = elf.symbols().expect("the symbol table");
+        let info = &elf.sections[elf.section(".nv.info").expect("the global .nv.info")];
+        let data = &info.data;
+        let mut declared = std::collections::HashMap::new();
+        let mut pos = 0;
+        while pos + 4 <= data.len() {
+            let fmt = data[pos];
+            let attr = data[pos + 1];
+            let val = u16::from_le_bytes(data[pos + 2..pos + 4].try_into().unwrap()) as usize;
+            if fmt == 4 && attr == 0x2f && pos + 12 <= data.len() {
+                let symbol = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
+                let count = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().unwrap());
+                let named = symbols
+                    .get(symbol as usize)
+                    .filter(|s| s.info & 0xf == 2)
+                    .map(|s| s.name.clone());
+                if let Some(name) = named {
+                    declared.insert(name, count);
+                }
+            }
+            pos += if fmt == 4 { 4 + val } else { 4 };
+        }
+        assert!(
+            !declared.is_empty(),
+            "the global .nv.info carries no 0x2f register counts"
+        );
+        for report in &result.report {
+            if report.refused.is_some() {
+                continue;
+            }
+            let count = *declared
+                .get(&report.name)
+                .unwrap_or_else(|| panic!("no declared count for {}", report.name));
+            let mut top = 0u64;
+            for word in words(&result, &report.name) {
+                let dec = decode(word);
+                for f in fields(&dec) {
+                    if matches!(f.name, "Rd" | "Ra" | "Rb" | "Rc") {
+                        let v = f.value(word);
+                        if v != 255 {
+                            top = top.max(v);
+                        }
+                    }
+                }
+            }
+            assert!(
+                u64::from(count) > top,
+                "{}: the ELF declares {count} registers but its words name R{top}",
+                report.name
+            );
+        }
+    }
+}
+
 /// mathk of the 12.9 corpus with the classes its sm_61 rules do not pair yet replaced by
 /// records that translate (word-level tests do not care what the patched instructions
 /// compute): the immediate FFMAs take a register-FFMA record (mathk 0x980), the immediate
@@ -336,7 +408,10 @@ fn patched_mathk() -> Vec<u8> {
 /// donor): no rule for dfma__RRsI_RRI (1) and dmul__RsIR_RI (1), the honest refusal of the
 /// sign-extending LEA (2, no Maxwell sx32 - the kernel's own documented refusal), and the
 /// X-carry wide multiply whose consumer the LEA pair was (patching the consumers leaves the
-/// carry predicate unread, so the producer goes too).
+/// carry predicate unread, so the producer goes too). The immediate DFMA whose rule row the
+/// generator drops rides no rule either: `the_dfma_immediate_rule_is_absent_and_unanchored`
+/// pins that the Imm_DFMA rule stays absent, so the records refuse rather than
+/// mistranslate.
 fn patched_dbl() -> Vec<u8> {
     patch_kernel(
         CORPUS_129,
@@ -388,12 +463,6 @@ fn patch_kernel(bytes: &[u8], kernel: &str, classes: &[&str], ats: &[(usize, &st
     patched(bytes, kernel, &new)
 }
 
-/// dbl of the 12.9 corpus with the three classes its sm_61 rules do not pair (the
-/// immediate-carry three-input add `iadd3_x_imm__RIR_RIR`, the immediate DFMA whose rule
-/// row the generator drops, the immediate DMUL) replaced by dbl's own mov__RI record
-/// (0x60). All three rode the "same" fast path before it stopped passing Turing words
-/// through on this target; `the_dfma_immediate_rule_is_absent_and_unanchored` pins that
-/// the Imm_DFMA rule stays absent, so the records refuse rather than mistranslate.
 // ---- the shifts (pascal.rs's lower_shift_reg, lower_shift_imm, lower_shf_s64; the
 // interceptors' plain-shift and register-amount paths) ----------------------------------------------
 
@@ -1115,8 +1184,8 @@ fn the_signed_wide_chain_assembles_the_native_signed_words() {
 /// R5, -0x1cac0831, RZ` at 0xd0 (imad_wide__RsIR_RIR, no addend) - the unsigned chain the
 /// interceptor lowers. The produced sequence (the MOV32I of the constant, then the eight
 /// words) must match wide_uns61.cubin's own chain - nvcc's pairing of the same source line
-/// (wide_uns.cu) - in every non-register bit. (dbl's other wide records - 0xa0, 0x100, 0x140
-/// - pass through the "same" fast path today; the ignored scan below covers them. The same
+/// (wide_uns.cu) - in every non-register bit. (dbl's other wide records, 0xa0/0x100/0x140,
+/// pass through the "same" fast path today; the ignored scan below covers them. The same
 /// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
 #[test]
 fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
@@ -1187,6 +1256,28 @@ fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
             _ => {}
         }
     }
+}
+
+/// The wide chain's multiplier stays out of the chain's own destinations. The real path used
+/// to give `ctx.pool(1)` (the register that holds B, moved in by the chain's first MOV32I)
+/// the same register as `ctx.pool(9)` (the chain's temporaries): `s == t0`, and the chain
+/// read the first product back as the multiplier from the second word on - the low word of
+/// the wide product computed `ra.lo * (ra.lo * s.lo)` instead of `ra.lo * s.lo`. Every word
+/// the native pairing multiplies by `s` must therefore name a destination no chain word
+/// writes (the lowering keeps its own temporaries, so `s` sits outside them).
+#[test]
+fn the_wide_chains_multiplier_is_no_destination_of_the_chain() {
+    let result = pascal(&patched_dbl());
+    assert!(refusal(&result, "dbl").is_none());
+    let got = became(&result, "dbl", 0xd0);
+    assert_eq!(got.len(), 9, "MOV32I + the eight chain words: {got:#018x?}");
+    let s = field(got[0].1, "Rd");
+    let destinations: Vec<u64> = got[1..].iter().map(|(_, word, _)| field(*word, "Rd")).collect();
+    assert!(
+        !destinations.contains(&s),
+        "the chain's multiplier R{s} is also a destination: {destinations:?} - \
+         the chain reads the product back as the multiplier"
+    );
 }
 
 /// `same_but` for two words whose register fields carry different allocations: names each

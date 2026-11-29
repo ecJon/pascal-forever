@@ -2247,10 +2247,8 @@ mod tests {
                 "{said}"
             );
         }
-        for value in ["0.0"] {
-            let said = capability_from(value).unwrap_err();
-            assert!(said.contains("below the 7.0 of the GPU"), "{said}");
-        }
+        let said = capability_from("0.0").unwrap_err();
+        assert!(said.contains("below the 7.0 of the GPU"), "{said}");
     }
 
     #[test]

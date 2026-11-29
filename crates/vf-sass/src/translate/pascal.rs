@@ -40,22 +40,52 @@ pub fn refuse_arity(decoded: &Decoded) -> Option<Refused> {
 /// (the native sm_61 anchors: `FFMA R0, R4, c[0x0][0x140], R6` of saxpy61; the G1
 /// bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and refuses the sm_75
 /// 0x160 with 801). An address of the parameter area - bank 0, 0x58 words = 0x160
-/// bytes or above - therefore shifts down 8 words = 0x20 bytes; below it is the system
-/// area, which the two generations share (the native Maxwell reads blockDim at
-/// `c[0x0][0x8]`, where the Turing words read it too), and it passes as it is. (The
-/// Turing system window at 0x140..0x15f would land in the Maxwell parameter area: no
-/// compiler emits there - the corpora carry 0x0/0x28 and the parameters alone; if one
-/// ever does, that is a limit to name, not a shift to guess.) The field unit is words
-/// on both sides (the anchors: `MOV R2, c[0x0][0x140]` = 0x4c98078005070002 carries
-/// 0x50). A bank other than 0 is not the parameter bank: the compiler's constant pools
-/// (dbl's `DFMA R4, R2, c[0x2][0x0]`, the uldc's c[0x4]) are the cubin's own layouts,
-/// and their offsets pass as they are. The pre-computed rules' conv 8 is this same
-/// function with the bank 0 - the parameter bank, the only one whose words reach a
-/// rule with an address in the window: the rule's move cannot see the bank, and the
-/// corpora's words of another bank all read below the area - so the rule and the
-/// lowerings share one implementation of the shift.
+/// bytes or above - therefore shifts down 8 words = 0x20 bytes.
+///
+/// Below it is the system area, and it is not the two generations' shared one: the
+/// Maxwell keeps the six dimensions a word higher than the Turing, and the stack setup
+/// R1 loads a word lower - every entry against a native anchor of its own:
+///
+/// - blockDim.x: Turing `c[0x0][0x0]`, Maxwell `c[0x0][0x8]` - the saxpys: Turing
+///   `IMAD R0, R0, c[0x0][0x0]` (source-sm75.nvdisasm), Maxwell
+///   `XMAD R2, R0, c[0x0][0x8]` (saxpy61, sysdims61);
+/// - blockDim.y: Turing `c[0x0][0x4]`, Maxwell `c[0x0][0xc]` - the dimy builds;
+/// - blockDim.z: Turing `c[0x0][0x8]`, Maxwell `c[0x0][0x10]` - the dimz builds;
+/// - gridDim.x: Turing `c[0x0][0xc]`, Maxwell `c[0x0][0x14]` - the gridx builds;
+///   k_stored's `gridDim.x * blockDim.x` reads the Turing 0xc;
+/// - gridDim.y: Turing `c[0x0][0x10]`, Maxwell `c[0x0][0x18]` - the gridy builds;
+/// - gridDim.z: Turing `c[0x0][0x14]`, Maxwell `c[0x0][0x1c]` - the gridz builds;
+/// - the stack setup: Turing `c[0x0][0x28]`, Maxwell `c[0x0][0x20]` - every kernel:
+///   Turing `MOV R1, c[0x0][0x28]`, Maxwell `MOV R1, c[0x0][0x20]`.
+///
+/// (the unit is words on both sides; `dimy.cu` and the rest live beside the anchors,
+/// built with `reference/anchor61.py build`.) A Turing system word that no anchor names
+/// passes as it is rather than by a guessed shift: word 8 (0x20 bytes) is the frame
+/// size Turing's `__noinline__` calls walk (k_pairs' `IADD3 R3, R1, c[0x0][0x20]`);
+/// native Maxwell call code reads no frame constant, so there is nothing to map it to,
+/// and a kernel that reads it (a callee with a frame) is a limit to name, not a shift
+/// to invent. A bank other than 0 is neither the parameter bank nor the system bank:
+/// the compiler's constant pools (dbl's `DFMA R4, R2, c[0x2][0x0]`, k_fit's c[0x4])
+/// are the cubin's own layouts, and their offsets pass as they are. The pre-computed
+/// rules' conv rides both halves of the ConstBankAddress2 move, and rule.rs tells the
+/// halves apart: the address half reads the word's bank and shifts what that bank
+/// makes of it, the bank half passes as it is (a bank number through the helper would
+/// be taken for an address of the bank 0). The rules' conv 8 and the hand lowerings
+/// share this one implementation.
 pub fn cbank_addr61(bank: u32, off: u64) -> u64 {
-    if bank == 0 && off >= 0x58 { off - 8 } else { off }
+    if bank != 0 {
+        return off;
+    }
+    if off >= 0x58 {
+        return off - 8;
+    }
+    match off {
+        // blockDim.x..gridDim.z (the Turing 0x0..0x14 bytes): a word higher on the Maxwell.
+        0..=5 => off + 2,
+        // the stack setup R1 loads.
+        10 => 8,
+        _ => off,
+    }
 }
 
 /// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
@@ -172,6 +202,18 @@ pub enum BSource {
 /// The Turing `fmt` field does not lower: the 32-bit result of the product is the same
 /// signed and unsigned (the difference is the high half only, which the 32-bit chain does
 /// not produce). The chain refuses nothing for it.
+///
+/// How many registers of the pool the wide chain takes: `lower_imad_wide`'s nine
+/// `temps` (its `temps` parameter names them in order), and, for the immediate form,
+/// the register that holds B - the chain's multiplier, which the caller loads with the
+/// MOV32I - one above them. The multiplier must live outside the temporaries: the chain
+/// reads it back in every product word (`xm(..., ra, s, ...)`), and a multiplier that is
+/// also a temporary reads the previous word's product instead (the silent mis-translation
+/// the pool once gave: one `pool` call of width 9 and another of width 1 answered the
+/// same register). The placement reserves this many (parse.rs's `pool_need`, the pool
+/// region of `placement`), and `Ctx::pool` refuses a wider call.
+pub const WIDE_CHAIN_TEMPS: u32 = 9;
+pub const WIDE_CHAIN_POOL: u32 = WIDE_CHAIN_TEMPS + 1;
 
 /// The Turing IMAD.WIDE (`Rd:Rd+1 = Ra * B + Rc`, the 64-bit multiply-add): Maxwell has no
 /// wide multiply, and the native pairing runs the XMAD chain - DECISIONS-413 "the WIDE
@@ -190,6 +232,7 @@ pub enum BSource {
 /// [t0, tc, m, t1, t3, sign, t4, t5, mid] (the last four only for the signed chain). The
 /// addend Rc is refused above (the corpus words carry RZ; an addend would take one more
 /// IADD the anchor chain does not have).
+#[allow(clippy::too_many_arguments)] // the chain's own registers, the anchors' shape
 pub fn lower_imad_wide(
     dest: u32,
     ra: u32,
@@ -335,6 +378,7 @@ pub fn shf_fmt_signed(fmt: u32) -> Option<bool> {
 /// caller refuses those on it (the corpora carry none; the Imm_FADD modifiers Round1
 /// [39..40], FTZ [44], Ra@absolute [46], Ra@negate [48], SAT [50] are the anchored
 /// positions).
+#[allow(clippy::too_many_arguments)] // the modifiers move one by one, each its own field
 pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, sat: u64, neg: u64, abs_: u64) -> u64 {
     if imm & 0xfff == 0 {
         0x3858_0000_0000_0000u64
@@ -368,6 +412,7 @@ pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, s
 /// predicate, `npd` stays PT (the inverse write the native words leave disabled), the
 /// compare, the boolean op and the signedness move raw (the enums the pre-computed isetp
 /// rules already transfer; the fmt bit's S32 = 1 is the signed compare).
+#[allow(clippy::too_many_arguments)] // the compare's own fields, each its own parameter
 pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32, bop: u32, signed: bool) -> u64 {
     const BASE: u64 = 0x3660_0000_0040_0000;
     BASE | npd as u64
@@ -631,7 +676,7 @@ pub fn assemble_sm61(name: &str, operands: &[(&str, u32)]) -> Option<u64> {
         for k in 0..len as usize {
             let bit = SM61_FIELD_BITS[offset as usize + k] as usize;
             if bit < 64 {
-                let bitv = ((v64 >> (len as usize - 1 - k)) & 1) as u64;
+                let bitv = (v64 >> (len as usize - 1 - k)) & 1;
                 word = (word & !(1u64 << bit)) | (bitv << bit);
             }
         }
@@ -809,6 +854,7 @@ mod asm_tests {
 /// .H0/.H1 modifiers the SM61 FADD template's field bits carry - emitted here as the two
 /// operand words per product (the modifier bits are part of the base the caller passes; the
 /// modifier-only variants need the four base words of the FADD template family).
+#[allow(dead_code)] // the hmma884 interceptor arrives with stage two; the lowering is anchored already
 pub fn lower_hmma884_sm61(decoded: &Decoded, fadd_bases: [u64; 4], tmps: [u32; 8]) -> Result<Vec<u64>, Refused> {
     use vf_tables::fields::{OP_RA, OP_RB, OP_RC, OP_RD};
     let rd = decoded.op(OP_RD).ok_or_else(|| Refused("hmma884: no Rd".into()))? as u64;
@@ -860,7 +906,7 @@ mod hmma_tests {
             .iter()
             .find(|t| t.0 == "FADD")
             .expect("the FADD template")
-            .1 as u64;
+            .1;
         let bases = [base; 4];
         let words = lower_hmma884_sm61(&decoded, bases, [60, 61, 62, 63, 64, 65, 66, 67]).expect("lowers");
         assert_eq!(words.len(), 32, "8 outputs x 4 k");
@@ -957,6 +1003,7 @@ pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
 /// the emitted sequence; the guard's fix is the landing's word address (the base + skip_at*8
 /// per the Maxwell record), the landing's fix is the word address after the wrap. The stock
 /// Items' fix field carries these; the relocation pass rewrites them.
+#[allow(dead_code)] // the relocation-contract wrap: used by the next interceptor wave
 pub fn wrap_relocation(sequence_len: usize, word_base: u64) -> [(u64, u64); 2] {
     let guard_target = word_base + (sequence_len as u64 - 1) * 8; // the landing
     let landing_target = word_base + sequence_len as u64 * 8; // after the wrap
@@ -1123,8 +1170,10 @@ mod const_family_tests {
         // = 0x5b30011800070902 (rd=2, ra=9, rt=0)
         let w3 = lower_imad_xmad(2, 9, 2, 0, 7, BSource::Bank(0, 2))[2];
         assert_eq!(w3, 0x5b30011800070902, "the bank-source combine");
-        // the bank core: XMAD R2, R0, c[0x0][0x8], R2 = 0x4e00010000270002 (0x8 = 2 words)
-        let w2 = lower_imad_xmad(2, 0, 2, 4, 7, BSource::Bank(0, 2))[1];
+        // the bank core: the Turing source reads blockDim.x at c[0x0][0x0] (the saxpy
+        // source's own form), the native Maxwell `XMAD R2, R0, c[0x0][0x8], R2`
+        // = 0x4e00010000270002 (0x8 = 2 words; the system map's first entry)
+        let w2 = lower_imad_xmad(2, 0, 2, 4, 7, BSource::Bank(0, 0))[1];
         assert_eq!(w2, 0x4e00010000270002, "the bank core");
         // the immediate forms (imm_test.sm61.cubin, nvdisasm): XMAD R6, R4, 0x5, R6
         // = 0x3600030000570406; the combine anchor wrote another destination (R0:
@@ -1145,8 +1194,8 @@ mod const_family_tests {
     /// parameter area (bank 0, 0x58 words = 0x160 bytes or above) names the same word
     /// 0x20 bytes (8 words) lower on the Maxwell (its parameter area starts at 0x140,
     /// the G1 bisect's EIATTR_PARAM_CBANK 0x140 against the refused 0x160); the system
-    /// area below passes as it is (the native Maxwell reads blockDim at c[0x0][0x8],
-    /// where the Turing words read it too), and another bank is not the parameter bank.
+    /// area follows the native anchors (the six dimensions a word higher, the stack setup
+    /// a word lower), and another bank is not the parameter bank.
     #[test]
     fn the_param_bank_shift_moves_the_parameter_area_only() {
         assert_eq!(cbank_addr61(0, 90), 82, "c[0x0][0x168] -> c[0x0][0x148]");
@@ -1157,13 +1206,26 @@ mod const_family_tests {
             "the boundary: c[0x0][0x160] -> c[0x0][0x140]"
         );
         assert_eq!(cbank_addr61(0, 87), 87, "the word below the area stays (c[0x0][0x15c])");
-        assert_eq!(cbank_addr61(0, 2), 2, "the system area stays (c[0x0][0x8], blockDim)");
-        assert_eq!(cbank_addr61(0, 0), 0, "the bank's first word stays (c[0x0][0x0])");
+        // The system entries the anchors carry (the sysdims build and the single-dimension
+        // builds dimy/dimz/gridx/gridy/gridz; the stack setups of every native kernel):
+        assert_eq!(cbank_addr61(0, 0), 2, "blockDim.x: c[0x0][0x0] -> c[0x0][0x8]");
+        assert_eq!(cbank_addr61(0, 1), 3, "blockDim.y: c[0x0][0x4] -> c[0x0][0xc]");
+        assert_eq!(cbank_addr61(0, 2), 4, "blockDim.z: c[0x0][0x8] -> c[0x0][0x10]");
+        assert_eq!(cbank_addr61(0, 3), 5, "gridDim.x: c[0x0][0xc] -> c[0x0][0x14]");
+        assert_eq!(cbank_addr61(0, 4), 6, "gridDim.y: c[0x0][0x10] -> c[0x0][0x18]");
+        assert_eq!(cbank_addr61(0, 5), 7, "gridDim.z: c[0x0][0x14] -> c[0x0][0x1c]");
+        assert_eq!(cbank_addr61(0, 10), 8, "the stack setup: c[0x0][0x28] -> c[0x0][0x20]");
+        // No anchor, no move: the frame walk of Turing's __noinline__ calls (k_pairs reads
+        // it; native Maxwell call code reads no frame constant), and the words no corpus
+        // carries:
+        assert_eq!(cbank_addr61(0, 8), 8, "the frame walk stays (no Maxwell anchor)");
+        assert_eq!(cbank_addr61(0, 6), 6, "no anchor for Turing 0x18, stays");
         assert_eq!(
             cbank_addr61(1, 90),
             90,
             "another bank is not the parameter bank: no sm_61 anchor, no shift"
         );
+        assert_eq!(cbank_addr61(2, 0), 0, "another bank's first word stays (c[0x2][0x0])");
     }
 }
 
@@ -1231,9 +1293,8 @@ pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, imm: u32
     if ra_neg == 0 && rc == 255 {
         return vec![0x1c00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (imm as u64) << 20];
     }
-    let mut words = Vec::with_capacity(2);
-    words.push(lower_mov32i(rt, pg, imm));
-    words.push(
+    let words = vec![
+        lower_mov32i(rt, pg, imm),
         0x5cc0000000000000u64
             | rd as u64
             | (ra as u64) << 8
@@ -1241,7 +1302,7 @@ pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, imm: u32
             | (rt as u64) << 20
             | (rc as u64) << 39
             | (u64::from(ra_neg != 0) << 51), // Ra@negate, nvdisasm-verified
-    );
+    ];
     words
 }
 

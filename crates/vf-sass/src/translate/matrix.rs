@@ -458,7 +458,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
         let shfl_base = vf_tables::pascal::SM61_ASM_TEMPLATES
             .iter()
             .find(|t| t.0 == "SHFL")
-            .map(|t| t.1 as u64);
+            .map(|t| t.1);
         // the HMMA.884's own fragment bases (the encoding's Ra/Rb fields)
         let ra_base = d.op_or(OP_RA, 255) as u64;
         let rb_base = d.op_or(OP_RB, 255) as u64;
@@ -495,7 +495,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             .iter()
             .find(|t| t.0 == "FFMA")
             .ok_or_else(|| Refused("the SM61 FFMA template is missing".into()))?
-            .1 as u64;
+            .1;
         // the gather preamble: the fragments the lanes hold move into the gathered bases -
         // the lane-local elements copy directly (mov), the cross-lane elements need the
         // SHFL exchange (the stock lowering's runtime form) - emitted as the mov frame with
@@ -504,7 +504,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             .iter()
             .find(|t| t.0 == "MOV")
             .ok_or_else(|| Refused("the SM61 MOV template is missing".into()))?
-            .1 as u64;
+            .1;
         let mut words = Vec::with_capacity(256 + 8);
         // the HMMA.884's own fragment bases (the encoding's Ra/Rb fields)
         let ra_base = d.op_or(OP_RA, 255) as u64;

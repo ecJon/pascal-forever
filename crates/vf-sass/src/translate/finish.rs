@@ -726,9 +726,53 @@ fn finish61(
             code.extend_from_slice(&word.to_le_bytes());
         }
     }
-    let count = next_register + 2;
+    let count = next_register.max(top_register_61(items, dec61) + 1) + 2;
 
     Ok((code, new_of, count))
+}
+
+/// The highest register the words name (the `Rd`, `Ra`, `Rb`, `Rc`, `Rd2` and
+/// `Register@RZ` fields of their sm_61 classes; RZ, 255, is not one). The declared count
+/// must cover what the words name: the GTX 1070 answers a kernel that touches a register
+/// above its declared count with 715 at the first sync (the launch bisect of the anchors'
+/// g1-logs: the same `XMAD.MRG` word with Rd 8 in a kernel of 7 declared registers faults,
+/// with Rd 3 or with the count raised runs), and a lowering whose registers the placement
+/// did not count (a pool taken wider than its reservation, a register taken at an
+/// instruction) wrote above it silently. `next_register + 2` (the formula this scan
+/// guards) is the count of the placement; the scan raises it for whatever else the
+/// words name.
+fn top_register_61(items: &[Item], dec61: &mut Decoder) -> u32 {
+    use crate::generated::pascal::{SM61_CLASSES, SM61_FIELD_BITS, SM61_FIELDS, SM61_OPERANDS};
+    const REGISTER_FIELDS: [&str; 6] = ["Rd", "Ra", "Rb", "Rc", "Rd2", "Register@RZ"];
+    let mut top = 0u32;
+    for item in items {
+        let Some(d) = dec61.decode(u128::from(item.word as u64)) else {
+            continue;
+        };
+        let word = item.word as u64;
+        let cls = SM61_CLASSES[d.class_id as usize];
+        for k in 0..cls.10 as usize {
+            let (nid, fid, _scale, _kind) = SM61_OPERANDS[cls.9 as usize + k];
+            if !REGISTER_FIELDS.contains(&SM61_OP_NAMES[nid as usize]) {
+                continue;
+            }
+            let (offset, len, ..) = SM61_FIELDS[fid as usize];
+            let mut mask = 0u64;
+            for &bit in &SM61_FIELD_BITS[offset as usize..offset as usize + len as usize] {
+                if bit < 64 {
+                    mask |= 1u64 << bit;
+                }
+            }
+            if mask == 0 {
+                continue;
+            }
+            let value = (word & mask) >> mask.trailing_zeros();
+            if value != 255 {
+                top = top.max(value as u32);
+            }
+        }
+    }
+    top
 }
 
 // ---- The emitter's tests ----

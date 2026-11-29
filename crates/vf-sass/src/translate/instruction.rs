@@ -54,66 +54,65 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     // rules. Any other register: the wrap path (wrap_predicated around the lowered body) -
     // the frame is in place; the Pu families' rules carry the refusal until their bodies
     // translate through the rules-sm61 table's non-Pu rows.
-    if ctx.target_sm == 61 && d.name.contains("uniform") {
-        if let Some(pu) = d.op(crate::generated::fields::OP_PU) {
-            if super::pascal::needs_wrap(pu) {
-                // the wrap path: the body is the uniform variant's own rule translation (the
-                // rules-sm61.tsv row, applied without the Pu operand), wrapped by the
-                // bra pair the prototype's contract carries.
-                // the body: the source class's own rule_of target (the rules-sm61.tsv row),
-                // applied through the pre-computed mapping if one exists
-                let target = vf_tables::pascal::SM61_RULE_OF
-                    .iter()
-                    .find(|&&(id, _)| {
-                        vf_tables::classes::SM75_CLASSES
-                            .get(id as usize)
-                            .map(|c| c.0 == d.name)
-                            .unwrap_or(false)
-                    })
-                    .map(|t| t.1);
-                if let Some(target) = target {
-                    // the body: the target's rule applied (the pre-computed mappings carry
-                    // the moves; the uniform variant's Pu field drops per the rule's allowed
-                    // constraints)
-                    let body_word = {
-                        // the rule index (the source class's own rule for this mnemonic)
-                        let idx = rule::find_rule_61(d.name, target);
-                        match idx {
-                            Some(idx) => match rule::apply_61(idx, d.word, &|u| Some(100 + u), &|q| Some(q)) {
-                                crate::rule::Applied::Word(w) => Some(w as u64),
-                                _ => None,
-                            },
-                            None => None,
-                        }
-                    };
-                    if let Some(body) = body_word {
-                        let bra_base = vf_tables::pascal::SM61_ASM_TEMPLATES
-                            .iter()
-                            .find(|t| t.0 == "BRA")
-                            .map(|t| t.1 as u64)
-                            .unwrap_or(0xe240_0000_0000_0000);
-                        let words = super::pascal::wrap_predicated(&[body], pu, bra_base);
-                        // the relocation contract: the guard (index 0) branches to the landing
-                        // (index 2), the landing branches to the fall-through (past the wrap) -
-                        // the stock Items' fix fields carry the targets the relocation pass
-                        // rewrites (return_addr.rs's fixups pattern).
-                        let mut items: Vec<Item> = words
-                            .into_iter()
-                            .map(|word| Item::new(word as u128, i, "uniform->wrap", true))
-                            .collect();
-                        let base = 16 * i as u64;
-                        items[0].fix = Some(base + 3 * 8); // the guard -> the landing
-                        items[2].fix = Some(base + 4 * 8); // the landing -> the fall-through
-                        return Ok(items);
-                    }
+    if ctx.target_sm == 61
+        && d.name.contains("uniform")
+        && let Some(pu) = d.op(crate::generated::fields::OP_PU)
+        && super::pascal::needs_wrap(pu)
+    {
+        // the wrap path: the body is the uniform variant's own rule translation (the
+        // rules-sm61.tsv row, applied without the Pu operand), wrapped by the
+        // bra pair the prototype's contract carries.
+        // the body: the source class's own rule_of target (the rules-sm61.tsv row),
+        // applied through the pre-computed mapping if one exists
+        let target = vf_tables::pascal::SM61_RULE_OF
+            .iter()
+            .find(|&&(id, _)| {
+                vf_tables::classes::SM75_CLASSES
+                    .get(id as usize)
+                    .map(|c| c.0 == d.name)
+                    .unwrap_or(false)
+            })
+            .map(|t| t.1);
+        if let Some(target) = target {
+            // the body: the target's rule applied (the pre-computed mappings carry
+            // the moves; the uniform variant's Pu field drops per the rule's allowed
+            // constraints)
+            let body_word = {
+                // the rule index (the source class's own rule for this mnemonic)
+                let idx = rule::find_rule_61(d.name, target);
+                match idx {
+                    Some(idx) => match rule::apply_61(idx, d.word, &|u| Some(100 + u), &|q| Some(q)) {
+                        crate::rule::Applied::Word(w) => Some(w as u64),
+                        _ => None,
+                    },
+                    None => None,
                 }
-                return Err(Refused(format!(
-                    "uniform variant under Pu=P{}: the body's rule has no pre-computed mapping yet",
-                    pu
-                )));
+            };
+            if let Some(body) = body_word {
+                let bra_base = vf_tables::pascal::SM61_ASM_TEMPLATES
+                    .iter()
+                    .find(|t| t.0 == "BRA")
+                    .map(|t| t.1)
+                    .unwrap_or(0xe240_0000_0000_0000);
+                let words = super::pascal::wrap_predicated(&[body], pu, bra_base);
+                // the relocation contract: the guard (index 0) branches to the landing
+                // (index 2), the landing branches to the fall-through (past the wrap) -
+                // the stock Items' fix fields carry the targets the relocation pass
+                // rewrites (return_addr.rs's fixups pattern).
+                let mut items: Vec<Item> = words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "uniform->wrap", true))
+                    .collect();
+                let base = 16 * i as u64;
+                items[0].fix = Some(base + 3 * 8); // the guard -> the landing
+                items[2].fix = Some(base + 4 * 8); // the landing -> the fall-through
+                return Ok(items);
             }
-            // Pu == PT: the fall-through translates below, the ordinary rules handle it.
         }
+        return Err(Refused(format!(
+            "uniform variant under Pu=P{}: the body's rule has no pre-computed mapping yet",
+            pu
+        )));
     }
 
     // The Pascal target's arities: the explicit refusals DECISIONS-413 prescribes (the
@@ -127,7 +126,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .iter()
                 .find(|t| t.0 == "MUFU")
                 .ok_or_else(|| Refused("the SM61 MUFU template is missing".into()))?
-                .1 as u64;
+                .1;
             let w = super::pascal::lower_mufu(d, base)?;
             return Ok(vec![Item::new(w as u128, i, "mufu->single-source", true)]);
         }
@@ -168,7 +167,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let rd = d.op_or(OP_RD, 255);
             let pg = d.op_or(OP_PG, 7);
             let pgb = ((pg as u64) & 7) << 16;
-            let temps_base = ctx.pool(9)?;
+            let temps_base = ctx.pool(super::pascal::WIDE_CHAIN_TEMPS)?;
             let temps9 = [
                 temps_base,
                 temps_base + 1,
@@ -896,7 +895,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let signed = fmt == 1;
-            let temps_base = ctx.pool(9)?;
+            // the pool's registers in one call: the nine temporaries of the chain, and,
+            // above them, the register that holds B - the multiplier, which must be
+            // outside the temporaries the chain writes (the multiplier is read back by
+            // every product word; `the_wide_chains_multiplier_is_no_destination_of_the_chain`
+            // pins it).
+            let base = ctx.pool(super::pascal::WIDE_CHAIN_POOL)?;
+            let temps_base = base;
             let temps9 = [
                 temps_base,
                 temps_base + 1,
@@ -908,7 +913,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 temps_base + 7,
                 temps_base + 8,
             ];
-            let s = ctx.pool(1)?;
+            let s = base + super::pascal::WIDE_CHAIN_TEMPS;
             let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
             // The chain only; the fold's carry flag follows the Turing word's own Pu/Pp:
             // the fold's first word writes the flag only when the word writes a carry (Pu)
@@ -953,7 +958,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 7,
                 d.op_or(OP_PG, 7),
                 d.op_or(OP_RA, 255),
-                d.op_or(OP_SB, 0) as u32,
+                d.op_or(OP_SB, 0),
                 d.op_or(crate::generated::fields::OP_ICMP, 0),
                 d.op_or(OP_BOP, 0),
                 d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
@@ -991,7 +996,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // uniform-RED pattern. The offset rides the plain rule (the observed words carry
         // the real offset); a non-RZ Ra placeholder refuses (the classes' Ra is RZ by
         // construction).
-        let uniform_sibling = match &name[..] {
+        let uniform_sibling = match name {
             "ldg_uniform__RaRZ" => Some(("ldg__sImmOffset", "LDG")),
             "ldg_zd_uniform__RaRZ" => Some(("ldg_zd__sImmOffset", "LDG")),
             "ld_uniform__RaRZ" => Some(("ld__sImmOffset", "LD")),
@@ -1041,13 +1046,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     urc
                 )));
             }
-            let r = ctx.r(d.op_or(OP_URD, 63))?;
+            // the destination uniform's home is looked up (its side effects the same as
+            // the source's), then both fields carry the source's home
+            ctx.r(d.op_or(OP_URD, 63))?;
             let r = ctx.r(d.op_or(OP_URA, 63))?;
             let w = 0x1c00_0000_0000_0000u64
                 | r as u64
                 | (r as u64) << 8
                 | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
-                | (((d.op_or(OP_SB, 0) as u32) as u64) << 20);
+                | ((d.op_or(OP_SB, 0) as u64) << 20);
             return Ok(vec![Item::new(w as u128, i, "uiadd3->IADD32I", true)]);
         }
         // The uniform-register flavor of the carry add (the iadd3_x_noimm__RUR_RUR): the
@@ -1112,7 +1119,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // modifiers read off the source word's own bit positions; FADD32I has no rounding
         // or SAT field, so those refuse on it.
         if name == "fadd__RRI_RI" {
-            let imm = d.op_or(OP_SC, 0) as u32;
+            let imm = d.op_or(OP_SC, 0);
             let rnd = ((d.word >> 78) & 3) as u64;
             let sat = ((d.word >> 77) & 1) as u64;
             if imm & 0xfff != 0 && (rnd != 0 || sat != 0) {
@@ -1485,16 +1492,19 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
         }
         let r = ctx.r(urd)?;
         let mut out = vec![];
-        let mut ops = guard.clone();
-        ops.push(("Rd", assemble::OpVal::Int(r)));
-        ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
-        ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4)));
-        out.push(Item::new(
-            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?,
-            i,
-            "constant",
-            true,
-        ));
+        // the word the bytes sit in: the Maxwell address the shared helper makes of it
+        // (cbank_addr61 - the parameter and system areas move; the 32/64-bit path below
+        // goes through the same lower)
+        let mov_word: u128 = if ctx.target_sm == 61 {
+            super::pascal::lower_mov_const(r, ctx.p(upg)?, sa_bank, sa_addr / 4).into()
+        } else {
+            let mut ops = guard.clone();
+            ops.push(("Rd", assemble::OpVal::Int(r)));
+            ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
+            ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4)));
+            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?
+        };
+        out.push(Item::new(mov_word, i, "constant", true));
         let up = 32 - bits - 8 * at;
         if up > 0 {
             let mut ops2 = guard.clone();

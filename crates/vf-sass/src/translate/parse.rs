@@ -55,8 +55,14 @@ pub(super) struct FuncData {
     /// The lower one of each two that an instruction takes as one value (a constant of 64 bits,
     /// an address, a product).
     pub(super) pairs: Vec<u32>,
-    /// Whether any of its instructions needs registers to compute into (`Ctx::pool`).
-    pub(super) needs_pool: bool,
+    /// The widest use of the pool its instructions make (`Ctx::pool`): 0 none; 2 the
+    /// multiply-add chains (the merge scratch, the addend's register pair) and the
+    /// three-input FADD. The Pascal target adds its own: `pascal::WIDE_CHAIN_POOL` for a
+    /// function with a wide chain (its nine temporaries and its multiplier). The
+    /// placement reserves this many registers for the pool; a lowering that asks for more
+    /// refuses (`Ctx::pool`) instead of writing into the registers the placement placed
+    /// after it.
+    pub(super) pool_need: u32,
     pub(super) uniform_predicates: Vec<u32>,
     pub(super) highest: u32,
     /// How many scratch registers the expanded instruction sequences need.
@@ -110,7 +116,7 @@ pub(super) fn parse_function(
 
     let mut uniform_set: Vec<u32> = Vec::new();
     let mut pairs: Vec<u32> = Vec::new();
-    let mut needs_pool = false;
+    let mut pool_need = 0u32;
     for d in &src {
         for (first, count) in crate::decode::uniform_operands(d) {
             for r in first..first + count {
@@ -133,7 +139,7 @@ pub(super) fn parse_function(
             || (STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0)
             || (UNIFORM_ADDRESS.iter().any(|(prefix, _)| name.starts_with(prefix)) && d.op_or(OP_RA, 255) != 255)
         {
-            needs_pool = true;
+            pool_need = pool_need.max(2);
         }
     }
     uniform_set.sort_unstable();
@@ -181,7 +187,7 @@ pub(super) fn parse_function(
         src,
         uniform: uniform_set,
         pairs,
-        needs_pool,
+        pool_need,
         uniform_predicates: unif_pred,
         highest,
         scratch_need,
@@ -223,7 +229,7 @@ pub(super) fn placement(
     base: u32,
     uniform: &[u32],
     pairs: &[u32],
-    pool: bool,
+    pool: u32,
     saves: u32,
     lane: bool,
     scratch: u32,
@@ -242,7 +248,7 @@ pub(super) fn placement(
     let mut place = HashMap::new();
     let mut free = base;
     let mut pool_at = None;
-    if (pool || !pairs.is_empty()) && !free.is_multiple_of(2) {
+    if (pool > 0 || !pairs.is_empty()) && !free.is_multiple_of(2) {
         if let Some(u) = singles.next() {
             place.insert(u, free);
         }
@@ -253,9 +259,14 @@ pub(super) fn placement(
         place.insert(u + 1, free + 1);
         free += 2;
     }
-    if pool {
+    if pool > 0 {
+        // The whole width the function's lowerings asked for (the `pool_need` of its
+        // functions): a wider `Ctx::pool` call than this refuses rather than write into
+        // what the placement places after it. (Two registers were the only reservation
+        // once, and a wide chain that wanted nine wrote into whatever came next - and the
+        // ELF said fewer registers than the words named, which the hardware answers 715.)
         pool_at = Some(free);
-        free += 2;
+        free += pool;
     }
     for u in singles {
         place.insert(u, free);
