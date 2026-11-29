@@ -457,12 +457,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # it Rb - the same operand (the rules-sm61.tsv row carries corpus 6/7).
     if a.mnemonic.upper() == 'FADD':
         extra_alias = {'Rc': 'Rb'}
-    # The atomics: the Maxwell I_RED/I_ATOM name the value slot Rb and the address slot
-    # Register@RZ (the anchor RED.E.ADD [R2], R4 reads the value at bits [0-7] and the
-    # address at [16-23]); the Turing names the address Ra and the value Rb. The greedy
-    # first-fit pairs them the other way and swaps the slots.
+    # The atomics: the Maxwell I_RED names the value slot Rb ([0-7]) and the address slot
+    # Ra ([8-15], typed ZeroRegister = the assembler default RZ); the Turing register form
+    # names the address Ra and the value Rb, the uniform form names the address Ra_URc
+    # (a uniform register) with the RZ placeholder in Ra. The greedy first-fit pairs the
+    # two register slots the other way and swaps them.
     if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
-        extra_alias = {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
+        extra_alias = {'Ra_URc': 'Ra', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
     # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
     # can pick the wrong register slot (the atomics' address and value are both registers).
     alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
@@ -515,12 +516,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     drop = drop + ('Ra_offset',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
                     notes.append('red-offset0')
-                    continue
-                if why == 'nothing on sm_70 for Ra_URc' and sm75_name.startswith(('red_uniform__', 'red__')):
-                    sf, kind, sop = sa['Ra_URc']
-                    drop = drop + ('Ra_URc',)
-                    extra_allowed.append((fc.add(sf[0]), [0]))
-                    notes.append('red-URc0')
                     continue
                 # The atomic op: ADD is the only op whose two encodings are verified equal
                 # (both carry 0 - the native and the Turing words of atomicAdd); the other
