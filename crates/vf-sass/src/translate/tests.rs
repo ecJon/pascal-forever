@@ -1696,8 +1696,11 @@ fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
 /// and passes on the fixed one).
 #[test]
 fn the_register_address_red_rule_moves_the_slots_the_anchor_names() {
-    // 0x000000070400798e = RED.E.ADD.F32.FTZ.RN.STRONG.GPU [R4], R7 (nvdisasm of the corpus):
-    // the address R4 at [24-31], the value R7 at [32-39].
+    // Provenance: k_basic.135.sm75.cubin, kernel histo, record at 0xe0 - nvdisasm:
+    // `RED.E.ADD.STRONG.GPU [R4], R7`; its low word is 0x000000070400798e (the full record
+    // is 0x000fe20000114100000000070400798e, and the rule reads the instruction word).
+    // nvdisasm -c tests/kernels/k_basic.135.sm75.cubin names the address R4 at [24-31] and
+    // the value R7 at [32-39]. The same record occurs at histo 0xe0 of k_basic.129 too.
     let word = 0x000000070400798eu64 as u128;
     let rule_idx = crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the red__RaNonRZ rule is pre-computed");
     let out = match crate::rule::apply_61(rule_idx, word, &|u| Some(u), &Some) {
@@ -1754,7 +1757,9 @@ fn the_float_red_rule_moves_the_size_the_native_anchor_carries() {
 /// landing where the pair register is put.
 #[test]
 fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
-    // warp_sum's corpus record: RED.E.ADD.F32.FTZ.RN.STRONG.GPU [UR4], R4 (nvdisasm)
+    // Provenance: k_basic.135.sm75.cubin, kernel warp_sum, record at 0x1a0, byte for byte -
+    // nvdisasm: `RED.E.ADD.F32.FTZ.RN.STRONG.GPU [UR4], R4`. (The identical record stands at
+    // warp_sum 0x1a0 of k_basic.129.sm75.cubin.)
     let record: u128 = 0x000fe2000c11470400000004ff00798e;
     let rule_idx =
         crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the red__RaNonRZ -> RED rule is pre-computed");
@@ -1786,7 +1791,9 @@ fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
 /// fmt32 drop made every 32-bit shared store an 8-bit one (the produced word's CInteger 0).
 #[test]
 fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
-    // block_sum's corpus record: STS [R7], R0, 32-bit (stride 1, sz 4)
+    // Provenance: kernel block_sum, record at 0xd0, byte for byte - and it is the same record
+    // at 0xd0 in BOTH corpora (k_basic.129.sm75.cubin and k_basic.135.sm75.cubin, checked):
+    // nvdisasm: `STS [R7], R0` 32-bit (stride 1, sz 4).
     let record: u128 = 0x004fe800000048000000000007007388;
     let rule_idx = crate::rule::find_rule_61("sts__sImmOffset", "STS").expect("the sts rule is pre-computed");
     let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {

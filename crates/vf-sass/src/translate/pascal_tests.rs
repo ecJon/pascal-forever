@@ -24,6 +24,18 @@
 //! The Turing words the tests translate come from the two corpora and from small kernels built
 //! with the CUDA 12.9 nvcc for sm_75 (`tests/kernels/k_pascal_*.cu`, the build command in each
 //! source): the forms the corpora have no instance of.
+//!
+//! On reading decoded sm_61 words: `decode_sm61` keys its `ops` by the ids of
+//! `vf_tables::pascal::SM61_OP_NAMES` (the sm_61 descriptions' operand names), which are NOT
+//! the sm_75 `OP_*` ids of `vf_tables::fields` - `Decoded::op(OP_RD)` on a word decoded for 61
+//! reads another operand or none (the baseline's reported disagreement: an IADD word with
+//! Rd=12, Ra=12, Rb=6 reported (0, 12, 255) through the `OP_*` ids). These tests therefore
+//! never use `op`/`op_or` on an sm_61 decode: `fields` reads the class's rows of
+//! `SM61_OPERANDS` directly, and `field`/`get`/`describe` name fields the way the sm_61
+//! description (and `reference/anchor61.py`) names them. The same mixing of the two id spaces
+//! sits in `util.rs`'s `put_operand_by_class_61` (it looks the operand name up in the sm_75
+//! `OP_NAMES` and matches the result against the `SM61_OP_NAMES` ids of `SM61_OPERANDS`), and
+//! `assemble_sm61` names its operands in the sm_61 space correctly.
 
 use super::{Options, TranslateResult, translate_with_options};
 use crate::decode::{Decoded, Decoder};
@@ -1334,4 +1346,33 @@ fn the_barrier_words_are_the_native_ones() {
         "NOP",
         "the native NOP (warp_sum61 0x0148)"
     );
+}
+
+// ---- the MUFU function selection (BUG) -------------------------------------------------------------
+
+/// The MUFU lowering: the Maxwell MUFU selects the function with the MufuOp field (the
+/// description's `MufuOp COS, SIN, EX2, LG2, RCP, RSQ, RCP64H, RSQ64H, SQRT` - 0..8), and
+/// mathk of the 12.9 corpus carries three MUFU words (EX2 at 0x970, SQRT at 0x9b0, RCP at
+/// 0xb50). `lower_mufu` masks its template base with 0xffffff0000ffff00, which clears bits
+/// [32-47] where the op lives, and the base carries none - so every MUFU comes out as op 0
+/// (COS). The native anchors (mufu61.cubin, built from mufu.cu under the anchors directory;
+/// mathk61 carries the same source's own words): EX2 = 0x5080000000270807 (MufuOp 2), RCP =
+/// 0x5080000000470005 (MufuOp 4). No anchor word carries MufuOp 8 (precise sqrtf lowers to
+/// a CAL slowpath natively; the description's enum names SQRT = 8). Un-ignored, the first
+/// assertion fails: produced 0x5080000000000707 (MufuOp 0) against the native EX2 form
+/// 0x5080000000270707 (the corpus's registers Rd=7, Ra=7).
+#[test]
+#[ignore = "BUG: the MUFU lowering drops the function selection. mathk 0x970 (MUFU.EX2, mufuop=2) produced 0x5080000000000707 (MufuOp=0 = COS) where the native form is 0x5080000000270707 (MufuOp=2, the mufu61 anchor 0x5080000000270807 with the corpus's registers); mathk 0xb50 (MUFU.RCP, mufuop=4) produced 0x5080000000000606 against the native 0x5080000000470606 (MufuOp=4, mufu61 0x5080000000470005); mathk 0x9b0 (MUFU.SQRT, mufuop=8) produced 0x5080000000000a0a against the description's SQRT=8 form (no anchor word: native precise sqrtf goes to a CAL slowpath). The differing field is MufuOp at bits [32-38], which lower_mufu's mask 0xffffff0000ffff00 clears; the single MUFU template base cannot carry the op - the lowering must move the Turing mufuop into it."]
+fn the_mufu_words_carry_the_function_selection_the_native_has() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    // EX2: the native anchor 0x5080000000270807 (Rd=7, Ra=8) with the corpus's registers.
+    let produced = became_one(&result, "mathk", 0x970);
+    assert_eq!(decode(produced).name, "MUFU", "0x{produced:016x}");
+    assert_eq!(field(produced, "Rd"), 7);
+    assert_eq!(field(produced, "Ra"), 7, "the source register");
+    same_but(produced, 0x5080000000270807, &[("Rd", 7, 7), ("Ra", 7, 8)]);
+    // RCP: the native anchor 0x5080000000470005 with the corpus's registers (Rd=6, Ra=6).
+    let produced = became_one(&result, "mathk", 0xb50);
+    same_but(produced, 0x5080000000470005, &[("Rd", 6, 5), ("Ra", 6, 0)]);
 }
