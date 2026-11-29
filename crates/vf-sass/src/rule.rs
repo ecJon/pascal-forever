@@ -232,6 +232,18 @@ pub fn apply_61(
                 7 => 4,
                 _ => return Applied::NotAllowed,
             },
+            // 8: the const-bank's parameter area for the sm_61 target. The Turing words
+            // read the kernel parameters at c[0x0][0x160..], the Maxwell at 0x140 (the
+            // G1 bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and refuses
+            // the sm_75 0x160 with 801), so a parameter-area address shifts down 8 words
+            // = 0x20 bytes; below it is the system area, which the two generations share
+            // (the native Maxwell reads blockDim at c[0x0][0x8], where the Turing words
+            // read it too). The field unit is words on both sides. The conv sees the
+            // address only, not the bank; the corpora's words of another bank (dbl's
+            // DFMA c[0x2][0x0], the uldc's c[0x4]) all read below the area and pass. The
+            // hand lowerings, which see the bank, keep another bank raw through the
+            // shared helper (translate/pascal.rs's cbank_addr61 with its bank argument).
+            8 => crate::translate::cbank_addr61(0, raw),
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);

@@ -184,12 +184,19 @@ fn dec(name: &'static str, ops: Vec<(u16, u32)>) -> Decoded {
 
 /// The Turing carry pair of histo (.text.histo 0xc0 producer, 0xd0 consumer) lowers to the
 /// native sm_61 pairing nvcc emits for the same source (the u64add61 build's const forms,
-/// patch-checked against nvdisasm with these very registers):
-///   `IADD3 R4, P0, R0, c[0x0][0x168], RZ` -> `IADD R4.CC, R0, c[0x0][0x168]` = 0x4c10800005a70004
-///   `IMAD.X R5, RZ, RZ, c[0x0][0x16c], P0` -> `IADD.X R5, RZ, c[0x0][0x16c]` = 0x4c10080005b7ff05
-/// The earlier words were a BConst_IADD3 with writeCC 0 (the carry written nowhere) and a
-/// Const1_IMAD with X 0 and the carry-in predicate P0 in the guard (@P0 - the instruction
-/// ran only when the carry was set, and added none of it).
+/// patch-checked against nvdisasm with these very registers). The parameter-bank address
+/// shifts with the target (cbank_addr61): the Turing word reads the parameter at
+/// c[0x0][0x168] and the produced Maxwell word reads it at c[0x0][0x148] - 0x20 lower,
+/// where the native u64add61 pairing's own words read it (`IADD R2.CC, R8, c[0x0][0x148]`
+/// = 0x4c10800005270802 carries the same 0x52-word field; the translated pair now names
+/// the native's addresses, registers aside):
+///   `IADD3 R4, P0, R0, c[0x0][0x168], RZ` -> `IADD R4.CC, R0, c[0x0][0x148]` = 0x4c10800005270004
+///   `IMAD.X R5, RZ, RZ, c[0x0][0x16c], P0` -> `IADD.X R5, RZ, c[0x0][0x14c]` = 0x4c1008000537ff05
+/// (The words before the shift kept the Turing offsets 0x5a/0x5b words - 0x4c10800005a70004
+/// and 0x4c10080005b7ff05 - reading every parameter 0x20 bytes off.) The earlier words were
+/// a BConst_IADD3 with writeCC 0 (the carry written nowhere) and a Const1_IMAD with X 0 and
+/// the carry-in predicate P0 in the guard (@P0 - the instruction ran only when the carry
+/// was set, and added none of it).
 #[test]
 fn the_histo_carry_pair_produces_the_native_words() {
     let opts = Options {
@@ -209,13 +216,13 @@ fn the_histo_carry_pair_produces_the_native_words() {
     };
     assert_eq!(
         word_of(0xc0),
-        0x4c10800005a70004,
-        "the producer: IADD R4.CC, R0, c[0x0][0x168]"
+        0x4c10800005270004,
+        "the producer: IADD R4.CC, R0, c[0x0][0x148] (the Turing c[0x0][0x168] shifted)"
     );
     assert_eq!(
         word_of(0xd0),
-        0x4c10080005b7ff05,
-        "the consumer: IADD.X R5, RZ, c[0x0][0x16c]"
+        0x4c1008000537ff05,
+        "the consumer: IADD.X R5, RZ, c[0x0][0x14c] (the Turing c[0x0][0x16c] shifted)"
     );
     let mut d61 = Decoder::new(61);
     assert_eq!(d61.decode(word_of(0xc0) as u128).unwrap().name, "Const_IADD");
@@ -317,9 +324,16 @@ fn the_const_bank_wide_multiply_add_computes_both_words() {
     assert_eq!(d61.decode(cc as u128).unwrap().name, "Const_IADD");
     assert_eq!(d61.decode(x as u128).unwrap().name, "Const_IADD");
     assert_eq!((cc >> 47) & 1, 1, "the low fold writes the carry");
-    assert_eq!((cc >> 20) & 0x7ffff, 88, "the addend is c[0x0][0x160] (88 words)");
+    // the parameter bank shifts with the target: the Turing addend c[0x0][0x160] (88
+    // words) comes out at c[0x0][0x140] (80 words), the second word at c[0x0][0x144] -
+    // where the native u64add61 pairing's own fold words read it (cbank_addr61).
+    assert_eq!(
+        (cc >> 20) & 0x7ffff,
+        80,
+        "the addend is c[0x0][0x140] (80 words; the Turing c[0x0][0x160] shifted)"
+    );
     assert_eq!((x >> 43) & 1, 1, "the high fold reads the carry");
-    assert_eq!((x >> 20) & 0x7ffff, 89, "the high addend is c[0x0][0x164]");
+    assert_eq!((x >> 20) & 0x7ffff, 81, "the high addend is c[0x0][0x144]");
 }
 
 /// The exits keep their guards: the corpus's `@P0 EXIT` (saxpy 0x50 of the CUDA 13 build)
@@ -355,4 +369,178 @@ fn the_exits_keep_their_guards() {
         let pg = ((produced >> 16) & 7) as u32;
         assert_eq!(pg, want_pg, "{} lost its guard: 0x{produced:016x}", what);
     }
+}
+
+/// The pre-computed const-bank rules carry the parameter shift (conv 8) on the address
+/// half of the ConstBankAddress2 move: the Turing words read the kernel parameters at
+/// c[0x0][0x160..] (nvdisasm on this corpus: saxpy 0x40's isetp carries Sb_addr 94 words
+/// = 0x178 bytes, histo 0x40's 92 words = 0x170), the Maxwell at 0x140 - the raw move
+/// would have every executed kernel read its parameters 0x20 bytes off. The produced
+/// Const_ISETP words carry the address 8 words lower and are the pre-fix words with only
+/// that field moved (the immConstOffset at [20-38], the anchors' field positions).
+#[test]
+fn the_const_bank_rules_shift_the_parameter_area() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let idx = find_rule_61("isetp__RCR_RCR", "Const_ISETP").expect("the const isetp rule is pre-computed");
+    let reg = |u: u32| Some(100 + u);
+    let record = |section: &str, at: u64| {
+        let bytes = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+        let image = crate::elf::Elf::parse(bytes).unwrap();
+        let mut base = 0u64;
+        for s in &image.sections {
+            if s.name == section {
+                base = s.offset;
+                break;
+            }
+        }
+        u128::from_le_bytes(
+            bytes[(base + at) as usize..(base + at) as usize + 16]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    // saxpy 0x40: Sb_addr 94 words = 0x178 bytes -> 86 words = 0x158 bytes (0x178 - 0x20)
+    let produced = match apply_61(idx, record(".text.saxpy", 0x40), &reg, &Some) {
+        Applied::Word(w) => w,
+        other => panic!("the saxpy isetp did not apply: {other:?}"),
+    };
+    let produced = produced as u64;
+    assert_eq!(
+        (produced >> 20) & 0x7ffff,
+        86,
+        "saxpy's c[0x0][0x178] must come out c[0x0][0x158]: 0x{produced:016x}"
+    );
+    assert_eq!(produced, 0x4b6c080005670438, "only the address field moved");
+    // histo 0x40: Sb_addr 92 words = 0x170 bytes -> 84 words = 0x154 bytes
+    let produced = match apply_61(idx, record(".text.histo", 0x40), &reg, &Some) {
+        Applied::Word(w) => w,
+        other => panic!("the histo isetp did not apply: {other:?}"),
+    };
+    let produced = produced as u64;
+    assert_eq!(
+        (produced >> 20) & 0x7ffff,
+        84,
+        "histo's c[0x0][0x170] must come out c[0x0][0x154]: 0x{produced:016x}"
+    );
+    // Below the parameter area the address passes as it is: the system area is the two
+    // generations' shared one (the native Maxwell reads blockDim at c[0x0][0x8], where
+    // the Turing words read it too). The saxpy record with its address patched to the
+    // boundary and below - through the rule's own addr field id (the conv-8 move's second
+    // half: the generator emits the bank half first, the addr half second).
+    let r = crate::generated::pascal::SM61_RULES[idx];
+    let conv8: Vec<u16> = crate::generated::pascal::SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize]
+        .iter()
+        .filter(|&&(_, _, c)| c == 8)
+        .map(|&(s, _, _)| s)
+        .collect();
+    assert_eq!(conv8.len(), 2, "the const-bank move's two halves carry the conv");
+    let addr_fid = conv8[1];
+    let patch = |word: u128, addr: u64| crate::field::put61(addr_fid, word, addr);
+    for (addr, want, what) in [
+        (2u64, 2u64, "c[0x0][0x8], the system area"),
+        (87, 87, "c[0x0][0x15c], the word below the area"),
+        (88, 80, "c[0x0][0x160], the area's first word"),
+    ] {
+        let produced = match apply_61(idx, patch(record(".text.saxpy", 0x40), addr), &reg, &Some) {
+            Applied::Word(w) => w,
+            other => panic!("{what}: the patched isetp did not apply: {other:?}"),
+        };
+        assert_eq!(((produced as u64 >> 20) & 0x7ffff), want, "{what}: 0x{produced:016x}");
+    }
+}
+
+/// The hand lowerings' const-bank words read the parameters where the Maxwell driver
+/// puts them: the address half of every produced word shifts by the target (cbank_addr61;
+/// the sm_75 ABI places the parameters at c[0x0][0x160..], Maxwell's at 0x140 - the G1
+/// bisect's EIATTR_PARAM_CBANK 0x140 against the refused 0x160 - so a word left at the
+/// Turing offset would pass the lookups and read every parameter 0x20 bytes off). The
+/// produced words decode field by field at the SM61 field positions the native anchors
+/// name (Dest [0-7], RegA [8-15], Pg [16-18], the const word [20-38], writeCC [47],
+/// xmode [43], RegB [39]; the anchor `IADD R2.CC, R8, c[0x0][0x148]` = 0x4c10800005270802
+/// carries 0x52 in the const field). The system area below 0x160 passes as it is, and the
+/// sm_70 path is untouched: a word without uniform operands rides "same" bit for bit.
+#[test]
+fn the_sm61_const_words_read_the_maxwell_parameter_area() {
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    let result = translate_with_options(CORPUS_135, true, &opts).unwrap();
+    let image = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let map = result.map.unwrap();
+    let words_of = |kernel: &str, section: &str, old: u64| -> Vec<u64> {
+        let mut rows: Vec<&(String, u64, u64, String)> =
+            map.iter().filter(|(fun, _, o, _)| fun == kernel && *o == old).collect();
+        rows.sort_by_key(|r| r.1);
+        let data = &image.sections[image.section(section).unwrap()].data;
+        rows.iter()
+            .map(|r| u64::from_le_bytes(data[r.1 as usize..r.1 as usize + 8].try_into().unwrap()))
+            .collect()
+    };
+    let mut d61 = Decoder::new(61);
+    // histo 0xc0: the carry producer `IADD3 R4, P0, R0, c[0x0][0x168], RZ` -> the native
+    // pairing's `IADD R4.CC, R0, c[0x0][0x148]`, decoded field by field at the anchor's
+    // positions: Dest 4, RegA 0, Pg PT, the const word 82 (0x148 bytes), writeCC 1.
+    let words = words_of("histo", ".text.histo", 0xc0);
+    assert_eq!(words.len(), 1, "the carry producer is one word");
+    let w = words[0];
+    assert_eq!(d61.decode(w as u128).unwrap().name, "Const_IADD", "0x{w:016x}");
+    assert_eq!(w & 0xff, 4, "Dest = R4: 0x{w:016x}");
+    assert_eq!((w >> 8) & 0xff, 0, "RegA = R0: 0x{w:016x}");
+    assert_eq!((w >> 16) & 7, 7, "Pg = PT: 0x{w:016x}");
+    assert_eq!(
+        (w >> 20) & 0x7ffff,
+        82,
+        "the const word c[0x0][0x148] (82 words; the Turing c[0x0][0x168] less 0x20 bytes): 0x{w:016x}"
+    );
+    assert_eq!((w >> 47) & 1, 1, "writeCC: 0x{w:016x}");
+    assert_eq!(w, 0x4c10800005270004, "the anchor's word with this word's registers");
+    // The system area and the area below pass as they are.
+    // histo 0x000's first word: the imad__RRC_RRC pool load of c[0x0][0x28] (10 words) -
+    // below the area, it moves as it was.
+    let w = words_of("histo", ".text.histo", 0x0)[0];
+    assert_eq!((w >> 20) & 0x3fff, 10, "c[0x0][0x28] stays (10 words): 0x{w:016x}");
+    // block_sum 0x090: the uldc of c[0x0][0x0] stays the bank's first word.
+    let w = words_of("block_sum", ".text.block_sum", 0x90)[0];
+    assert_eq!((w >> 20) & 0x3fff, 0, "c[0x0][0x0] stays: 0x{w:016x}");
+    // warp_sum 0x190: the uldc pair of the Turing c[0x0][0x168]/[0x16c] (90/91 words,
+    // Sa_addr 360 bytes) comes out c[0x0][0x148]/[0x14c] (82/83 words).
+    let words = words_of("warp_sum", ".text.warp_sum", 0x190);
+    assert_eq!(words.len(), 2, "the uldc pair");
+    assert_eq!(
+        (words[0] >> 20) & 0x7ffff,
+        82,
+        "the first uldc word is c[0x0][0x148]: 0x{:016x}",
+        words[0]
+    );
+    assert_eq!(
+        (words[1] >> 20) & 0x7ffff,
+        83,
+        "the second uldc word is c[0x0][0x14c]: 0x{:016x}",
+        words[1]
+    );
+    // The sm_70 path is untouched: histo 0x40's isetp (no uniform operands) rides "same",
+    // the record bit for bit - the Turing offsets are the Volta driver's own.
+    let opts70 = Options {
+        target_sm: 70,
+        ..Options::default()
+    };
+    let result70 = translate_with_options(CORPUS_135, true, &opts70).unwrap();
+    let map70 = result70.map.unwrap();
+    let image70 = crate::elf::Elf::parse(&result70.bytes).unwrap();
+    let src = {
+        let bytes: &[u8] = CORPUS_135;
+        let im = crate::elf::Elf::parse(bytes).unwrap();
+        let s = &im.sections[im.section(".text.histo").unwrap()];
+        u128::from_le_bytes(s.data[0x40..0x40 + 16].try_into().unwrap())
+    };
+    let row = map70
+        .iter()
+        .find(|(fun, _, o, _)| fun == "histo" && *o == 0x40)
+        .expect("histo 0x40 in the sm_70 map");
+    let out = {
+        let data = &image70.sections[image70.section(".text.histo").unwrap()].data;
+        u128::from_le_bytes(data[row.1 as usize..row.1 as usize + 16].try_into().unwrap())
+    };
+    assert_eq!(out, src, "the sm_70 word rides as it was");
 }

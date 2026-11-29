@@ -34,9 +34,35 @@ pub fn refuse_arity(decoded: &Decoded) -> Option<Refused> {
 // the GP104 does not execute them as documented (the patched-cubin run gave a wrong product)
 // - the XMAD chain is the proven lowering.
 
+/// The const-bank address of the sm_61 target: the Turing words read the kernel
+/// parameters at `c[0x0][0x160..]` (the sm_75 ABI; nvdisasm on the corpus: saxpy's
+/// isetp carries `Sb_addr` 94 words = 0x178 bytes), the Maxwell at `c[0x0][0x140..]`
+/// (the native sm_61 anchors: `FFMA R0, R4, c[0x0][0x140], R6` of saxpy61; the G1
+/// bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and refuses the sm_75
+/// 0x160 with 801). An address of the parameter area - bank 0, 0x58 words = 0x160
+/// bytes or above - therefore shifts down 8 words = 0x20 bytes; below it is the system
+/// area, which the two generations share (the native Maxwell reads blockDim at
+/// `c[0x0][0x8]`, where the Turing words read it too), and it passes as it is. (The
+/// Turing system window at 0x140..0x15f would land in the Maxwell parameter area: no
+/// compiler emits there - the corpora carry 0x0/0x28 and the parameters alone; if one
+/// ever does, that is a limit to name, not a shift to guess.) The field unit is words
+/// on both sides (the anchors: `MOV R2, c[0x0][0x140]` = 0x4c98078005070002 carries
+/// 0x50). A bank other than 0 is not the parameter bank: the compiler's constant pools
+/// (dbl's `DFMA R4, R2, c[0x2][0x0]`, the uldc's c[0x4]) are the cubin's own layouts,
+/// and their offsets pass as they are. The pre-computed rules' conv 8 is this same
+/// function with the bank 0 - the parameter bank, the only one whose words reach a
+/// rule with an address in the window: the rule's move cannot see the bank, and the
+/// corpora's words of another bank all read below the area - so the rule and the
+/// lowerings share one implementation of the shift.
+pub fn cbank_addr61(bank: u32, off: u64) -> u64 {
+    if bank == 0 && off >= 0x58 { off - 8 } else { off }
+}
+
 /// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
-/// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in.
+/// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in; the
+/// parameter bank's address shifts to the Maxwell's own (cbank_addr61).
 pub fn lower_mov_const(rd: u32, pg: u32, bank: u32, word: u32) -> u64 {
+    let word = cbank_addr61(bank, u64::from(word)) as u32;
     0x4c98000000000000u64
         | rd as u64
         | ((pg as u64 & 7) << 16)
@@ -91,24 +117,28 @@ pub fn lower_imad_xmad(rd: u32, ra: u32, rc: u32, rt: u32, pg: u32, b: BSource) 
                 | (255 << 39), // Rc = RZ
             0x5b00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (rb as u64) << 20 | (rc as u64) << 39,
         ),
-        BSource::Bank(bank, word) => (
-            0x4f00000000000000u64
-                | rt as u64
-                | (ra as u64) << 8
-                | pgbits
-                | (((word as u64) & 0x3fff) << 20)
-                | ((bank as u64 & 0x1f) << 34)
-                | (255 << 39)
-                | (1 << 52) // bsel of the bank form
-                | (1 << 56), // mrg of the bank form
-            0x4e00000000000000u64
-                | rd as u64
-                | (ra as u64) << 8
-                | pgbits
-                | (((word as u64) & 0x3fff) << 20)
-                | ((bank as u64 & 0x1f) << 34)
-                | (rc as u64) << 39,
-        ),
+        BSource::Bank(bank, word) => {
+            // the parameter bank's address shifts to the Maxwell's own (cbank_addr61)
+            let word = cbank_addr61(bank, u64::from(word)) as u32;
+            (
+                0x4f00000000000000u64
+                    | rt as u64
+                    | (ra as u64) << 8
+                    | pgbits
+                    | (((word as u64) & 0x3fff) << 20)
+                    | ((bank as u64 & 0x1f) << 34)
+                    | (255 << 39)
+                    | (1 << 52) // bsel of the bank form
+                    | (1 << 56), // mrg of the bank form
+                0x4e00000000000000u64
+                    | rd as u64
+                    | (ra as u64) << 8
+                    | pgbits
+                    | (((word as u64) & 0x3fff) << 20)
+                    | ((bank as u64 & 0x1f) << 34)
+                    | (rc as u64) << 39,
+            )
+        }
         BSource::Immediate(_) => unreachable!(),
     };
     // the combine, of the register form on both sides (the anchors:
@@ -131,7 +161,8 @@ pub fn lower_imad_xmad(rd: u32, ra: u32, rc: u32, rt: u32, pg: u32, b: BSource) 
 #[derive(Clone, Copy, Debug)]
 pub enum BSource {
     Register(u32),
-    /// (const-bank, word offset)
+    /// (const-bank, word offset) - the offset in the Turing `Sb_addr`'s unit, shifted to
+    /// the Maxwell's parameter bank by the lowering (cbank_addr61)
     Bank(u32, u32),
     /// A 32-bit immediate: the two-instruction immediate form when it fits the 16 unsigned
     /// bits of the XMAD immediate (else the caller moves it into a register first).
@@ -1108,6 +1139,31 @@ mod const_family_tests {
         );
         // (the anchor's combine wrote another destination R0 with R6 as its addend:
         // 0x3620031000570400 - the same instruction with the registers nvcc chose)
+    }
+
+    /// The parameter bank's shift (cbank_addr61): a const-bank address of the Turing
+    /// parameter area (bank 0, 0x58 words = 0x160 bytes or above) names the same word
+    /// 0x20 bytes (8 words) lower on the Maxwell (its parameter area starts at 0x140,
+    /// the G1 bisect's EIATTR_PARAM_CBANK 0x140 against the refused 0x160); the system
+    /// area below passes as it is (the native Maxwell reads blockDim at c[0x0][0x8],
+    /// where the Turing words read it too), and another bank is not the parameter bank.
+    #[test]
+    fn the_param_bank_shift_moves_the_parameter_area_only() {
+        assert_eq!(cbank_addr61(0, 90), 82, "c[0x0][0x168] -> c[0x0][0x148]");
+        assert_eq!(cbank_addr61(0, 91), 83, "c[0x0][0x16c] -> c[0x0][0x14c]");
+        assert_eq!(
+            cbank_addr61(0, 0x58),
+            80,
+            "the boundary: c[0x0][0x160] -> c[0x0][0x140]"
+        );
+        assert_eq!(cbank_addr61(0, 87), 87, "the word below the area stays (c[0x0][0x15c])");
+        assert_eq!(cbank_addr61(0, 2), 2, "the system area stays (c[0x0][0x8], blockDim)");
+        assert_eq!(cbank_addr61(0, 0), 0, "the bank's first word stays (c[0x0][0x0])");
+        assert_eq!(
+            cbank_addr61(1, 90),
+            90,
+            "another bank is not the parameter bank: no sm_61 anchor, no shift"
+        );
     }
 }
 

@@ -17,6 +17,10 @@ mod liveness;
 mod matrix;
 mod parse;
 mod pascal;
+// rule.rs's conv 8 shares the parameter-bank shift (cbank_addr61) with the lowerings:
+// the one re-export, the module and its other functions staying private.
+pub(crate) use self::pascal::cbank_addr61;
+
 mod return_addr;
 mod schedule;
 mod util;

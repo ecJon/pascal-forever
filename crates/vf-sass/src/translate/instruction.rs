@@ -183,7 +183,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let mut words =
                 super::pascal::lower_imad_wide(rd, d.op_or(OP_RA, 255), rb, pg, fmt == 1, temps9, 255, false)?;
             super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
-            let addr = d.op_or(OP_SC_ADDR, 0) as u64;
+            // the addend's parameter-bank address shifts to the Maxwell's own
+            // (cbank_addr61; the bank is 0 - the non-zero ones refuse above)
+            let addr = super::pascal::cbank_addr61(d.op_or(OP_SC_BANK, 0), u64::from(d.op_or(OP_SC_ADDR, 0)));
             let pgi = pgb | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
             words.push(0x4c10_0000_0000_0000u64 | rd as u64 | (rd as u64) << 8 | pgi | (addr << 20) | (1 << 47));
             words.push(
@@ -239,7 +241,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | d.op_or(OP_RD, 255) as u64
                         | (d.op_or(OP_RA, 255) as u64) << 8
                         | guard
-                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | (super::pascal::cbank_addr61(d.op_or(OP_SB_BANK, 0), u64::from(d.op_or(OP_SB_ADDR, 0)))
+                            << 20)
                         | (1 << 47);
                     return Ok(vec![Item::new(w as u128, i, "iadd3.carry->IADD.CC", true)]);
                 }
@@ -302,7 +305,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | d.op_or(OP_RD, 255) as u64
                         | (d.op_or(OP_RA, 255) as u64) << 8
                         | guard
-                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | (super::pascal::cbank_addr61(d.op_or(OP_SB_BANK, 0), u64::from(d.op_or(OP_SB_ADDR, 0)))
+                            << 20)
                         | ((d.op_or(OP_SCALEU5, 0) as u64) << 39)
                         | (1 << 47)
                         | (7 << 48);
@@ -348,7 +352,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | d.op_or(OP_RD, 255) as u64
                         | (255u64) << 8
                         | guard
-                        | ((d.op_or(OP_SC_ADDR, 0) as u64) << 20)
+                        | (super::pascal::cbank_addr61(d.op_or(OP_SC_BANK, 0), u64::from(d.op_or(OP_SC_ADDR, 0)))
+                            << 20)
                         | (1 << 43);
                     return Ok(vec![Item::new(w as u128, i, "imad.x.carry->IADD.X", true)]);
                 }
@@ -451,7 +456,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | d.op_or(OP_RD, 255) as u64
                         | (d.op_or(OP_RA, 255) as u64) << 8
                         | guard
-                        | ((d.op_or(OP_SB_ADDR, 0) as u64) << 20)
+                        | (super::pascal::cbank_addr61(d.op_or(OP_SB_BANK, 0), u64::from(d.op_or(OP_SB_ADDR, 0)))
+                            << 20)
                         | (d.op_or(OP_RC, 255) as u64) << 39
                         | (7 << 48)
                         | ((d.op_or(OP_SCALEU5, 0) as u64) << 51)
