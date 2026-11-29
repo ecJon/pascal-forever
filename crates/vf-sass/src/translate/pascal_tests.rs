@@ -891,7 +891,8 @@ seven of them in dbl and six in warp_sum/half_dot, whose translations the corpor
 complete. The fast path must not fire for a target that does not share the source's \
 encodings (or must decode with the SOURCE tables and re-emit)."]
 fn no_turing_word_passes_through_as_an_sm61_class_it_is_not() {
-    for (name, corpus) in [("129", CORPUS_129), ("135", CORPUS_135)] {
+    const WIDE_SIGNED: &[u8] = include_bytes!("../../../../tests/kernels/k_pascal_wide_signed.129.sm75.cubin");
+    for (name, corpus) in [("129", CORPUS_129), ("135", CORPUS_135), ("wide_signed", WIDE_SIGNED)] {
         let result = pascal(corpus);
         let elf = Elf::parse(corpus).unwrap();
         let kernels: Vec<String> = elf
@@ -920,4 +921,417 @@ fn no_turing_word_passes_through_as_an_sm61_class_it_is_not() {
             }
         }
     }
+}
+
+// ---- the WIDE chain (lower_imad_wide) --------------------------------------------------------------
+
+/// The WIDE chain's SIGNED form against the native signed build: wide_imm61.cubin is nvcc's
+/// own pairing of `(long long)x[i] * 3680671129LL` (the same source this test's registers are
+/// named after), and its chain - the sign-extension SHR, the plain and MRG products of the
+/// sign, the sign PSL fold, the IADD3.RS of the middle terms, the PSL producing the low word
+/// and the final IADD - is what `lower_imad_wide(signed: true)` must assemble. The lowering
+/// keeps its own temporaries where the native reuses registers (the native recomputes a.lo *
+/// s.lo into R7 and R3, and holds the constant in R5, R8 and R9), so every comparison names
+/// the register fields; every other bit (the XMAD modifiers mrg/bsel/asel/cop/psl, the SHR's
+/// IsSigned, the IADD3's dir=.RS, the IADD's plain form) must match the anchors.
+///
+/// No corpus record drives this form: the CUDA 12.9 compiler splits the sign correction of a
+/// signed 64-bit multiply into separate words itself (SHF.R.S32.HI for the sign, an IMAD for
+/// the correction, an IADD3 folding it - k_pascal_wide_signed.129.sm75.cubin shows the
+/// shape), so every imad_wide the corpora carry is the unsigned fmt.
+#[test]
+#[ignore = "BUG: the signed WIDE chain's sign extension is a LOGICAL shift. lower_imad_wide calls lower_shift_imm(sign, ra, pg, 1, false, 31) - the signed argument false - and produced 0x3828000001f70200 (Imm_SHR, IsSigned=0), where the native signed chain's word (wide_imm61 0x00b0 `SHR R0, R2, 0x1f`) is 0x3829000001f70200 (IsSigned=1 at [48]). For a negative Ra the produced word computes 1 instead of -1, and every sign term after it carries the wrong sign: the high word of the product is wrong for negative a. The corpus cannot show it today (the CUDA 12.9 compiler splits the sign correction itself and no imad_wide record carries the signed fmt), which is why the exact-literal tests of asm_tests did not cover the signed chain's first word."]
+fn the_signed_wide_chain_assembles_the_native_signed_words() {
+    // the lowering's registers, chosen beside wide_imm61's: dest lo=R2 hi=R3, Ra=R2, s=R4,
+    // t0=R7, tc=R3, m=R5, t1=R6, t3=R8, sign=R0, t4=R9, t5=R11, mid=R12.
+    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, true, [7, 3, 5, 6, 8, 0, 9, 11, 12], 255, false).unwrap();
+    assert_eq!(
+        words.len(),
+        13,
+        "SHR + 2 sign products + 5 products + fold + PSL + IADD3 + IADD"
+    );
+
+    // wide_imm61 0x00b0 `SHR R0, R2, 0x1f` = 0x3829000001f70200 - the sign extension, the
+    // same registers and the same word.
+    same_but(words[0], 0x3829000001f70200, &[]);
+
+    // wide_imm61 0x00e8 `XMAD R10, R0, R9, RZ` = 0x5b007f800097000a - sign * s.lo.
+    same_but(
+        words[1],
+        0x5b007f800097000a,
+        &[("Rd", 9, 10), ("Ra", 0, 0), ("Rb", 4, 9)],
+    );
+    // wide_imm61 0x00f0 `XMAD.MRG R9, R0, R9.H1, RZ` = 0x5b007fa800970009 - mrg(sign * s.hi).
+    same_but(
+        words[2],
+        0x5b007fa800970009,
+        &[("Rd", 11, 9), ("Ra", 0, 0), ("Rb", 4, 9)],
+    );
+    // wide_imm61 0x00a8 `XMAD R7, R2, R5, RZ` = 0x5b007f8000570207 - a.lo * s.lo (the CHI's
+    // addend).
+    same_but(words[3], 0x5b007f8000570207, &[("Rd", 7, 7), ("Rb", 4, 5)]);
+    // wide_imm61 0x0108 `XMAD R3, R2, R5, RZ` = 0x5b007f8000570203 - the PSL's addend.
+    same_but(words[4], 0x5b007f8000570203, &[("Rd", 3, 3), ("Rb", 4, 5)]);
+    // wide_imm61 0x0118 `XMAD.MRG R5, R2, R5.H1, RZ` = 0x5b007fa800570205.
+    same_but(words[5], 0x5b007fa800570205, &[("Rd", 5, 5), ("Rb", 4, 5)]);
+    // wide_imm61 0x00b8 `XMAD R6, R2, R5.H1, RZ` = 0x5b007f8800570206.
+    same_but(words[6], 0x5b007f8800570206, &[("Rd", 6, 6), ("Rb", 4, 5)]);
+    // wide_imm61 0x00c8 `XMAD.CHI R8, R2.H1, R5, R7` = 0x5b28038000570208 - the carry folds
+    // into the low product in place.
+    same_but(
+        words[7],
+        0x5b28038000570208,
+        &[("Rd", 7, 8), ("Rb", 4, 5), ("Rc", 7, 7)],
+    );
+    // wide_imm61 0x00d0 `XMAD R7, R2.H1, R5.H1, RZ` = 0x5b207f8800570207.
+    same_but(words[8], 0x5b207f8800570207, &[("Rd", 8, 7), ("Rb", 4, 5)]);
+    // wide_imm61 0x0130 `XMAD.PSL.CBCC R0, R0.H1, R9.H1, R10` = 0x5b30051800970000 - the sign
+    // fold (the PSL reads the sign's high half, which a 0/1 sign reduces to its addend).
+    same_but(
+        words[9],
+        0x5b30051800970000,
+        &[("Rd", 0, 0), ("Ra", 0, 0), ("Rb", 11, 9), ("Rc", 9, 10)],
+    );
+    // wide_imm61 0x0138 `XMAD.PSL.CBCC R2, R2.H1, R5.H1, R3` = 0x5b30019800570202 - the low
+    // word, the addend re-read.
+    same_but(
+        words[10],
+        0x5b30019800570202,
+        &[("Rd", 2, 2), ("Ra", 2, 2), ("Rb", 5, 5), ("Rc", 3, 3)],
+    );
+    // wide_imm61 0x00f8 `IADD3.RS R6, R8, R6, R7` = 0x5cc003a000670806 - the middle terms.
+    same_but(
+        words[11],
+        0x5cc003a000670806,
+        &[("Rd", 12, 6), ("Ra", 7, 8), ("Rb", 6, 6), ("Rc", 8, 7)],
+    );
+    // wide_imm61 0x0150 `IADD R3, R6, R0` = 0x5c10000000070603 - hi = mid + the sign side.
+    same_but(
+        words[12],
+        0x5c10000000070603,
+        &[("Rd", 3, 3), ("Ra", 12, 6), ("Rb", 0, 0)],
+    );
+}
+
+/// The WIDE chain in the real path: dbl of the 12.9 corpus carries `IMAD.WIDE.U32.U32 R6,
+/// R5, -0x1cac0831, RZ` at 0xd0 (imad_wide__RsIR_RIR, no addend) - the unsigned chain the
+/// interceptor lowers. The produced sequence (the MOV32I of the constant, then the eight
+/// words) must match wide_uns61.cubin's own chain - nvcc's pairing of the same source line
+/// (wide_uns.cu) - in every non-register bit. (dbl's other wide records - 0xa0, 0x100, 0x140
+/// - pass through the "same" fast path today; the ignored scan below covers them. The same
+/// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
+#[test]
+fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
+    let result = pascal(CORPUS_129);
+    assert!(refusal(&result, "dbl").is_none());
+    let got = became(&result, "dbl", 0xd0);
+    assert_eq!(got.len(), 9, "MOV32I + the eight chain words: {got:#018x?}");
+
+    // wide_uns61 0x0090 `MOV32I R8, 0xdb629599` = 0x010db6295997f008.
+    // the MOV32I (registers named, the constant equal):
+    let (_, mov, ref mov_what) = got[0];
+    assert_eq!(mov_what, "imad.wide->XMAD chain", "the map names the chain");
+    same_but(
+        mov,
+        0x010db6295997f008,
+        &[("Rd", field(mov, "Rd"), 8), ("uImm", 3813930959, 0xdb629599)],
+    );
+    let s = field(mov, "Rd");
+    // the chain words against wide_uns61 0x00b8..0x0110 (the anchors in source order):
+    let anchors = [
+        0x5b007f8000870209u64, // XMAD R9, R2, R8, RZ      (t0)
+        0x5b007f8000570207,    // XMAD R7, R2, R5, RZ      (tc, the PSL's addend)
+        0x5b007fa800570205,    // XMAD.MRG R5, R2, R5.H1   (m)
+        0x5b007f8800870206,    // XMAD R6, R2, R8.H1       (t1)
+        0x5b28048000870209,    // XMAD.CHI R9, R2.H1, R8, R9 (in place)
+        0x5b207f8800870208,    // XMAD R8, R2.H1, R8.H1    (t3)
+        0x5b30039800570202,    // XMAD.PSL.CBCC R2, R2.H1, R5.H1, R7
+        0x5cc0042000670903,    // IADD3.RS R3, R9, R6, R8
+    ];
+    // the register flow the roles carry: t0's register, tc's register
+    let mut t0_rd = 0u64;
+    let mut tc_rd = 0u64;
+    for (k, anchor) in anchors.iter().enumerate() {
+        let (_, produced, ref what) = got[k + 1];
+        assert!(what.starts_with("imad.wide"), "the map names the chain: {what}");
+        // the anchor's Ra/Rb/Rc are wide_uns61's own registers; the produced words carry the
+        // pool's. Everything but the four register fields must match the anchor.
+        let named = [
+            ("Rd", field(produced, "Rd"), field(*anchor, "Rd")),
+            ("Ra", field(produced, "Ra"), field(*anchor, "Ra")),
+            ("Rb", field(produced, "Rb"), field(*anchor, "Rb")),
+            ("Rc", field(produced, "Rc"), field(*anchor, "Rc")),
+        ];
+        same_but_masked(produced, *anchor, &named);
+        // and the register flow: the multiply source is the MOV32I's register wherever the
+        // anchor's word reads its constant copy
+        if matches!(k, 0 | 1 | 2 | 3 | 4 | 5) {
+            assert_eq!(
+                field(produced, "Rb"),
+                s,
+                "word {k}: the multiply source is not the constant's register"
+            );
+        }
+        match k {
+            0 => t0_rd = field(produced, "Rd"),
+            1 => tc_rd = field(produced, "Rd"),
+            4 => assert_eq!(field(produced, "Rc"), t0_rd, "the CHI's addend is not t0"),
+            6 => {
+                assert_eq!(field(produced, "Rc"), tc_rd, "the PSL's addend is not tc");
+                assert_eq!(field(produced, "Rb"), field(got[3].1, "Rd"), "the PSL's merge is not m");
+                assert_eq!(
+                    field(produced, "Ra"),
+                    u64::from(sources(CORPUS_129, "dbl")[0xd0 / 16].op_or_name("Ra", 255)),
+                    "the PSL's low half is not Ra"
+                );
+            }
+            7 => assert_eq!(field(produced, "Ra"), t0_rd, "the IADD3 does not add t0"),
+            _ => {}
+        }
+    }
+}
+
+/// `same_but` for two words whose register fields carry different allocations: names each
+/// field with both sides' values (so a register landing in the wrong field still fails -
+/// Ra=Rb mismatches are visible) but does not demand them equal.
+fn same_but_masked(produced: u64, anchor: u64, named: &[(&str, u64, u64)]) {
+    let (a, b) = (decode(produced), decode(anchor));
+    assert_eq!(a.name, b.name, "{} against {}", describe(produced), describe(anchor));
+    let mut mask = 0u64;
+    for &(name, in_produced, in_anchor) in named {
+        let fa = fields(&a)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", a.name));
+        let fb = fields(&b)
+            .into_iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is no field of {}", b.name));
+        assert_eq!(fa.mask, fb.mask, "the field {name} sits on other bits in the anchor");
+        assert_eq!(
+            fa.value(produced),
+            in_produced,
+            "the produced word: {}",
+            describe(produced)
+        );
+        assert_eq!(fb.value(anchor), in_anchor, "the anchor: {}", describe(anchor));
+        mask |= fa.mask;
+    }
+    assert_eq!(
+        produced & !mask,
+        anchor & !mask,
+        "the words differ outside the named fields: produced {}, anchor {}",
+        describe(produced),
+        describe(anchor)
+    );
+}
+
+/// The unsigned chain's own words, at unit level against wide_uns61 (the role-named form of
+/// `asm_tests`'s exact-literal test, through the pure function): every modifier bit the
+/// anchors carry must be produced.
+#[test]
+fn the_unsigned_wide_chain_carries_the_native_modifiers() {
+    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, false, [9, 8, 5, 6, 10, 0, 0, 0, 0], 255, false).unwrap();
+    let named = |produced: u64, anchor: u64| {
+        [
+            ("Rd", field(produced, "Rd"), field(anchor, "Rd")),
+            ("Ra", field(produced, "Ra"), field(anchor, "Ra")),
+            ("Rb", field(produced, "Rb"), field(anchor, "Rb")),
+            ("Rc", field(produced, "Rc"), field(anchor, "Rc")),
+        ]
+    };
+    // wide_uns61's chain words (0x00b8..0x0110), in the lowering's order:
+    let anchors = [
+        0x5b007f8000870209u64, // t0  (XMAD R9, R2, R8, RZ)
+        0x5b007f8000570207,    // tc  (XMAD R7, R2, R5, RZ)
+        0x5b007fa800570205,    // m   (XMAD.MRG R5)
+        0x5b007f8800870206,    // t1  (XMAD R6, R2, R8.H1)
+        0x5b28048000870209,    // CHI (XMAD.CHI R9, R2.H1, R8, R9)
+        0x5b207f8800870208,    // t3  (XMAD R8, R2.H1, R8.H1)
+        0x5b30039800570202,    // PSL (XMAD.PSL.CBCC R2, R2.H1, R5.H1, R7)
+        0x5cc0042000670903,    // IADD3.RS R3, R9, R6, R8
+    ];
+    for (produced, anchor) in words.iter().zip(anchors.iter()) {
+        same_but_masked(*produced, *anchor, &named(*produced, *anchor));
+    }
+}
+
+// ---- the uniform family (the homes arithmetic) -----------------------------------------------------
+
+/// The uniform move (`UMOV UR4, URZ`, mathk of the 12.9 corpus at 0x1b0): the home register
+/// takes the zero through the plain MOV32I. Native anchor: wide_imm61 0x0090
+/// `MOV32I R5, 0xdb629599` = 0x010db6295997f005 (the same class and modifiers, the immediate
+/// the only difference that matters, quadMask 15 and Pg 7 equal).
+#[test]
+fn the_uniform_move_lowers_to_the_zero_mov32i() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x1b0);
+    assert_eq!(decode(produced).name, "MOV32I", "0x{produced:016x}");
+    assert_eq!(field(produced, "uImm"), 0, "the zero");
+    assert_eq!(field(produced, "quadMask"), 15);
+    same_but(
+        produced,
+        0x010db6295997f005,
+        &[("Rd", field(produced, "Rd"), 5), ("uImm", 0, 0xdb629599)],
+    );
+    // the produced destination is a register of the pool (not one of the program's own):
+    // mathk's own live registers are the ones its other words read - the home here is new.
+}
+
+/// The uniform-addressed load (`LDG.E.CONSTANT.SYS R4, [UR6]`, mathk 0x210): the plain
+/// sibling rule carries the word and the address slot (field 2, bits [8-15] - the anchor
+/// `LDG.E R3, [R2]` = 0xeed4200000070203 names Ra there) is overwritten with the uniform
+/// register's home. Native anchor of the same source load: ldgc61 0x0048 `LDG.E.CI R2, [R2]`
+/// = 0xeed4a00000070202 (`__ldg`, LoadCacheOp 2 = .CI). The produced word carries
+/// LoadCacheOp 3 (.CV) where the native says .CI - the rule rides the Turing sco (3, the SYS
+/// scope) raw into the Maxwell LoadCacheOp, and CV=3 happens to be a legal member. The
+/// values read are the same (a modifier of caching, not of addressing); the difference is
+/// named here so the pairing is on record.
+#[test]
+fn the_uniform_load_takes_the_sibling_rule_and_the_home_register() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x210);
+    assert_eq!(decode(produced).name, "LDG", "0x{produced:016x}");
+    // the size and the enable the memory-size box pins (the DECISIONS-413 ruling):
+    assert_eq!(field(produced, "E"), 1);
+    assert_eq!(field(produced, "LDInteger"), 4, "the 32-bit load");
+    // the address slot: the home of UR6, never R0 (the silent drop the earlier rule made).
+    let home = field(produced, "Ra");
+    assert_ne!(home, 0, "the address fell to R0");
+    assert_ne!(home, 255);
+    // against the native anchor: everything but the registers and the cache op equal.
+    same_but_masked(
+        produced,
+        0xeed4a00000070202,
+        &[
+            ("Rd", field(produced, "Rd"), 2),
+            ("Ra", home, 2),
+            ("LoadCacheOp", field(produced, "LoadCacheOp"), 2),
+        ],
+    );
+    assert_eq!(
+        field(produced, "LoadCacheOp"),
+        3,
+        "the Turing sco rides raw (.CV where the native __ldg says .CI)"
+    );
+}
+
+/// The uniform home add (`UIADD3 UR6, UR6, 0x4, URZ`, mathk 0x230): the plain IADD32I into
+/// the home. Native anchor: mathk61 0x0198 `IADD32I R23, R23, 0x1` = 0x1c00000000171717.
+#[test]
+fn the_uniform_home_add_lowers_to_the_iadd32i() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+    let produced = became_one(&result, "mathk", 0x230);
+    assert_eq!(decode(produced).name, "IADD32I", "0x{produced:016x}");
+    assert_eq!(field(produced, "sImm"), 4);
+    let home = field(produced, "Rd");
+    assert_eq!(field(produced, "Ra"), home, "the home adds to itself");
+    same_but(
+        produced,
+        0x1c00000000171717,
+        &[("Rd", home, 23), ("Ra", home, 23), ("sImm", 4, 1)],
+    );
+}
+
+/// The uniform carry adds assemble the Maxwell IADD3 with the xmode bit (the homes
+/// arithmetic): mathk 0x260 (`UIADD3.X UR7, URZ, UR7, URZ` - URd = URb, both RZ elsewhere)
+/// and mathk 0x2e0 (`IADD3 R11, R5, UR4, RZ` with the X - the mixed form, Rd and Ra plain,
+/// URb uniform, Rc RZ). The produced words must decode as IADD3, carry xmode 1, and place
+/// every register in the role the corpus record names. The native pairing of a carry add is
+/// the two-source IADD.X (u64add61: `IADD R6.CC, R2, R4` = 0x5c10800000470206, `IADD.X R7,
+/// R3, R5` = 0x5c10080000570307; mathk61 0x02a8 `IADD.X R9, RZ, R9` = 0x5c1008000097ff09) -
+/// a different class from the assembled IADD3. The sm_61 description's IADD3 carries the
+/// xmode field and the decoder accepts the words; that they run right on a GP104 is not
+/// verified by anything here (no anchor cubin carries an IADD3 with xmode).
+#[test]
+fn the_uniform_carry_adds_assemble_the_iadd3_x_form() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "mathk").is_none());
+
+    // the anchor that pins the native carry-add shape:
+    let native = 0x5c10800000470206u64; // u64add61 `IADD R6.CC, R2, R4`
+    assert_eq!(decode(native).name, "IADD", "the u64add61 anchor");
+    assert_eq!(field(native, "Ra"), 2);
+    assert_eq!(field(native, "Rb"), 4);
+    assert_eq!(field(native, "writeCC"), 1);
+
+    // mathk 0x260: the home carry add. URd = URb = 7 (one home), URa = URc = URZ.
+    let produced = became_one(&result, "mathk", 0x260);
+    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
+    assert_eq!(field(produced, "xmode"), 1, "the carry reads");
+    assert_eq!(field(produced, "Pg"), 7);
+    assert_eq!(field(produced, "Ra"), 255, "URZ passes through as RZ");
+    assert_eq!(field(produced, "Rc"), 255);
+    assert_eq!(
+        field(produced, "Rd"),
+        field(produced, "Rb"),
+        "URd = URb: the home adds to itself"
+    );
+    assert_ne!(field(produced, "Rd"), 0);
+
+    // mathk 0x2e0: the mixed form. Rd=11, Ra=5 (plain), URb=4 (uniform), Rc=RZ, X=1.
+    let corpus = &sources(CORPUS_129, "mathk")[0x2e0 / 16];
+    assert_eq!(corpus.name, "iadd3_x_noimm__RUR_RUR");
+    let produced = became_one(&result, "mathk", 0x2e0);
+    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
+    assert_eq!(field(produced, "xmode"), 1);
+    assert_eq!(field(produced, "Rd"), 11, "the plain destination passes through");
+    assert_eq!(field(produced, "Ra"), 5, "the plain source passes through");
+    assert_eq!(field(produced, "Rc"), 255);
+    let home = field(produced, "Rb");
+    assert_ne!(home, 0, "the uniform register fell to R0");
+    assert_ne!(home, 255);
+}
+
+/// The divergence barriers: the Maxwell SSY, SYNC and the corpus NOP the BMOV clear lowers
+/// to, against the native words (warp_sum61: `SSY `(.L_x_0)` = 0xe290000008000000 at 0x0018,
+/// `SYNC` = 0xf0f800000007000f at 0x0098, `NOP` = 0x50b0000000070f00 at 0x0148). The SSY's
+/// target rides item.target and the finish pass rewrites its sImm (found through the SM61
+/// tables' RSImm type), so the test compares the word with the sImm cleared and checks the
+/// target landed: the raw field counts words of 4 bytes, as the native's 128 does.
+#[test]
+fn the_barrier_words_are_the_native_ones() {
+    let result = pascal(&patched_mathk());
+    assert!(refusal(&result, "warp_sum").is_none());
+    let find = |name: &str| {
+        sources(CORPUS_129, "warp_sum")
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == name)
+            .map(|(k, _)| 16 * k)
+            .unwrap_or_else(|| panic!("warp_sum has no {name}"))
+    };
+    // the SSY: the same base as the native, the target in words of four bytes.
+    let ssy_at = find("bssy_");
+    let produced = became_one(&result, "warp_sum", ssy_at);
+    assert_eq!(decode(produced).name, "SSY", "0x{produced:016x}");
+    let native_ssy = 0xe290000008000000u64; // warp_sum61 0x0018
+    assert_eq!(
+        field(native_ssy, "sImm"),
+        128,
+        "the native's raw field: 128 words of 4 bytes"
+    );
+    assert_eq!(
+        clear(produced, "sImm"),
+        clear(native_ssy, "sImm"),
+        "the SSY word without its target"
+    );
+    assert_ne!(field(produced, "sImm"), 0, "the target landed");
+
+    // the SYNC: the native word itself, unmodified.
+    let sync_at = find("bsync_");
+    assert_eq!(became_one(&result, "warp_sum", sync_at), 0xf0f800000007000f);
+
+    // the barrier-state clear: the native NOP the pairing emits (the native build of the
+    // same source has no BMOV at all - it is only a NOP keeping the instruction count).
+    let bmov_at = find("bmov_clear__Rd");
+    assert_eq!(became_one(&result, "warp_sum", bmov_at), 0x50b0000000070f00);
+    assert_eq!(
+        decode(0x50b0000000070f00).name,
+        "NOP",
+        "the native NOP (warp_sum61 0x0148)"
+    );
 }
