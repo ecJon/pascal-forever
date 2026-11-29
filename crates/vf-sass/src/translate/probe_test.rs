@@ -1,7 +1,7 @@
-//! Temporary probes, removed when the session ends.
+//! probe
 use super::*;
 #[test]
-fn probe_state4() {
+fn probe_state6() {
     let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
     let opts = Options {
         target_sm: 61,

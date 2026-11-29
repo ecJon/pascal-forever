@@ -150,6 +150,12 @@
 - **仅剩 dbl**：ldg__sImmOffset 规则的 allowed 约束之一对产出词失败（NotAllowed）——64 位 LDG 的 sem/sco/sys 语义或 sz=64-bit 在 Maxwell 域外。下一轮：定位哪个 allowed 约束失败，扩展域或 drop 该字段。
 - 588 测试全绿。**七个测试 kernel 仅剩 dbl 一个。**
 
+## G1 第十六轮：MUFU 修正 + dbl CALL 定位
+
+- **MUFU 修正**：源操作数是 **Rb** 不是 Ra（mufu__RRR_RR 的源在第二个操作数槽位）——lower_mufu 读 Rb；MUFU.RCP64H 词实测通过。
+- **dbl 推进到 CALL**：`CALL.REL.NOINC (slowpath)` —— Maxwell sm_61 ISA 的描述表无 CALL 类（NVIDIA 的 sm57_*.txt 表不含 CALL）——但硬件支持 CALL（native sm_61 nvcc 发射 CALL）。dbl 的 CALL = 双精度除法慢路径调用，需要 call/return 机制完整接通（return_addr.rs 的 Pascal 对等）。**这是 dbl 的最后一块，也是工作量最大的一块（call/return 机制）。**
+- 588 测试全绿。**各 kernel 剩余块**：dbl=CALL、histo=red__RaNonRZ 解码消歧、block_sum=sts 编码、mathk=imad_wide 64 位乘。
+
 ## G1 第十五轮：dropped-allowed 跳过揭开全部 kernel 的下一层
 
 - **dropped-allowed 跳过修复 dbl 的 LDG**（sem/sco/cop 钉 [7] 的 allowed 约束指向 Maxwell 位段、源词在同位段承载不同值——drop 字段的约束跳过）——**dbl 的 LDG/STS/RED/MUFU 链全部推进**。
