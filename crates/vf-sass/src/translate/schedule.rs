@@ -335,7 +335,14 @@ fn delay(items: &mut [Item], k: usize, cycles: u32, inserted: &mut Vec<(usize, u
     let mut left = cycles as i32 - take as i32;
     while left > 0 {
         let step = (left as u32).min(15);
-        inserted.push((k, with_stall(NOP, step, false)));
+        // The filler is a word of the target: the Volta NOP for sm_70, the
+        // Maxwell one for sm_61 (the emitter reads its stall bits either way).
+        let nop = if items[k].target_sm == 61 {
+            super::finish::NOP61
+        } else {
+            NOP
+        };
+        inserted.push((k, with_stall(nop, step, false)));
         left -= step as i32;
     }
     cycles

@@ -205,12 +205,20 @@ fn sources(bytes: &[u8], kernel: &str) -> Vec<Decoded> {
         .collect()
 }
 
-/// The translated kernel's words: the low 8 bytes of each record of the output.
+/// The translated kernel's words, in stream order: the three instruction slots of
+/// each 32-byte block (the emitter's layout; the padding NOPs of a short last
+/// block come along and are simply past the items).
 fn words(result: &TranslateResult, kernel: &str) -> Vec<u64> {
-    records(&result.bytes, kernel)
-        .iter()
-        .map(|r| (r & ((1u128 << 64) - 1)) as u64)
-        .collect()
+    let elf = Elf::parse(&result.bytes).unwrap();
+    let section = &elf.sections[elf.section(&format!(".text.{kernel}")).expect("the kernel's section")];
+    assert!(section.data.len().is_multiple_of(32));
+    let mut out = Vec::new();
+    for block in section.data.chunks(32).filter(|b| b.len() == 32) {
+        for word in block[8..].chunks(8).filter(|w| w.len() == 8) {
+            out.push(u64::from_le_bytes(word.try_into().unwrap()));
+        }
+    }
+    out
 }
 
 /// What the instruction at source offset `at` of `kernel` became: (its offset in the output,
@@ -224,7 +232,12 @@ fn became(result: &TranslateResult, kernel: &str, at: usize) -> Vec<(usize, u64,
         .iter()
         .filter_map(|entry| {
             let (name, new, old, what) = entry;
-            (name == kernel && *old == at as u64).then(|| (*new as usize, words[*new as usize / 16], what.clone()))
+            (name == kernel && *old == at as u64).then(|| {
+                // The item index of the offset, worked out here rather than through
+                // the emitter's inverse, so the layout is checked independently.
+                let k = (3 * (new / 32) + ((new % 32) / 8) - 1) as usize;
+                (*new as usize, words[k], what.clone())
+            })
         })
         .collect()
 }
