@@ -144,6 +144,12 @@
 - **RSImm 相对目标贯通**：生成器对 RSImm 类型操作数发 kind 2 / scale 1（Maxwell 分支字段 = 有符号字节距离，nvdisasm -8 = 一条指令后已证）；find_relative_61 的 kind/scale 条件随之满足；**finish 的目标字段写按 dec70.sm() 分路（width61/put61）**。**half_dot 全函数通过（第五个，hmul2 的规则经 reg_relax 直通）**。
 - 587 测试全绿。剩余：mathk 的 fsetp-imm、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
 
+## G1 第十三轮：FSETP/FFMA 别名链 + ConstBankAddress2 跨名别名
+
+- **FSETP 别名重落**（上次 checkout 丢失）：{'fcomp': 'Test', 'bop': 'bopopt'} — strict 链推进过 fcomp/bop 到 Pu（观测词 P0/PT 混合）、Sb。
+- **ConstBankAddress2 跨名别名落地**：源步键 'ConstBankAddress2(Sb_bank,Sb_addr)' → 'ConstBankAddress2(constBank,immConstOffset)'（从 sa 的实际键动态构造）——ffma 的 fmz/rnd 消解后推进到 **Rb/Rc 32 位立即数宽度拒绝**（同 imad 的 DECISIONS-413-two；ffma 的 C 是 bank 字节地址、Maxwell 是 14 位字偏移——语义可配但宽度检查挡住）。
+- **剩余三 kernel 各自的块**（均为 DECISIONS-413 已知）：mathk 的 FSETP 32 位浮点立即数（Const_FSETP bank 形或序列）、saxpy 的 FFMA bank 地址宽度（scale4 conv 适配）、dbl 的 LDG 修饰值。**这些是规则表层最后的已知块——修完 = 7/7 全函数翻译。**
+
 ## G1 第十二轮：fsetp 别名链推进
 
 - **FSETP 别名框落地**：{'fcomp': 'Test', 'bop': 'bopopt'}（fcomp→Test、bop→bopopt，同 hsetp2 的 cmp/bop 框）——strict 轮从 'nothing for fcomp' 推进到 Pu/Sb/Pp 链：Pu（观测词 P0/PT 混合——pu-PT 钉 PT 需扩展到观测值集）、Sb（32 位浮点立即数 vs Maxwell uImm 20 位——**实测两侧位宽：Turing Sb [32-63] 32 位、Maxwell uImm [20-51] 20 位**——浮点立即数走 const-bank 形 Const_FSETP 或先 IADD32I/MOV32I 进寄存器再寄存器形 FSETP——序列降低同 fadd 模式）、Pp（Pp-Pg 框已备）。

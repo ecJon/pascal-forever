@@ -472,6 +472,21 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # two register slots the other way and swaps them.
     if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
         extra_alias = {'Ra_URc': 'Ra', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
+    # The float set-predicate: the comparison operator renames (the Turing fcomp, the
+    # Maxwell Test) and the boolean op renames (the Turing bop, the Maxwell bopopt) - the
+    # same shape the hsetp2 frame carries for cmp/bop.
+    if a.mnemonic.upper() == 'FSETP':
+        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt'}
+    # The const-bank address: the same function step, the inner field names differ (the
+    # Turing Sb_bank/Sb_addr, the Maxwell constBank/immConstOffset) - the full step keys
+    # alias across (the sa keys carry the actual Turing inner names).
+    if 'ConstBankAddress2' in str(list(sa.keys())):
+        for k2 in list(sa.keys()):
+            if k2.startswith('ConstBankAddress2('):
+                inner = k2[k2.find('(') + 1:k2.rfind(')')]
+                parts = [p.strip() for p in inner.split(',')]
+                tnames = ['constBank', 'immConstOffset'][:len(parts)]
+                extra_alias[k2] = 'ConstBankAddress2(%s)' % ','.join(tnames)
     # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
     # can pick the wrong register slot (the atomics' address and value are both registers).
     alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
