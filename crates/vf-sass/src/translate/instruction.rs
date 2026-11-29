@@ -221,6 +221,57 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 upg
             };
             let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
+            // The register-amount shift (the shf__RRR_RRR class - only mathk's corpus
+            // words carry it): the amount lives in Rb, one half in Ra or Rc with the
+            // other at RZ. dir 0 (the left low-word) = Ra << Rb - the Maxwell SHL with
+            // the register B (the anchor SHL R0, R4, R2 = 0x5c48008000270400, base
+            // 0x5c48000000000000, no signedness); dir 1 (the .HI right) = Rc >> Rb - the
+            // SHR with the register B (the anchors SHR.W R0, R4, R2 = 0x5c29008000270400
+            // and SHR R7, R3, R0 = 0x5c29000000070307: base 0x5c28000000000000, the
+            // arithmetic bit at [48] for the S64 form, the Turing cw riding CWMode at
+            // [39]). Both halves real: the true funnel refuses below - the SHF_reg roles
+            // are the funnel's (Ra=low, Rb=the amount, Rc=the high word flowing in, the
+            // SHF.L.W R11, R2, R11, R4 anchor), not the shifted-value roles.
+            if name == "shf__RRR_RRR" {
+                let dir = d.op_or(crate::generated::fields::OP_DIR, 0);
+                let cw = d.op_or(crate::generated::fields::OP_CW, 0);
+                let rb = d.op_or(OP_RB, 255);
+                if fmt != 2 && fmt != 3 {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x} carries an unknown shift fmt {}",
+                        d.name,
+                        16 * i,
+                        fmt
+                    )));
+                }
+                let w = if dir == 0 {
+                    if ra == 255 {
+                        return Err(Refused(
+                            "the funnel-shift left with a zero low half and a register amount: the form is not calibrated".into(),
+                        ));
+                    }
+                    0x5c48_0000_0000_0000u64
+                        | rd as u64
+                        | (ra as u64) << 8
+                        | (((pg as u64) & 7) << 16)
+                        | ((rb as u64) << 20)
+                        | ((cw as u64 & 1) << 39)
+                } else {
+                    if rc == 255 {
+                        return Err(Refused(
+                            "the funnel-shift right with a zero high half and a register amount: the form is not calibrated".into(),
+                        ));
+                    }
+                    0x5c28_0000_0000_0000u64
+                        | rd as u64
+                        | (rc as u64) << 8
+                        | (((pg as u64) & 7) << 16)
+                        | ((rb as u64) << 20)
+                        | ((cw as u64 & 1) << 39)
+                        | (((fmt == 3) as u64) << 48)
+                };
+                return Ok(vec![Item::new(w as u128, i, "shf reg->SHL/SHR", true)]);
+            }
             if !is_uniform && fmt == 1 {
                 // the 64-bit funnel: the pair (high = Rc, low = Ra) shifted by the immediate,
                 // the Maxwell SHF_R_imm (the native dbl pairing anchors it)
@@ -238,6 +289,27 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else if rc == 255 {
                 ra
             } else {
+                // The true funnel with both halves in registers. The .HI left form (the
+                // corpus word `SHF.L.U64.HI Rd, Ra, Sb, Rc`): the high word of the left
+                // shift is the low word of the RIGHT shift by 32 - Sb over the same pair
+                // - the Maxwell SHF_R_imm with the reversed amount (the dbl pairing's
+                // class, the roles it already anchors). The other funnel forms refuse:
+                // their Maxwell roles are not calibrated.
+                let dir = d.op_or(crate::generated::fields::OP_DIR, 0);
+                let hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
+                if dir == 0 && hilo == 1 {
+                    let sb = d.op_or(OP_SB, 0);
+                    if sb == 0 || sb > 32 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x} shifts by {} - the reversed-amount form covers 1..=32",
+                            d.name,
+                            16 * i,
+                            sb
+                        )));
+                    }
+                    let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, 32 - sb)?;
+                    return Ok(vec![Item::new(w as u128, i, "shf.hi-left->SHF_R_rev", true)]);
+                }
                 return Err(Refused(
                     "the funnel shift with both halves in registers: the Maxwell SHF's \
                      register roles are not calibrated"

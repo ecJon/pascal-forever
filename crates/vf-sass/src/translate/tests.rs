@@ -1652,9 +1652,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
                 "call_rel__RIR",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
-                // mathk: the funnel shift with both halves in registers (the S64
-                // funnel - the SHF register-role calibration is stage two)
-                "funnel shift",
+                // mathk: the FMUL rule's modifier value (the next mathk block after
+                // the register-amount shifts and the .HI-left funnel landed)
+                "fmul__RRR_RR",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),

@@ -301,3 +301,10 @@ mathk 的四个 SHF RRR 词分两形:
 - **SHF_L_reg 锚**:`SHF.L.W R11, R2, R11, R4` = 0x5bfc020000b7020b,基词 = **0x5bf8000000000000**,字段位全录(Rc[39-46]、maxshift[37-38]、xmode[48-49]、CWMode[50])。角色:Ra=低位、Rb=移量寄存器、Rc=高位流入。
 - **回归教训(重要)**:直接改 SHF 拦截器的 ra==255 分支破坏了 dbl/block_sum——它们的**已通过词形走同一分支**(其 S64 漏斗词此前由 plain-shift 路径服务)。任何新形拦截必须先核对该类全部既有词形(全部 kernel 的该类词 dump)再动手;本轮已回退,恢复 5/7 验证态。下一轮:先 dump 全部 kernel 的 shf 类词形清单,再按形逐个核对现有路径行为,只对新拒绝形加分支。
 - **mathk 现钉**:漏斗移位(拒绝保持,文档化)。降低所需两锚齐备(上二),实现入口明确:仅对"新拒绝"的形加 SHR 寄存器移量路径,不动既有路径。
+
+### 移位家族落地(本轮):mathk 推进至 fmul
+
+- **shf__RRR_RRR(寄存器移量)分支**:按词形清单(全部 kernel 只有 mathk 带 RRR 形——零回归风险)落地:dir=0(Ra 实/Rc=RZ)= SHL 寄存器 B(锚 SHL R0, R4, R2 = 0x5c48008000270400,基 0x5c48000000000000,无符号位);dir=1(Ra=RZ/Rc 实)= SHR 寄存器 B(锚 SHR.W R0, R4, R2 = 0x5c29008000270400 与 SHR R7, R3, R0 = 0x5c29000000070307,基 0x5c28000000000000,S64(fmt=3)带算术位 [48]);Turing cw 走 CWMode[39]。真漏斗(双半实)仍拒绝。
+- **.HI-left 真漏斗**(RuIR @0x580:双半实、dir=0、hilo=1):高字 of <<S = 同对 >> (32-S) 的低字——SHF_R_imm 反转移量(dbl 已锚的类)——mathk 过。
+- **回归机制确认**:上轮回归的根因 = RuIR 形也走 ra==255 分支(其移量在 Sb 不在 Rb)——本轮 RRR 分支按类名门控(清单证实无他 kernel 带 RRR 形)+ .HI-left 只接 dir=0/hilo=1 双实形——5/7 全保持,无回归。
+- **mathk 状态**:过全部移位,现钉 `fmul__RRR_RR`("has a value that sm_61 does not have"——FMUL 规则的 allowed 拒绝,下一轮逐词)。**注意**:RRR/SHF 分支尚无独立词级测试(锚公式经 python 验证;补测试入下一轮)。
