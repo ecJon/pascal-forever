@@ -170,7 +170,47 @@ ggml-cuda.cu's init; both are behaviour-neutral and live only in /tmp/g2/llama.c
 - The bf16 and fp8 attention variants, the wave-tile MMQ variants, and cuBLAS's own GEMMs: not
   launched by these runs (cuBLAS is loaded and told 6.1; llama.cpp used its own kernels for the
   measured shapes).
-- A native sm_61 run on the Q4_K_M model (the native comparison on Q8_0 only).
 - Server/multi-stream workloads, CUDA graphs beyond the default path (graphs were on: `graphs
   reused = 17`), and speculative decoding.
 - The one-off native-build failure described above.
+
+## The closing experiment: compute_61 PTX through vf (fork attribution)
+
+The 12.9 nvcc can emit compute_61 PTX — Pascal-true code from a compiler that knows Pascal.
+The same source, built PTX-only for compute_61 (`-DCMAKE_CUDA_ARCHITECTURES=61-virtual`, same
+wrapper nvcc, /tmp/g2/build-61ptx; diagnostic printfs reverted first, source pristine): 150 PTX
+entries, `.target sm_61`, PTX ISA 8.8, 0 SASS, **zero mma/ldmatrix instructions** in the whole
+fatbin. Through the same vf harness on the 1070, the layer serves these images without an
+adaptation line (no "retargeted": they already carry sm_61 code) and the cudart caller is told
+"the real compute capability" (6.1 — its code starts there); the driver JIT compiles them.
+Zero refusals, zero emulation.
+
+Greedy results, byte for byte:
+
+| case | CPU | native sm_61 (SASS) | compute_61 PTX via vf | CUDA 13 (compute_75 PTX) via vf |
+|---|---|---|---|---|
+| Q8_0 prompt 1 | Paris is the capital of France, and the Seine River runs through it. | = CPU | **= CPU = native** | forks at the answer's first token |
+| Q8_0 prompt 2 (127 tokens) | — | = CPU | **= CPU = native** | = CPU |
+| Q4_K_M prompt 1 | — | forks from CPU at character 120 | = native (forks at 120) | = native = 61ptx (forks at 120) |
+
+This settles the attribution of every fork:
+- The compute_61-PTX route matches the native sm_61 build **in every case measured** — the
+  layer's PTX route (pass-through + driver JIT) reproduces exactly what the Pascal compiler
+  produces, bit for bit at the greedy-sequence level.
+- The CUDA 13.5 prompt-1 fork is purely the CUDA 13.5 compiler floor: same layer, same driver,
+  same harness — compute_61 PTX matches the CPU where compute_75 PTX forks.
+- The Q4_K_M fork is not a compiler or layer effect at all: **the native sm_61 build forks from
+  the CPU identically** (all three GPU routes produce the same text, fork at character 120).
+  It is llama.cpp's own CUDA-backend-vs-CPU-backend arithmetic at a near-tie (its Q4_K GPU
+  kernels vs the CPU's Q4_K kernels), present without any layer.
+- G2's strict criterion (greedy == CPU) is met by the compute_61-PTX route on the Q8_0 model on
+  both prompts; on Q4_K_M no GPU path — the native build included — matches the CPU, which is a
+  llama.cpp property, outside the layer's scope.
+
+Speed (decode tokens/s): compute_61 PTX via vf 196.1 (prompt 1), 216.4 (prompt 2), 240.4
+(Q4_K_M, first run includes the JIT); native sm_61 195.5, 204.0, 239.8 — parity with native
+throughout. Layer lines of the 61ptx run, quoted: `toolkits/cuda-12.9.2/lib/libcudart.so.12 is
+told the real compute capability`; no refusal, no emulation line.
+
+Outputs: /home/ecjon/code/pascal-forever-anchors/g2/run/gpu61ptx-{p1,p2,q4}.{out,perf} and
+native61-q4.{out,perf}.
