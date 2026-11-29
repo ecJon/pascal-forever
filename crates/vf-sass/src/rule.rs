@@ -101,9 +101,9 @@ pub fn apply(
             3 => field::signed(src_fid, word) as u64,
             // The shifted Maxwell rounding encoding: the value +4 (RN 0->4, RM 1->5,
             // RP 2->6, RZ 3->7).
-            4 => field::get(src_fid, word) as u64 + 4,
+            4 => field::get(src_fid, word) + 4,
             // The instruction-offset scaling: the source value /4 (the branch's sImm SCALE 4).
-            5 => field::get(src_fid, word) as u64 / 4,
+            5 => field::get(src_fid, word) / 4,
             _ => raw,
         };
         out = field::put(dst_fid, out, v);

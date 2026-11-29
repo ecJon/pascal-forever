@@ -14,8 +14,8 @@ fn records(bytes: &[u8]) -> Vec<(String, usize, u128)> {
         if !s.name.starts_with(".text.") {
             continue;
         }
-        for (r, chunk) in s.data.chunks_exact(16).enumerate() {
-            let word = u128::from_le_bytes(chunk.try_into().unwrap());
+        for (r, chunk) in s.data.as_chunks::<16>().0.iter().enumerate() {
+            let word = u128::from_le_bytes((*chunk).as_slice().try_into().unwrap());
             out.push((s.name.clone(), 16 * r, word));
         }
     }

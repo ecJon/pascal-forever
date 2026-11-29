@@ -3237,12 +3237,20 @@ def translate(data, mc=None, listing=None, lives=None):
                 section.data = bytes(entries_now)
             for sym in symbols:
                 if sym[3] == i:
-                    if sym[4] in new_of:
-                        sym[4] = new_of[sym[4]]
-                    elif sym[4]:
-                        report[name] = 'a symbol at 0x%x, which is not an instruction' % sym[4]
+                    # A FUNC symbol at its section's first byte is the function that starts
+                    # there: nvcc keeps its entry at 0 (every native anchor), so it stays
+                    # where it is, not moved with the instructions.
+                    starts_its_section = sym[1] & 0xf == 2 and sym[4] == 0
+                    if not starts_its_section:
+                        if sym[4] in new_of:
+                            sym[4] = new_of[sym[4]]
+                        elif sym[4]:
+                            report[name] = 'a symbol at 0x%x, which is not an instruction' % sym[4]
                     if sym[1] & 0xf == 2:
-                        sym[5] = len(code) - (sym[4] if arch == 80 else 0)
+                        # A FUNC symbol covers the code from its place to the end of the
+                        # section: the whole section for the function that starts it, the
+                        # tail for a local helper - the rule of every native image.
+                        sym[5] = len(code) - sym[4]
         else:
             # Never to run: the proxy refuses its kernels. What reads the file must still find valid
             # sm_70 code that agrees with its attributes (the driver visits the instructions they

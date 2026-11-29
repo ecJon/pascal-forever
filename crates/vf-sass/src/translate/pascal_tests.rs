@@ -388,12 +388,6 @@ fn patch_kernel(bytes: &[u8], kernel: &str, classes: &[&str], ats: &[(usize, &st
     patched(bytes, kernel, &new)
 }
 
-/// dbl of the 12.9 corpus with the three classes its sm_61 rules do not pair (the
-/// immediate-carry three-input add `iadd3_x_imm__RIR_RIR`, the immediate DFMA whose rule
-/// row the generator drops, the immediate DMUL) replaced by dbl's own mov__RI record
-/// (0x60). All three rode the "same" fast path before it stopped passing Turing words
-/// through on this target; `the_dfma_immediate_rule_is_absent_and_unanchored` pins that
-/// the Imm_DFMA rule stays absent, so the records refuse rather than mistranslate.
 // ---- the shifts (pascal.rs's lower_shift_reg, lower_shift_imm, lower_shf_s64; the
 // interceptors' plain-shift and register-amount paths) ----------------------------------------------
 
@@ -856,6 +850,80 @@ fn the_retag_fires_on_the_cuda_12_corpus() {
     }
 }
 
+// ---- the FUNC symbols --------------------------------------------------------------------------------
+
+/// The FUNC symbols of the translated image say what nvcc's own sm_61 images say (every
+/// native anchor of `~/code/pascal-forever-anchors/*61.cubin`, 21 files): the function that
+/// starts its section carries st_value 0 - the first control word of the Pascal stream,
+/// which is where the driver takes the entry address from (a symbol left at 8, the first
+/// instruction slot behind the control word, enters the block from the middle) - and
+/// st_size of the whole section. The source symbols must not ride along either: the trap
+/// body of a refused function is shorter or longer than the source's code was, and a stale
+/// st_size nvdisasm fatal-rejects the whole file with `Invalid symbol size`; a weak helper
+/// of a refused function has no code in the body any more and goes out empty (its index is
+/// named by attributes and relocations, so it stays in the table). The 12.9 corpus has the
+/// translated kernels (saxpy, histo, warp_sum, block_sum) beside the refused ones (dbl,
+/// half_dot, mathk); the refused dbl and mathk of the 13.5 corpus carry their weak
+/// slowpath helpers.
+#[test]
+fn the_pascal_symbols_say_what_nvccs_sm61_images_say() {
+    for (corpus, name) in [(CORPUS_129, "k_basic.129"), (CORPUS_135, "k_basic.135")] {
+        let result = pascal(corpus);
+        let out = Elf::parse(&result.bytes).unwrap();
+        let why_of = |function: &str| {
+            result
+                .report
+                .iter()
+                .find(|f| f.name == function)
+                .and_then(|f| f.refused.clone())
+        };
+        let mut seen = 0;
+        for sym in out.symbols().unwrap() {
+            if sym.info & 0xf != 2 || sym.shndx == 0 {
+                continue;
+            }
+            let s = &out.sections[sym.shndx as usize];
+            if !s.name.starts_with(".text.") {
+                continue;
+            }
+            seen += 1;
+            let function = &s.name[".text.".len()..];
+            if why_of(function).is_some() {
+                // The refused function: the section is the trap body now. The entry says
+                // so - 0, and the body's length - and a helper of the source is empty.
+                if sym.other & 0x10 != 0 {
+                    assert_eq!(sym.value, 0, "{name}: {function}: the refused entry's st_value");
+                    assert_eq!(
+                        sym.size,
+                        s.data.len() as u64,
+                        "{name}: {function}: the refused entry's st_size is the trap body's (the stale source size is what nvdisasm fatal-rejects)"
+                    );
+                } else {
+                    assert_eq!(sym.value, 0, "{name}: {function}: a refused helper's st_value");
+                    assert_eq!(sym.size, 0, "{name}: {function}: a refused helper's st_size");
+                }
+            } else {
+                // The translated function: nvcc's own entry symbol - at the section's
+                // first byte, with the whole section as its size.
+                assert_eq!(
+                    sym.value, 0,
+                    "{name}: {function}: the entry's st_value (the driver loads the entry from it)"
+                );
+                assert_eq!(
+                    sym.size,
+                    s.data.len() as u64,
+                    "{name}: {function}: the entry's st_size is the section's"
+                );
+            }
+            assert!(
+                sym.value.saturating_add(sym.size) <= s.data.len() as u64,
+                "{name}: {function}: the symbol runs past its section (nvdisasm: Invalid symbol size)"
+            );
+        }
+        assert!(seen >= 7, "{name}: {seen} FUNC symbols of .text. sections seen");
+    }
+}
+
 // ---- the f2f downconvert (BUG) ---------------------------------------------------------------------
 
 /// The f2f_f64_downconvert rule (F2F_2_64): the produced word carries no source-format code
@@ -1117,7 +1185,7 @@ fn the_signed_wide_chain_assembles_the_native_signed_words() {
 /// words) must match wide_uns61.cubin's own chain - nvcc's pairing of the same source line
 /// (wide_uns.cu) - in every non-register bit. (dbl's other wide records - 0xa0, 0x100, 0x140
 /// - pass through the "same" fast path today; the ignored scan below covers them. The same
-/// source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
+///   source built for sm_75 alone lives as tests/kernels/k_pascal_wide_signed.129.sm75.cubin.)
 #[test]
 fn the_unsigned_wide_chain_in_the_path_matches_the_native_words() {
     let result = pascal(&patched_dbl());

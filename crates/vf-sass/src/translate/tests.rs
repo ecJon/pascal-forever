@@ -1748,6 +1748,45 @@ fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() 
     ));
 }
 
+/// The FUNC symbols of the sm_70 translation follow nvcc's rule (every native anchor: the
+/// sm_70 build k_basic.128.sm70.cubin, the sm_75 ones, the sm_80 k_basic_135_orig.cubin):
+/// a symbol of the function that starts its section sits at st_value 0 with the whole
+/// section as its st_size, and a local helper (the weak `$__internal_..` slowpaths) covers
+/// the code from its place to the end of the section. The old rule gave every FUNC the
+/// whole section, so a helper's st_size ran past its section's end - a form no native image
+/// of nvcc's carries, and one nvdisasm rejects on a Pascal-target file.
+#[test]
+fn the_sm70_func_symbols_say_what_nvccs_images_say() {
+    let bytes = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    let result = translate_with_options(bytes, false, &Options::default()).unwrap();
+    let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let mut helpers = 0;
+    for sym in out.symbols().unwrap() {
+        if sym.info & 0xf != 2 || sym.shndx == 0 {
+            continue;
+        }
+        let s = &out.sections[sym.shndx as usize];
+        if !s.name.starts_with(".text.") {
+            continue;
+        }
+        assert_eq!(
+            sym.value + sym.size,
+            s.data.len() as u64,
+            "{}: the symbol covers to the end of its section, as nvcc's own do",
+            sym.name
+        );
+        if sym.other & 0x10 == 0 {
+            helpers += 1;
+            assert!(
+                sym.value != 0 && sym.size != 0,
+                "{}: a helper sits at its translated place with its tail",
+                sym.name
+            );
+        }
+    }
+    assert!(helpers >= 2, "the corpus's slowpath helpers (dbl, mathk)");
+}
+
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
 /// The counts moved from 6 to 4 with the carry investigations (2026-11-30): dbl now walks
 /// its whole carry chain (the IADD3.X / IMAD.WIDE.X pairs lower to the native IADD.CC/X
