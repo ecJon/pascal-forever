@@ -1588,3 +1588,38 @@ fn a_result_of_double_precision_is_read_no_earlier_than_volta_reads_one() {
     let through = ends(&[with_stall(board(DSETP, 0), 2, false), nop, nop], &[32], true);
     assert_eq!(through[0] + through[1], 15, "{through:?}");
 }
+
+/// The retag names the target: a Pascal target's image says 6.1 where the Volta one says 7.0.
+/// (The driver loads the image for the device by this; a header left at 7.0 would make it
+/// refuse the translation on a 1070.)
+#[test]
+fn the_retag_names_the_target_architecture() {
+    let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    for (target_sm, major, low) in [(70u32, 7u8, 70u8), (61, 6, 61)] {
+        let opts = Options {
+            target_sm,
+            ..Options::default()
+        };
+        let result = translate_with_options(original, false, &opts).unwrap();
+        let out = crate::elf::Elf::parse(&result.bytes).unwrap();
+        assert_eq!(out.header[7], 0x33);
+        assert_eq!(out.header[8], major, "ABI major of sm_{target_sm}");
+        let flags = u32::from_le_bytes(out.header[0x30..0x34].try_into().unwrap());
+        assert_eq!(flags & 0xff, u32::from(low), "sm of sm_{target_sm} in the ELF flags");
+    }
+}
+
+/// A target the translator has no tables for is refused, not translated to something else.
+#[test]
+fn an_unknown_target_is_refused() {
+    let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    let opts = Options {
+        target_sm: 80,
+        ..Options::default()
+    };
+    let err = match translate_with_options(original, false, &opts) {
+        Err(err) => err,
+        Ok(_) => panic!("sm_80 target translated"),
+    };
+    assert!(err.contains("sm_80"), "{err}");
+}

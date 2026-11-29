@@ -703,7 +703,7 @@ impl Policy {
     }
 
     fn translatable(&self, sm: u32) -> bool {
-        self.translate != Translate::Never && self.device_sm == 70 && matches!(sm, 75 | 80)
+        self.translate != Translate::Never && matches!(self.device_sm, 70 | 61) && matches!(sm, 75 | 80)
     }
 
     /// Translate one image of the selected architecture into machine code for the device.
@@ -712,7 +712,17 @@ impl Policy {
             return Err(format!("the cubin header does not match sm_{sm}"));
         }
         dump_cubin(cubin, sm);
+        // The target of the translation is the device itself: 61 (Pascal, the SM61 tables)
+        // where the device is Pascal, 70 (Volta, the stock) where it is a V100. A device of
+        // another architecture has no machine-code translation (translatable gates the entry,
+        // and the translator refuses a target it has no tables for).
+        let target_sm = match self.device_sm {
+            61 => 61,
+            70 => 70,
+            other => return Err(format!("no machine-code translation for a device of sm_{other}")),
+        };
         let opts = vf_sass::translate::Options {
+            target_sm,
             pairs: self.pairs,
             aligned_rows: self.lowering.aligned_rows,
             borrow: self.borrow,

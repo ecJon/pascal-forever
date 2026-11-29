@@ -1,0 +1,119 @@
+# Pascal 开发计划:让 GTX 1070 用上 CUDA 13
+
+状态:活跃开发计划(分支 `pascal`,基线 commit 6bd4038)。
+方法与拒绝原则同 [AGENTS.md](../AGENTS.md):**宁可拒绝,不可猜**;每个修复带一个能失败的测试;
+不在真卡上比对过参照的,不说"能用"。
+
+## 1. 目标与验收标准
+
+让一个未修改的 CUDA 13 程序经 `vf` 前缀在 GTX 1070(sm_61,GP104)上运行,**结果与参照一致**。
+
+分层验收(gate,逐级收窄):
+
+| Gate | 内容 | 判定 |
+|---|---|---|
+| G0 | 构建与测试绿 | `scripts/build.sh` + `cargo test --workspace` 全绿(无 GPU 也可) |
+| G1 | 端到端最小路径 | 一条含基本算术/内存/共享内存的 CUDA 13 kernel 经 vf 翻译,在 1070 上给出与原生 CUDA 12 build 逐位一致的结果 |
+| G2 | 推理负载 | llama.cpp CUDA 13 build(或同等的 fp16 GEMM 负载)在 1070 上出 token,greedy 序列与 CPU 参照一致 |
+| G3 | 完整验收 | CUDA 13 PyTorch 轮子的常用 op 集合 + 一个推理引擎,与参照逐项比对一致;`vf doctor` 在 1070 上每行真实 |
+
+最终判定以 G2/G3 的实测为准。**"翻译器内部完整"不构成任何 gate 的证据。**
+
+## 2. 机器与基线(已核实)
+
+- 本机即目标机:**GTX 1070 Mobile(GP104M,sm_61,8GB)+ RTX 3060(sm_86,作第二参照)**
+- 驱动 580.196.11(CUDA 13.0 用户态;R580 是支持 Pascal 的最后分支,与 V100 同前提)
+- 原生参照编译器:仓库 `toolkits/cuda-12.9.2/bin/nvcc`(V12.9.86),`--list-gpu-arch` 含 `compute_61`
+  ——原生 Pascal 参照 build 在本地即可产出(与 vf 路由的 CUDA 12.9 库同版本)
+- vf-proxy 目前全部按 V100/sm_70 硬编码(`profile.rs:74`、`callers.rs:919`);
+  `target_sm` 只存在于 vf-sass 内部(`translate/mod.rs:308`,默认 70),**整个代码库没有调用方设置它**
+- 数据侧四表 + 翻译器 Pascal 分支已落地(151 commits,见 [DECISIONS-413](../reference/DECISIONS-413.md));
+  尚无任何翻译输出在真卡上执行过
+
+## 3. 分层剩余工作
+
+### 3.1 前端接线(关键路径,当前为零)
+
+1. **GPU 检测与 target_sm 贯通**:proxy 侧识别物理 GPU 的 compute capability(经 NVML/驱动),
+   6.x → `target_sm=61`(60/61/62 的差异按 DECISIONS-413 语料覆盖定性:仅 61 有表),
+   经 `TranslateOptions` 传入 vf-sass;无表的目标(60/62)显式拒绝并说明
+2. **capability 决策**:1070 上程序被告知什么。默认报 **6.1**(真实硬件特性;程序拿自己的
+   sm_61 PTX 或接受翻译后的 sm_61 kernel)。镜像 V100 的 `VF_CAPABILITY` 覆盖机制;
+   CUDA 13 应用若因 6.1 拒绝启动,按 engine-guide 的方式逐个定性覆盖选项,不默认撒谎
+3. **profile.rs 的 Pascal 限制**:sm_61 的 multiprocessor 事实(shared mem/SM 96KB、
+   寄存器分配粒度 4/线程、smem 粒度 32B、每 SM 2048 线程、63 寄存器/线程上限等,
+   以 `cuDeviceGetAttribute` 实测值与编程指南交叉核对),占用计算(`fit.rs`)按此
+4. **vf-ptx**:retarget 已参数化;Pascal 需要的指令级 lowering(mma 系 → 拒绝或 HFMA2 序列、
+   CUDA 13 PTX 新指令在 sm_61 的对应物)逐个落地;BF16/FP8 仿真链对 Pascal 的适用性定性
+5. **库路由**(`scripts/vf` + forwarding 库):验证 CUDA 12.9 的 cuBLAS/cuDNN 等确实带 sm_61
+   kernel(cuBLAS 12.9 用 `cuobjdump` 直接验证;若某库已裁掉 Pascal,路由目标改为仍带 sm_61
+   的最近版本,如实记录)
+
+### 3.2 规则表收尾(DECISIONS-413 余量)
+
+- **Pp 18 对(分支谓词)**:move 而非 drop(Turing Pp → Maxwell BRA 的 Pg 位;
+  [stage-two-design](stage-two-design.md) 定为机械项)
+- 调试组:`width of ofmt` 7(hadd2/hfma2 宽目标枚举分支移位)、`type of rnd` 15(f2f
+  Const/Imm 别名时序)、`width of hsel` 8(字段级调试)、`Sa_offset SCALE 4` 2(宽度检查外的独立分支)
+- 人工确认:f2f hsel Const 4 对;fadd/dadd Rc 3 对(borrow 接入)
+- 小尾组(~44 对,每组 ≤3)按已定性类别处理;**refused 组(~240 对)保持拒绝,不放松**
+
+### 3.3 阶段二运行时
+
+- **fadd 三元拆解接入主流程**:`translate/pascal.rs` 的 `lower_fadd3` 是原型,borrow 池、
+  谓词传播、`distances-sm61.tsv` 停顿、两次舍入的精度边界(文档明示)都未接
+- **mufu 逐助记符**:rcp/sqrt/lg2/ex2 的提示操作数 drop;真双源拒绝(现为整体拒绝)
+- **hset2**:三元比较 → 二元 + 谓词合成辅助
+- **Pu wrap 调用方全覆盖**:wrap 帧已在(bra 包裹 + 重定位),st/stg/ldc 等 uniform 族接线
+- 完整 CFG/支配树组件(谓词合成的通用形态)**推迟**:wrap 的直线流形态先验证够用
+
+### 3.4 HMMA→FFMA 收尾
+
+`matrix.rs:450` 已是集成形态(4 SHFL BFLY 交换 + 4 MOV 前导 + 256-FFMA 链,pool 累加器)。
+剩余:
+
+1. **SHFL 交换序列的语义精化**:当前前导是结构镜像,寄存器源已对 Ra/Rb;交换的 lane 分组
+   与 half 布局要按 stock 的运行时形式逐条核对(hmma_lower.py 的公式已按 PTX ISA 9.5 定型)
+2. **累加器搬回 Rd**:链落在 pool 借的 64 个临时寄存器上,搬回 HMMA 真目标 Rd 的拷出未写
+3. **停顿与调度**:FFMA 链的 stall 取 distances-sm61.tsv
+4. **实机验证**:与原生 CUDA 12 的 fp16 GEMM 逐位比对(fp16 累积 f32 路径);
+   注意 [docs/validation.md](validation.md) 第 8 节的教训——其它检查全过也可能在真卡上错
+
+### 3.5 验证体系(sm_61 对应物,与开发并行)
+
+- `reference/validate.py` 的 sm_61 规则 + `controls.py` 负对照(每个 sm_61 重写)
+- Python/Rust 一致性:语料审计脚本已就位(`tests/scripts/validate_pascal_corpus.py`),
+  补 `tests/sass/compare.sh` 的 sm_61 对等物
+- GPU 用例:`tests/gpu/run.sh` 加 Pascal 目标组(在 1070 上跑)
+- **正确性参照**:每个 gate 用 `toolkits/cuda-12.9.2/bin/nvcc -arch=sm_61` 的原生 build
+  逐位比对;推理用 CPU greedy tokens
+- `distances-sm61.tsv` 大语料校准:PyTorch cu126 轮子的原生 Pascal cubin
+  ([distances-sm61-design.md](distances-sm61-design.md) 步骤 2)
+
+## 4. 顺序与依赖
+
+```
+G0 基线(构建绿 + doctor 现状)
+ → 3.1.1 target_sm 贯通 + 3.1.3 profile   ← 端到端的前提,先做
+ → G1 最小 kernel 实测(暴露第一波真实问题)
+ → 3.2 Pp + 调试组(与 G1 后的修复并行)
+ → 3.1.4 vf-ptx lowering + 3.1.5 库路由验证
+ → 3.3 阶段二运行时(按 G1/G2 暴露的拒绝优先级排序)
+ → 3.4 HMMA(fp16 GEMM 到达时)
+ → G2 → G3
+验证体系(3.5)与每一步并行:改动即规则 + 负对照 + GPU 用例
+```
+
+HMMA 与谓词合成虽大,但端到端最小路径不依赖它们(拒绝即可):先让普通 kernel 在真 1070 上
+跑通比对,再按实测暴露的拒绝顺序攻坚。
+
+## 5. 已知风险
+
+- **BRA/控制流**:Maxwell 的分支目标编码与 Turing 的差异已部分处理(wrap 重定位),
+  翻译任意控制流的真实覆盖未经实测——G1 的 kernel 要刻意含分支/循环
+- **寄存器压力**:FFMA 链借 64 个 pool 寄存器,1070 每 SM 的寄存器文件与 V100 不同,
+  occupancy 计算与 pool 上限按实测 profile 定
+- **双发射调度**:Maxwell 2-issue 与 Volta 1-issue 的距离语义
+  ([distances-sm61-design.md](distances-sm61-design.md) 的不确定点),影响性能不影响正确性,
+  正确性 gate 先行
+- CUDA 13 用户态库(不走路由的)引用 sm_70+ 符号时,拒绝路径要在 1070 上同样清晰

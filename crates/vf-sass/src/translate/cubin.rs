@@ -23,10 +23,15 @@ pub fn translate(data: &[u8], want_map: bool) -> Result<TranslateResult, String>
     translate_with_options(data, want_map, &Options::default())
 }
 
-/// Translate an sm_75 or supported sm_80 cubin to sm_70 with the given options.
+/// Translate an sm_75 or supported sm_80 cubin to sm_70 or sm_61, as `opts` target.
 pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Result<TranslateResult, String> {
-    let mut dec75 = Decoder::new(75);
     let target_sm = opts.target_sm;
+    if !matches!(target_sm, 70 | 61) {
+        return Err(format!(
+            "no translation tables for a target of sm_{target_sm}: the translator targets 70 or 61"
+        ));
+    }
+    let mut dec75 = Decoder::new(75);
     let mut dec70 = Decoder::new(target_sm);
     let mut e = Elf::parse(data)?;
     let arch = super::ampere::source(&e.header)?;
@@ -1117,16 +1122,18 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         }
     }
 
-    // Retag as sm_70
+    // Retag for the target (sm_70, or sm_61 on a Pascal device)
     if e.header[7] == 0x41 {
         e.header[7] = 0x33;
-        e.header[8] = 7;
+        e.header[8] = (target_sm / 10) as u8;
         e.header[0x14..0x18].copy_from_slice(&0x80u32.to_le_bytes());
-        // Machine code for sm_70 that still says it was compiled for the architecture 7.5 (what
-        // `cudaFuncGetAttributes` gives as `ptxVersion`): a program chooses by it among what it
-        // was built with (the algorithms of Thrust and CUB answer "invalid device function" to an
-        // architecture below the lowest of theirs), and it was built for nothing below.
-        let elf_flags = (u32::from(arch) << 16) | 0x0500 | 70;
+        // Machine code for the target that still says it was compiled for the architecture 7.5
+        // (what `cudaFuncGetAttributes` gives as `ptxVersion`): a program chooses by it among
+        // what it was built with (the algorithms of Thrust and CUB answer "invalid device
+        // function" to an architecture below the lowest of theirs), and it was built for nothing
+        // below. What a caller is answered about the architecture is the hooks' matter, not the
+        // image's: the proxy answers by what the kernel was retargeted or translated from.
+        let elf_flags = (u32::from(arch) << 16) | 0x0500 | target_sm;
         e.header[0x30..0x34].copy_from_slice(&elf_flags.to_le_bytes());
         for s in &mut e.sections {
             if s.name == ".note.nv.tkinfo" || s.name == ".note.nv.cuinfo" {
@@ -1138,7 +1145,7 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             }
         }
     } else {
-        e.header[0x30] = 70;
+        e.header[0x30] = target_sm as u8;
     }
 
     let ordered_report: Vec<FunctionReport> = texts
