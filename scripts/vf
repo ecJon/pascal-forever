@@ -14,7 +14,7 @@
 #   vf doctor                             say what is there and what is missing
 #   vf version | help
 #
-#   vf ptxas ARGS...                     assemble file-backed PTX for the V100 with CUDA 12.9
+#   vf ptxas ARGS...                     assemble file-backed PTX for the layer's target with CUDA 12.9
 #   vf inspect FILE...                    which GPU code a file carries
 #   vf extract FILE DIR [SM]              take the code out of its fat binaries
 #   vf adapt IN OUT                       what the layer gives the driver in place of IN
@@ -1349,7 +1349,7 @@ vf (also installed as volta-forever): run CUDA 13 programs on a Tesla V100
   vf doctor                             say what is there and what is missing
   vf version | help
 
-  vf ptxas ARGS...                     assemble file-backed PTX for the V100 with CUDA 12.9
+  vf ptxas ARGS...                     assemble file-backed PTX for the layer's target with CUDA 12.9
   vf inspect FILE...                    which GPU code a file carries
   vf extract FILE DIR [SM]              take the code out of its fat binaries
   vf adapt IN OUT                       what the layer gives the driver in place of IN

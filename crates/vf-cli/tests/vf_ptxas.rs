@@ -49,10 +49,36 @@ fn messages_name_the_inputs_as_given() {
     // The assembler is given the adapted PTX as /proc/self/fd/N; its messages name what the user
     // gave. (Until 2026-11-22 they named /proc/self/fd/3.)
     let dir = directory();
-    let (output, messages) = run(&dir, &["-arch=sm_75", "-o", "out.cubin", "kernel.ptx"], &[]);
+    let (output, messages) = run(&dir, &["-arch=sm_70", "-o", "out.cubin", "kernel.ptx"], &[]);
     assert_eq!(output.status.code(), Some(0), "{messages}");
     assert!(messages.contains("input kernel.ptx: .target sm_70\n"), "{messages}");
     assert!(!messages.contains("/proc/self/fd"), "{messages}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Without an -arch, the assembler is given the device the layer targets: VF_DEVICE_SM=61 puts
+/// it on Pascal, and the front end retargets the sm_75 input's PTX there. An -arch of another
+/// architecture is refused, as it has been since every one of them was mapped to sm_70.
+#[test]
+fn the_assembler_targets_the_device_the_layer_targets() {
+    let dir = directory();
+    let (output, messages) = run(&dir, &["-o", "out.cubin", "kernel.ptx"], &[("VF_DEVICE_SM", "61")]);
+    assert_eq!(output.status.code(), Some(0), "{messages}");
+    assert!(messages.contains("input kernel.ptx: .target sm_61\n"), "{messages}");
+    let (output, messages) = run(&dir, &["-arch=sm_80", "-o", "out.cubin", "kernel.ptx"], &[]);
+    assert_eq!(output.status.code(), Some(255), "{messages}");
+    assert!(
+        messages.starts_with("vf-ptxas: -arch sm_80: vf-ptxas assembles for sm_70")
+            && messages.contains("the front end retargets"),
+        "{messages}"
+    );
+    let (output, messages) = run(
+        &dir,
+        &["-arch=sm_70", "-o", "out.cubin", "kernel.ptx"],
+        &[("VF_DEVICE_SM", "61")],
+    );
+    assert_eq!(output.status.code(), Some(255), "{messages}");
+    assert!(messages.contains("vf-ptxas assembles for sm_61"), "{messages}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -64,7 +90,7 @@ fn options_of_ptxas_13_5_take_their_value() {
     let (output, messages) = run(
         &dir,
         &[
-            "-arch=sm_75",
+            "-arch=sm_70",
             "--apply-controls",
             "controls.txt",
             "-enable-func-clone-sc",
@@ -89,7 +115,7 @@ fn options_of_ptxas_13_5_take_their_value() {
         assert!(messages.contains(line), "{line:?} not in:\n{messages}");
     }
     // `-O` takes its level joined (`-O3`); what follows it alone is an input.
-    let (output, messages) = run(&dir, &["-arch=sm_75", "-O", "kernel.ptx"], &[]);
+    let (output, messages) = run(&dir, &["-arch=sm_70", "-O", "kernel.ptx"], &[]);
     assert_eq!(output.status.code(), Some(0), "{messages}");
     assert!(
         messages.contains("option -O\ninput kernel.ptx: .target sm_70\n"),

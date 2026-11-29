@@ -9,6 +9,7 @@
 
 ### Changed
 
+- `vf ptxas` assembles for the GPU the layer targets instead of always the V100: without an `-arch` the assembler is given the target's architecture (sm_61 on a Pascal device, sm_70 on a V100), and an `-arch` of another architecture is refused with what to do instead (PTX of later architectures is what the front end retargets). Until now every `-arch` of 7.0 and later was mapped to sm_70, and the default was sm_70: on a Pascal device the front end retargeted the input to sm_61 and then told the assembler sm_70. `INSTALL.md`, the command table and the Bazel paragraph.
 - On this branch, which targets Pascal as well as the V100, `VF_CAPABILITY=6.1` is accepted and told to callers as it is (it is the capability of the Pascal device, so that a program picks the device's own variants). It was refused with everything below 7.0 ("below the 7.0 of the GPU: it is not used"); a value below 7.0 that is not 6.1 is still refused, and the refusal says so. `INSTALL.md`, "Environment variables", the row of `VF_CAPABILITY`.
 - Under `VF_ALIGNED_ROWS=0`, a forward low-zero-bits dataflow pass over the PTX control-flow graph elides the per-load runtime 16-byte alignment check on `ldmatrix` instructions whose addresses are statically proven 16-byte aligned across all paths from function entry (`docs/emulations.md`).
 

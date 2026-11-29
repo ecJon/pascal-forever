@@ -1,5 +1,6 @@
 //! CUDA 12.9 ptxas front end for compilers that hand PTX to a subprocess.
-//! Keep all backend tuning options. Adapt file inputs to the Volta offline ISA.
+//! Keep all backend tuning options. Adapt file inputs to the offline ISA of the device the
+//! layer targets.
 #[path = "vf-ptxas/runfiles.rs"]
 mod runfiles;
 
@@ -56,18 +57,40 @@ fn backend() -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn target(name: &OsStr) -> Option<&'static str> {
-    let name = name.to_str()?;
-    let (prefix, suffix) = name.split_once('_')?;
+/// The `-arch` the assembler is given. Without one, the device the layer targets (`device_sm`:
+/// 70, or 61 on a Pascal device). An explicit architecture is honoured when it names that
+/// device, of either kind (`sm_61` or `compute_61`), and refused otherwise: PTX written for a
+/// later architecture is retargeted by the front end (`adapted_input`), and the assembler is
+/// not to produce machine code for anything but the target. (Until 2026-11-29 every explicit
+/// architecture of 7.0 and later was mapped to sm_70, and the default was sm_70.)
+fn assembler_target(explicit: Option<&OsStr>, device_sm: u32) -> Result<String, String> {
+    let refused = |given: &OsStr| {
+        format!(
+            "-arch {}: vf-ptxas assembles for sm_{device_sm}, the device the layer targets: give no \
+             -arch (the front end retargets PTX of later architectures), or -arch=sm_{device_sm}",
+            given.to_string_lossy()
+        )
+    };
+    let Some(name) = explicit else {
+        return Ok(format!("sm_{device_sm}"));
+    };
+    let Some(text) = name.to_str() else {
+        return Err(refused(name));
+    };
+    let Some((prefix, suffix)) = text.split_once('_') else {
+        return Err(refused(name));
+    };
     let digits = suffix.strip_suffix(['a', 'f']).unwrap_or(suffix);
-    let sm: u32 = digits.parse().ok()?;
-    if sm < 70 {
-        return None;
+    let Ok(sm) = digits.parse::<u32>() else {
+        return Err(refused(name));
+    };
+    if sm != device_sm {
+        return Err(refused(name));
     }
     match prefix {
-        "sm" => Some("sm_70"),
-        "compute" => Some("compute_70"),
-        _ => None,
+        "sm" => Ok(format!("sm_{device_sm}")),
+        "compute" => Ok(format!("compute_{device_sm}")),
+        _ => Err(refused(name)),
     }
 }
 
@@ -132,7 +155,12 @@ fn adapted_input(data: &[u8], policy: &Policy) -> Result<Option<File>, String> {
             return Err(format!("{}: {}", trapped[0].function, trapped[0].reason));
         }
         Outcome::Retargeted { .. } => {}
-        _ => return Err("expected a PTX module that VF can compile for sm_70".into()),
+        _ => {
+            return Err(format!(
+                "expected a PTX module that VF can compile for sm_{}",
+                policy.device_sm
+            ));
+        }
     }
     let bytes = adapted.image.ok_or("missing retargeted PTX")?;
     // Keep the fd open across exec. The assembler reopens /proc/self/fd/N at offset zero.
@@ -171,8 +199,8 @@ fn compile(args: Vec<OsString>) -> Result<ExitCode, String> {
                     .map(OsStr::to_owned)
                     .or_else(|| args.next())
                     .ok_or("missing --gpu-name value")?;
-                let value = target(&value).map(OsStr::new).unwrap_or(&value);
-                process.arg(OsStr::from_bytes(name)).arg(value);
+                let arch = assembler_target(Some(&value), policy.device_sm)?;
+                process.arg(OsStr::from_bytes(name)).arg(OsStr::new(&arch));
                 explicit_arch = true;
             }
             b"-optf" | b"--options-file" | b"-ias" | b"--input-as-string" => {
@@ -204,7 +232,8 @@ fn compile(args: Vec<OsString>) -> Result<ExitCode, String> {
         }
     }
     if !explicit_arch {
-        process.arg("-arch=sm_70");
+        let arch = assembler_target(None, policy.device_sm)?;
+        process.arg(format!("-arch={arch}"));
     }
     if names.is_empty() {
         return Err(process.exec().to_string());
@@ -333,15 +362,47 @@ mod tests {
         assert_eq!(renamed(b"/proc/self/fd/3", &names), b"kernel.ptx");
     }
 
+    /// Without an -arch, the assembler is given the device the layer targets; with one, only
+    /// the target's own architecture is honoured, of either kind.
     #[test]
-    fn recent_targets_retain_architecture_kind() {
-        for name in ["sm_70", "sm_80", "sm_90a", "sm_120f"] {
-            assert_eq!(target(OsStr::new(name)), Some("sm_70"));
+    fn the_assembler_is_given_the_device_the_layer_targets() {
+        assert_eq!(assembler_target(None, 61).as_deref(), Ok("sm_61"));
+        assert_eq!(assembler_target(None, 70).as_deref(), Ok("sm_70"));
+        assert_eq!(assembler_target(Some(OsStr::new("sm_61")), 61).as_deref(), Ok("sm_61"));
+        assert_eq!(
+            assembler_target(Some(OsStr::new("compute_61")), 61).as_deref(),
+            Ok("compute_61")
+        );
+        assert_eq!(assembler_target(Some(OsStr::new("sm_70")), 70).as_deref(), Ok("sm_70"));
+        assert_eq!(
+            assembler_target(Some(OsStr::new("compute_70")), 70).as_deref(),
+            Ok("compute_70")
+        );
+    }
+
+    /// An architecture that is not the target's is refused, with what to do instead: PTX of a
+    /// later architecture is what the front end retargets.
+    #[test]
+    fn an_architecture_off_the_target_is_refused() {
+        for (name, device) in [
+            ("sm_80", 61),
+            ("sm_75", 61),
+            ("sm_60", 61),
+            ("compute_80", 61),
+            ("sm_90a", 61),
+            ("sm_80", 70),
+            ("sm_90a", 70),
+            ("sm_120f", 70),
+            ("sm_61", 70),
+            ("compute_61", 70),
+            ("bad_80", 70),
+            ("sm_8x", 70),
+        ] {
+            let said = assembler_target(Some(OsStr::new(name)), device).unwrap_err();
+            assert!(said.contains("sm_"), "{name} at sm_{device}: {said}");
+            assert!(said.contains("the front end retargets"), "{said}");
         }
-        assert_eq!(target(OsStr::new("compute_120")), Some("compute_70"));
-        for name in ["sm_60", "bad_80", "sm_8x"] {
-            assert_eq!(target(OsStr::new(name)), None);
-        }
+        assert!(assembler_target(Some(OsStr::from_bytes(b"\xff")), 61).is_err());
     }
 
     #[test]
