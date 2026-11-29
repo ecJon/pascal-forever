@@ -1652,9 +1652,10 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
                 "call_rel__RIR",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
-                // mathk: the immediate float add (the Imm_FADD rule is the next
-                // mathk block after the scale map landed)
-                "fadd__RRI_RI",
+                // mathk: the CALL to the slow-path division (the same block as dbl's;
+                // the new-codegen corpus additionally surfaced the uniform-memory and
+                // FRND forms, all lowered or recorded)
+                "call_rel__RIR",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),

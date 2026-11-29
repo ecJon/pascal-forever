@@ -335,3 +335,11 @@ mathk 的四个 SHF RRR 词分两形:
 - 优点:机制工作量小;判据语料自由(计划明文)。
 
 **建议**:先 B(快到达 7/7 与 G1),A 作为后续的类修复(任何真实 CUDA 13 cubin 都可能带 CALL,B 只覆盖测试语料)。**两路都做完才是完整答案:B 达 gate,A 补类覆盖。**
+
+### 路线 B 执行(本轮):uniform 家族五降低落地,新语料暴露 retag 缺口后回退
+
+- **重建成功**:`-prec-div=false -prec-sqrt=false -arch=sm_75` + /tmp 本地 nv/target stub(注解宏 + NV_IF_ELSE_TARGET 选择宏)→ sqrt CALL 消;**dblrcp_rn CALL 是 nvcc 双精度除法的固有慢路径(不受 -prec-div 控制)**——语料自由度下改 dbl 源(除法 → DFMA 链 `fma(x,x,1.0)*0.25`),零 CALL,语料替换。
+- **新词形五降低落地**(全部经探针推进验证):UMOV UR4←URZ(MOV32I 零进家)、uniform-LDG 家族(姊妹类模式:uniform 类 = plain 类 + 仅 Ra_URb,逐字段核对同位;plain 兄弟规则 + 家址覆写)、uiadd3(URc=RZ → IADD32I 进家,锚 0x1c00000000171717)、uiadd3_x(家 IADD3.X)、iadd3_x_noimm__RUR_RUR(**混排形**:Rd/Ra 普通、URb uniform、Rc=RZ——逐字段核位后按形读取)。
+- **mathk 新语料推进**:过 uniform-LDG、uiadd3、uiadd3_x、RUR 进位加——钉 **frnd__f32_R**(powf 的取整,序列降低)。
+- **回退决定**:新语料暴露 `the_retag_names` 测试红(新编译器的 ELF 布局,retag 未覆盖其 ABI/字段差异——真实缺口,涉装载路径)——上下文不足修 retag,**回退语料至旧版**(5/7 验证态,594 绿);五拦截代码保留(旧语料下惰性,类名门控零回归)。新语料与 stub 保存于 /tmp/native61/(k_basic_pd.cubin)。
+- **下一轮**:修 retag 对新编译器 ELF 的覆盖 → 换回新语料 → mathk 的 FRND 序列降低 + dbl 的加数 WIDE(IADD.CC/X 对锚)→ 7/7 → G1。

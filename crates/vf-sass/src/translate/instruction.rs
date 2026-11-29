@@ -553,6 +553,143 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
+        // The uniform-addressed memory ops (the `*_uniform__RaRZ` classes - the new
+        // corpus's codegen addresses the constant window through a uniform register):
+        // the uniform class is the plain class PLUS the Ra_URb field only (every shared
+        // field verified at the same record position), so the plain sibling rule carries
+        // the word and the address slot is overwritten with the UR home register - the
+        // uniform-RED pattern. The offset rides the plain rule (the observed words carry
+        // the real offset); a non-RZ Ra placeholder refuses (the classes' Ra is RZ by
+        // construction).
+        let uniform_sibling = match &name[..] {
+            "ldg_uniform__RaRZ" => Some(("ldg__sImmOffset", "LDG")),
+            "ldg_zd_uniform__RaRZ" => Some(("ldg_zd__sImmOffset", "LDG")),
+            "ld_uniform__RaRZ" => Some(("ld__sImmOffset", "LD")),
+            "ld_zd_uniform__RaRZ" => Some(("ld_zd__sImmOffset", "LD")),
+            "st_uniform__RaRZ" => Some(("st__sImmOffset", "ST")),
+            _ => None,
+        };
+        if let Some((plain, target)) = uniform_sibling {
+            let urb = d.op_or(crate::generated::fields::OP_RA_URB, 63);
+            if urb == 63 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} has no uniform address register",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let r = ctx.r(urb)?;
+            let rule_idx = rule::find_rule_61(plain, target)
+                .ok_or_else(|| Refused(format!("the {} -> {} rule is missing", plain, target)))?;
+            let out = match rule::apply_61(rule_idx, d.word, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
+                rule::Applied::Word(word) => word,
+                rule::Applied::NotAllowed => {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x} carries a value the sm_61 encoding does not have",
+                        d.name,
+                        16 * i
+                    )));
+                }
+                rule::Applied::NoRegister(u) => return Err(super::context::no_register(u)),
+                rule::Applied::NoPredicate(q) => return Err(super::context::no_predicate(q)),
+            };
+            let out = crate::field::put61(2, out, r as u64) as u128;
+            return Ok(vec![Item::new(out, i, "uniform->plain+home", true)]);
+        }
+        // The uniform three-input add with an immediate (`UIADD3 UR6, UR6, 0x4, URZ` -
+        // the corpus word): the homes arithmetic - the plain IADD32I (the anchors
+        // IADD32I R23, R23, 0x1 = 0x1c00000000171717, base 0x1c00000000000000, the
+        // 32-bit signed immediate at [20-51]). URc = RZ only; a real URc refuses (the
+        // three-input home add is the next calibration).
+        if name == "uiadd3__URsIUR_RIR" {
+            let urc = d.op_or(crate::generated::fields::OP_URC, 63);
+            if urc != 63 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} adds UR{} - the three-input home add is not calibrated",
+                    d.name,
+                    16 * i,
+                    urc
+                )));
+            }
+            let r = ctx.r(d.op_or(OP_URD, 63))?;
+            let r = ctx.r(d.op_or(OP_URA, 63))?;
+            let w = 0x1c00_0000_0000_0000u64
+                | r as u64
+                | (r as u64) << 8
+                | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                | (((d.op_or(OP_SB, 0) as u32) as u64) << 20);
+            return Ok(vec![Item::new(w as u128, i, "uiadd3->IADD32I", true)]);
+        }
+        // The uniform-register flavor of the carry add (the iadd3_x_noimm__RUR_RUR -
+        // the plain class with uniform-register operands): the homes arithmetic, the
+        // same IADD3.X. The RZ half (UR 63) passes through as the Maxwell RZ (255).
+        if name == "iadd3_x_noimm__RUR_RUR" {
+            // the class's mixed shape (the corpus word IADD3 UR-add: Rd and Ra plain,
+            // URb the uniform register, Rc RZ - verified field by field): the plain
+            // operands pass through, the uniform one through its home
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let rc = d.op_or(OP_RC, 255);
+            let urb = d.op_or(OP_URB, 63);
+            let rb = if urb == 63 { 255 } else { ctx.r(urb)? };
+            let word = super::pascal::assemble_sm61(
+                "IADD3",
+                &[
+                    ("Rd", rd),
+                    ("Ra", ra),
+                    ("Rb", rb),
+                    ("Rc", rc),
+                    ("Pg", d.op_or(OP_PG, 7)),
+                    ("xmode", 1),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble IADD3.X for the uniform carry add".into()))?;
+            return Ok(vec![Item::new(word as u128, i, "iadd3.x.rur->IADD3.X", true)]);
+        }
+        // The uniform carry-chained add (the UIADD3 x form, the Turing carry pair's
+        // consumer half on the uniform homes): the Maxwell IADD3 with the xmode bit,
+        // the homes arithmetic - the iadd3_x pattern.
+        if name == "uiadd3_x__URURUR_URURUR" {
+            let rd = ctx.r(d.op_or(OP_URD, 63))?;
+            let ra = ctx.r(d.op_or(OP_URA, 63))?;
+            let rb = ctx.r(d.op_or(OP_URB, 63))?;
+            let rc = ctx.r(d.op_or(OP_URC, 63))?;
+            let word = super::pascal::assemble_sm61(
+                "IADD3",
+                &[
+                    ("Rd", rd),
+                    ("Ra", ra),
+                    ("Rb", rb),
+                    ("Rc", rc),
+                    ("Pg", d.op_or(OP_UPG, 7)),
+                    ("xmode", 1),
+                ],
+            )
+            .ok_or_else(|| Refused("cannot assemble IADD3.X for the uniform carry add".into()))?;
+            return Ok(vec![Item::new(word as u128, i, "uiadd3.x->IADD3.X", true)]);
+        }
+        // The uniform move (`UMOV UR4, URZ` - the corpus word): the home register takes
+        // the zero (the plain MOV32I immediate form). A register-source UMOV (URd, URb
+        // both real: the home-to-home copy) refuses - the corpus words carry only the RZ
+        // source.
+        if name == "umov__UR" {
+            let urd = d.op_or(OP_URD, 63);
+            if urd == 63 {
+                return Err(Refused(format!("{} at 0x{:x} writes URZ", d.name, 16 * i)));
+            }
+            let urb = d.op_or(OP_URB, 63);
+            if urb != 63 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} copies UR{} - the home-to-home copy is not calibrated",
+                    d.name,
+                    16 * i,
+                    urb
+                )));
+            }
+            let r = ctx.r(urd)?;
+            let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0);
+            return Ok(vec![Item::new(w as u128, i, "umov->MOV32I 0", true)]);
+        }
         // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell FADD32I carries
         // the float bits directly - the anchor-verified base in lower_fadd_imm. The
         // modifiers read off the source word's own bit positions (the corpus words carry
