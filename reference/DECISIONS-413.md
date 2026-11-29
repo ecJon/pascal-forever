@@ -357,3 +357,10 @@ mathk 的四个 SHF RRR 词分两形:
 - **DFMA 别名**:fadd/ffma 的 Rc→Rb 别名框扩展到 DFMA——dfma__RCR_RCR → Const1_DFMA 预计算(relaxed)过,dbl 过全部 DFMA。
 - **状态**:dbl 钉 `dadd__RRR_RR`(DADD 规则族——Maxwell DADD 是 64 位双字算术,规则族下一轮);mathk 钉 FRND(powf 取整序列,roundf 原生锚待采)。SHF_R_reg 锚已采(0x5cfc020000b7020b,基 0x5cf8000000000000,镜像 L 形)——真漏斗双半直装素材齐。
 - **594 测试全绿**(新语料,retag 修复后)。
+
+### DADD 别名落地(本轮):dbl 推进至 i2f
+
+- **DADD 别名**:fadd/ffma/dfma 的 Rc→Rb 别名框扩展到 DADD(Turing 三源形的 Rc 是第二源对,Maxwell 命名 Rb——dbl 词 `DADD R4 = R4 + R6` 逐字段核实)——dadd__RRR_RR → DADD 预计算(+rnd-Round1)过,dbl 过 DADD。
+- **dbl 现钉**:`i2f_Rd64__Rb_64b`——规则产出词 0x5cb8000000670006 不解码(STS 类同型:规则字段/固定位问题,下一轮逐词;同族 i2f__Rb_32b 等 5/7 语料的已通过 kernel 不踩)。
+- **mathk 现钉**:FRND(powf 取整序列)。
+- 594 测试全绿(新语料)。

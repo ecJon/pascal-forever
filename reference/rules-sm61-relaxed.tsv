@@ -103,7 +103,6 @@ fswzadd_	FSWZADD	nothing on sm_70 for npCtrl
 mufu__RUR_RU	MUFU	nothing on sm_70 for URb
 mufu_fp16__RR	MUFU	nothing on sm_70 for extract
 mufu_fp16__RU	MUFU	nothing on sm_70 for URb
-dadd__RRR_RR	DADD	nothing on sm_70 for Rc
 dadd__RRsI_RI	Imm_DADD	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413 HILO
 dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for URc
 dadd__RRU_RU	DADD	nothing on sm_70 for URc
