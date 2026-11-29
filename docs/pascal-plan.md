@@ -154,3 +154,16 @@ exit_/no_atexit、imad/fmt 的 AUTO_DROP;pool 槽接线(needs_pool 置位 + ctx.
 hi=merge+Rc>>16,5 指令,IADD.X bank 锚 0x4c10080005370303 已采)→ 规则机制的
 function 步容忍(PSignFFMA)+ ConstBankAddress2 内名配对 → Pu wrap 门扩展到
 u 前缀/RsI 类 → bmov 族 → G1 复测(1070 实机对照)。
+
+### 2026-11-28(续二):立即数链落地,dbl 全函数通过
+
+**已通**:`BSource::Immediate` 两指令形(0x3600 系,锚 0x3600030000570406 /
+0x3620031000570400)与宽立即数 MOV32I+链;imad__RRsI_RRI / imad__RsIR_RIR 统一降低
+(乘法交换律:立即数进 B 位)。**dbl 全函数翻译通过**——首个完整通过的 kernel。
+
+**剩余拒绝波**(每波已知路):lop3(缺行,目标应为 LOP3_LUT_BImm,pop/Pu 待逐词)、
+iadd3(三输入拆解 IADD+IADD)、ushf(u 前缀类)、LDG 修饰值超 allowed(逐词)、
+bmov、ffma(PSignFFMA)。WIDE 链的校准数据齐(PSL 语义 + IADD.X bank 锚)。
+
+**下一步**:lop3 行 + pop/Pu 定性 → iadd3 拆解 → WIDE 链 → LDG 修饰值逐词 →
+ushf → bmov → ffma(function 步容忍)→ G1 复测。

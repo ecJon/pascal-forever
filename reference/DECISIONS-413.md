@@ -87,3 +87,8 @@
 - **规则表新增 13 行**：ldg/ld/stg/st 的 sImmOffset/uImmOffset（寄存器寻址普通形——此前只有 uniform 变体）全部机械预计算成功（220 预计算）；`exit_ → EXIT` 经 AUTO_DROP `no_atexit`（语料全 0，注释载明理由）；AUTO_DROP 增 `fmt`（32 位结果与符号无关；WIDE/HILO 各自拒绝）。
 - **G1 仍拒的四波**（各带已知路）：①`imad__RRsI_RRI/RsIR_RIR→Imm_IMAD`——Volta 垫片缺第三源；正确形是 XMAD 立即数链（`BSource::Immediate`，待校准立即数 XMAD 词）②`ffma__RCR_RCR→Const1_FFMA`——fmz→FMZ/sat→SAT 改名 + PSignFFMA function 步（DECISIONS 已录的"目标侧 function 步容忍"能力）+ ConstBankAddress2 内名配对 ③`iadd3_imm__RsIR_RIR`/`ushf__*`——Pu 包裹族（u 前缀类的 wrap 门未覆盖）④`bmov_clear__Rd`——Turing barrier-move 序列。
 - 582 测试全绿（钉住拒绝种类的测试更新为当前波）。
+
+## G1 第三轮（同日续三）：立即数链落地
+
+- **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**
+- **新暴露的拒绝波**（各已定性）：①`lop3_lut__RuIR_RIR`——规则表缺行，且正确目标是 `LOP3_LUT_BImm`（立即数 B，现表写的 BConst 是 bank 形）；Turing 侧的 pop/Pu/Pp 字段需逐词定性（若 Pu 恒 PT 则 drop+allowed 覆盖真实情形、诚实拒绝谓词形）②`iadd3_imm__RsIR_RIR`——三输入加法的指令序列拆解（IADD+IADD，fadd3 同型；Maxwell 无 IADD3）③`ushf__URuIUR_URIR`——u 前缀 uniform 类的规则行/wrap ④`ldg__sImmOffset "has a value that sm_61 does not have"`——LDG 的修饰值超出 Maxwell allowed 列表（下一轮 relaxed 逐词）⑤bmov、ffma/PSignFFMA 如前。

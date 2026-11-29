@@ -186,6 +186,40 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
+        // The immediate multiply-adds: RRsI carries the immediate as the addend (Sc), RsIR as
+        // the second multiply source (Sb). The multiplication commutes: both lower with the
+        // immediate in the XMAD's B position and the register addend in Rc. A small immediate
+        // takes the two-instruction form (no merge, no scratch); a wide one moves through the
+        // pool first.
+        if name == "imad__RRsI_RRI" || name == "imad__RsIR_RIR" {
+            let pg = d.op_or(OP_PG, 7);
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let (rc, imm) = if name == "imad__RRsI_RRI" {
+                (d.op_or(OP_RB, 255), d.op_or(OP_SC, 0))
+            } else {
+                (d.op_or(OP_RC, 255), d.op_or(OP_SB, 0))
+            };
+            let words = if imm <= 0xffff {
+                super::pascal::lower_imad_xmad(rd, ra, rc, 0, pg, super::pascal::BSource::Immediate(imm))
+            } else {
+                let pair = ctx.pool(2)?;
+                let mut words = vec![super::pascal::lower_mov32i(pair, pg, imm)];
+                words.extend(super::pascal::lower_imad_xmad(
+                    rd,
+                    ra,
+                    rc,
+                    pair + 1,
+                    pg,
+                    super::pascal::BSource::Register(pair),
+                ));
+                words
+            };
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
+                .collect());
+        }
     }
 
     // Matrix instructions: Turing's LDSM and HMMA.1688.

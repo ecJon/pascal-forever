@@ -1648,12 +1648,14 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                "imad__RRsI_RRI to Imm_IMAD",
-                "imad__RsIR_RIR to Imm_IMAD",
                 "iadd3_imm__RsIR_RIR",
+                "lop3_lut__RuIR_RIR",
                 "ushf__URuIUR_URIR",
                 "bmov_clear__Rd",
                 "ffma__RCR_RCR to Const1_FFMA",
+                // a load whose modifier value the Maxwell class's allowed list refuses
+                // (the value the sm_61 side does not have: the next relaxed wave)
+                "has a value that sm_61 does not have",
             ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),
