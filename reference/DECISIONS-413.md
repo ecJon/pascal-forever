@@ -274,3 +274,10 @@ STG.E.64 [R4], R2                   ; 存 lo(R2):hi(R3)
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**
 - **新暴露的拒绝波**（各已定性）：①`lop3_lut__RuIR_RIR`——规则表缺行，且正确目标是 `LOP3_LUT_BImm`（立即数 B，现表写的 BConst 是 bank 形）；Turing 侧的 pop/Pu/Pp 字段需逐词定性（若 Pu 恒 PT 则 drop+allowed 覆盖真实情形、诚实拒绝谓词形）②`iadd3_imm__RsIR_RIR`——三输入加法的指令序列拆解（IADD+IADD，fadd3 同型；Maxwell 无 IADD3）③`ushf__URuIUR_URIR`——u 前缀 uniform 类的规则行/wrap ④`ldg__sImmOffset "has a value that sm_61 does not have"`——LDG 的修饰值超出 Maxwell allowed 列表（下一轮 relaxed 逐词）⑤bmov、ffma/PSignFFMA 如前。
+
+### mathk 推进两块(本轮):WIDE 链 + ISETP32I 落地
+
+- **lower_imad_wide 落地**(pascal.rs):unsigned 链(mathk 的 fmt=0 词)按 wide_uns61 原生形逐词装配——四个半字部分积(bsel[35]/asel[53] 高半选择)、CHI 进位(cop 2)原位折入低位积、MRG 合并(mrg[37])供 PSL 加数、PSL(cop 4 + psl[36])产出低字、IADD3 产出高字(直写 dest+1);signed 形(fmt=1)加符号扩展项(SHR 31 + sign×s 的 plain/MRG + PSL 折叠 + 末尾 IADD)。立即数经 MOV32I 装载(MOV32I 形与原生逐字节一致已验)。**Rc 加数词拒绝**(锚链无槽;RRC 形的 bank 操作数是加数、乘法是寄存器×寄存器——不同形,保留其规则路径,首轮拦截器劫持 RRC 曾破坏全部 kernel,已收窄)。词级测试:8 词对锚导出字面量逐字断言。
+- **lower_isetp_imm 落地**:`ISETP.EQ.AND P4, PT, R12, 0x4, PT`(dest = Pu 字段!Pr/Pp=PT)→ Maxwell ISETP32I——基词 = isetp61 原生锚 `ISETP.NE.AND P0, PT, R2, 0x4, PT` = 0x366b038000470207 清字段,nPd=PT(原生禁用形 ✓),比较/布尔op/符号位(fmt S32=1=有符号比较)raw 随行;词级测试以锚自身操作数复现 0x366b038000470207。Imm_ISETP 无装配模板(非规则目标)——直接建词。
+- **mathk 状态**:过 imad_wide、过 isetp-imm,现钉 `iadd3_x_noimm__RRR_RRR`(64 位地址算术的进位链——Maxwell IADD.X 对,下一轮;其后可能还有块,逐词推进)。
+- **发现**:FMT 枚举 U32=0、S32=1(此前 signed 假设反了)——wide_imm61 锚实为 signed 形(fmt=1)的参照、wide_uns61 为 unsigned;两链词均已采。

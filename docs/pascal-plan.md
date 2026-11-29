@@ -277,3 +277,15 @@ dbl(CALL——prec-div=false 重建路线)、mathk(imad_wide 的 XMAD.MRG/CHI/PS
 
 **下一步**:mathk 的 WIDE 链(逐词校准)→ dbl 的 prec-div=false 重建 → 7/7 →
 G1 复测(1070 实机对照)。
+
+### 2026-11-29(续八):WIDE 链 + ISETP32I 落地,mathk 推进两块
+
+**已通**:`lower_imad_wide`(unsigned/signed 双形,词级测试钉锚字面量;立即数经
+MOV32I,加数词拒绝,RRC 形保留规则路径);`lower_isetp_imm`(ISETP32I 基词锚 +
+复现测试)。**发现**:FMT 枚举 U32=0/S32=1(此前假设反了)。
+
+**mathk 状态**:过 imad_wide、isetp-imm,现钉 `iadd3_x_noimm__RRR_RRR`(IADD.X 对
+是下一轮)。
+
+**下一步**:mathk 的 iadd3_x → 全函数通过 → 6/7 → dbl 的 prec-div=false 重建 →
+7/7 → G1 复测(1070 实机对照)。
