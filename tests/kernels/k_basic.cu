@@ -35,5 +35,5 @@ extern "C" __global__ void half_dot(const __half* a, const __half* b, float* out
 }
 extern "C" __global__ void dbl(const double* x, double* y, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = fma(x[i], 1.000001, fma(x[i], x[i], 1.0) * 0.25) + (double)(((long long)i * 2654435761LL) % 1000);
+    if (i < n) y[i] = fma(x[i], 1.000001, 1.0 / (x[i] * x[i] + 1.0)) + (double)(((long long)i * 2654435761LL) % 1000);
 }

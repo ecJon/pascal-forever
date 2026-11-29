@@ -200,7 +200,10 @@ pub fn lower_imad_wide(
     if signed {
         // hi = (t0 + t1 + t3) + the sign fold: the native's IADD3.RS then IADD
         w.push(0x5cc00020_00070000 | mid as u64 | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
-        w.push(0x5c100000_00070000 | (dest as u64 + 1) | (mid as u64) << 8 | (sign as u64) << 16);
+        // the second register is Rb at [20-27] (the native `IADD.X R4, R12, R22` =
+        // 0x5c10080001670c04); an earlier version shifted it into [16-23], over the
+        // predicate field
+        w.push(0x5c100000_00070000 | (dest as u64 + 1) | (mid as u64) << 8 | (sign as u64) << 20);
     } else {
         // hi = t0 + t1 + t3, straight into dest+1 (the native's IADD3.RS)
         w.push(0x5cc00020_00070000 | (dest as u64 + 1) | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
@@ -215,13 +218,71 @@ pub fn lower_imad_wide(
             0x5c10_0000_0007_0000u64
                 | dest as u64
                 | (dest as u64) << 8
-                | (addend as u64) << 16
+                | (addend as u64) << 20
                 | (1 << 47)
                 | ((xcarry as u64) << 43),
         );
-        w.push(0x5c10_0000_0007_0000u64 | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 16) | (1 << 43));
+        // `IADD.X dest+1, dest+1, RZ`: the carry flag in (xmode [43]), Rb = RZ at [20-27]
+        // (the native `IADD.X R9, RZ, R9` = 0x5c1008000097ff09)
+        w.push(0x5c10_0000_0007_0000u64 | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43));
     }
     Ok(w)
+}
+
+/// The float round-to-integral (the Turing frnd__f32_R): Maxwell has no FRND - the
+/// native roundf pairing (the rnd61 build) is the four-word sequence: the sign OR the
+/// 0.5 exponent added to the value, the FADD rounded toward zero, the truncation.
+/// Every base word is the native anchor with its register fields cleared; patching the
+/// native's own registers back reproduces all four anchors exactly (the word-level test
+/// checks the sequence). The modifiers the corpus words carry 0 of refuse at the caller.
+pub fn lower_frnd(dest: u32, src: u32, temp: u32, pg: u32) -> Vec<u64> {
+    let pgb = ((pg as u64) & 7) << 16;
+    vec![
+        // LOP32I.AND temp, src, 0x80000000 (the sign bit)
+        (0x0408_0000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8,
+        // LOP32I.OR temp, temp, 0x3f000000 (the 0.5 exponent)
+        (0x0423_f000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (temp as u64) << 8,
+        // FADD.RZ temp, src, temp
+        (0x5c58_0180_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8 | (temp as u64) << 20,
+        // F2F.F32.F32.TRUNC dest, temp (the source-format code sits at [8-11]: the
+        // anchor carries 10 there, fmts in the class's decode)
+        0x5ca8_0580_0000_0a00u64 | pgb | dest as u64 | (temp as u64) << 20,
+    ]
+}
+
+/// The register-amount shift of a 32-bit word: `dir` 0 is `value << amount` (the SHL with
+/// the register B), 1 is `value >> amount` (the SHR with the register B, arithmetic when
+/// `signed`). The bases are the native anchors with their register fields cleared (the
+/// word-level test reproduces all three): `SHL R0, R4, R2` = 0x5c48008000270400,
+/// `SHR.W R0, R4, R2` = 0x5c29008000270400 (arithmetic, wrap) and `SHR R7, R3, R0` =
+/// 0x5c29000000070307 (arithmetic, clamp) - the shr_reg61 / shl_reg61 native builds.
+/// The second register is Rb at [20-27], the predicate at [16-18], the arithmetic bit
+/// IsSigned at [48], the Turing cw rides CWMode at [39].
+pub fn lower_shift_reg(rd: u32, value: u32, amount: u32, pg: u32, cw: u32, dir: u32, signed: bool) -> u64 {
+    let base = if dir == 0 {
+        0x5c48_0000_0000_0000u64
+    } else {
+        0x5c28_0000_0000_0000u64
+    };
+    base | rd as u64
+        | (value as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | ((amount as u64) << 20)
+        | ((cw as u64 & 1) << 39)
+        | (((signed && dir != 0) as u64) << 48)
+}
+
+/// The signedness of a Turing SHF from its fmt field. FMT_shf is S64 0, U64 1, S32 2,
+/// U32 3 (the sm_75 descriptions' enum; nvdisasm on the corpus agrees - the `SHF.R.S64`
+/// words carry 0, `SHF.R.S32.HI` 2, `SHF.L.U32` 3): bit 0 clear is the signed form. An
+/// earlier reading took "bit 1 clear" for signed and turned the sign extraction
+/// `SHF.R.S32.HI Rd, RZ, 0x1f, R` into a logical shift. None: a value outside the enum.
+pub fn shf_fmt_signed(fmt: u32) -> Option<bool> {
+    match fmt {
+        0 | 2 => Some(true),
+        1 | 3 => Some(false),
+        _ => None,
+    }
 }
 
 /// The immediate float add (the Turing fadd__RRI_RI: `FADD Rd, Ra, F32Imm`): the Maxwell
@@ -308,7 +369,7 @@ pub fn assemble_sm61(name: &str, operands: &[(&str, u32)]) -> Option<u64> {
 
 #[cfg(test)]
 mod asm_tests {
-    use super::{assemble_sm61, lower_imad_wide, lower_isetp_imm};
+    use super::{assemble_sm61, lower_frnd, lower_imad_wide, lower_isetp_imm, lower_shift_reg, shf_fmt_signed};
 
     /// The WIDE chain assembles the native anchor words: the unsigned chain (mathk's fmt)
     /// against the wide_uns61 build's forms - every base is the native anchor with its
@@ -339,6 +400,99 @@ mod asm_tests {
     #[test]
     fn the_isetp_imm_word_reproduces_the_native_anchor() {
         assert_eq!(lower_isetp_imm(0, 7, 7, 2, 4, 5, 0, true), 0x366b038000470207);
+    }
+
+    /// The FRND sequence reproduces the native roundf words (the rnd61 build: `LOP32I.AND
+    /// R0, R2, 0x80000000`, `LOP32I.OR R0, R0, 0x3f000000`, `FADD.RZ R0, R2, R0`,
+    /// `F2F.F32.F32.TRUNC R6, R0`) word for word. An earlier base of the fourth word
+    /// lacked the source-format code at [8-11] and still decoded - as another conversion.
+    #[test]
+    fn the_frnd_sequence_reproduces_the_native_words() {
+        assert_eq!(
+            lower_frnd(6, 2, 0, 7),
+            vec![
+                0x0408000000070200,
+                0x0423f00000070000,
+                0x5c58018000070200,
+                0x5ca8058000070a06
+            ]
+        );
+    }
+
+    /// The WIDE chain's second registers sit in Rb ([20-27]) with the predicate intact:
+    /// the addend fold (`IADD.CC dest, dest, addend` then `IADD.X dest+1, dest+1, RZ`)
+    /// and the signed form's final add. The flags are the native `IADD.CC R11, R11, R4`
+    /// = 0x5c10800000470b0b (writeCC [47]) and `IADD.X R4, R12, R22` = 0x5c10080001670c04
+    /// (xmode [43]). An earlier version put the second register at [16-23]: with addend
+    /// R6 the word read P6 as its guard and R0 as its addend, and decoded.
+    #[test]
+    fn the_wide_chain_keeps_the_predicate_and_puts_registers_in_rb() {
+        let mut dec = crate::decode::Decoder::new(61);
+        // (Rd, Ra, Rb, Pg) at the IADD class's field positions - Rd [0-7], Ra [8-15],
+        // Pg [16-18], Rb [20-27] (reference/md.py's decoder, the same positions the
+        // anchors above show) - and every word decodes as the IADD class
+        let mut fields = |w: u64| {
+            assert_eq!(dec.decode(w as u128).map(|d| d.name), Some("IADD"), "0x{w:016x}");
+            (
+                (w & 0xff) as u32,
+                ((w >> 8) & 0xff) as u32,
+                ((w >> 20) & 0xff) as u32,
+                ((w >> 16) & 7) as u32,
+            )
+        };
+        // the addend fold with the carry flag both read (the X variant) and written
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true).unwrap();
+        let (cc, x) = (words[words.len() - 2], words[words.len() - 1]);
+        assert_eq!(fields(cc), (12, 12, 6, 7), "the carry-writing add 0x{cc:016x}");
+        assert_eq!(fields(x), (13, 13, 255, 7), "the carry-reading add 0x{x:016x}");
+        assert_eq!((cc >> 47) & 1, 1, "the low add does not write the carry");
+        assert_eq!((cc >> 43) & 1, 1, "the X variant does not read the incoming carry");
+        assert_eq!((x >> 43) & 1, 1, "the high add does not read the carry");
+        assert_eq!((x >> 47) & 1, 0, "the high add writes a carry nothing reads");
+        // no addend: no fold words
+        let plain = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
+        assert_eq!(plain.len(), 8);
+        // the signed form's final add: dest+1 = mid + sign
+        let signed = lower_imad_wide(12, 2, 5, 7, true, [9, 7, 6, 10, 11, 3, 4, 5, 8], 255, false).unwrap();
+        let last = *signed.last().unwrap();
+        assert_eq!(fields(last), (13, 8, 3, 7), "the signed form's final add 0x{last:016x}");
+    }
+
+    /// The register-amount shifts reproduce their three native anchors, and the logical
+    /// form differs from the arithmetic one in the IsSigned bit only.
+    #[test]
+    fn the_register_amount_shifts_reproduce_the_native_anchors() {
+        assert_eq!(
+            lower_shift_reg(0, 4, 2, 7, 1, 0, false),
+            0x5c48008000270400,
+            "SHL R0, R4, R2"
+        );
+        assert_eq!(
+            lower_shift_reg(0, 4, 2, 7, 1, 1, true),
+            0x5c29008000270400,
+            "SHR.W R0, R4, R2"
+        );
+        assert_eq!(
+            lower_shift_reg(7, 3, 0, 7, 0, 1, true),
+            0x5c29000000070307,
+            "SHR R7, R3, R0"
+        );
+        assert_eq!(
+            lower_shift_reg(0, 4, 2, 7, 1, 1, false) ^ 0x5c29008000270400,
+            1 << 48,
+            "the logical shift is the arithmetic one without IsSigned"
+        );
+    }
+
+    /// The shift fmt says which forms are signed: S64 and S32 are, U64 and U32 are not
+    /// (nvdisasm on the corpus: `SHF.R.S64` 0, `SHF.R.S32.HI` 2, `SHF.L.U32` 3).
+    #[test]
+    fn the_shift_fmt_names_its_signed_forms() {
+        assert_eq!(shf_fmt_signed(0), Some(true), "S64");
+        assert_eq!(shf_fmt_signed(1), Some(false), "U64");
+        assert_eq!(shf_fmt_signed(2), Some(true), "S32 - the sign extraction");
+        assert_eq!(shf_fmt_signed(3), Some(false), "U32");
+        assert_eq!(shf_fmt_signed(4), None);
     }
 
     /// The FADD template assembles the operands into the positions the calibration measured:

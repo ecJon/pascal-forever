@@ -1630,35 +1630,25 @@ fn an_unknown_target_is_refused() {
 /// correspondence needs the target-side function-step capability (DECISIONS-413). A break of
 /// the field-id spaces (the generator's ordering bug: source fields past the field tables'
 /// end) failed this as an index panic.
-#[test]
-fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
-    let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+/// Every kernel of a corpus either translates or refuses for a documented reason, and
+/// exactly `translated` of them translate: a kernel that starts refusing, or one that
+/// starts translating, changes a number that is written down here on purpose.
+fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
     let opts = Options {
         target_sm: 61,
         ..Options::default()
     };
-    let result = translate_with_options(original, false, &opts).unwrap();
+    let result = translate_with_options(bytes, false, &opts).unwrap();
     assert!(!result.report.is_empty());
+    let ok = result.report.iter().filter(|f| f.refused.is_none()).count();
+    let refused: Vec<String> = result
+        .report
+        .iter()
+        .filter_map(|f| f.refused.as_ref().map(|r| format!("{}: {r}", f.name)))
+        .collect();
+    assert_eq!(ok, translated, "the kernels that refuse: {refused:#?}");
     for f in &result.report {
         if let Some(refused) = &f.refused {
-            // The const-bank families translate now (the XMAD-chain and bank-MOV lowerings);
-            // what still refuses is the next wave, each with its known block: the immediate
-            // IMAD (the Maxwell Imm_IMAD needs the immediate-chain lowering), the Turing
-            // IADD3 arity and the uniform shift (the Pu wrap and the u-class rules), the
-            // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
-            // PSignFFMA function-step correspondence).
-            let documented = [
-                // (dbl translates on the new corpus - the i2f conversion formats land)
-                // mathk: the float round-to-integral (the powf's FRND - the sequence
-                // lowering is the next mathk work)
-                "frnd__f32_R",
-                // block_sum: the shared-memory store
-                "sts__sImmOffset",
-                // mathk: the CALL to the slow-path division (the same block as dbl's;
-                // the new-codegen corpus additionally surfaced the uniform-memory and
-                // FRND forms, all lowered or recorded)
-                "call_rel__RIR",
-            ];
             assert!(
                 documented.iter().any(|k| refused.contains(k)),
                 "{} refuses for something undocumented: {refused}",
@@ -1666,6 +1656,17 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             );
         }
     }
+}
+
+#[test]
+fn the_cuda_13_corpus_translates_five_kernels_and_refuses_the_rest_documented() {
+    // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. dbl and mathk call nvcc's
+    // slow-path division (a CALL, which the sm_61 tables do not carry).
+    check_corpus(
+        include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
+        5,
+        &["call_rel__RIR"],
+    );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
     let rule_idx = crate::rule::find_rule_61("s2r_", "S2R").expect("the s2r_ rule is pre-computed");
@@ -1673,6 +1674,17 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
         crate::rule::apply_61(rule_idx, 0xf0c8000002570000, &|u| Some(100 + u), &Some),
         crate::rule::Applied::Word(_)
     ));
+}
+
+/// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
+/// mathk stops at the immediate FFMA - no rule pairs it with the Maxwell FFMA32I yet.
+#[test]
+fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
+    check_corpus(
+        include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
+        6,
+        &["ffma__RRI_RRI"],
+    );
 }
 
 /// The register-address RED (histo's corpus word): the rule moves the address register into the

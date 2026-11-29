@@ -234,54 +234,74 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             // SHF.L.W R11, R2, R11, R4 anchor), not the shifted-value roles.
             if name == "shf__RRR_RRR" {
                 let dir = d.op_or(crate::generated::fields::OP_DIR, 0);
+                let hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
                 let cw = d.op_or(crate::generated::fields::OP_CW, 0);
                 let rb = d.op_or(OP_RB, 255);
-                if fmt != 2 && fmt != 3 {
+                // the signedness from the fmt (FMT_shf: S64 0, U64 1, S32 2, U32 3)
+                let Some(signed) = super::pascal::shf_fmt_signed(fmt) else {
                     return Err(Refused(format!(
                         "{} at 0x{:x} carries an unknown shift fmt {}",
                         d.name,
                         16 * i,
                         fmt
                     )));
-                }
+                };
                 let w = if dir == 0 {
+                    // the low word of the left shift: `Ra << Rb`, whatever Rc holds
                     if ra == 255 {
                         return Err(Refused(
                             "the funnel-shift left with a zero low half and a register amount: the form is not calibrated".into(),
                         ));
                     }
-                    0x5c48_0000_0000_0000u64
-                        | rd as u64
-                        | (ra as u64) << 8
-                        | (((pg as u64) & 7) << 16)
-                        | ((rb as u64) << 20)
-                        | ((cw as u64 & 1) << 39)
+                    if hilo != 0 {
+                        return Err(Refused(
+                            "the funnel-shift left's high word with a register amount: the SHF_L_reg roles are not calibrated".into(),
+                        ));
+                    }
+                    super::pascal::lower_shift_reg(rd, ra, rb, pg, cw, 0, false)
                 } else {
+                    // the .HI form's high word: `Rc >> Rb` (Ra at RZ)
                     if rc == 255 {
                         return Err(Refused(
                             "the funnel-shift right with a zero high half and a register amount: the form is not calibrated".into(),
                         ));
                     }
-                    0x5c28_0000_0000_0000u64
-                        | rd as u64
-                        | (rc as u64) << 8
-                        | (((pg as u64) & 7) << 16)
-                        | ((rb as u64) << 20)
-                        | ((cw as u64 & 1) << 39)
-                        | (((fmt == 3) as u64) << 48)
+                    if hilo != 1 || ra != 255 {
+                        return Err(Refused(
+                            "the low word of a register-amount right funnel with both halves in registers: the SHF_R_reg roles are not calibrated".into(),
+                        ));
+                    }
+                    super::pascal::lower_shift_reg(rd, rc, rb, pg, cw, 1, signed)
                 };
                 return Ok(vec![Item::new(w as u128, i, "shf reg->SHL/SHR", true)]);
             }
             let shf_dir = d.op_or(crate::generated::fields::OP_DIR, 0);
             let shf_hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
-            // The immediate-amount funnel right (the low word of (Ra:Rc) >> Sb - the
-            // cross-mux the Maxwell SHF_R_imm carries directly): the S64 form (fmt 1)
-            // and the U32 both-real form (the new corpus's dbl words, fmt 0) are the
-            // same bit-pattern operation - the funnel's low output takes no signedness.
-            if !is_uniform && (fmt == 1 || (shf_dir == 1 && shf_hilo == 0)) {
-                // the 64-bit funnel: the pair (high = Rc, low = Ra) shifted by the immediate,
-                // the Maxwell SHF_R_imm (the native dbl pairing anchors it)
-                let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, d.op_or(OP_SB, 0))?;
+            // The immediate-amount right funnel's low word (dir 1, hilo 0: the low word of
+            // (Ra:Rc) >> Sb), which the Maxwell SHF_R_imm computes directly (lower_shf_s64,
+            // the anchor `SHF.R.S64 R6, R6, 0x7, R11` = 0x38f805e000770606). The anchored
+            // form is the signed 64-bit one; its low word equals the unsigned forms' only
+            // while Sb stays below 32 (a larger amount fills with the high word's sign
+            // instead of zeros), so the unsigned forms refuse from 32 up.
+            if !is_uniform && shf_dir == 1 && shf_hilo == 0 {
+                let sb = d.op_or(OP_SB, 0);
+                let Some(signed) = super::pascal::shf_fmt_signed(fmt) else {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x} carries an unknown shift fmt {}",
+                        d.name,
+                        16 * i,
+                        fmt
+                    )));
+                };
+                if !signed && sb >= 32 {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x} shifts an unsigned pair by {} - only the signed form has a native anchor for amounts of 32 and above",
+                        d.name,
+                        16 * i,
+                        sb
+                    )));
+                }
+                let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, sb)?;
                 return Ok(vec![Item::new(w as u128, i, "shf->SHF_R_imm", true)]);
             }
             // The funnel pair (low = Ra, high = Rc): with either half at RZ the instruction
@@ -322,9 +342,17 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         .into(),
                 ));
             };
-            // the signedness: the Turing fmt bit (the observed words: U32.HI carries 3,
-            // S32.HI carries 2 - bit 1 clear is signed)
-            let signed = fmt & 2 == 0;
+            // the signedness from the fmt: FMT_shf is S64 0, U64 1, S32 2, U32 3 - bit 0
+            // clear is signed (nvdisasm: `SHF.R.S32.HI` carries 2, `SHF.L.U32` 3). The
+            // earlier "bit 1 clear" reading turned the sign extraction into a logical shift.
+            let signed = super::pascal::shf_fmt_signed(fmt).ok_or_else(|| {
+                Refused(format!(
+                    "{} at 0x{:x} carries an unknown shift fmt {}",
+                    d.name,
+                    16 * i,
+                    fmt
+                ))
+            })?;
             let w = super::pascal::lower_shift_imm(
                 rd,
                 shifted,
@@ -555,6 +583,29 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
+        }
+        // The float round-to-integral (the powf's FRND): the native roundf sequence -
+        // the sign/0.5 OR, the FADD.RZ, the truncation (lower_frnd's anchors). The
+        // modifiers the corpus words carry 0 of refuse.
+        if name == "frnd__f32_R" {
+            if d.op_or(OP_RB_AT_NEGATE, 0) != 0 || ((d.word >> 62) & 1) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} carries modifiers the sequence does not take",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let rd = d.op_or(OP_RD, 255);
+            let src = d.op_or(OP_RB, 255);
+            if src == 255 {
+                return Err(Refused(format!("{} at 0x{:x} rounds RZ", d.name, 16 * i)));
+            }
+            let temp = ctx.pool(1)?;
+            let words = super::pascal::lower_frnd(rd, src, temp, d.op_or(OP_PG, 7));
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "frnd->roundf seq", true))
+                .collect());
         }
         // The uniform-addressed memory ops (the `*_uniform__RaRZ` classes - the new
         // corpus's codegen addresses the constant window through a uniform register):
