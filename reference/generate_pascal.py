@@ -764,13 +764,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     if results:
                         return results, 'mode-dispatch'
                     break
-        # The relaxed round inherits the drops the strict round accumulated (the strict
-        # failure proved each of them has no counterpart).
-        strict_drops = tuple(drop)
         # The 32-bit immediate sources (Sb, Sb_offset, and the Rb of the immediate-target
         # variants): the Maxwell immediate field is 20 bits (uImm) - the value range would
         # truncate (DECISIONS-413 decision two's reasoning): the pairs refuse when this is the
         # FINAL failure after every strategy.
+            # The strict round ended without a rule: its accumulated drops carry into
+            # the relaxed round (each of them proved to have no counterpart).
+            if not relax:
+                import sys as _sys
+                print('  [dbg] strict exhausted, drop:', drop, file=_sys.stderr)
+                strict_drops = tuple(drop)
         if why.startswith('nothing on sm_70 for Sb') or why.startswith('nothing on sm_70 for Sb_offset'):
             return [], 'refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
         # the Sc offset (the third source's immediate offset): the same 32-against-20-bit

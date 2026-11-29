@@ -161,6 +161,9 @@ analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
 - **本轮两个修复落地**：①remap.py 的寄存器名归一（'r00'→'r0'，Maxwell 零填充 vs Turing 不填充——名字比较从不相交变为相交）②`reg_relax` 参数（remap.Rule/analyze_rule/generate_pascal 全链）——寄存器族类型（Register/ZeroRegister/NonZeroRegister/Register@RZ）在 relaxed 轮直降 move（这些 flavor 描述的是装配默认，不是硬件限制；宽度和 kind 检查兜底）；**red__RaRZ/I_RED 预计算成功（240 条）**。
 - **下一轮的 RED 剩余**：①red__RaNonRZ（warp_sum 词的实际类）的 relaxed 轮仍失败——**strict_drops 累积 bug 定位**：`strict_drops = ()` 初始化后从不更新，relaxed 轮的 `drop = ups + strict_drops` 拿不到 strict 轮累积的 drop（cop/sz/sem/sco/private/Ra_offset 等）——修 = 在 tag 循环的 strict 出口处 `strict_drops = tuple(drop)`（捕获点已试放在 mode-dispatch break 之后，未生效需重查位置）②red__RaNonRZ 通过后验证产出词槽位（值 [0-7]、地址 [8-15]）。
 - **调试设施**：remap.py 的 REMAP_DEBUG 环境变量逐 step 打印已移除（需要时按同型重加）。
+- **strict_drops 捕获已修正位置**（tag 循环体末、_round 循环之后；手算模拟证实 relaxed 轮 6 move 成功）——但真实 analyze_rule61 仍对 red__RaNonRZ 报 'type of Ra'：模拟与真实分析的差 = 真实轮的 drop 由处理器链累积（cop/sz/sem/sco/private + red-offset0/URc0/op0 的 pin），模拟用的是手堆的键。**下一轮的精确入口**：在 analyze_rule61 的 relaxed 轮起始打印 drop 与每步 why（REMAP_DEBUG 同型、打印点在 analyze_rule 调用处），比对模拟与真实的 drop 差异。
+- **解码歧义的新证据**：warp_sum 的 RED 词 Rust 解码为 red_uniform__RaRZ（matches==1）而 nvdisasm/native 判读为 red__RaNonRZ 形（[R4] 寄存器地址）——RED/I_RED/RED_x 类族的域约束集合仍不足以区分，需一并理顺（RED 的三个类：red__RaRZ（已预计算）、red__RaNonRZ（type of Ra 拒绝）、red_uniform__RaRZ（已预计算但针对 RZ+offset 形））。
+- **重要观察**：red_uniform__RaRZ 规则对 red__RaNonRZ 形的词是**错误的类**——其 Ra 单值跳过分支使地址走 Maxwell 默认 RZ，对寄存器地址词会错译。**warp_sum 的 RED 在类族理顺前维持拒绝**（当前钉住状态正确）。
 - **remap 循环追踪补充**：字段位段全部核实——源 Ra=[24-31]（地址）、Rb=[32-39]（值）；目标 Register@RZ=[8-15]、Rb=[0-7]。五条 move 里 Rb→Rb（值）**正确存在**，缺的只有 Ra→Register@RZ 一条。strict 轮在 Ra 的类型检查返回（'type of Ra'——ta.args 与 tb.args 比较），relaxed 轮的 relax-pass 分支应补上该 move——但成功策略无 'relaxed' 前缀、move 又缺失：remap.Rule 的 Ra 路径（ALIAS 生效点 → 宽度检查 → 类型检查 → append）需逐行单步。调试脚本已备（analyze_rule61 + fresh collector 直接打印 moves/dropped）。
 
 ### RED 修复的进展（本轮）
