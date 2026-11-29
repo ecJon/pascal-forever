@@ -122,6 +122,95 @@ pub fn rule_sm70_name(rule_idx: usize) -> &'static str {
     RULES[rule_idx].1
 }
 
+// ---- the Pascal (sm_61) rules ----
+//
+// The same machinery against the SM61 tables (`vf_tables::pascal`): the rules-sm61.tsv pairs
+// the sm_75 source classes with the Maxwell targets, and the field IDs of their moves and
+// constraints are in the SM61 field space (`field::get61` and friends). The reference is
+// `reference/remap.py`, which the corpus audit keeps in agreement.
+
+use crate::generated::pascal::{
+    SM61_RULE_ALLOWED, SM61_RULE_ALLOWED_VALUES, SM61_RULE_MOVES, SM61_RULE_OF, SM61_RULES,
+};
+
+/// Find the rule_of target of an sm_75 class for the Pascal target (by class ID).
+pub fn rule_of_target_61(sm75_class_id: u16) -> Option<&'static str> {
+    SM61_RULE_OF
+        .iter()
+        .find(|&&(id, _)| id == sm75_class_id)
+        .map(|&(_, target)| target)
+}
+
+/// Find a pre-computed sm_61 rule by source class name and target name (the drop key is part
+/// of the row's target name where the table carries it, as rules-sm61.tsv writes it).
+pub fn find_rule_61(sm75_name: &str, target: &str) -> Option<usize> {
+    SM61_RULES.iter().position(|r| r.0 == sm75_name && r.1 == target)
+}
+
+/// Apply the sm_61 rule at index `rule_idx` to an sm_75 instruction word: the same moves as
+/// `apply`, on the SM61 tables and fields. `register` and `predicate` as in `apply`.
+pub fn apply_61(
+    rule_idx: usize,
+    word: u128,
+    register: &dyn Fn(u32) -> Option<u32>,
+    predicate: &dyn Fn(u32) -> Option<u32>,
+) -> Applied {
+    let r = &SM61_RULES[rule_idx];
+    let fixed = (r.3 as u128) << 64 | r.2 as u128;
+
+    let allowed = &SM61_RULE_ALLOWED[r.6 as usize..(r.6 + r.7) as usize];
+    for &(fid, values_offset) in allowed {
+        let val = crate::field::get61(fid, word) as u32;
+        let mut found = false;
+        let mut idx = values_offset as usize;
+        while SM61_RULE_ALLOWED_VALUES[idx] != 0xFFFFFFFF {
+            if SM61_RULE_ALLOWED_VALUES[idx] == val {
+                found = true;
+                break;
+            }
+            idx += 1;
+        }
+        if !found {
+            return Applied::NotAllowed;
+        }
+    }
+
+    let mut out = fixed | (word & SCHEDULING);
+    let moves = &SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize];
+    for &(src_fid, dst_fid, conv) in moves {
+        let raw = crate::field::get61(src_fid, word);
+        let v: u64 = match conv {
+            1 => {
+                if raw == 63 {
+                    255
+                } else {
+                    match register(raw as u32) {
+                        Some(r) => r as u64,
+                        None => return Applied::NoRegister(raw as u32),
+                    }
+                }
+            }
+            2 => {
+                if raw == 7 {
+                    7
+                } else {
+                    match predicate(raw as u32) {
+                        Some(p) => p as u64,
+                        None => return Applied::NoPredicate(raw as u32),
+                    }
+                }
+            }
+            3 => crate::field::signed61(src_fid, word) as u64,
+            4 => crate::field::get61(src_fid, word) + 4,
+            5 => crate::field::get61(src_fid, word) / 4,
+            _ => raw,
+        };
+        out = crate::field::put61(dst_fid, out, v);
+    }
+
+    Applied::Word(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -63,3 +63,18 @@
 - **fadd/dadd 的 Rc 3 对**：三元算术元数（fadd 拆解原型已就绪——规则层面待 borrow 机制接入规则表）
 - **bar 组已在 rules-sm61.tsv 落地** ✓（bar__ARV/BAR__RED/BAR__RED_dfrBlk 3 行目标变体修正确认）
 - `Sa_offset SCALE 4` 2 对（ret__REL_UR 族）：**探查结论**——kind 确认 scaled ✓ 但宽度相等场景不进入宽度分支（scale4 conv 分支在宽度检查内）——需要在宽度检查外的独立分支处理（下一迭代的精确调试项）
+
+## G1 实测后的第一波结论（2026-11-28，1070 实机）
+
+**端到端已通**：前端（VF_DEVICE_SM 检测 → 翻译 target_sm=61 → ELF 重标 sm_61 → 驱动装载 CUDA_SUCCESS）在 GTX 1070 上实测工作；拒绝按函数诚实报告。以下为实测暴露的精确剩余项：
+
+- **生成器排序 bug（已修）**：`analyze_rule61` 在字段表发射之后才把 moves/constraints 引用的 sm_75 源字段加进收集器——SM61_FIELDS 缺 65 个字段，规则按字段 ID 越界。修复：分析先行，后发射（242 字段）。此前任何规则应用都会 panic 或错位——**此修复是所有规则翻译的前提**。
+- **S2R/CS2R 落地（+2 规则，共 207）**：Maxwell 的 S2R 把特殊寄存器操作数命名为 SRa，Volta 名 SR——alias 框架（rules-sm61.tsv corpus 3/3、1/1 锚定）。每个 kernel 的 threadIdx/CTAID 读取都经它。
+- **const 族（imad__RCR_RCR/RRC_RRC → Const1_IMAD、mov__RC → Const_MOV）的精确不对应**：
+  - `fmt`：Turing IMAD 的 fmt 字段（U32/S32 等）对应 Maxwell 的 IsSigned(us32)/PSignMAD **function 步**——非改名，需要 DECISIONS 已记录的"目标侧 function 步残留容忍"能力（同 PSignFFMA 项）
+  - `ConstBankAddress2(Sb_bank,Sb_addr)` vs `ConstBankAddress2(constBank,immConstOffset)`：同一 function 步、内部字段名不同——pair_alias 的贪心匹配不进 function 步内部
+  - `mov__RCx → MOV32I`：x 变体携带 URb，Maxwell MOV32I 无此操作数
+- **IMAD32I/IMAD 的硬件真实性**：nvdisasm -c（SM61）把 0x5a0 编码字解码为 `IMAD.U32.U32 Rd, Ra, Rb, Rc`、0x52 为 const-bank 形——ISA 层有 IMAD；但校准语料 366 条真实指令中 **0 条 IMAD**（nvcc 对 Pascal 全走 XMAD 链 + MOV32I）——硬件执行无证据。翻译目标应是 **XMAD 分解**（语料在：XMAD.MRG/XMAD.PSL.CBCC 全套惯用法，k8_int/const32 可锚定）——这是 const 族正确的降低路径，而非 IMAD32I 重编码（已试、回退）
+- **bmov 族（bmov_clear__Rd 等）**：Turing 微架构的 barrier-move，Maxwell 无该助记符（unmapped 清单已载）——atomicAdd 序列的屏障簿记，需要族级序列（同"超出规则表"类）
+- **MOV32I 真实锚**：`MOV32I R5, 0x3fbb7c` = `0x010003fbb7c7f005`、`S2R R0, SR_CTAID.X` = `0xf0c8000002570000`（nvdisasm -hex 校准，const32.sm61.cubin）
+- 规则路径 vf-sass 侧落地：`rule::apply_61`/`find_rule_61`/`rule_of_target_61`（SM61 表 + SM61 字段空间——与 stock 的字段 ID 空间不相交）；translate_one 的第 9 步按 target_sm 分路；wrap body 的错误 apply（stock 索引进 SM61 表会越界 panic）已改 apply_61

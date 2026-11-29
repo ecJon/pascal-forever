@@ -117,3 +117,26 @@ HMMA 与谓词合成虽大,但端到端最小路径不依赖它们(拒绝即可)
   ([distances-sm61-design.md](distances-sm61-design.md) 的不确定点),影响性能不影响正确性,
   正确性 gate 先行
 - CUDA 13 用户态库(不走路由的)引用 sm_70+ 符号时,拒绝路径要在 1070 上同样清晰
+
+## 6. 进度记录
+
+### 2026-11-28:G1 第一轮实测(1070 实机)
+
+**已通**:计划文档;构建修复(vf-adapt 编译断裂——pascal 分支的 Options 调用方未更新);
+target_sm 从设备贯通(启动器 nvidia-smi 检测 → VF_DEVICE_SM → policy.device_sm → 翻译/
+重标/hooks/profile);proxy 的物理 (7,0) 硬编码改为 policy 驱动;**端到端装载路径实测通**
+(sm_75 cubin → 翻译 → ELF 重标 sm_61 → 1070 驱动 CUDA_SUCCESS;原生 sm_61 对照全绿);
+生成器字段表排序 bug 修复(此前任何规则应用都越界);S2R/CS2R 别名(+2 规则);
+vf-sass 的 SM61 规则路径(apply_61/find_rule_61,与 stock 字段空间隔离);
+workspace 581 测试全绿。
+
+**G1 当前阻塞**(精确,见 [DECISIONS-413](../reference/DECISIONS-413.md) G1 节):
+`k_basic` 全部 kernel 的地址算术都经过 Turing 的 const-bank IMAD/MOV
+(imad__RCR_RCR/RRC_RRC、mov__RC),其 Maxwell 对应是 XMAD 分解(nvcc 自己的
+惯用法,语料全套在)+ fmt→IsSigned 的目标侧 function 步对应(规则表能力之外的
+翻译器工程)。IMAD32I 重编码路线已试并回退(语料 0 条 IMAD,硬件执行无证据)。
+次要:bmov 族(Turing barrier-move,Maxwell 无助记符)。
+
+**下一步**(按序):const-IMAD 的 XMAD 分解降低(const32.sm61.cubin 可校准)→
+G1 复测 → capability 决策验证(1070 上 cudaDeviceGetAttribute 实测)→ bmov 族 →
+规则表调试组 → 阶段二运行时 → HMMA。

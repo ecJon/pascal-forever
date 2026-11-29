@@ -1623,3 +1623,42 @@ fn an_unknown_target_is_refused() {
     };
     assert!(err.contains("sm_80"), "{err}");
 }
+
+/// The Pascal target's rule path: the plain rules apply through the SM61 tables (the S2R, the
+/// MOV and the IMAD of the basic kernels reach their documented refusals, not a refusal for
+/// want of a rule path), and every refusal is one of the const-bank families whose
+/// correspondence needs the target-side function-step capability (DECISIONS-413). A break of
+/// the field-id spaces (the generator's ordering bug: source fields past the field tables'
+/// end) failed this as an index panic.
+#[test]
+fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
+    let original = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    let result = translate_with_options(original, false, &opts).unwrap();
+    assert!(!result.report.is_empty());
+    for f in &result.report {
+        if let Some(refused) = &f.refused {
+            assert!(
+                refused.contains("Const1_IMAD")
+                    || refused.contains("Const_MOV")
+                    || refused.contains("MOV32I")
+                    || refused.contains("IMAD32I")
+                    // the Turing microarchitecture's barrier-move, of which Maxwell has no
+                    // mnemonic (the atomicAdd sequence carries it; rules-sm61-unmapped.txt)
+                    || refused.contains("bmov_clear__Rd"),
+                "{} refuses for something new: {refused}",
+                f.name
+            );
+        }
+    }
+    // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
+    // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
+    let rule_idx = crate::rule::find_rule_61("s2r_", "S2R").expect("the s2r_ rule is pre-computed");
+    assert!(matches!(
+        crate::rule::apply_61(rule_idx, 0xf0c8000002570000, &|u| Some(100 + u), &Some),
+        crate::rule::Applied::Word(_)
+    ));
+}

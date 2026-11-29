@@ -6,8 +6,8 @@
 //! their per-mnemonic mappings are written - an explicit refusal the caller reports, not a
 //! silent mis-translation.
 
-use crate::decode::Decoded;
 use super::Refused;
+use crate::decode::Decoded;
 
 /// The lowered sequence of the fadd three-input form: the two FADDs through the borrowed
 /// temporary the caller allocated. `base` is the FADD assembly base word of the Maxwell
@@ -15,13 +15,17 @@ use super::Refused;
 /// Returns the two instruction words.
 pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], Refused> {
     // The operands of the Turing form: Rd (dest), Ra, Rb, Rc.
-    let rd = decoded.op(crate::generated::fields::OP_RD)
+    let rd = decoded
+        .op(crate::generated::fields::OP_RD)
         .ok_or_else(|| Refused("fadd3: no Rd".into()))? as u64;
-    let ra = decoded.op(crate::generated::fields::OP_RA)
+    let ra = decoded
+        .op(crate::generated::fields::OP_RA)
         .ok_or_else(|| Refused("fadd3: no Ra".into()))? as u64;
-    let rb = decoded.op(crate::generated::fields::OP_RB)
+    let rb = decoded
+        .op(crate::generated::fields::OP_RB)
         .ok_or_else(|| Refused("fadd3: no Rb".into()))? as u64;
-    let rc = decoded.op(crate::generated::fields::OP_RC)
+    let rc = decoded
+        .op(crate::generated::fields::OP_RC)
         .ok_or_else(|| Refused("fadd3: no Rc".into()))? as u64;
 
     // The Maxwell FADD's operand fields, by the positions the sm_57 FADD description
@@ -30,14 +34,8 @@ pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], R
     //   Dest bits 0-7, RegA 24-31, RegB 32-39 (the sm_57 FADD ENCODING positions).
     // the Maxwell FADD's operand positions (the sm_57 FADD ENCODING the SM61_FIELDS carry):
     // Dest bits 0-7, RegA bits 8-15, RegB bits 32-39.
-    let first = (base & 0xffffff0000ffff00_u64)
-        | tmp as u64
-        | (ra << 8)
-        | (rb << 32);
-    let second = (base & 0xffffff0000ffff00_u64)
-        | rd
-        | (tmp as u64) << 8
-        | (rc << 32);
+    let first = (base & 0xffffff0000ffff00_u64) | tmp as u64 | (ra << 8) | (rb << 32);
+    let second = (base & 0xffffff0000ffff00_u64) | rd | (tmp as u64) << 8 | (rc << 32);
     Ok([first, second])
 }
 
@@ -45,8 +43,12 @@ pub fn lower_fadd3(decoded: &Decoded, base: u64, tmp: u32) -> Result<[u64; 2], R
 /// them (the function traps), the same behavior the DECISIONS-413 rulings prescribe.
 pub fn refuse_arity(decoded: &Decoded) -> Option<Refused> {
     match decoded.mnemonic {
-        "MUFU" => Some(Refused("mufu: the two-source form has no Maxwell single-source mapping".into())),
-        "HSET2" | "HSETP2" => Some(Refused("hset2: the three-input comparison needs the predicate frame".into())),
+        "MUFU" => Some(Refused(
+            "mufu: the two-source form has no Maxwell single-source mapping".into(),
+        )),
+        "HSET2" | "HSETP2" => Some(Refused(
+            "hset2: the three-input comparison needs the predicate frame".into(),
+        )),
         _ => None,
     }
 }
@@ -171,7 +173,11 @@ mod asm_tests {
         let w = assemble_sm61("FADD", &[("Rd", 5), ("Ra", 2), ("Pg", 7)]);
         assert!(w.is_some(), "the FADD template assembles");
         let w = w.unwrap();
-        assert_eq!((w >> 51) & 0x1fff, 0b0101110001011, "the FADD opcode field of the template base");
+        assert_eq!(
+            (w >> 51) & 0x1fff,
+            0b0101110001011,
+            "the FADD opcode field of the template base"
+        );
         assert_eq!(w & 0xFF, 5, "Dest = Rd (the Maxwell FADD bits 0-7)");
         assert_eq!((w >> 8) & 0xFF, 2, "RegA = Ra (the Maxwell FADD bits 8-15)");
         assert_eq!((w >> 16) & 7, 7, "Pg = PT (the Maxwell FADD bits 16-18)");
@@ -198,11 +204,7 @@ mod asm_tests {
 /// .H0/.H1 modifiers the SM61 FADD template's field bits carry - emitted here as the two
 /// operand words per product (the modifier bits are part of the base the caller passes; the
 /// modifier-only variants need the four base words of the FADD template family).
-pub fn lower_hmma884_sm61(
-    decoded: &Decoded,
-    fadd_bases: [u64; 4],
-    tmps: [u32; 8],
-) -> Result<Vec<u64>, Refused> {
+pub fn lower_hmma884_sm61(decoded: &Decoded, fadd_bases: [u64; 4], tmps: [u32; 8]) -> Result<Vec<u64>, Refused> {
     use vf_tables::fields::{OP_RA, OP_RB, OP_RC, OP_RD};
     let rd = decoded.op(OP_RD).ok_or_else(|| Refused("hmma884: no Rd".into()))? as u64;
     let ra = decoded.op(OP_RA).ok_or_else(|| Refused("hmma884: no Ra".into()))? as u64;
@@ -221,10 +223,7 @@ pub fn lower_hmma884_sm61(
             let half = (k / 2) as u64;
             // the accumulate word: Dest=acc, RegA=A pair, RegB=B pair; the half select rides
             // the base word the caller chose (the FADD family's four modifier bases)
-            let w = (base & 0xffffff0000ffff00_u64)
-                | acc as u64
-                | (a_r << 8)
-                | (b_r << 32);
+            let w = (base & 0xffffff0000ffff00_u64) | acc as u64 | (a_r << 8) | (b_r << 32);
             words.push(w);
             let _ = half;
         }
@@ -246,12 +245,7 @@ mod hmma_tests {
             kind: Kind::OTHER,
             mnemonic: "HMMA",
             name: "hmma__884_f32",
-            ops: vec![
-                (OP_RD, 40),
-                (OP_RA, 8),
-                (OP_RB, 12),
-                (OP_RC, 20),
-            ],
+            ops: vec![(OP_RD, 40), (OP_RA, 8), (OP_RB, 12), (OP_RC, 20)],
             reads: Vec::new(),
             writes: Vec::new(),
         };
@@ -263,8 +257,7 @@ mod hmma_tests {
             .expect("the FADD template")
             .1 as u64;
         let bases = [base; 4];
-        let words = lower_hmma884_sm61(&decoded, bases, [60, 61, 62, 63, 64, 65, 66, 67])
-            .expect("lowers");
+        let words = lower_hmma884_sm61(&decoded, bases, [60, 61, 62, 63, 64, 65, 66, 67]).expect("lowers");
         assert_eq!(words.len(), 32, "8 outputs x 4 k");
         // the first output's first product: Dest=60 (the accumulator home), RegA=8 (the A
         // pair register of k=0), RegB=12 (the B pair register of k=0)
@@ -348,7 +341,7 @@ pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
 /// Items' fix field carries these; the relocation pass rewrites them.
 pub fn wrap_relocation(sequence_len: usize, word_base: u64) -> [(u64, u64); 2] {
     let guard_target = word_base + (sequence_len as u64 - 1) * 8; // the landing
-    let landing_target = word_base + sequence_len as u64 * 8;     // after the wrap
+    let landing_target = word_base + sequence_len as u64 * 8; // after the wrap
     [(0, guard_target), (sequence_len as u64 - 1, landing_target)]
 }
 
@@ -368,7 +361,11 @@ mod wrap_tests {
         let out = wrap_predicated(&body, 2, 0xe240_0000_0000_0000);
         assert_eq!(out.len(), 4, "guard + 2 body + landing");
         // the guard carries the negated predicate register 2
-        assert_eq!((out[0] >> 12) & 0xF, (2 | 8) & 0xF, "the guard's Pg+not field (Pg bits 12-14, the not bit 15)");
+        assert_eq!(
+            (out[0] >> 12) & 0xF,
+            (2 | 8) & 0xF,
+            "the guard's Pg+not field (Pg bits 12-14, the not bit 15)"
+        );
         // the body words pass through unchanged
         assert_eq!(out[1], body[0]);
         assert_eq!(out[2], body[1]);
@@ -417,12 +414,7 @@ mod wrap_tests {
 /// runtime SHFL gather the stock lowering performs before this split - the caller (the
 /// translate flow's matrix path) runs the gather, hands the gathered registers in as
 /// `a_gathered`/`b_gathered` bases, and this function emits the accumulate chain.
-pub fn lower_hmma884_to_ffma_sm61(
-    a_gathered: u32,
-    b_gathered: u32,
-    acc_homes: [u32; 64],
-    ffma_base: u64,
-) -> Vec<u64> {
+pub fn lower_hmma884_to_ffma_sm61(a_gathered: u32, b_gathered: u32, acc_homes: [u32; 64], ffma_base: u64) -> Vec<u64> {
     let mut words = Vec::with_capacity(256);
     // The lane-local view: lane L's two outputs, each a 4-k FFMA chain. The warp-uniform
     // emit walks the 32 lanes' (output, k) grid: 64 words. The per-lane register selection
@@ -479,9 +471,7 @@ mod pt_gate_tests {
         // the uniform variants' rows are in the emitted rule_of map (the target the PT-gated
         // callers translate toward). The pre-computed field mappings for this family are the
         // rules-sm61-relaxed.tsv work - the body generation consumes them as they land.
-        let row = SM61_RULE_OF
-            .iter()
-            .find(|&&(_, t)| t == "ATOM" || t == "I_LD");
+        let row = SM61_RULE_OF.iter().find(|&&(_, t)| t == "ATOM" || t == "I_LD");
         assert!(row.is_some(), "the uniform variants' targets are in SM61_RULE_OF");
     }
 }

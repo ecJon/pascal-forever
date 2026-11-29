@@ -1781,11 +1781,13 @@ mod tests {
         assert!(!pascal.translatable(86));
         let volta = Policy::default();
         assert!(volta.translatable(75));
-        assert!(!Policy {
-            device_sm: 86,
-            ..Policy::default()
-        }
-        .translatable(75));
+        assert!(
+            !Policy {
+                device_sm: 86,
+                ..Policy::default()
+            }
+            .translatable(75)
+        );
         // The options the translation runs with name the device: this is what vf-adapt passes
         // the translator (the caller that kept the pascal branch from compiling).
         let target = match pascal.device_sm {

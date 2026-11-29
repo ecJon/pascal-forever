@@ -475,7 +475,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
                     | ((ra_base + half) << 8)
                     | (3 << 58)                      // shflmd = BFLY (the exchange mode)
                     | (7 << 15)                      // Pu = PT (the unconditional SHFL)
-                    | (31 << 20);                    // Sc = 31 (the lane mask, the stock value)
+                    | (31 << 20); // Sc = 31 (the lane mask, the stock value)
                 pre.push(w);
             }
             // the B fragment's cross-lane exchange: the same two SHFLs with the BFLY mode
@@ -485,7 +485,7 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
                     | ((rb_base + half) << 8)
                     | (3 << 58)                      // shflmd = BFLY
                     | (7 << 15)                      // Pu = PT
-                    | (31 << 20);                    // Sc = 31
+                    | (31 << 20); // Sc = 31
                 pre.push(w);
             }
         }
@@ -512,16 +512,12 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
         // the A fragment's lane-local halves: rows the lane owns copy from Ra (the PTX ISA
         // layout: the lane holds A[row L/4][cols 2*(L%4)..+1] and A[row L/4+8][...])
         for half in 0..2u32 {
-            let w = (mov_base & 0xffffff0000ffff00_u64)
-                | (a_g as u64 + half as u64)
-                | ((ra_base + half as u64) << 8);
+            let w = (mov_base & 0xffffff0000ffff00_u64) | (a_g as u64 + half as u64) | ((ra_base + half as u64) << 8);
             words.push(w);
         }
         // the B fragment's lane-local halves: the same two-register copy
         for half in 0..2u32 {
-            let w = (mov_base & 0xffffff0000ffff00_u64)
-                | (b_g as u64 + half as u64)
-                | ((rb_base + half as u64) << 8);
+            let w = (mov_base & 0xffffff0000ffff00_u64) | (b_g as u64 + half as u64) | ((rb_base + half as u64) << 8);
             words.push(w);
         }
         // the accumulate chain over the gathered bases (the SHFL preamble precedes it)

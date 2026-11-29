@@ -1164,11 +1164,11 @@ fn no_save() -> Refused {
     Refused("a predicate to save in a function that was not given a register for it".into())
 }
 
-fn no_register(u: u32) -> Refused {
+pub(super) fn no_register(u: u32) -> Refused {
     Refused(format!("uniform register UR{u} is used in a way that was not foreseen"))
 }
 
-fn no_predicate(q: u32) -> Refused {
+pub(super) fn no_predicate(q: u32) -> Refused {
     Refused(format!(
         "uniform predicate UP{q} is used in a way that was not foreseen"
     ))

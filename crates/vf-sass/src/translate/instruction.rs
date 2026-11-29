@@ -67,16 +67,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     // constraints)
                     let body_word = {
                         // the rule index (the source class's own rule for this mnemonic)
-                        let idx = vf_tables::pascal::SM61_RULES
-                            .iter()
-                            .position(|r| r.0 == d.name && r.1 == target);
+                        let idx = rule::find_rule_61(d.name, target);
                         match idx {
-                            Some(idx) => match crate::rule::apply(
-                                idx,
-                                d.word,
-                                &|u| Some(100 + u),
-                                &|q| Some(q),
-                            ) {
+                            Some(idx) => match rule::apply_61(idx, d.word, &|u| Some(100 + u), &|q| Some(q)) {
                                 crate::rule::Applied::Word(w) => Some(w as u64),
                                 _ => None,
                             },
@@ -213,7 +206,11 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     }
 
     // 9. Rule
-    if let Some(target) = rule::rule_of_target(d.class_id) {
+    if ctx.target_sm == 61 {
+        if let Some(target) = rule::rule_of_target_61(d.class_id) {
+            return translate_rule_61(ctx, i, d, target);
+        }
+    } else if let Some(target) = rule::rule_of_target(d.class_id) {
         return translate_rule(ctx, i, d, target);
     }
 
@@ -223,6 +220,28 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         d.mnemonic,
         16 * i
     )))
+}
+
+/// The Pascal rule path: the sm_61 rule of `target` applied to the source word, the uniform
+/// registers and predicates standing in as everywhere (the context's `r`/`p`). The stock
+/// path's late-reading refinement reads the sm_70 class tables of the output, which the SM61
+/// tables do not carry (no reads/writes/kind data): the output goes out as it is.
+fn translate_rule_61(ctx: &mut Ctx, i: usize, d: &Decoded, target: &str) -> Result<Vec<Item>, Refused> {
+    let rule_idx = rule::find_rule_61(d.name, target)
+        .ok_or_else(|| Refused(format!("no rule from {} to {} on the Pascal target", d.name, target)))?;
+    let out = match rule::apply_61(rule_idx, d.word, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
+        rule::Applied::Word(word) => word,
+        rule::Applied::NotAllowed => {
+            return Err(Refused(format!(
+                "{} at 0x{:x} has a value that sm_61 does not have",
+                d.name,
+                16 * i
+            )));
+        }
+        rule::Applied::NoRegister(u) => return Err(super::context::no_register(u)),
+        rule::Applied::NoPredicate(q) => return Err(super::context::no_predicate(q)),
+    };
+    Ok(vec![Item::new(out, i, "ordinary registers", true)])
 }
 
 fn translate_imad_hi(

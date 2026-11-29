@@ -389,6 +389,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # The bar reduction frame: the barrier operator and the participant registers rename.
     if a.mnemonic.upper() == 'BAR':
         extra_alias = {'op': 'Red', 'barmode': 'BarRED'}
+    # The S2R special-register frame: the Maxwell S2R/CS2R name their special-register operand
+    # SRa, the Volta S2R names it SR - the same selection, the corpus anchoring
+    # (rules-sm61.tsv s2r_ corpus 3/3, cs2r_ corpus 1/1).
+    if a.mnemonic.upper() in ('S2R', 'CS2R'):
+        extra_alias = {'SRa': 'SR'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
@@ -817,11 +822,13 @@ def emit_assembly_pascal(f, mc, fc, onc):
     emit_assembly_pascal._failed = failed
 
 
-def emit_rules_pascal(f, mc, fc, onc):
+def emit_rules_pascal(f, mc, fc, onc, analyzed=None):
     """The rules of rules-sm61.tsv as Rust data, in the shape of the stock rules.rs: the
     rule_of map and the pre-computed field mappings (remap.Rule of every pair, computed by
     what the fields hold). The pairs whose fields do not correspond get a RULE_OF row but no
-    pre-computed rule: the translator refuses them until a hand mapping exists."""
+    pre-computed rule: the translator refuses them until a hand mapping exists. `analyzed`,
+    when given, is the (sm75, sm61, rules_list, strategy) list the pre-pass computed (the
+    field ids it gave out are the ones the emitted field tables carry)."""
     lines = []
 
     name75_to_id = {c.name: i for i, c in enumerate(mc.md75.classes)}
@@ -839,8 +846,8 @@ def emit_rules_pascal(f, mc, fc, onc):
     all_rules = []
     failed = []
     strategies = collections.Counter()
-    for sm75_name, sm61_name in mc.rule_of.items():
-        rules_list, strategy = analyze_rule61(mc, fc, onc, sm75_name, sm61_name)
+    for sm75_name, sm61_name, rules_list, strategy in (analyzed if analyzed is not None
+            else [(s, t, *analyze_rule61(mc, fc, onc, s, t)) for s, t in mc.rule_of.items()]):
         strategies[strategy] += 1
         if rules_list:
             all_rules.extend(rules_list)
@@ -979,16 +986,19 @@ def main():
 
     os.makedirs(OUT, exist_ok=True)
     print('Writing pascal.rs...')
-    # The rules: the field ids of the moves index the same SM61_FIELD_BITS array, so the rules
-    # emission shares the collector with the classes above.
+    # The rules analysis adds to the collector the fields its moves and constraints reference
+    # (the sm_75 source fields beside the sm_61 ones): the pass runs before anything is
+    # emitted, so SM61_FIELDS and SM61_FIELD_BITS carry every field id the tables name.
     import machine61
     mc = machine61.Machine61()
+    analyzed = [(sm75, sm61, *analyze_rule61(mc, fc, onc, sm75, sm61))
+                for sm75, sm61 in mc.rule_of.items()]
 
     with open(os.path.join(OUT, 'pascal.rs'), 'w') as f:
         f.write(HEADER + '\n')
         emit_field_data(f, fc, onc)
         emit_classes(f, classes_61, fc, onc)
-        emit_rules_pascal(f, mc, fc, onc)
+        emit_rules_pascal(f, mc, fc, onc, analyzed)
         emit_assembly_pascal(f, mc, fc, onc)
 
     lib_path = os.path.join(OUT, 'lib.rs')
