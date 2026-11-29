@@ -581,3 +581,16 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 **工具链回归(启动代理已修)**:共享 toolkit include 缺 fatbinary_section.h/nvPTXCompiler.h(nvcc 归档有)导致 nvcc-host 探针失败——已从 toolkits/cuda_nvcc archive 逐字节恢复。我此前重建 include 目录时删掉了它们,教训:toolkit include 必须合并而非替换。
 
 **修复轮次(下一波)**:①规则的 fixed 烘入目标非移操作数默认值(系统性,修 EXIT/BRA 及一切流控制词);②XMAD 银行形词对原生锚重推;③系统常量映射表(0x28→0x20 等,逐个锚验证);④FUNC st_value=0 + st_size 刷新(ELF 级)。
+
+### 修复轮:流控制默认值(合并 wt/elf + wt/flowctl,合并树全绿)
+
+**Test=15 丢失的机制(代码证明)**:`remap.py` 的 fixed 组装本来就有"未移操作数烘 default_raw"的机制;失败在查名——Maxwell 系描述的 **ENCODING 右值名 ≠ FORMAT 操作数名**(EXIT/BRA 的 ENCODING 写 `CCC_1 = Test`,FORMAT 操作数名 `TestCC`/`CCTest`),plan 步名 `Test` 查 operands 不中 → 返回 0。修复:`default_raw` 查名加类型名唯一回退;sm_57 全部 635 个缺查 plan 名解析,0 歧义 0 失败;解析不到或歧义仍返回 0(拒绝优于猜测)。sm_70/sm_75 全类核对:0 个 plan 名缺查,stock 路线惰性。
+
+**逐词证据(10 规则行,XOR 精确落在变化字段)**:bra_/exit_/nop_ Test=15(saxpy61 原生词)、ldc__ CInteger=4(flowctl_ldc61 新锚:动态索引 __constant__)、bar__RED BarRED=2(flowctl_barred61:PTX bar.red 直编)、bar__ARV BarArv=1、vabsdiff4 LaneMask4 散布=15(flowctl_vabs61);另 18 行 SM61_ASM_SETTERS 同源变化。MOV 的 quadMask 无需修(move 带入 + 两边同名)。
+
+**ELF 缺陷同轮修复(wt/elf)**:入口 st_value 根因是 finish.rs `slot_offset(0)=8`(首指令槽),nvcc 入口在块首;st_size 修为"到段尾"(入口=段长,helper=尾形,21 原生锚钉不变式,sm_70/75/80 原生图同规则);拒绝体符号刷新为 trap 形——nvdisasm 对翻译产物从 `fatal: Invalid symbol size` 转为接受(k_nocode exit 0),k_basic.129/135 符号错误归零。translate.py 镜像,compare.sh 20/20。顺带清零分支基线的 54 个 clippy 1.100 lint。
+
+**遗留(未动)**:
+1. **wrap_predicated 掩码丢 Test/quadMask**(pascal.rs uniform-wrap `0xffffff0000ffff00` 清低字节;matrix.rs HMMA gather 掩码)——手装 BRA/SHFL/MOV 词同样丢默认;语料 0 词到达,另派轮对锚修。
+2. vabsdiff4 规则行的目标类配对(RRR→SImm_VABSDIFF4)是既有问题,未经锚验证,只修了默认字段。
+3. 合并树 651 测试全绿;**GPU 复测待 xmad 轮**(XMAD 银行形 + 系统常量)合并后进行。
