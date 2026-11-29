@@ -509,3 +509,9 @@ mathk 的四个 SHF RRR 词分两形:
 
 **下一步(SASS 路线)**:①参数库偏移修复进层(0x160→0x140,翻译产物 .nv.info 属性 0x0a 的第二个字;G1 的 pascal_g1_nvinfo.py 即补丁原型);②发射器(control61 节);③启动验证(查找已通,启动未测)。
 (上一节的补记已写入;此处提交信息为空的问题由本行修正——合并与记录一并入库。)
+
+### 参数库偏移修复交付(已合入 9679c16)+ 执行级后续已派
+
+- **属性修复落地**:`retarget_param_cbank`(attributes.rs)在 retag 块中把 EIATTR_PARAM_CBANK(0x0a)的偏移半字重写为 sm_61 的 0x140(源为 0x160);未知形状原样保留(宁可查找拒绝也不误补)。sm_70 路径逐字节不变。测试先失败后通过(断言 7 段 .nv.info 全 0x140、银行索引保持;第一次的前提断言曾错以为 0x1c 统一——实测逐 kernel 变,已改)。离线端到端:VF_DEVICE_SM=61 vf-translate adapt 后,两个独立解析器都确认 7 kernel 全 0x140。
+- **代理带出的执行级发现**:修复后查找能过,但**翻译的词仍按 Turing 偏移读参数**(mov__RC/imad__RCR_RCR 等把 SB_ADDR/SC_ADDR 原样搬;cons_tests 钉的词引用 c[0x0][0x160]/[0x16c]),而 sm_61 参数区在 0x140(native 锚 `FFMA R0, R4, c[0x0][0x140], R6`)——真执行会读偏 0x20 字节的参数,每 kernel 静默错。系统区兼容(两代 blockDim 都在 0x8 ✓)。
+- **已派 cbank 代理**:conv 8(param shift:≥0x160 减 0x20,<0x160 原样)+ 生成器成功路径 + 直建 lowering 共用一个 `cbank_addr61` 助手;测试断言产出词引用 0x148(源 0x168 的 histo IADD.CC)、系统区 0x8 原样、sm_70 不变。
