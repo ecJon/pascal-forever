@@ -369,10 +369,14 @@ def stub_of(listing):
     return None
 
 
-def elf_image_report(payload, nvdisasm=None, work=None):
-    """What one ELF entry holds: (n_kernels, names, trap_only, empty, note)."""
+def elf_image_report(payload, nvdisasm=None, work=None, only_arch=None):
+    """What one ELF entry holds: (n_kernels, names, trap_only, empty, note). Disassembled
+    only when `only_arch` is None or names the entry's architecture (sm_61 and the like)."""
     if cubin_sm(payload) is None:
         return None
+    arch = "sm_%d" % (cubin_sm(payload) or 0)
+    if only_arch is not None and arch != only_arch:
+        nvdisasm = None
     try:
         cubin = Cubin(payload)
     except Bad as e:
@@ -381,6 +385,7 @@ def elf_image_report(payload, nvdisasm=None, work=None):
         return None
     kernels = cubin.kernels()
     trap_only, empty, notes = [], [], []
+    analysed = [False]
     if nvdisasm is not None and kernels:
         path = os.path.join(work, "entry.cubin")
         with open(path, "wb") as f:
@@ -394,6 +399,7 @@ def elf_image_report(payload, nvdisasm=None, work=None):
         except Bad as e:
             notes.append(str(e))
         else:
+            analysed[0] = True
             listing = instructions(done.stdout.decode(errors="replace"))
             for name, _ in kernels:
                 found = stub_of(listing.get(".text." + name, []))
@@ -404,7 +410,7 @@ def elf_image_report(payload, nvdisasm=None, work=None):
             missing = len(kernels) - len(listing)
             if missing > 0:
                 notes.append("nvdisasm printed %d of %d kernel sections" % (len(listing), len(kernels)))
-    return (len(kernels), [name for name, _ in kernels], trap_only, empty, "; ".join(notes))
+    return (len(kernels), [name for name, _ in kernels], trap_only, empty, "; ".join(notes), analysed[0])
 
 
 def stub_text(n, trap_only, empty, note, analysed):
@@ -427,7 +433,7 @@ PTX_VERSION = re.compile(rb"(?m)^\s*\.version\s+(\d+\.\d+)")
 PTX_TARGET = re.compile(rb"(?m)^\s*\.target\s+(sm_\d+[^\s]*)")
 
 
-def summarize_file(data, name, nvdisasm=None):
+def summarize_file(data, name, nvdisasm=None, only_arch=None):
     """(lines, images) for one file's bytes: `images` is a list of dicts, one per entry."""
     lines, images = [], []
     if is_elf(data) and len(data) > 0x14:
@@ -435,11 +441,11 @@ def summarize_file(data, name, nvdisasm=None):
         sm = cubin_sm(data)
         if machine == ELF_MACHINE_CUDA and sm is not None:
             with tempfile.TemporaryDirectory(prefix="fatinfo-") as work:
-                report = elf_image_report(data, nvdisasm, work)
+                report = elf_image_report(data, nvdisasm, work, only_arch)
             if report is None:
                 lines.append("%s: ELF, no CUDA machine code" % name)
                 return lines, images
-            n, names, trap_only, empty, note = report
+            n, names, trap_only, empty, note, analysed = report
             lines.append("%s: cubin sm_%d: %s kernels%s" % (
                 name, sm, n, stub_text(n, trap_only, empty, note, nvdisasm is not None)))
             image = {"file": name, "kind": "ELF", "arch": "sm_%d" % sm, "kernels": n,
@@ -486,13 +492,14 @@ def summarize_file(data, name, nvdisasm=None):
                         images.append(image)
                         continue
                     if entry.kind == KIND_ELF:
-                        report = elf_image_report(payload, nvdisasm, work)
+                        report = elf_image_report(payload, nvdisasm, work, only_arch)
                         if report is None:
                             image["error"] = "not a CUDA cubin"
                             lines.append("  ELF  %-11s not a CUDA cubin" % entry.arch_name())
                         else:
-                            n, names, trap_only, empty, note = report
+                            n, names, trap_only, empty, note, analysed = report
                             image.update(kernels=n, trap_only=trap_only, empty=empty)
+                            image["stub_analysed"] = analysed
                             if note:
                                 image["note"] = note
                             if len(names) <= 8:
@@ -669,6 +676,7 @@ def main():
     parser.add_argument("files", nargs="*", help=".so, fat binary, cubin, PTX text or .tar.xz")
     parser.add_argument("--json", action="store_true", help="one JSON object per image on stdout")
     parser.add_argument("--stubs", metavar="NVDISASM", help="disassemble with NVDISASM to find trap-only kernels")
+    parser.add_argument("--stubs-arch", metavar="ARCH", help="with --stubs, disassemble entries of ARCH alone (sm_61)")
     parser.add_argument("--cross-check", metavar="CUOBJDUMP", help="compare entry counts with NVIDIA's cuobjdump")
     parser.add_argument("--self-test", action="store_true", help="check the reading on the repository's inputs")
     args = parser.parse_args()
@@ -689,7 +697,7 @@ def main():
             continue
         all_images = []
         for member, data in blobs:
-            lines, images = summarize_file(data, member, nvdisasm=args.stubs)
+            lines, images = summarize_file(data, member, nvdisasm=args.stubs, only_arch=args.stubs_arch)
             for line in lines:
                 print(line)
             if args.json:
