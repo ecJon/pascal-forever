@@ -594,3 +594,17 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 1. **wrap_predicated 掩码丢 Test/quadMask**(pascal.rs uniform-wrap `0xffffff0000ffff00` 清低字节;matrix.rs HMMA gather 掩码)——手装 BRA/SHFL/MOV 词同样丢默认;语料 0 词到达,另派轮对锚修。
 2. vabsdiff4 规则行的目标类配对(RRR→SImm_VABSDIFF4)是既有问题,未经锚验证,只修了默认字段。
 3. 合并树 651 测试全绿;**GPU 复测待 xmad 轮**(XMAD 银行形 + 系统常量)合并后进行。
+
+### G1 复测(三修复合并后):715 全灭,进入语义缺陷层
+
+合并 wt/elf + wt/flowctl + wt/xmad(f26e433,654 测试全绿)后 `tests/gpu/pascal_g1.sh` 全跑(日志 /tmp/g1-run.log):
+
+- native 参考 7 kernel 全过、重复运行 IDENTICAL(参考可靠)
+- **cubin-135 经 vf:saxpy/histo/warp_sum lookup=0 launch=0 sync=0** —— 四缺陷(流控制默认值/寄存器声明数/系统常量/ELF 符号)的第一层全部生效,**715 不再出现**
+- 剩余:语义层缺陷,逐 kernel:
+  - saxpy: DIFFERENT (4 of 2000 equal,首尾均不等) —— 全错,算术路径有错(疑似 XMAD 链或操作数源)
+  - histo: DIFFERENT (NO ELEMENT RIGHT) —— 全错
+  - warp_sum: DIFFERENT (ALL ZERO) —— kernel 跑完但写零(疑似 uniform 路径)
+  - block_sum: **sync=716 (CUDA_ERROR_MISALIGNED_ADDRESS)** —— 共享内存寻址错
+  - half_dot/dbl/mathk: lookup=218 —— 已知缺规则(hmul2/dfma/fmul),另轮
+- 下一轮:两个代理并行——①saxpy+histo 算术路径(词级 diff vs 原生);②warp_sum+block_sum(uniform/共享内存,716 是锐利信号)
