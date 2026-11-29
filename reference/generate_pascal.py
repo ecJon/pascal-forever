@@ -474,12 +474,14 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
             # the relaxed round carries the drops the strict round accumulated (the strict
             # failure proved the field has no counterpart)
             drop = tuple(ups) + (strict_drops if relax else ())
+            strict_drop_at_entry = drop
+            strict_round_ended = False
             notes = []
             extra_allowed = []
             for _round in range(24):
                 alias = alias_r if relax else alias_s
                 remap.ALIAS = {**saved_alias, **alias}
-                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax)
+                r = analyze_rule(mc, fc, onc, sm75_name, sm61_name, drop=drop, relax=relax, reg_relax=True)
                 if r is not None:
                     for fld, vals in extra_allowed:
                         r['allowed'].append((fld, sorted(vals)))
@@ -508,13 +510,13 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # The uniform atomics: the address offset (the observed words carry 0) and
                 # the uniform-part descriptor (Ra_URc, the register the Maxwell has none of)
                 # drop; the non-zero offsets refuse at application time.
-                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith('red_uniform__'):
+                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith(('red_uniform__', 'red__')):
                     sf, kind, sop = sa['Ra_offset']
                     drop = drop + ('Ra_offset',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
                     notes.append('red-offset0')
                     continue
-                if why == 'nothing on sm_70 for Ra_URc' and sm75_name.startswith('red_uniform__'):
+                if why == 'nothing on sm_70 for Ra_URc' and sm75_name.startswith(('red_uniform__', 'red__')):
                     sf, kind, sop = sa['Ra_URc']
                     drop = drop + ('Ra_URc',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
@@ -762,6 +764,9 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     if results:
                         return results, 'mode-dispatch'
                     break
+        # The relaxed round inherits the drops the strict round accumulated (the strict
+        # failure proved each of them has no counterpart).
+        strict_drops = tuple(drop)
         # The 32-bit immediate sources (Sb, Sb_offset, and the Rb of the immediate-target
         # variants): the Maxwell immediate field is 20 bits (uImm) - the value range would
         # truncate (DECISIONS-413 decision two's reasoning): the pairs refuse when this is the

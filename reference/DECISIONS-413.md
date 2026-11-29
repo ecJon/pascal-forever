@@ -158,6 +158,9 @@ analyze_rule61 对 red_uniform__RaRZ 的产出（fresh collector 实测）：
 - **Ra（地址）与 Rb（值）完全没有 move**——寄存器对应整体缺失
 - 根因层：remap.Rule 的配对（reference/remap.py，Python/Rust 一致性的权威源）——它把 Sb_offset 立即数配到了 Rb 寄存器槽、把 Ra/Rb 两个寄存器丢掉；别名 {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'} 已在 alias_s/alias_r 且优先级已修正（`{**pair_alias, **extra_alias}`），但 remap 内层的配对仍未走到——下一轮从 remap.Rule 的 steps 匹配循环入手（打印每对 source key 的匹配结果），核对 'Ra'→'Register@RZ' 是否进入 remap.ALIAS 的生效路径
 - 另注：mc.md70 在 machine61 中已经是 Maxwell 描述（M.load(57, maxwell=True)）——此前的"Volta 垫片"怀疑不成立，目标侧描述正确
+- **本轮两个修复落地**：①remap.py 的寄存器名归一（'r00'→'r0'，Maxwell 零填充 vs Turing 不填充——名字比较从不相交变为相交）②`reg_relax` 参数（remap.Rule/analyze_rule/generate_pascal 全链）——寄存器族类型（Register/ZeroRegister/NonZeroRegister/Register@RZ）在 relaxed 轮直降 move（这些 flavor 描述的是装配默认，不是硬件限制；宽度和 kind 检查兜底）；**red__RaRZ/I_RED 预计算成功（240 条）**。
+- **下一轮的 RED 剩余**：①red__RaNonRZ（warp_sum 词的实际类）的 relaxed 轮仍失败——**strict_drops 累积 bug 定位**：`strict_drops = ()` 初始化后从不更新，relaxed 轮的 `drop = ups + strict_drops` 拿不到 strict 轮累积的 drop（cop/sz/sem/sco/private/Ra_offset 等）——修 = 在 tag 循环的 strict 出口处 `strict_drops = tuple(drop)`（捕获点已试放在 mode-dispatch break 之后，未生效需重查位置）②red__RaNonRZ 通过后验证产出词槽位（值 [0-7]、地址 [8-15]）。
+- **调试设施**：remap.py 的 REMAP_DEBUG 环境变量逐 step 打印已移除（需要时按同型重加）。
 - **remap 循环追踪补充**：字段位段全部核实——源 Ra=[24-31]（地址）、Rb=[32-39]（值）；目标 Register@RZ=[8-15]、Rb=[0-7]。五条 move 里 Rb→Rb（值）**正确存在**，缺的只有 Ra→Register@RZ 一条。strict 轮在 Ra 的类型检查返回（'type of Ra'——ta.args 与 tb.args 比较），relaxed 轮的 relax-pass 分支应补上该 move——但成功策略无 'relaxed' 前缀、move 又缺失：remap.Rule 的 Ra 路径（ALIAS 生效点 → 宽度检查 → 类型检查 → append）需逐行单步。调试脚本已备（analyze_rule61 + fresh collector 直接打印 moves/dropped）。
 
 ### RED 修复的进展（本轮）

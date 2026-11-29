@@ -90,9 +90,14 @@ def operand_of(c, name):
 
 
 class Rule:
-    def __init__(self, md75, d75, a, md70, d70, b, drop=(), relax=False):
+    def __init__(self, md75, d75, a, md70, d70, b, drop=(), relax=False, reg_relax=False):
         """`drop`: fields of the sm_75 class that the caller deals with itself (they are in
-        `self.dropped`, by what they hold)."""
+        `self.dropped`, by what they hold). `reg_relax`: the register-family types (Register,
+        ZeroRegister, NonZeroRegister, Register@RZ and their kin) all encode a plain register
+        number - the flavor names the assembler default, not a hardware restriction - and the
+        kind and the width checked above stand in for the type (the Pascal generator asks for
+        this; the descriptions type the Maxwell address slots ZeroRegister where the words
+        carry real registers, nvdisasm-verified)."""
         self.a, self.b, self.ok, self.why, self.allowed = a, b, True, '', []
         sa, sb = steps(md75, d75, a), steps(md70, d70, b)
         self.moves, taken, self.dropped = [], set(), {}
@@ -183,14 +188,35 @@ class Rule:
                 ea = md75.enums.get(ta.type)
                 eb = md70.enums.get(tb.type) if tb is not None else None
                 if ea is not None and eb is not None and ea != eb:
-                    # Two enumerations: the values that have the same names in both.
-                    def names(e, v):
-                        # the member names compare case-insensitively (Maxwell RN, Turing rn),
-                        # with the register aliases normalized (RZ is R255: the target
-                        # ZeroRegister names the value 255 RZ where the source names it R255)
-                        return frozenset(
-                            ('r255' if n.upper() == 'RZ' else n.lower())
-                            for n, x in e.items() if x == v and not n.startswith('INVALID'))
+                    if reg_relax and relax and 'register' in ta.type.lower() and 'register' in tb.type.lower():
+                        # The register-family flavors (see the constructor): a plain register
+                        # number moves either way, the kind and the width checked above - the
+                        # move goes out directly (the names-based check below has nothing to
+                        # compare: the flavors' enums carry different members).
+                        taken.add(t_key)
+                        self.moves.append((fields, target[0], conv))
+                        continue
+                    else:
+                        # Two enumerations: the values that have the same names in both.
+                        def reg_name(n):
+                            # the register aliases normalized: RZ is R255, and the Maxwell
+                            # zero-pads the register numbers (R00 is R0) - the members
+                            # compare by their register number
+                            nl = n.lower()
+                            if nl == 'rz':
+                                return 'r255'
+                            if nl.startswith('r') and nl[1:].isdigit():
+                                return 'r%d' % int(nl[1:])
+                            return nl
+
+                        def names(e, v):
+                            # the member names compare case-insensitively (Maxwell RN, Turing
+                            # rn), with the register aliases normalized (RZ is R255: the
+                            # target ZeroRegister names the value 255 RZ where the source
+                            # names it R255; the Maxwell zero-pads: R00 is R0)
+                            return frozenset(
+                                reg_name(n)
+                                for n, x in e.items() if x == v and not n.startswith('INVALID'))
                     # subset, not equality: the target may carry alias members (F2FRound2's
                     # PASS/ROUND are RN) - the same number with the source's name among them is
                     # the same rounding.

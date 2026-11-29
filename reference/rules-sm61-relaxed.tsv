@@ -180,17 +180,13 @@ vabsdiff__RRuI_RRI	Imm_VABSDIFF	refused: Rb (the 32-bit immediate against the 20
 vabsdiff__RRU_RRU	SImm_VABSDIFF	refused: Rb (the vabsdiff extra source - the sequence work is stage two)
 cctlt__Rb	CCTLT_IDX	nothing on sm_70 for Rb
 cctlt__const	CCTLT_IDX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ldc__RaNonRZ	I_LDC	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_uniform__Ra32	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_zd_uniform__Ra32	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_zd_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-red__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 red__RaNonRZ	I_RED	type of Ra
 red_uniform__Ra32	I_RED	type of Ra
 red_uniform__Ra64	I_RED	type of Ra
-stg_uniform__Ra32	I_STG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
-stg_uniform__Ra64	I_STG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname
 bar__ARV_RR_RR	BAR_Arv_imm_a	nothing on sm_70 for IDENTICAL(Rb,Rc)
 bar__RED_RR_RR	BAR_Red_a_b	nothing on sm_70 for IDENTICAL(Rb,Rc)
