@@ -482,3 +482,9 @@ mathk 的四个 SHF RRR 词分两形:
 **代理未验证**:无产出词上过硬件(锚=nvcc 原生词 + nvdisasm patch 核对);13.5 语料 controls 待 CUDA 13.5 nvdisasm;carry_scan 的"重定义后读无碍"分支无语料实例。
 
 **测试回填代理的测试前提过时**(mathk/dbl 现在如实拒绝)——已恢复该代理更新其测试(先合并 pascal 再修);若发现"曾经对、现在错"的生产回归则 ignored BUG + 上报。
+
+### exit_ 卫词修复(本轮,协调者)
+
+- **根因**:exit_ 规则把 Turing Pp 与 Pg 都映射进 Maxwell 同一个 Pg 字段([16-18]),Pp 的移动在后——`@P0 EXIT`(源 Pg=P0、Pp=PT=7)的产出 Pg 被 PT 覆盖,**每个带卫词的提前退出变成无条件**。语料 10/10 条 exit 词 Pp 恒 PT(第二谓词默认),真卫词在 Pg。
+- **修复**:生成器的 exit_ 专版处理器——Pp 按 PT(7) 钉住丢弃(`pexit-PT`),不再走 Pp→Pg 别名(BRA 的分支谓词别名对 EXIT 是错的);Pp@not 走 attr0。规则只剩 Pg→Pg、Pg@not→Pg@not 两条移动。
+- **测试**:`the_exits_keep_their_guards`(cons_tests)——saxpy 的两条真语料 exit 记录(0x50 `@P0`、0xd0 无卫)过 apply_61,断言产出 Pg 分别为 0 与 7。旧表会双双产出 7(测试先见失败)。

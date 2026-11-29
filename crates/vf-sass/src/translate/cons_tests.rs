@@ -321,3 +321,38 @@ fn the_const_bank_wide_multiply_add_computes_both_words() {
     assert_eq!((x >> 43) & 1, 1, "the high fold reads the carry");
     assert_eq!((x >> 20) & 0x7ffff, 89, "the high addend is c[0x0][0x164]");
 }
+
+/// The exits keep their guards: the corpus's `@P0 EXIT` (saxpy 0x50 of the CUDA 13 build)
+/// must produce a Maxwell EXIT whose Pg is P0, and the unguarded `EXIT` (0xd0) one whose Pg
+/// is PT. The exit rule used to move the Turing Pp (PT) into the Maxwell Pg after the guard,
+/// turning every guarded exit unconditional - saxpy's early exit would run on every thread.
+#[test]
+fn the_exits_keep_their_guards() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let idx = find_rule_61("exit_", "EXIT").expect("the exit rule is pre-computed");
+    let reg = |u: u32| Some(100 + u);
+    for (at, want_pg, what) in [(0x50, 0u32, "the guarded exit"), (0xd0, 7, "the unguarded exit")] {
+        let record = {
+            let bytes = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+            let off = {
+                // saxpy's .text section: find it by name and add the offset
+                let image = crate::elf::Elf::parse(bytes).unwrap();
+                let mut base = 0u64;
+                for s in &image.sections {
+                    if s.name == ".text.saxpy" {
+                        base = s.offset;
+                        break;
+                    }
+                }
+                base + at
+            };
+            u128::from_le_bytes(bytes[off as usize..off as usize + 16].try_into().unwrap())
+        };
+        let produced = match apply_61(idx, record, &reg, &Some) {
+            Applied::Word(w) => w,
+            other => panic!("{} did not apply: {:?}", what, other),
+        };
+        let pg = ((produced >> 16) & 7) as u32;
+        assert_eq!(pg, want_pg, "{} lost its guard: 0x{produced:016x}", what);
+    }
+}

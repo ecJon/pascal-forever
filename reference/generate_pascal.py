@@ -806,6 +806,17 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     continue
                 # The branch predicate: the Maxwell BRA carries it in its Pg field - the move,
                 # not the drop (dropping a branch predicate makes the branch unconditional).
+                # The EXIT's second predicate: the corpus's exit words carry Pp = PT (7)
+                # with the real guard in Pg (the `@P0 EXIT` words: Pg = P0). The Maxwell
+                # EXIT has one guard; Pp drops with the PT pin - the alias to Pg below
+                # (right for BRA's branch predicate) would overwrite the guard with PT and
+                # turn every guarded exit unconditional.
+                if key == 'Pp' and a.mnemonic.upper() == 'EXIT' and 'Pp' in sa:
+                    sf, kind, sop = sa['Pp']
+                    drop = drop + ('Pp',)
+                    extra_allowed.append((fc.add(sf[0]), [7]))
+                    notes.append('pexit-PT')
+                    continue
                 if key == 'Pp' and 'Pg' in sb_keys:
                     alias_s = {**alias_s, 'Pp': 'Pg'}
                     alias_r = {**alias_r, 'Pp': 'Pg'}
