@@ -144,6 +144,11 @@
 - **RSImm 相对目标贯通**：生成器对 RSImm 类型操作数发 kind 2 / scale 1（Maxwell 分支字段 = 有符号字节距离，nvdisasm -8 = 一条指令后已证）；find_relative_61 的 kind/scale 条件随之满足；**finish 的目标字段写按 dec70.sm() 分路（width61/put61）**。**half_dot 全函数通过（第五个，hmul2 的规则经 reg_relax 直通）**。
 - 587 测试全绿。剩余：mathk 的 fsetp-imm、saxpy 的 ffma/PSignFFMA、dbl 的 LDG 修饰值。
 
+## G1 第十二轮：fsetp 别名链推进
+
+- **FSETP 别名框落地**：{'fcomp': 'Test', 'bop': 'bopopt'}（fcomp→Test、bop→bopopt，同 hsetp2 的 cmp/bop 框）——strict 轮从 'nothing for fcomp' 推进到 Pu/Sb/Pp 链：Pu（观测词 P0/PT 混合——pu-PT 钉 PT 需扩展到观测值集）、Sb（32 位浮点立即数 vs Maxwell uImm 20 位——**实测两侧位宽：Turing Sb [32-63] 32 位、Maxwell uImm [20-51] 20 位**——浮点立即数走 const-bank 形 Const_FSETP 或先 IADD32I/MOV32I 进寄存器再寄存器形 FSETP——序列降低同 fadd 模式）、Pp（Pp-Pg 框已备）。
+- 587 测试全绿。
+
 ## G1 第十轮：RED 规则回退（字段角色互换——拒绝优于错译）
 
 - red_uniform→I_RED 规则预计算后的实测：生成词把**地址放进 Maxwell 的值槽、值放进地址槽**（nvdisasm 判读 `[R0], R4`，正确应为 `[R4], R7`——native2 锚 `RED.E.ADD [R2], R4` = 0xebf9000000000204 确立 Maxwell RED 的槽位：**值在 [0-7]、地址在 [16-23]**，与 Turing 相反）。生成器的 I_RED 字段对应把两槽接反——**静默错译风险，规则已回退为拒绝**（AGENTS.md：拒绝优于错译）。

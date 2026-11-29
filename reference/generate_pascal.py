@@ -774,8 +774,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
             # The strict round ended without a rule: its accumulated drops carry into
             # the relaxed round (each of them proved to have no counterpart).
             if not relax:
-                import sys as _sys
-                print('  [dbg] strict exhausted, drop:', drop, file=_sys.stderr)
                 strict_drops = tuple(drop)
         if why.startswith('nothing on sm_70 for Sb') or why.startswith('nothing on sm_70 for Sb_offset'):
             return [], 'refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
