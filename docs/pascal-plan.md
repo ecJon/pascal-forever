@@ -213,3 +213,17 @@ half_dot 的 hmul2、dbl 的 LDG 修饰值。
 
 **下一步**:uldc 的 Maxwell 替代(原生配对)→ fsetp → ffma → LDG → hmul2 →
 G1 复测(1070 实机对照)。
+
+### 2026-11-29(续四):ULDC/RED/重定位机制
+
+**已通**:ULDC 32/64 位 Pascal 路径(bank MOV);step 6 门控(stock 让路给 SM61 规则);
+apply_61 调度位修正;red_uniform 规则(Ra_offset 钉 0);**SM61_OP_TYPES + find_relative_61/
+put_operand_by_class_61 + finish 按 dec70.sm() 分路:Pascal 分支重定位机制完整**;
+stock u128 截断回归已修。
+
+**新定位的 bug**:I_RED 类的 SM61_DOMAIN_CHECKS 切片错位(生成器 dc 偏移与发射
+顺序不一致——analyze_class_decode 输出正确、生成的表错位),RED 词因此在 Rust 解码
+器失败。warp_sum 停在此(钉住)。4 kernel 中 dbl/histo/block_sum 全通过。
+
+**下一步**:修 I_RED 域表错位 → RED 通过 → fsetp → ffma(PSignFFMA)→ LDG 修饰值
+→ hmul2 → G1 复测(1070 实机对照)。

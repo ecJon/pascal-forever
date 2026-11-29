@@ -385,6 +385,11 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     // 6. Uniform address
     for &(prefix, plain) in UNIFORM_ADDRESS {
         if name.starts_with(prefix) {
+            // The Pascal target: a class the SM61 rules carry goes to the rule path (the
+            // stock uniform-address machinery assembles Volta classes).
+            if ctx.target_sm == 61 && rule::rule_of_target_61(d.class_id).is_some() {
+                break;
+            }
             return translate_uniform_address(ctx, i, d, plain);
         }
     }
@@ -731,16 +736,19 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
     let n_halves = if is_64 { 2 } else { 1 };
     let mut out = vec![];
     for half in 0..n_halves {
-        let mut ops = guard.clone();
-        ops.push(("Rd", assemble::OpVal::Int(ctx.r(urd + half)?)));
-        ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
-        ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4 + half)));
-        out.push(Item::new(
-            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?,
-            i,
-            "constant",
-            true,
-        ));
+        let rd = ctx.r(urd + half)?;
+        let word: u128 = if ctx.target_sm == 61 {
+            // the Pascal target: the constant-bank MOV the anchor-verified lower builds
+            // (the Maxwell MOV of c[bank][word])
+            super::pascal::lower_mov_const(rd, ctx.p(upg)?, sa_bank, sa_addr / 4 + half).into()
+        } else {
+            let mut ops = guard.clone();
+            ops.push(("Rd", assemble::OpVal::Int(rd)));
+            ops.push(("Sb_bank", assemble::OpVal::Int(sa_bank)));
+            ops.push(("Sb_addr", assemble::OpVal::Int(sa_addr / 4 + half)));
+            assemble::assemble("mov__RCR_RC", &ops).ok_or_else(|| Refused("cannot assemble MOV for ULDC".into()))?
+        };
+        out.push(Item::new(word, i, "constant", true));
     }
     let last = out.last_mut().unwrap();
     last.word = (last.word & !(31u128 << USCHED)) | (w & (31u128 << USCHED));

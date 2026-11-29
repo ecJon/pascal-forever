@@ -1653,10 +1653,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
                 // mathk: the float-set-predicate immediate form (fsetp → Imm_FSETP)
                 "fsetp__RIR_RIR",
                 "ffma__RCR_RCR to Const1_FFMA",
-                // warp_sum: the uniform-indexed constant read (ULDC) - the stock path assembles
-                // Volta classes; the Pascal path needs the native pairing for what the Maxwell
-                // emits instead
-                "uldc_const__RCR",
+                // warp_sum: the uniform atomics - the RED rule applies but its product is
+                // under investigation (the word that reaches the finish check is the source's)
+                "red_uniform__RaRZ",
                 // a load whose modifier value the Maxwell class's allowed list refuses
                 // (the value the sm_61 side does not have: the next relaxed wave)
                 "has a value that sm_61 does not have",

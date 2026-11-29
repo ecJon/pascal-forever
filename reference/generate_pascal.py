@@ -497,6 +497,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), [1]))
                     notes.append('lds-stride1')
                     continue
+                # The uniform atomics' address offset: the Turing carries a 24-bit immediate
+                # the Maxwell's 20-bit field cannot hold. The observed words carry 0 (the
+                # address is the register itself); the offset drops pinned to 0 and the
+                # non-zero offsets refuse at application time (DECISIONS-413 two, narrowed).
+                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith('red_uniform__'):
+                    sf, kind, sop = sa['Ra_offset']
+                    drop = drop + ('Ra_offset',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('red-offset0')
+                    continue
                 if why in ('nothing on sm_70 for Sb', 'nothing on sm_70 for Sc') and sm75_name.startswith('bar__SYNC'):
                     # The barrier id (Sb) and the optional thread count (Sc): the Maxwell
                     # BAR_Sync takes neither (the default barrier 0, all threads). The

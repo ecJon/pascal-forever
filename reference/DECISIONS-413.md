@@ -128,6 +128,15 @@
 - **warp_sum 推进到 uldc**：ULDC（uniform 索引常量读）的 stock 路径装配 Volta 类——Pascal 路径需原生配对（native build 无 ULDC，待采替代序列）。
 - 587 测试全绿。
 
+## G1 第九轮：ULDC/RED/重定位机制，I_RED 表格 bug 定位
+
+- **ULDC Pascal 路径**：32/64 位常量读走 `lower_mov_const`（每半字一条 bank MOV，锚验证）；小尺寸（U8/S8）路径维持拒绝（其 SHF 链是 Volta 装配）。**stock u128 截断回归修复**（`as u64` 破坏了 sm_70 路径的 uldc——10 个 stock 测试转红后修回）。
+- **step 6 门控**：UNIFORM_ADDRESS 的 stock 机制对 Pascal 目标让路（类有 SM61 规则时）——此前 red_uniform 被 stock 路径装配成 Volta RED。
+- **apply_61 调度位修正**：Maxwell 控制编码与 Turing 不同——源调度位不再拷入（词出 0 控制位=安全慢形）。
+- **red_uniform__RaRZ → I_RED 规则预计算**（Ra_offset 钉 0，DECISIONS-413-two 收窄）。
+- **I_RED 类表格 bug（定位，待修）**：native 锚 `RED.E.ADD [R4], R6` = 0xebf9000000070406 在 Rust sm61 解码器中失败——analyze_class_decode 的输出正确（domain fid=1 含 PT=7、fid=2 全 0..255），但生成的 SM61_DOMAIN_CHECKS 在 I_RED 的 (dco=2499) 处切片错位（读到别的类的 fid/did）——emit_classes 的 dc 偏移计算与实际发射顺序存在错位（下一轮的精确调试）。
+- 587 测试全绿（warp_sum 停在 RED 词的解码拒绝上，钉住）。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

@@ -175,7 +175,9 @@ pub fn apply_61(
         }
     }
 
-    let mut out = fixed | (word & SCHEDULING);
+    // The Maxwell control encoding differs from the Turing's: the source's scheduling bits
+    // do not carry over (the words go out with no control, the safe slow form).
+    let mut out = fixed;
     let moves = &SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize];
     for &(src_fid, dst_fid, conv) in moves {
         let raw = crate::field::get61(src_fid, word);
