@@ -186,10 +186,9 @@ ldg_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero place
 ldg_zd_uniform__Ra32	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ldg_zd_uniform__Ra64	I_LDG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 red__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-red__RaNonRZ	I_RED	nothing on sm_70 for Ra
-red_uniform__RaRZ	I_RED	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-red_uniform__Ra32	I_RED	nothing on sm_70 for Ra
-red_uniform__Ra64	I_RED	nothing on sm_70 for Ra
+red__RaNonRZ	I_RED	type of Ra
+red_uniform__Ra32	I_RED	type of Ra
+red_uniform__Ra64	I_RED	type of Ra
 stg_uniform__Ra32	I_STG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 stg_uniform__Ra64	I_STG	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 b2r__BAR	B2R_BAR	nothing on sm_70 for barname

@@ -150,6 +150,12 @@
 2. **解码歧义**：I_RED 的 RedOp 枚举全为 INVALIDREDOP0-7（描述未命名真值）→ 域检查被 `if valid:` 跳过 → RED/I_RED 都接受同一词。修复 = analyze_class_decode 的域分支：同 mnemonic 的兄弟类（RED）对该字段已有域（did=28）时借用其值列表（RED 的 dc 第三检查 fid=2/did=28 正是区分约束）；或 RedOp 值从实证采（ADD 的域值从 native 词读出）。
 3. 完成后 red_uniform__RaRZ 规则恢复，warp_sum 应全函数通过。
 
+### RED 修复的进展（本轮）
+
+- 别名框扩展落地：{'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'} + Ra_offset 钉 0 + Ra_URc 钉 0 处理器——red_uniform__RaRZ 重新预计算（236 条）。
+- **待验证**：op→RedOp 的裸值拷贝要求两侧 ADD 编码一致（Maxwell RedOp 位 [23-25]，实测 ADD 词 = 0x0；Turing op 位值待采——kbasic 的 RED 词全记录重解码时又见解码歧义变体：同词 python 列 red__RaNonRZ、Rust 选 red_uniform__RaRZ——RED/I_RED/RED_x 类族的域约束集合需一并理顺）。
+- 下一轮首项：采齐 Turing RED 词的 op 域值 + 判定裸拷贝是否成立；不成立则 rnd-vals 同型的值映射（把 ADD 的 Maxwell 值建表）。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

@@ -457,6 +457,12 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # it Rb - the same operand (the rules-sm61.tsv row carries corpus 6/7).
     if a.mnemonic.upper() == 'FADD':
         extra_alias = {'Rc': 'Rb'}
+    # The atomics: the Maxwell I_RED/I_ATOM name the value slot Rb and the address slot
+    # Register@RZ (the anchor RED.E.ADD [R2], R4 reads the value at bits [0-7] and the
+    # address at [16-23]); the Turing names the address Ra and the value Rb. The greedy
+    # first-fit pairs them the other way and swaps the slots.
+    if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
+        extra_alias = {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
     alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
     alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
     saved_alias = dict(remap.ALIAS)
@@ -496,6 +502,21 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     drop = drop + ('stride',)
                     extra_allowed.append((fc.add(sf[0]), [1]))
                     notes.append('lds-stride1')
+                    continue
+                # The uniform atomics: the address offset (the observed words carry 0) and
+                # the uniform-part descriptor (Ra_URc, the register the Maxwell has none of)
+                # drop; the non-zero offsets refuse at application time.
+                if why == 'nothing on sm_70 for Ra_offset' and sm75_name.startswith('red_uniform__'):
+                    sf, kind, sop = sa['Ra_offset']
+                    drop = drop + ('Ra_offset',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('red-offset0')
+                    continue
+                if why == 'nothing on sm_70 for Ra_URc' and sm75_name.startswith('red_uniform__'):
+                    sf, kind, sop = sa['Ra_URc']
+                    drop = drop + ('Ra_URc',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('red-URc0')
                     continue
                 if why in ('nothing on sm_70 for Sb', 'nothing on sm_70 for Sc') and sm75_name.startswith('bar__SYNC'):
                     # The barrier id (Sb) and the optional thread count (Sc): the Maxwell
