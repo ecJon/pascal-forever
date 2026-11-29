@@ -527,3 +527,9 @@ llama.cpp v1.1.0(CUDA 13.5 nvcc,compute_75 PTX 150 条、0 SASS)在 1070 上经 
 **工具链笔记(BUILD-NOTES.md)**:nvcc-host 遮蔽 glibc mathcalls 冲突;真 CCCL nv/target 取自 13.5 树(替身头在 mmvq.cu 上坏);fatbinary_section.h 需从 12.9 的 crt 树补;一次不可复现的 SOFT_MAX "invalid argument"(增量重建后消失,72 次干净启动)。
 
 **收尾实验(已派回代理)**:12.9 nvcc 可产 **compute_61 PTX**(Pascal 语义的编译器!)——经 vf 时驱动 JIT 编出与原生 sm_61 同语义的代码,greedy 应与 CPU 完全一致。若成立:层的 PTX 路线在"代码以 Pascal 语义编译"时逐位精确,G2 的分叉被完全归因于 CUDA 13.5 编译器下限。
+
+### cbank 交付已合入(本轮):SASS 路线输出阶段完整
+
+- **const-bank 参数区重映射端到端落地**:conv 8(`value ≥ 0x58 词 → −8 词`,即字节域 ≥0x160 → −0x20;之下系统区原样——原生 Maxwell 在 0x8 读 blockDim 与 Turing 词一致);生成器成功路径命中全部 44 条 const-bank 规则(88 行 move conv 0→8,表 diff 仅有此);`cbank_addr61` 单一助手接入 lower_mov_const、BSource::Bank 臂和五个 carry 发射点。一个诚实折衷已记录:conv 只见地址不见 bank,bank≠0 的窗口内词会在规则路径移位而 lowerings 保原样(语料无此形)。
+- **独立验证(协调者)**:合并树上 VF_DEVICE_SM=61 适配 k_basic.135,产出被 control61.py 完整解析(32 字节块、控制字合法、NOP u=0 填充);648 测试全过。
+- **至此 SASS 路线的输出阶段完整**:词级降低(fix6 六修复后)+ 进位链(cons)+ 参数区偏移(cbank)+ 属性偏移(param)+ 出口卫词 + 发射器(emit)。剩余已知缺口:①launch 级验证(GPU 被 g2 占用,结束后用 G1 harness 跑);②translate_uldc 小尺寸分支无 target_sm==61 门(会向 sm_61 图像发 Volta 词,语料无此形,cbank 代理报);③Pp→Pg 泄漏排查;④发射器的家族地板细化与 pair 发射(性能项)。
