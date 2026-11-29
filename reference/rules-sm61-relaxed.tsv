@@ -159,8 +159,7 @@ isetp__RsIR_RIR	Imm_ISETP	refused: Sb (the 32-bit immediate against the 20-bit u
 isetp__RCxR_RCxR	Const_ISETP	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 lea_lo_noimm__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
 lea_lo_noimm_x__RRR_RRR	LEA_HI_CONST	refused: Rb (the const-bank immediate) - DECISIONS-413 two
-lop3_lut__RRR_RRR	LOP3_LUT_BConst	nothing on sm_70 for pop
-lop3_lut__RUR_RUR	LOP3_LUT_BConst	nothing on sm_70 for pop
+lop3_lut__RuIR_RIR	LOP3_LUT_BImm	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 mov__RI	Imm_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 mov__RCx	Const_MOV	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 p2r__RsIR_RIR	Imm_P2R	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

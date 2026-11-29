@@ -313,6 +313,7 @@ lea_hi_noimm_sx32_x__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_sx32_x__RUR_RUR	LEA_HI_REG	corpus 2/2
 lop3_lut__RRR_RRR	LOP3_LUT_BConst	corpus 4/4
 lop3_lut__RUR_RUR	LOP3_LUT_BConst	corpus 4/4
+lop3_lut__RuIR_RIR	LOP3_LUT_BImm	0
 mov__RR	MOV	corpus 24/64
 mov__RI	Imm_MOV	corpus 0/64
 mov__RC	Const_MOV	corpus 40/64

@@ -21,6 +21,7 @@ mod return_addr;
 mod schedule;
 mod util;
 
+mod probe_test;
 #[cfg(test)]
 mod tests;
 

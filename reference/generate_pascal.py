@@ -371,7 +371,11 @@ AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
              # same signed and unsigned (the difference is the high half, which the 32-bit
              # rules do not produce); the Maxwell default (unsigned lanes) gives it. The
              # WIDE and HILO forms refuse on their own when the width matters.
-             'fmt'}
+             'fmt',
+             # pop: the Turing LOP3's flush-to-zero bit (the class's operand carries it under
+             # the name pop, BITS_1_80_80_ftz). LOP3 is integer-logical: no denormal
+             # semantics apply, and the corpus words carry 0 (nvdisasm, 2026-11-29).
+             'pop'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):

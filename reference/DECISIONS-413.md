@@ -88,6 +88,12 @@
 - **G1 仍拒的四波**（各带已知路）：①`imad__RRsI_RRI/RsIR_RIR→Imm_IMAD`——Volta 垫片缺第三源；正确形是 XMAD 立即数链（`BSource::Immediate`，待校准立即数 XMAD 词）②`ffma__RCR_RCR→Const1_FFMA`——fmz→FMZ/sat→SAT 改名 + PSignFFMA function 步（DECISIONS 已录的"目标侧 function 步容忍"能力）+ ConstBankAddress2 内名配对 ③`iadd3_imm__RsIR_RIR`/`ushf__*`——Pu 包裹族（u 前缀类的 wrap 门未覆盖）④`bmov_clear__Rd`——Turing barrier-move 序列。
 - 582 测试全绿（钉住拒绝种类的测试更新为当前波）。
 
+## G1 第四轮：lop3 定性
+
+- `lop3_lut__RuIR_RIR` 行落地（目标 LOP3_LUT_BImm——立即数 B 形；现表已有行写的 BConst 是 bank 形，后者留作 bank 源变体）。`pop` 定性 = LOP3 的 ftz 位（编码 BITS_1_80_80_ftz，类内名为 pop）——整数逻辑指令无 denormal 语义、语料全 0，AUTO_DROP。Pu/Pp 由既有 pu-PT 机制处理（实测词全 PT）。
+- 余下阻塞：Sb 32 位立即数 vs Maxwell uImm 20 位——正确目标是 **LOP32I**（const32 语料锚 0x0400003fffc70404），需要 LUT(imm8)→逻辑 op 的值映射（imm8 真值表解码：AND=0x80/OR=0xE0/XOR=0x6C 等 → LOP32I 的 op 枚举；rnd-vals 同型的值映射机制）。下一子块。
+- 583 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**
