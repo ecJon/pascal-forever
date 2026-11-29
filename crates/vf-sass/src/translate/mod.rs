@@ -27,6 +27,7 @@ mod util;
 
 #[cfg(test)]
 mod cons_tests;
+#[cfg(test)]
 mod pascal_tests;
 #[cfg(test)]
 mod probe_test;

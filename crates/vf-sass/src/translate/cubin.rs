@@ -1060,18 +1060,30 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             }
             for sym in &mut symbols {
                 if sym.shndx as usize == si {
-                    if let Some(&new_off) = tr.new_of.get(&sym.value) {
-                        sym.value = new_off;
-                    } else if sym.value != 0 {
-                        set_report(
-                            &mut report,
-                            &name,
-                            &format!("a symbol at 0x{:x}, which is not an instruction", sym.value),
-                        );
+                    // A FUNC symbol at its section's first byte is the function that starts
+                    // there: nvcc keeps its entry at 0 - in the Pascal stream the first
+                    // block's control word, not the first instruction slot behind it
+                    // (slot_offset(0) is 8, and the driver loads the entry address from
+                    // this symbol; every native sm_61 anchor carries 0) - so it is left
+                    // where it is, not moved with the instructions.
+                    let starts_its_section = sym.info & 0xf == 2 && sym.value == 0;
+                    if !starts_its_section {
+                        if let Some(&new_off) = tr.new_of.get(&sym.value) {
+                            sym.value = new_off;
+                        } else if sym.value != 0 {
+                            set_report(
+                                &mut report,
+                                &name,
+                                &format!("a symbol at 0x{:x}, which is not an instruction", sym.value),
+                            );
+                        }
                     }
                     if sym.info & 0xf == 2 {
-                        // An accepted sm_80 local helper fills the tail of its section.
-                        sym.size = tr.code.len() as u64 - if arch == 80 { sym.value } else { 0 };
+                        // A FUNC symbol covers the code from its place to the end of the
+                        // section: the whole section for the function that starts it, the
+                        // tail for a local helper - the rule of every native image (the
+                        // sm_80 arm had this; the helpers of sm_75 code have it too).
+                        sym.size = tr.code.len() as u64 - sym.value;
                     }
                 }
             }
@@ -1133,6 +1145,25 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 code.extend_from_slice(&super::finish::control_word61(groups).to_le_bytes());
                 for j in 0..3 {
                     code.extend_from_slice(&slots[3 * b + j].to_le_bytes());
+                }
+            }
+            // The FUNC symbols of the refused function: the section is the trap body now,
+            // longer or shorter than the source's code was, and the source's symbols must
+            // not ride along. nvcc's own image of a kernel with no code for this GPU (the
+            // compiler's trap bodies, tests/kernels/k_nocode.*) keeps the symbol of the
+            // function that starts the section at 0 with the whole body as its size; a
+            // helper of the source has no code here any more, and goes out empty at the
+            // section's start (its index is named by attributes and relocations, so it
+            // stays in the table). The stale sizes are what nvdisasm fatal-rejects the
+            // whole file with `Invalid symbol size`.
+            for sym in &mut symbols {
+                if sym.shndx as usize == si && sym.info & 0xf == 2 {
+                    if sym.value == 0 {
+                        sym.size = code.len() as u64;
+                    } else {
+                        sym.value = 0;
+                        sym.size = 0;
+                    }
                 }
             }
             e.sections[si].data = code;

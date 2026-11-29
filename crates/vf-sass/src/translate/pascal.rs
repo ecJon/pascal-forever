@@ -172,7 +172,7 @@ pub enum BSource {
 /// The Turing `fmt` field does not lower: the 32-bit result of the product is the same
 /// signed and unsigned (the difference is the high half only, which the 32-bit chain does
 /// not produce). The chain refuses nothing for it.
-
+///
 /// The Turing IMAD.WIDE (`Rd:Rd+1 = Ra * B + Rc`, the 64-bit multiply-add): Maxwell has no
 /// wide multiply, and the native pairing runs the XMAD chain - DECISIONS-413 "the WIDE
 /// chain's native anchor": the wide_uns61 / wide_imm61 builds of the same source shapes.
@@ -190,6 +190,7 @@ pub enum BSource {
 /// [t0, tc, m, t1, t3, sign, t4, t5, mid] (the last four only for the signed chain). The
 /// addend Rc is refused above (the corpus words carry RZ; an addend would take one more
 /// IADD the anchor chain does not have).
+#[allow(clippy::too_many_arguments)]
 pub fn lower_imad_wide(
     dest: u32,
     ra: u32,
@@ -335,6 +336,7 @@ pub fn shf_fmt_signed(fmt: u32) -> Option<bool> {
 /// caller refuses those on it (the corpora carry none; the Imm_FADD modifiers Round1
 /// [39..40], FTZ [44], Ra@absolute [46], Ra@negate [48], SAT [50] are the anchored
 /// positions).
+#[allow(clippy::too_many_arguments)]
 pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, sat: u64, neg: u64, abs_: u64) -> u64 {
     if imm & 0xfff == 0 {
         0x3858_0000_0000_0000u64
@@ -368,6 +370,7 @@ pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, s
 /// predicate, `npd` stays PT (the inverse write the native words leave disabled), the
 /// compare, the boolean op and the signedness move raw (the enums the pre-computed isetp
 /// rules already transfer; the fmt bit's S32 = 1 is the signed compare).
+#[allow(clippy::too_many_arguments)]
 pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32, bop: u32, signed: bool) -> u64 {
     const BASE: u64 = 0x3660_0000_0040_0000;
     BASE | npd as u64
@@ -631,7 +634,7 @@ pub fn assemble_sm61(name: &str, operands: &[(&str, u32)]) -> Option<u64> {
         for k in 0..len as usize {
             let bit = SM61_FIELD_BITS[offset as usize + k] as usize;
             if bit < 64 {
-                let bitv = ((v64 >> (len as usize - 1 - k)) & 1) as u64;
+                let bitv = (v64 >> (len as usize - 1 - k)) & 1;
                 word = (word & !(1u64 << bit)) | (bitv << bit);
             }
         }
@@ -809,6 +812,7 @@ mod asm_tests {
 /// .H0/.H1 modifiers the SM61 FADD template's field bits carry - emitted here as the two
 /// operand words per product (the modifier bits are part of the base the caller passes; the
 /// modifier-only variants need the four base words of the FADD template family).
+#[allow(dead_code)] // written against the anchors, waiting for its caller (the HMMA.884 lowering)
 pub fn lower_hmma884_sm61(decoded: &Decoded, fadd_bases: [u64; 4], tmps: [u32; 8]) -> Result<Vec<u64>, Refused> {
     use vf_tables::fields::{OP_RA, OP_RB, OP_RC, OP_RD};
     let rd = decoded.op(OP_RD).ok_or_else(|| Refused("hmma884: no Rd".into()))? as u64;
@@ -860,7 +864,7 @@ mod hmma_tests {
             .iter()
             .find(|t| t.0 == "FADD")
             .expect("the FADD template")
-            .1 as u64;
+            .1;
         let bases = [base; 4];
         let words = lower_hmma884_sm61(&decoded, bases, [60, 61, 62, 63, 64, 65, 66, 67]).expect("lowers");
         assert_eq!(words.len(), 32, "8 outputs x 4 k");
@@ -957,6 +961,7 @@ pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
 /// the emitted sequence; the guard's fix is the landing's word address (the base + skip_at*8
 /// per the Maxwell record), the landing's fix is the word address after the wrap. The stock
 /// Items' fix field carries these; the relocation pass rewrites them.
+#[allow(dead_code)] // the wrap_tests below read it; the stock Items' fix carries the targets
 pub fn wrap_relocation(sequence_len: usize, word_base: u64) -> [(u64, u64); 2] {
     let guard_target = word_base + (sequence_len as u64 - 1) * 8; // the landing
     let landing_target = word_base + sequence_len as u64 * 8; // after the wrap
@@ -1231,18 +1236,17 @@ pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, imm: u32
     if ra_neg == 0 && rc == 255 {
         return vec![0x1c00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (imm as u64) << 20];
     }
-    let mut words = Vec::with_capacity(2);
-    words.push(lower_mov32i(rt, pg, imm));
-    words.push(
+    vec![
+        lower_mov32i(rt, pg, imm),
+        // Ra@negate (bit 51), nvdisasm-verified
         0x5cc0000000000000u64
             | rd as u64
             | (ra as u64) << 8
             | pgbits
             | (rt as u64) << 20
             | (rc as u64) << 39
-            | (u64::from(ra_neg != 0) << 51), // Ra@negate, nvdisasm-verified
-    );
-    words
+            | (u64::from(ra_neg != 0) << 51),
+    ]
 }
 
 #[cfg(test)]
