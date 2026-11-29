@@ -1648,9 +1648,7 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                // dbl: the 64-bit int-to-float conversion (the i2f_Rd64 rule's produced
-                // word does not decode - the next dbl work)
-                "i2f_Rd64__Rb_64b",
+                // (dbl translates on the new corpus - the i2f conversion formats land)
                 // mathk: the float round-to-integral (the powf's FRND - the sequence
                 // lowering is the next mathk work)
                 "frnd__f32_R",

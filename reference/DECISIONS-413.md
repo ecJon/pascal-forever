@@ -364,3 +364,9 @@ mathk 的四个 SHF RRR 词分两形:
 - **dbl 现钉**:`i2f_Rd64__Rb_64b`——规则产出词 0x5cb8000000670006 不解码(STS 类同型:规则字段/固定位问题,下一轮逐词;同族 i2f__Rb_32b 等 5/7 语料的已通过 kernel 不踩)。
 - **mathk 现钉**:FRND(powf 取整序列)。
 - 594 测试全绿(新语料)。
+
+### i2f 修复落地(本轮):6/7 —— dbl 全函数通过
+
+- **根因三层**:①TSV 行的目标是 I2F64,而 dbl 的词是 **S64→F64**(正确目标 I2F_F64,锚 0x5cb8000000672f06:dstfmt=3 + IntSize=11);②规则 fixed 不带 dstfmt/IntSize(单值 dstfmt 操作数跳过 move 后 fixed 也没带)→ 产出词过不了类自身域检查;③16b/8b 源编码无原生锚。
+- **修复**:TSV 行 64b → I2F_F64(2 行);生成器成功路径按 (目标类, 源宽) 补 fixed(I2F_F64+64b → 3<<8|11<<10;I2F+32b → 2<<8|10<<10);**16b/8b i2f 行删除**(诚实拒绝,无锚不猜)。上轮"TSV 编辑没落地"教训:heredoc 的 raw-string \t 不转义 + cwd 漂移——脚本改用逐行 startswith 处理。
+- **状态**:新语料 **6/7**(saxpy/histo/warp_sum/half_dot/block_sum/dbl),mathk 钉 FRND(powf 取整序列,roundf 原生锚待采)→ 7/7 的最后一块。594 测试全绿。

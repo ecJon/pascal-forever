@@ -557,6 +557,18 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                                       for s, d, c in r['moves']]
                         if not any(f == sz_fid for f, _ in r['allowed']):
                             r['allowed'].append((sz_fid, [4] if shared else [2, 4, 5]))
+                    # The conversion formats: the single-value dstfmt operands skip the
+                    # moves and the fixed carried neither the dstfmt nor the IntSize
+                    # source-type encoding - the produced words failed the class's own
+                    # domain checks. The values are the native anchors' (I2F_F64: the
+                    # S64->F64 word 0x5cb8000000672f06 = dstfmt 3 + IntSize 11; I2F: the
+                    # S32->F32 word 0x5cb8000000672a07 = dstfmt 2 + IntSize 10); the
+                    # 16b/8b source encodings have no anchor and the pairs refuse (the
+                    # TSV rows removed).
+                    if sm61_name == 'I2F_F64' and ('_64b' in sm75_name):
+                        r['fixed'] |= (3 << 8) | (11 << 10)
+                    if sm61_name == 'I2F' and ('_32b' in sm75_name):
+                        r['fixed'] |= (2 << 8) | (10 << 10)
                     # The exponent scale: the two ISAs name the same members in different
                     # orders - the Turing (INVALID0, D8, D4, D2, noscale, M2, M4, M8)
                     # against the Maxwell's (NONE, D2, D4, D8, M8, M4, M2) - the
