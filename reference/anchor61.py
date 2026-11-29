@@ -138,14 +138,18 @@ def turing(path, kernel, cls):
         print('== %s: %d records' % (name, len(data) // 16))
         for r in range(len(data) // 16):
             word = int.from_bytes(data[16 * r:16 * r + 16], 'little')
-            classes = decode_all(decoder, word)
+            # no unused-bit filter on sm_75 records: the reference applies it to sm_70
+            # words only (reference/machine.py), and 51 records of the local sm_75 cubins
+            # carry bits their class does not name while nvdisasm decodes them
+            classes = list(decoder.decode(word))
             first = classes[0] if classes else None
             if cls and (first is None or cls not in first.name):
                 continue
             if first is None:
                 print('  %04x %032x (no class)  %s' % (16 * r, word, text.get(16 * r, '')))
                 continue
-            print('  %04x %-32s %-42s %s' % (16 * r, first.name, text.get(16 * r, ''), shown(fields(decoder, first, word))))
+            names = '/'.join(c.name for c in classes)
+            print('  %04x %-32s %-42s %s' % (16 * r, names, text.get(16 * r, ''), shown(fields(decoder, first, word))))
 
 
 def base(word):
