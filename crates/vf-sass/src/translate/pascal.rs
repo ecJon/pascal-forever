@@ -632,15 +632,26 @@ mod hmma_tests {
 
 /// The mufu lowering: Turing's mufu__RRR_RR reads Rd, Ra and the hint pair Rb/Rc; the Maxwell
 /// MUFU is single-source (Rd = fn(Ra)) - the hint operand drops (the same reasoning the nomod
-/// handler carries: the Maxwell default stands in), the template base carries the function
-/// selection (MUFU's opcode field, from the SM61 template the caller names).
+/// handler carries: the Maxwell default stands in). The function selection rides: the two
+/// descriptions' MufuOp enums name the same members in the same order (EX2 2, RCP 4, SQRT 8 -
+/// the corpus words carry 2/4/8 on MUFU.EX2/.RCP/.SQRT and the native mathk61 words answer
+/// MufuOp 2 and 4 there), and the Maxwell MufuOp field sits at [20..23] (the sm_61 tables; the
+/// anchors `MUFU` 0x5080000000270807 (EX2) and 0x5080000000470606 (RCP); the description's enum
+/// names SQRT = 8, for which no anchor word exists - a precise sqrtf lowers to a CAL slowpath
+/// natively). The guard rides with it (Pg [16..18], Pg@not [19] - the anchors carry PT, the
+/// corpus words PT as well).
 pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
-    use vf_tables::fields::{OP_RB, OP_RD};
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RB, OP_RD};
     let rd = decoded.op(OP_RD).ok_or_else(|| Refused("mufu: no Rd".into()))? as u64;
     let rb = decoded.op(OP_RB).ok_or_else(|| Refused("mufu: no Rb".into()))? as u64;
+    let op = decoded.op_or_name("mufuop", 0) as u64;
+    if op > 8 {
+        return Err(Refused(format!("mufu: the function selection {op} is outside the MufuOp enum")));
+    }
     // the Maxwell MUFU's operand positions: Dest [0-7], RegA [8-15] (the FADD family fields).
     // The Turing MUFU's source is Rb (the second operand slot).
-    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8))
+    let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
+    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20))
 }
 
 #[cfg(test)]
