@@ -9,6 +9,7 @@
 
 ### Changed
 
+- On this branch, which targets Pascal as well as the V100, `VF_CAPABILITY=6.1` is accepted and told to callers as it is (it is the capability of the Pascal device, so that a program picks the device's own variants). It was refused with everything below 7.0 ("below the 7.0 of the GPU: it is not used"); a value below 7.0 that is not 6.1 is still refused, and the refusal says so. `INSTALL.md`, "Environment variables", the row of `VF_CAPABILITY`.
 - Under `VF_ALIGNED_ROWS=0`, a forward low-zero-bits dataflow pass over the PTX control-flow graph elides the per-load runtime 16-byte alignment check on `ldmatrix` instructions whose addresses are statically proven 16-byte aligned across all paths from function entry (`docs/emulations.md`).
 
 ### Changed
