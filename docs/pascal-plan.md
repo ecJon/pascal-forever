@@ -301,3 +301,16 @@ stage-two)。
 
 **下一步**:mathk 的 S64 漏斗校准 → 全函数通过 → 6/7 → dbl 的 prec-div=false 重建 →
 7/7 → G1 复测(1070 实机对照)。
+
+### 2026-11-30:并行代理波次一(中期)
+
+G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISIONS-413](../reference/DECISIONS-413.md) "代理波次一"):
+
+| 路线 | 结果 |
+|---|---|
+| CUDA 13 的 PTX 经 vf 改写、驱动 JIT | **7 个 kernel 全部在 1070 上跑通,与原生 CUDA 12.9 sm_61 构建逐位一致** |
+| CUDA 13 的 cubin 经 SASS 翻译 | 模块能加载,函数查找全部 801,任何代码都没跑 |
+
+- PTX 路线只改了 `.version` 与 `.target` 两行;dbl、mathk 也在内。按本节 G1 的字面判据,这在 k_basic 的 7 个 kernel 上成立;复核后记为通过。
+- SASS 翻译路线的输出阶段(代码布局、控制字、ELF)需要按 sm_61 设计,现有"N/7 翻译"不是运行证据。
+- 本机有 CUDA 13.5 工具链(本地仓库包,已解包到 /home/ecjon/code/cuda-local/13.5.0),G2 的构建可直接用它。

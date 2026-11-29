@@ -381,3 +381,30 @@ mathk 的四个 SHF RRR 词分两形:
 - **语料归位**:仓库里的 `k_basic.135.sm75.cubin` 恢复为 CUDA 13 原件(git f5884c6,与会话备份逐字节相同);12.9 重建版另存为 `k_basic.129.sm75.cubin`,源文件 `k_basic_nodiv.cu`(头部注明构建命令)。测试钉住两份语料:13.x 译 5/7(dbl、mathk 钉 CALL),12.9 译 6/7(mathk 钉 FFMA32I)。此前的"6/7"是在 12.9 语料上,且含上面三处错译。
 - **比"N/7"更要紧的未验证项**:原生 sm_61 代码流是 32 字节块——1 个控制字加 3 条指令(nvdisasm 地址 0x8、0x10、0x18、0x28…,块首槽位是一族控制字,如 0x001fd800f62007e2);翻译器对 sm_61 仍每条指令 16 字节、高 8 字节为零、不生成控制字(`finish.rs` 对 sm_61 唯一的分支是选字段表)。所以"N/7 翻译"只说明每条词能解码,不说明能在 1070 上执行。控制字与布局单立工作流:真卡 G1 与控制字分析两个代理并行。
 - 599 测试全绿。
+
+### 代理波次一(中期记录,未经协调者复核):账号使用上限中断
+
+**状态**:五个代理从 bc3632e 的 worktree 出发(/home/ecjon/code/pascal-forever-wt/{g1,ctrl,tests,cons,libs},分支 pascal-wt/<名>):G1 真卡、控制字分析、测试回填、一致性核查、库路由与设备档案。除 G1 外四个在 2026-11-30 00:21 前后因账号的 5 小时使用上限失败(02:40:46 重置);未提交的工作留在各自 worktree(g1:tests/kernels/pascal_g1run.c、tests/scripts/pascal_g1_patch.py;tests:pascal_tests.rs;cons:cons_tests.rs),代理可用消息恢复、上下文保留。
+
+**G1 代理的中期结果(日志:/home/ecjon/code/pascal-forever-anchors/g1-logs/)**
+
+| 路线 | 模块加载 | 函数查找 | 输出对原生 sm_61 |
+|---|---|---|---|
+| 原生 sm_61(nvcc 12.9,k_basic.cu) | 0 | 0(7/7) | 参照 |
+| CUDA 13 cubin 经 SASS 翻译 | 0(日志"machine code for sm_75 translated (7 functions)",dbl、mathk 被拒 218) | **801 CUDA_ERROR_NOT_SUPPORTED(5 个"已翻译" kernel 全部)** | 无法启动 |
+| CUDA 13 PTX(k_basic.135.sm75.ptx,.version 9.5)经 vf | 0 | 0(7/7) | **7/7 逐位一致** |
+| CUDA 12.9 PTX(.version 8.8)经 vf | 0 | 0(7/7) | 7/7 逐位一致 |
+
+- **PTX 路线**:vf 日志 "PTX text without sm_61 code: PTX for sm_75 retargeted (1 module)",只改 `.version 9.5→9.0` 与 `.target sm_75→sm_61`;驱动的 JIT 为 sm_61 编译 7 个 kernel(jit 日志 "Compiling entry function 'dbl' for 'sm_61'"),启动与同步全 0,无 JIT 错误或警告。输入 N=2000,覆盖正负、零、非规格化数、极大值、inf、NaN。**这是第一次有 CUDA 13 构建的东西在 1070 上经 vf 跑出与参照一致的结果**(协调者尚未独立复跑)。
+- **SASS 翻译路线**:把翻译结果落成文件(VF_DEVICE_SM=61 下 `vf-translate adapt`)、完全不经 vf 直接加载,同样加载 0、查找 801,连只有 EXIT 的两个函数体也是 801——是驱动对这个 ELF 本身说不,任何代码都没跑。nvdisasm 读不了它("Unrecognized operation for functional unit 'uC' at address 0x00000008":第一个 16 字节 record 落在控制字槽位)。翻译记录里有两条高 8 字节非零(record 2:0x0000040000000000,record 3:0x0010000000000000)——Volta 控制位漏进 sm_61 代码流。代理在二分触发 801 的差异(ELF flags 0x4b053d 对 0x3d053d、.text 对齐 128 对 32、代码、.nv.info),结果待其报告。
+- **capability**:程序经 vf 在 1070 上看到 7.5(cuDeviceComputeCapability 与 cuDeviceGetAttribute major/minor 均 7.5;原生 6.1)——与 AGENTS.md 对 V100 的说明一致(无内嵌 GPU 代码的调用方被告知 7.5)。
+- **工具 bug**:`vf-translate translate` 子命令无视 VF_DEVICE_SM(crates/vf-cli/src/main.rs:它用 `vf_sass::translate::Options::from_environment()`,只读 VF_PAIRS、VF_ALIGNED_ROWS、VF_BORROW,target_sm 停在默认 70);`adapt` 子命令是对的。待修。
+- 启动器在混合 GPU 的机器上拒绝运行,除非同时设 CUDA_DEVICE_ORDER=PCI_BUS_ID 与指向 1070 的 CUDA_VISIBLE_DEVICES。
+
+**一致性核查代理的中期发现(有证据,待其提交)**:"Python/Rust 解码分歧"是假警报。未用位过滤(unused_clear)按参照翻译器只用于 sm_70 词(reference/machine.py 89-91 行),Rust 的 sm_75 解码器同样不检查(decode.rs 的 check_unused 对 is_75 为 false);是本会话的临时 Python 片段对 sm_75 record 误用了该过滤。第 90 位是 Ra 的尺寸(nvdisasm:1 时打印 `[R4.64+UR4]`,0 时 `[R4.U32+UR4]`;Ra=RZ 时两者打印相同),CUDA 12.9 与 13.5 的 ptxas 都写 1。本地 22 个 sm_75 cubin 的 17576 条 record 中该过滤误拒 51 条(ldg_uniform__RaRZ 33、atomg_uniform__RaRZ 8(第 70 位)、ld_uniform__RaRZ 4、red_uniform__RaRZ 2、st_uniform__RaRZ 4)。两份语料共 936 条 record,两个解码器无一分歧;compare.sh 在两份语料上通过(翻译器逐字节一致,Volta 目标)。reference/anchor61.py 的 `words` 据此修正(1c8c9ff)。此前日志里所有"Python 解不出该 record"的记载都是这个过滤造成的。
+
+**控制字分析代理的中期发现(待其提交)**:reference/md.py 的 plan() 对 Maxwell 丢弃 64 位以上的全部字段——88 位图里的 24 位控制位今天从不被解码。描述里的控制字段:usched_info [64-68]、dst_wr_sb [69-71]、src_rel_sb [72-74]、req_bit_set [75-80]、reuse [81-83]、coupled [84]、reserved [85-87]。`nvdisasm -hex` 按块打印控制字,并把 reuse 标志解析成操作数上的 `.reuse`。
+
+**环境事实(用户告知)**:/home/ecjon/ 下有 CUDA 本地仓库包 cuda-repo-debian12-12-9-local_12.9.2(4.7 GB)与 cuda-repo-debian13-13-5-local_13.5.0(3.9 GB)。已用 `dpkg-deb -x` 解到 /home/ecjon/code/cuda-local/{12.9.2,13.5.0}/(脚本 unpack.sh;不安装、不联网、不碰驱动包)。**CUDA 13.5 工具链可用**:nvcc 13.5.37(--list-gpu-arch 从 compute_75 起,没有 compute_61,所以原生 sm_61 参照仍用 12.9)、cuobjdump、nvdisasm 13.5。CUDA 12.9.2 的库在磁盘上:cuBLAS 12.9.2.10、cuFFT、cuSOLVER、cuSPARSE、cuRAND、NPP、nvJPEG、nvJitLink、cuobjdump 12.9,以及带真正 nv/target 头的 CCCL 12.9(替身头可退役)。此前"机器上只有 CUDA 12.9 的 nvcc"的结论是错的。
+
+**对路线的含义**:到 G2 最快的路是 PTX 路线——用 CUDA 13.5 把推理引擎编成带 compute_75 PTX 的 CUDA 13 构建。未知数是 compute_75 PTX 里的 sm_75 专有指令(mma、ldmatrix、各类 .sync):k_basic 只碰到 shfl.sync 且驱动的 JIT 接受了;已请 G1 代理收尾时跑 PTX 特性矩阵,这是 vf-ptx 下一步该降低哪些指令的依据。SASS 翻译路线不再是到 G2 的必经之路,但 G3(没有可用 PTX 的 kernel)仍需要它;其输出阶段(布局、控制字、ELF)要按 sm_61 从头设计,"N/7 翻译"不构成任何运行证据。
