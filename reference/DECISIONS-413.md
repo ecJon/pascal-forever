@@ -495,3 +495,17 @@ mathk 的四个 SHF RRR 词分两形:
 - **本机 toolkit 布局(关键,勿删)**:toolkits/cuda-12.9.2/{lib,include} 现为**真目录**——lib 内是逐文件符号链接指到 /home/ecjon/code/cuda-local/12.9.2/root/usr/local/cuda-12.9/lib64(fwdgen 用 `lib/../include` 解析,lib 为目录符号链接时会绕出合并树);include 为合并树(targets 树 + 顶层树 + crt/,crt 来自 dl/ 的 nvcc 归档——解包树的 host_defines.h 是转发壳会自递归)。toolkits/cuda-13.5.0/{lib,include} 符号链接指 13.5 解包树。
 - **构建清单修正**(unpack.sh):补 libcublas-dev 等 dev 包(fwdgen 要读两头文件)、libcurand-dev-12-9、cuda-cudart-dev-12-9(driver_types.h)。NVRTC 组件两个仓库都没有。
 - **启动器接入**:VF_CUDA12=/home/ecjon/code/cuda-local/12.9.2/root/usr/local/cuda-12.9/lib64 + dist/forward 进 LD_LIBRARY_PATH(vf env 生成);doctor 的 cuBLAS 检查应转绿。
+
+### G1 代理最终交付(协调者已独立核验、已合入 18137bf):两条路线的判定 + 801 根因
+
+**独立核验**:9 个矩阵用例的词转储(共 1287 词)native 对 vf 逐一 diff 全部一致;PTX 9.5 的 7 kernel 日志各自含 "IDENTICAL to the native sm_61 run"。
+
+**路线判定**:
+- **PTX 路线(k_basic 范围)= G1 达成**:CUDA 13 PTX(9.5)与 CUDA 12.9 PTX(8.8)经 vf(只改 .version/.target)驱动 JIT 编 sm_61,7/7 kernel 加载/查找/启动/同步全 0、输出逐位一致(dbl、mathk 在内)。vf 改写 = "经 vf 翻译",且 AGENTS.md 本就 Prefer PTX。
+- **SASS 翻译路线未达成**:模块加载 0,但驱动把每个函数查找拒 801——**根因经二分定为单字段**:翻译产物 .nv.info 的属性 0x0a(EIATTR_PARAM_CBANK)保留了源 sm_75 的参数库偏移 0x160,sm_61 驱动只认 0x140;七 kernel 的该字改 0x140 后**查找全 0**。查找通过后启动是否工作未测(控制字布局仍未修,见 control61 节);驱动此时报寄存器 12/12/16/16/13/16/21(原生 7/7/12/8/8/26/25)。
+- 特性矩阵(12.9 与 13.5 两编译器,行相同):syncwarp/ballot/any/all/activemask、shfl 四向、dp4a/dp2a、half2 算术(含 inf/NaN)、头文件版 half 除法/rsqrt(落 float 指令)、atomicAdd f32/f64/ull、atomicCAS ull、printf、bar.sync、__noinline__ call **全部逐位一致**;**match.*、nanosleep、wmma、half 的 div/rsqrt/rcp 内联 PTX 被驱动如实拒绝**(错误文本全文在报告);ldmatrix 被层的 tensor-core 改写后运行(32 词符合定义,无原生对照)。
+
+**其它发现**:vf-translate translate 子命令无视 VF_DEVICE_SM(vf-cli/src/main.rs:225 用 from_environment(),只读 VF_PAIRS/ALIGNED_ROWS/BORROW;policy 路径在 vf-adapt lib.rs:749-755)——只报未修;翻译记录高 8 字节 37/166 非零(Volta 控制位漏入);`CUDA_VISIBLE_DEVICES=0` 单独用会选到 3060(CUDA 快者先序);13.5 工具链的 nv/ 头让 half2/wmma 的编译通过而本地替身头不行,且产出与 12.9 逐字节相同的 sm_61 cubin;capability:经 vf 的驱动 API 告知 7.5、cudart 属性透传真实 6.1(同进程两视图)。
+
+**下一步(SASS 路线)**:①参数库偏移修复进层(0x160→0x140,翻译产物 .nv.info 属性 0x0a 的第二个字;G1 的 pascal_g1_nvinfo.py 即补丁原型);②发射器(control61 节);③启动验证(查找已通,启动未测)。
+(上一节的补记已写入;此处提交信息为空的问题由本行修正——合并与记录一并入库。)
