@@ -357,6 +357,17 @@ fn stall_floor61(d: &Decoded) -> u32 {
     let m = d.mnemonic;
     if (m.ends_with("SETP") && !m.starts_with('D')) || m.starts_with("LOP") {
         13
+    } else if m == "SHL" {
+        // The SHL family's own distance-1 pairs: SHL->STS u=11 (the k_basic.sm61
+        // block_sum words: `SHL R5, R7, 0x2` at 0xb0, `STS [R5], R0` at 0xb8, the
+        // group of 0xb0 carrying u 11), SHL->STG u=2 - the family maximum 11. The
+        // shared-memory strides the translation inserts (`lower_shared_scaled`: the
+        // temp SHL, then the access on it) produce exactly this pair in every
+        // __shared__ kernel; at the earlier everything-else floor of 6 the store
+        // read its address register before the shift's write landed and addressed
+        // the shared window with garbage (the G1 round's block_sum: sync 700/716,
+        // nondeterministic with the garbage's low bits).
+        11
     } else {
         6
     }

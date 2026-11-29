@@ -800,7 +800,43 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
         // The wide-immediate LOP3: the LUT folds into the LOP32I op (the even-bit map of
         // lower_lop32i); a three-input LOP3 or a table beyond AND/OR/XOR/PASS_B refuses.
+        // A word that also writes a predicate (the `LOP3.LUT P0, RZ, R9, 0x1f, RZ, 0xc0`
+        // lane-mask idiom) goes to the Imm_LOP .NZ form - LOP32I has no predicate
+        // destination, and the earlier lowering dropped the write there, leaving the
+        // following `@P0 EXIT` to read whatever the register held (the G1 rerun: warp_sum
+        // ALL ZERO). The trailing predicate Pp (PT on the corpus words) refuses other
+        // values: the Maxwell form writes one predicate.
         if name == "lop3_lut__RuIR_RIR" {
+            let pd = d.op_or(OP_PU, 7);
+            if pd != 7 {
+                if d.op_or(OP_PP, 7) != 7 {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x}: the trailing predicate write is not PT - the lowering writes one predicate",
+                        d.name,
+                        16 * i
+                    )));
+                }
+                let rd = d.op_or(OP_RD, 255);
+                let imm = d.op_or(OP_SB, 0);
+                // the pool temp only when the two-word form needs a result register the
+                // source does not name (the single-word .NZ form takes none)
+                let temp = if rd == 255 && imm >= 1 << 19 { ctx.pool(1)? } else { 255 };
+                let words = super::pascal::lower_lop_pred(
+                    pd,
+                    rd,
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_RC, 255),
+                    d.op_or(OP_PG, 7),
+                    d.op_or(OP_PG_AT_NOT, 0),
+                    imm,
+                    d.op_or(OP_IMM8, 0),
+                    temp,
+                )?;
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "lop3->LOP.NZ", true))
+                    .collect());
+            }
             let w = super::pascal::lower_lop32i(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
@@ -810,6 +846,63 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(OP_IMM8, 0),
             )?;
             return Ok(vec![Item::new(w as u128, i, "lop3->LOP32I", true)]);
+        }
+        // The Turing __syncthreads (bar__SYNC): the native sm_61 build of the same source
+        // emits BAR.SYNC 0x0 AND MEMBAR.CTA (the k_basic.sm61 block_sum words at 0xc8/
+        // 0xd0 and 0x148/0x150). The barrier alone does not order the shared-memory
+        // writes the program made before it against the reads after it: without the
+        // fence the reduction loop's s[t + w] reads raced the other threads' s[t]
+        // writes and the kernel faulted nondeterministically (the G1 round: sync 700/
+        // 716, alternating with the racing values' alignment). The BAR word is the
+        // rule's own anchored form (0xf0a81b8000070000, the guard riding Pg), the
+        // MEMBAR the native's 0xef98000000070000 under the same guard; the barrier id
+        // and the thread count refuse anything but the corpus's zero.
+        if name == "bar__SYNC_II_optionalCount_II" {
+            if d.op_or(OP_SB, 0) != 0 || d.op_or(OP_SC, 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: the barrier id and the thread count lower only as zero (the corpus's __syncthreads)",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let guard = ((d.op_or(OP_PG, 7) as u64) & 7) << 16 | ((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19;
+            let words = vec![0xf0a8_1b80_0000_0000u64 | guard, 0xef98_0000_0007_0000u64 | guard];
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "bar.sync->BAR+MEMBAR", true))
+                .collect());
+        }
+        // The scaled shared accesses ([R7.X4] - every __shared__ array indexed by
+        // threadIdx): the Maxwell word has no stride field and the rule drops the scaling,
+        // so the address register went in raw and the 32-bit access landed at `t` bytes
+        // into the window (the G1 rerun: block_sum's CUDA_ERROR_MISALIGNED_ADDRESS). The
+        // scaled words lower by hand (lower_shared_scaled: the temp, the SHL, the access
+        // on it); the unscaled ones fall through to the rule, whose conv 9 carries the
+        // size. The X8/X16 strides have no anchor and refuse.
+        if (name == "lds__sImmOffset" || name == "sts__sImmOffset") && d.op_or(OP_STRIDE, 0) != 0 {
+            if d.op_or(OP_STRIDE, 0) != 1 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: the X8/X16 shared strides have no native anchor",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let temp = ctx.pool(1)?;
+            let words = super::pascal::lower_shared_scaled(
+                name == "lds__sImmOffset",
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RB, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_PG_AT_NOT, 0),
+                d.op_or(OP_RA_OFFSET, 0) as u64,
+                d.op_or(OP_SZ, 0),
+                temp,
+            )?;
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "shared-stride->SHL+access", true))
+                .collect());
         }
         // The immediate three-input add: the third source at RZ (the observed words) lowers
         // to the single IADD32I; a real third source refuses until the register-IADD3 wiring.

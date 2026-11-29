@@ -262,6 +262,33 @@ pub fn apply_61(
                     raw
                 }
             }
+            // 9: the shared load's size. The two LDSInteger enums number the same widths
+            // differently - the Turing puts the U. forms above the plain ones (U.32 = 12,
+            // 32 = 4), the Maxwell interleaves them with the U bit low (U.32 = 9, 32 = 8).
+            // The native anchor `LDS.U.32 R2, [R5]` = 0xef4c100000090502 (the k_basic.sm61
+            // block_sum words at 0xf0 and 0x110, and I_LDS 0xef4c10000007ff00 at 0x1a8)
+            // carries 9; the earlier default ('32' = 8, the sz drop) and the earlier
+            // scale-by-4 (12/4 = 3 = S16) both produced forms nvdisasm cannot name. The
+            // map is the full correspondence of the two enums' descriptions; the rule's
+            // pin keeps every value no native anchor covers out until it is anchored
+            // (12 only today).
+            9 => match crate::field::get61(src_fid, word) {
+                0 => 0,   // U8 -> U8
+                1 => 2,   // S8 -> S8
+                2 => 4,   // U16 -> U16
+                3 => 6,   // S16 -> S16
+                4 => 8,   // 32 -> 32
+                5 => 10,  // 64 -> 64
+                6 => 12,  // 128 -> 128
+                8 => 1,   // U.U8 -> U.8
+                9 => 3,   // U.S8 -> U.S8
+                10 => 5,  // U.U16 -> U.U16
+                11 => 7,  // U.S16 -> U.S16
+                12 => 9,  // U.32 -> U.32 (the corpus form)
+                13 => 11, // U.64 -> U.64
+                14 => 13, // U.128 -> U.128
+                _ => return Applied::NotAllowed,
+            },
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);

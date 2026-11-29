@@ -1900,11 +1900,15 @@ fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
     assert!(crate::rule::find_rule_61("red__RaRZ", "I_RED").is_none());
 }
 
-/// The shared-memory store's size: the Maxwell CInteger field ([48-50]) carries the byte-size
-/// code the Turing sz counts differently - the native sm_61 anchor `STS [R5], R0` =
-/// 0xef5c000000070500 carries CInteger 1 for the 32-bit form, where the Turing sz says 4. The
-/// move goes out as the scale4 arithmetic, pinned to the anchored 32-bit value; the earlier
-/// fmt32 drop made every 32-bit shared store an 8-bit one (the produced word's CInteger 0).
+/// The shared-memory words' size: the store's CInteger [48-50] carries the Turing sz raw
+/// (the two descriptions name the same values: `32` = 4 on both sides - the native anchor
+/// `STS [R5], R0` = 0xef5c000000070500 carries CInteger 4, which nvdisasm reads `STS`,
+/// the 32-bit form; the earlier scale-by-4 conv turned the anchor's 4 into 1 = S8, an
+/// 8-bit store - the G1 rerun's block_sum wrote single bytes into its reduction and
+/// nvdisasm could not name the produced word). The load's size maps: the two LDSInteger
+/// enums number the same widths differently (the Turing U.32 = 12, the Maxwell U.32 = 9,
+/// the U bit at 44) - the anchor `LDS.U.32 R2, [R5]` = 0xef4c100000090502 carries 9, the
+/// earlier dropped sz gave the default '32' = 8, a form nvdisasm cannot name.
 #[test]
 fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
     // Provenance: kernel block_sum, record at 0xd0, byte for byte - and it is the same record
@@ -1921,13 +1925,33 @@ fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
     assert_eq!(out & 0xff, 0, "the value slot does not carry R0");
     assert_eq!((out >> 8) & 0xff, 7, "the address slot does not carry R7");
     assert_eq!((out >> 16) & 7, 7, "the predicate is not PT");
-    // the size: CInteger [48-50] = 1 (32-bit), the native anchor's encoding
-    assert_eq!((out >> 48) & 7, 1, "CInteger does not carry the 32-bit size");
-    // an unanchored size refuses: sz 5 (64-bit) has no Maxwell anchor here
-    let sz_bits = 7u128 << 73;
-    let record64 = (record & !sz_bits) | (5 << 73);
+    // the size: CInteger [48-50] = 4 (the 32-bit form), the native anchor's own encoding
+    assert_eq!((out >> 48) & 7, 4, "CInteger does not carry the 32-bit size");
+    // the load: kernel block_sum, record at 0x160 (`@!P1 LDS.U R5, [R2]`, the unscaled
+    // s[tid + w] access - the scaled forms lower by hand, instruction.rs's
+    // shared-stride interceptor, because the Maxwell word has no stride). The sz 12 (the
+    // Turing U.32) maps to the Maxwell's 9: the anchor's U bit at 44 set.
+    let lrecord: u128 = 0x000e2400000018000000000002059984;
+    let lrule = crate::rule::find_rule_61("lds__sImmOffset", "LDS").expect("the lds rule is pre-computed");
+    let lout = match crate::rule::apply_61(lrule, lrecord, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the lds rule did not apply: {other:?}"),
+    };
+    assert_eq!(
+        (lout >> 44) & 1,
+        1,
+        "the load's U bit (LDSInteger 9, the anchor's) is missing"
+    );
+    assert_eq!(
+        ((lout >> 48) & 7) << 1 | ((lout >> 44) & 1),
+        9,
+        "the load's size is not the U.32 of the anchor"
+    );
+    // a width no anchor covers refuses: the load's 16-bit form (sz 2)
+    let sz_bits = 0xfu128 << 73;
+    let record16 = (lrecord & !sz_bits) | (2 << 73);
     assert!(matches!(
-        crate::rule::apply_61(rule_idx, record64, &|u| Some(u), &Some),
+        crate::rule::apply_61(lrule, record16, &|u| Some(u), &Some),
         crate::rule::Applied::NotAllowed
     ));
 }

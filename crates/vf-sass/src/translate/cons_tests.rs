@@ -371,6 +371,65 @@ fn the_exits_keep_their_guards() {
     }
 }
 
+/// The branches keep their guards: the corpus's `@P0 BRA` (warp_sum 0x80) must produce a
+/// Maxwell BRA whose Pg is P0 with no inversion, the `@!P1 BRA` (block_sum 0xf0) one whose
+/// Pg is P1 with the inversion, and the unguarded `BRA` (warp_sum 0x1c0) one whose Pg is
+/// PT. The bra_ rule used to move the Turing Pp (PT, the FORMAT's trailing second
+/// predicate) into the Maxwell Pg after the guard, turning every guarded branch
+/// unconditional - the G1 rerun's warp_sum skipped its load for every thread and read
+/// zero, and block_sum's `@!P1` loop exit never took (the sImm fields differ per build,
+/// each branch's target is the layout pass's own, so the guards and the Test nibble are
+/// the assert: the native `@!P1 BRA` anchor is k_basic.sm61 block_sum 0xd8
+/// = 0xe24000000809000f, Pg 1, inversion 1, Test 15).
+#[test]
+fn the_branches_keep_their_guards() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let reg = |u: u32| Some(100 + u);
+    let idx = find_rule_61("bra_", "BRA").expect("the branch rule is pre-computed");
+    for (record, want_pg, want_not, what) in [
+        (
+            0x000fea00038000000000003000000947u128,
+            0u64,
+            0,
+            "the warp_sum @P0 branch",
+        ),
+        (0x000fea0003800000000000c000009947, 1, 1, "the block_sum @!P1 branch"),
+        (0x000fc0000383fffffffffff000007947, 7, 0, "the unguarded branch"),
+    ] {
+        let produced = match apply_61(idx, record, &reg, &Some) {
+            Applied::Word(w) => w as u64,
+            other => panic!("{what} did not apply: {other:?}"),
+        };
+        assert_eq!(
+            (produced >> 16) & 7,
+            want_pg,
+            "{what} lost its guard: 0x{produced:016x}"
+        );
+        assert_eq!(
+            (produced >> 19) & 1,
+            want_not,
+            "{what}'s inversion moved: 0x{produced:016x}"
+        );
+        assert_eq!(produced & 0xf, 0xf, "{what} lost the Test default: 0x{produced:016x}");
+    }
+}
+
+/// The barrier sync is the native word byte for byte: the corpus BAR.SYNC (block_sum 0xe0)
+/// produces `BAR.SYNC 0x0` = 0xf0a81b8000070000, the k_basic.sm61 block_sum words at 0xc8
+/// and 0x148. The earlier rule's fixed carried the plan steps' defaults there (Ra = RZ,
+/// no mode bits), and nvdisasm refused the produced word (`Unrecognized operation for
+/// functional unit 'uC'`) - the barrier stands on every block_sum path.
+#[test]
+fn the_barrier_sync_word_is_the_native_anchor() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let idx = find_rule_61("bar__SYNC_II_optionalCount_II", "BAR_Sync").expect("the bar rule is pre-computed");
+    let produced = match apply_61(idx, 0x000fee00000000000000000000007b1d, &|u| Some(u), &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the barrier did not apply: {other:?}"),
+    };
+    assert_eq!(produced, 0xf0a81b8000070000, "the native BAR.SYNC 0x0 anchor word");
+}
+
 /// The flow-control words carry the native Test default: the produced EXIT, BRA and NOP are
 /// the native saxpy61 anchor words. Maxwell's low nibble is the floating-point Test the
 /// descriptions name `Test` in the ENCODING (`CCC_1 = Test`) and `CCTest`/`fcomp` in the
@@ -543,7 +602,22 @@ fn the_const_bank_rules_shift_the_parameter_area() {
         86,
         "saxpy's c[0x0][0x178] must come out c[0x0][0x158]: 0x{produced:016x}"
     );
-    assert_eq!(produced, 0x4b6c080005670438, "only the address field moved");
+    // The native k_basic.sm61 saxpy word at 0x48, the address register aside: the same
+    // source instruction (`ISETP.GE.AND P0, PT, R4, c[0x0][0x178], PT` at the shifted
+    // address) is the native build's own `ISETP.GE.AND P0, PT, R0, c[0x0][0x158], PT` =
+    // 0x4b6d038005670007; the two builds allocate their own registers (Ra 4 against 0),
+    // every encoding field agrees - the destination P0 at [3..5], nPd = PT at [0..2],
+    // Pa = PT at [39..41] with no inversion, IsSigned at [48], the compare at [49..51],
+    // the const at 86 = c[0x158]. The earlier rule wrote the Turing Pr (PT) into the
+    // Maxwell destination-predicate field and the compare's destination was lost
+    // (`0x4b6c080005670438`: Pd = 7 = PT, the write discarded), and carried the Turing
+    // Pp@not into Pa@not where the native has 0.
+    let mask = !(0xffu64 << 8);
+    assert_eq!(
+        produced & mask,
+        0x4b6d038005670007u64 & mask,
+        "the native saxpy61 anchor word, the address register aside: 0x{produced:016x}"
+    );
     // histo 0x40: Sb_addr 92 words = 0x170 bytes -> 84 words = 0x154 bytes
     let produced = match apply_61(idx, record(".text.histo", 0x40), &reg, &Some) {
         Applied::Word(w) => w,

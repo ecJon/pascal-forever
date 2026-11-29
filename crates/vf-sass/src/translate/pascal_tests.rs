@@ -1589,6 +1589,139 @@ fn the_barrier_words_are_the_native_ones() {
     );
 }
 
+/// The predicate-write LOP3's two native forms (lower_lop_pred). The small immediate
+/// without a data destination lowers to the single `LOP.AND.NZ P0, RZ, R7, 0x1f`
+/// = 0x3840300001f707ff (the k_basic.sm61 warp_sum word at 0xa8 - the same source
+/// instruction as the corpus's `LOP3.LUT P0, RZ, R9, 0x1f, RZ, 0xc0` at warp_sum 0xe0:
+/// the lane mask `P0 = (tid & 31) != 0`); the earlier lowering sent every word to LOP32I,
+/// which has no predicate destination - the write was dropped and the following
+/// `@P0 EXIT` read what the register held (the G1 rerun: warp_sum ALL ZERO). The wide
+/// immediate with a data destination lowers to `LOP32I.AND` + `ISETP.NE`: the native
+/// mathk61 word at 0x538 (`LOP32I.AND R8, R2, 0x80000000` = 0x0408000000070208) for the
+/// AND, and the ISETP.NE anchor `ISETP.NE.AND P1, PT, R4, RZ, PT`
+/// = 0x5b6b03800ff7040f (the k_basic.sm61 block_sum word at 0x98) with the registers and
+/// the destination swapped in.
+#[test]
+fn the_predicate_lop3_lowers_to_the_native_predicated_forms() {
+    // the single word: the warp_sum lane mask
+    let words = super::super::translate::pascal::lower_lop_pred(0, 255, 9, 255, 7, 0, 31, 0xc0, 255)
+        .expect("the lane mask lowers");
+    assert_eq!(words.len(), 1, "the small form is one word");
+    let w = words[0];
+    // the native anchor `LOP.AND.NZ P0, RZ, R7, 0x1f` = 0x3840300001f707ff carries its
+    // build's own register for the tid (R7); the corpus's is R9 - everything else agrees
+    assert_eq!(
+        clear(w, "Ra"),
+        clear(0x3840300001f707ff, "Ra"),
+        "the anchor word, the register aside: 0x{w:016x}"
+    );
+    assert_eq!(field(w, "Ra"), 9, "the corpus's own tid register");
+    assert_eq!(decode(w).name, "Imm_LOP", "nvdisasm's class for the anchor");
+    assert_eq!(field(w, "Pd"), 0, "the predicate destination is P0");
+    assert_eq!(field(w, "POP"), 3, "the .NZ mode the anchor carries");
+
+    // the two words: the mathk sign bit (P1, R8 = R2 & 0x80000000)
+    let words = super::super::translate::pascal::lower_lop_pred(1, 8, 2, 255, 7, 0, 0x8000_0000, 0xc0, 255)
+        .expect("the sign-bit form lowers");
+    assert_eq!(words.len(), 2, "the wide form is two words");
+    assert_eq!(words[0], 0x0408000000070208, "the native mathk61 0x538 AND word");
+    // the ISETP.NE: the anchor 0x5b6b03800ff7040f with Ra = R8 and Pd = P1
+    assert_eq!(
+        words[1], 0x5b6b03800ff7080f,
+        "the ISETP.NE anchor with the registers in"
+    );
+    let d = decode(words[1]);
+    assert_eq!(d.name, "ISETP", "nvdisasm's class");
+    assert_eq!(field(words[1], "ICmpAll"), 5, "NE");
+    assert_eq!(field(words[1], "Pd"), 1, "the destination the source names");
+    assert_eq!(field(words[1], "nPd"), 7, "the second write the native words carry");
+
+    // through the translator: warp_sum's LOP3 produces the .NZ word and the kernel keeps
+    // translating (the whole path, not the helper alone)
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "warp_sum").is_none());
+    let lop_at = sources(CORPUS_135, "warp_sum")
+        .iter()
+        .position(|d| d.name == "lop3_lut__RuIR_RIR")
+        .map(|k| 16 * k)
+        .expect("warp_sum has the lane-mask LOP3");
+    let produced = became_one(&result, "warp_sum", lop_at);
+    assert_eq!(
+        clear(produced, "Ra"),
+        clear(0x3840300001f707ff, "Ra"),
+        "the corpus word becomes the native anchor, the register aside: 0x{produced:016x}"
+    );
+}
+
+/// The scaled shared accesses ([R7.X4], the s[tid] of every __shared__ array indexed by
+/// threadIdx): each lowers to a pair - the SHL by 2 under the word's own guard, then the
+/// access on the temp. The Maxwell word has no stride field, and the earlier rule dropped
+/// the scaling: the address went in raw and the 32-bit access landed at `t` bytes into
+/// the window (the G1 rerun: block_sum's CUDA_ERROR_MISALIGNED_ADDRESS). The shapes are
+/// the native build of the same source: `SHL R5, R7, 0x2` = 0x3848000000270705 (the
+/// k_basic.sm61 block_sum word at 0xb0) and the accesses on it (`STS [R5], R0` =
+/// 0xef5c000000070500 at 0xb8: CInteger 4; `LDS.U.32 R2, [R5]` at 0xf8: the U bit at 44).
+#[test]
+fn the_scaled_shared_accesses_lower_to_the_shift_and_the_access() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "block_sum").is_none());
+    let at = |name: &str| {
+        sources(CORPUS_135, "block_sum")
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.name == name)
+            .map(|(k, _d)| 16 * k)
+            .unwrap_or_else(|| panic!("block_sum has no {name}"))
+    };
+    // the storing side: STS [R7.X4], R0 at 0xd0 (Pg PT) and STS [R7.X4], R4 at 0x180
+    // (@!P1) - both become the SHL and the store, the temp shared where the lives allow
+    {
+        let (src_at, want_rb, want_pg, want_not, what) = (at("sts__sImmOffset"), 0u64, 7u64, 0u64, "the first store");
+        let all = became(&result, "block_sum", src_at);
+        assert_eq!(
+            all.len(),
+            2,
+            "{what} became {} words: {:016x?}",
+            all.len(),
+            all.iter().map(|w| w.1).collect::<Vec<_>>()
+        );
+        let (shl, sts) = (all[0].1, all[1].1);
+        assert_eq!(decode(shl).name, "Imm_SHL", "{what}: the shift first: 0x{shl:016x}");
+        assert_eq!((shl >> 20) & 0xfffff, 2, "{what}: the shift is by 2");
+        assert_eq!(decode(sts).name, "STS", "{what}: then the store: 0x{sts:016x}");
+        assert_eq!(
+            field(sts, "CInteger"),
+            4,
+            "{what}: the 32-bit store the native anchor carries"
+        );
+        assert_eq!(
+            field(sts, "Ra"),
+            field(shl, "Rd"),
+            "{what}: the store addresses the shift's own temp"
+        );
+        assert_eq!(field(sts, "Rb"), want_rb, "{what}: the value register the source names");
+        assert_eq!(field(sts, "Pg"), want_pg, "{what}: the guard");
+        assert_eq!(field(sts, "Pg@not"), want_not, "{what}: the guard's inversion");
+    }
+    // the loading side: LDS.U R4, [R7.X4] at 0x140 (@!P1) - the shift then the load,
+    // the load's size the U.32 of the anchor (LDSInteger 9: the U bit at 44 set)
+    let lds_at = at("lds__sImmOffset");
+    let all = became(&result, "block_sum", lds_at);
+    assert_eq!(all.len(), 2, "the load became {} words", all.len());
+    let (shl, lds) = (all[0].1, all[1].1);
+    assert_eq!(decode(shl).name, "Imm_SHL", "the shift first: 0x{shl:016x}");
+    assert_eq!((shl >> 20) & 0xfffff, 2, "the shift is by 2");
+    assert_eq!(decode(lds).name, "LDS", "then the load: 0x{lds:016x}");
+    assert_eq!((lds >> 44) & 1, 1, "the load's U bit (LDSInteger 9, the anchor's)");
+    assert_eq!(
+        field(lds, "Ra"),
+        field(shl, "Rd"),
+        "the load addresses the shift's own temp"
+    );
+    assert_eq!(field(lds, "Rd"), 4, "the destination the source names");
+    assert_eq!(field(lds, "Pg"), 1, "the @!P1 guard");
+}
+
 // ---- the MUFU function selection (BUG) -------------------------------------------------------------
 
 /// The MUFU lowering: the Maxwell MUFU selects the function with the MufuOp field (the
