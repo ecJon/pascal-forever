@@ -108,7 +108,6 @@ dadd__RRsI_RI	Imm_DADD	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413
 dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for URc
 dadd__RRU_RU	DADD	nothing on sm_70 for URc
 dfma__RsIR_RIR	Imm_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-dfma__RCR_RCR	Const1_DFMA	refused: Rb/Rc (the 32-bit immediate against the 20-bit sImm) - DECISIONS-413 two
 dfma__RCxR_RCxR	Const1_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RRsI_RRI	Imm_DFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RRCx_RRCx	Const1_DFMA	nothing on sm_70 for URc

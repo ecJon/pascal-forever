@@ -468,7 +468,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # The two-register FADD and the const-bank FFMA: the Turing names the add-operand Rc,
     # the Maxwell names it Rb - the same operand (the fadd rules-sm61.tsv row carries
     # corpus 6/7; the ffma__RCR_RCR's third source pairs the same way).
-    if a.mnemonic.upper() in ('FADD', 'FFMA'):
+    if a.mnemonic.upper() in ('FADD', 'FFMA', 'DFMA'):
         extra_alias = {'Rc': 'Rb'}
     # The atomics: the Maxwell RED names the value slot Rb ([0-7]) and the address Ra
     # ([8-15]); the absolute-form I_RED names the address slot by its type Register@RZ

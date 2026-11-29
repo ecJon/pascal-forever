@@ -1648,10 +1648,9 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             // barrier-move without a Maxwell mnemonic, and the FFMA const-bank (the
             // PSignFFMA function-step correspondence).
             let documented = [
-                // dbl: the true funnel (both halves real - the SHF_reg direct assembly
-                // is the next dbl work; the CALL the old corpus blocked on is gone from
-                // the rebuilt corpus)
-                "funnel shift",
+                // dbl: the double-precision add (the DADD rule family is the next dbl
+                // work after the funnel and DFMA landed)
+                "dadd__RRR_RR",
                 // mathk: the float round-to-integral (the powf's FRND - the sequence
                 // lowering is the next mathk work)
                 "frnd__f32_R",

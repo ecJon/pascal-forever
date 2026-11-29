@@ -350,3 +350,10 @@ mathk 的四个 SHF RRR 词分两形:
 - **加数 WIDE 折叠**:lower_imad_wide 加 addend/xcarry 参数——链后 `IADD.CC dest, dest, Rc`(writeCC[47] 出进位)+ `IADD.X dest+1, dest+1, RZ`(xmode[43] 入进位);X 变体(imad_wide_x)第一折叠词带双位。dbl 过全部 WIDE 链。
 - **新语料 5/7 常驻**:saxpy/histo/warp_sum/half_dot/block_sum 全过;钉 **dbl 真漏斗**(双半实 SHF——SHF_L_reg 锚已录,SHF_R_reg 需 fun_r 原生锚)与 **mathk FRND**(powf 取整序列——原生 roundf 序列锚待采)。
 - **下一轮两锚**:①SHF_R_reg(fun_l 同型 kernel 的 __funnelshift_r)→ dbl 的双半漏斗直装 → 6/7;②roundf 的原生序列(mathk61 或最小 kernel)→ FRND 序列降低 → 7/7 → G1。
+
+### 漏斗门槛放宽 + DFMA 别名(本轮):dbl 推进两块
+
+- **SHF_R_imm 门槛放宽**:dbl 新语料的 `SHF.R.U32` 双实词(fmt=0、dir=1、hilo=0)与 S64 形(fmt=1)是同一位型操作(漏斗右的低字输出无符号性)——门槛放宽到 `fmt==1 || (dir==1 && hilo==0)`,dbl 过。**教训**:SHF 拦截器有两处拷贝(uniform 入口块与非 uniform 路径)——上轮放宽改在了 uniform 块(死代码),本轮改对非 uniform 处;两处拷贝是合并候选(下一轮重构注意)。
+- **DFMA 别名**:fadd/ffma 的 Rc→Rb 别名框扩展到 DFMA——dfma__RCR_RCR → Const1_DFMA 预计算(relaxed)过,dbl 过全部 DFMA。
+- **状态**:dbl 钉 `dadd__RRR_RR`(DADD 规则族——Maxwell DADD 是 64 位双字算术,规则族下一轮);mathk 钉 FRND(powf 取整序列,roundf 原生锚待采)。SHF_R_reg 锚已采(0x5cfc020000b7020b,基 0x5cf8000000000000,镜像 L 形)——真漏斗双半直装素材齐。
+- **594 测试全绿**(新语料,retag 修复后)。

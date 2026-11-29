@@ -272,7 +272,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 };
                 return Ok(vec![Item::new(w as u128, i, "shf reg->SHL/SHR", true)]);
             }
-            if !is_uniform && fmt == 1 {
+            let shf_dir = d.op_or(crate::generated::fields::OP_DIR, 0);
+            let shf_hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
+            // The immediate-amount funnel right (the low word of (Ra:Rc) >> Sb - the
+            // cross-mux the Maxwell SHF_R_imm carries directly): the S64 form (fmt 1)
+            // and the U32 both-real form (the new corpus's dbl words, fmt 0) are the
+            // same bit-pattern operation - the funnel's low output takes no signedness.
+            if !is_uniform && (fmt == 1 || (shf_dir == 1 && shf_hilo == 0)) {
                 // the 64-bit funnel: the pair (high = Rc, low = Ra) shifted by the immediate,
                 // the Maxwell SHF_R_imm (the native dbl pairing anchors it)
                 let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, d.op_or(OP_SB, 0))?;
