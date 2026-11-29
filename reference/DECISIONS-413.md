@@ -445,3 +445,19 @@ mathk 的四个 SHF RRR 词分两形:
 **异常(只报不修)**:①`distances-sm61.tsv` 的 stall 列读的是指令字 [0-4](CCC_1),不是控制字停顿——其 FFMA 行说停顿 0,而原生依赖 FFMA 要 u=6;lower_fadd3/HMMA 吃它之前必须重校准。②docs/distances-sm61-design.md 两处错(控制"每 16 字节"、"Pascal 无记分板")。③原生从不写记分板 4/6、从不等位 4、u=14/28 不出现。④两种 epilogue 自环形并存。⑤nvdisasm 的 `.reuse` 打印在绝对值标记后(`|R8|.reuse`),解析要容尾随 `|`。
 
 **未验证/假设**:读记分板的消费者(原生不可观察,发射器照抄原生模式最稳);u=17-31 的参数语义;块中间分支目标的取指语义(需真卡,可交 G1 用手工补丁的 cubin 测);纯停顿组(无结束码)是否处处合法——发射器在测试前照原生一律带结束码。
+
+### 库路由代理交付(已独立抽查、已合入):路由能到达 Pascal
+
+代理(-wt/libs,3 提交:d3a1465 fatinfo.py、ddd3c39 profile 粒度修复、aaa19c0 增强)回答了计划 §3.1.5 的核心问题。协调者抽查:fatinfo 自检 11 项过、libcublas 报 sm_61 在列、vf-proxy 95 通过;合并后全量 618 通过。
+
+**Part 1 结论:是**——启动器转发的每个 CUDA 12.9.2 库都带 Pascal 代机器码(11 个库有 sm_61 SASS;cuFFT/cuRAND 只有 sm_60,6.1 原生可跑);**所有 sm_61/sm_60 图像零 trap-only kernel**。逐库:cuBLAS sm_61 = 116 项/2,591 kernel(sm_60 191/4,135;sm_61 是 ~63% 子集);cuBLASLt 82/3,592;cuSOLVER 222/2,782;cuSOLVERMg 86/1,258;cuSPARSE 113/4,541;NPP 九个库 sm_61 齐全;nvJPEG 11/248;cuFILE 1/5;**cuFFT 无 sm_61 但有 sm_60 303/303 + compute_5x PTX + 11,651 条 LTO-IR**;**cuRAND 无 sm_61 但 sm_60 11/296**。EXIT-only 占位 kernel(cuBLAS 229 个等)在 sm_60 上同样存在——通用退化特化,非 Pascal 缺口;是否会被实际派发需 G2/G3 逐 op 比对。工具 `scripts/fatinfo.py`(自检 11 项、cuobjdump 交叉核对:cuBLAS 2,591、cuBLASLt 3,592、cuSPARSE 4,541、NPPITC 516 全部精确一致;cuFFT 的 24,454 容器在 `.ldata` 不在 `.nv_fatbin`——本仓库 vf-fatbin 同样全文件扫描,行为一致)。
+
+**路由机制事实**:转发器按 SONAME 跳到 12.9 库(crates/vf-fwdgen/src/libs.rs 的 LIBS 表);`vf fetch` 只吃 NVIDIA redist 格式,**不能吃本地 .deb**——但 `find_cuda12`(scripts/vf:230-282)接受 `--cuda12 DIR`/`VF_CUDA12`,指向 /home/ecjon/code/cuda-local/12.9.2/root/usr/local/cuda-12.9/lib64 即可,本机的预期设置无需联网。缺转发目标时:程序保留自己的 CUDA 13 库(由翻译器翻译);cuBLAS 缺失对 vf doctor 是致命(退出 1)。**转发器本体本机未建**(需 CUDA 13.5 工具链——现已解包在 /home/ecjon/code/cuda-local/13.5.0/root/usr/local/cuda-13.5/,代理报告时还不在盘上);NVRTC 12.9 本地仓库无此组件包,NVRTC 转发器保持未服务(程序用自己的 CUDA 13 NVRTC,经翻译)。
+
+**无 sm_61 代码时的分层行为(全部带 file:line 追踪)**:翻译拒绝 → 函数体置 trap + 查找答 218;trap-only 图像 → 启动拒 218;只在"被告知能力"的代码里的 kernel → 查找 500;整体不可译 → 原样交驱动由其报错;sm_75 全拒但留有完整 PTX 的 fatbin → 恢复 PTX 路径。
+
+**Part 2 结论(带出处的常量审计)**:寄存器分配粒度 **8/线程(256/warp)——原 4/线程是错的,已修**(ddd3c39,测试先失败:11 对 10 块),出处 toolkits/cuda-12.9.2/include/cuda_occupancy.h;smem 粒度 256 B ✓;每 SM 子分区 4 ✓;CTA 寄存器准入模型对 6.1 数值精确 ✓;共享内存 opt-in 在 Pascal 上正确 no-op ✓。**待设备测量的属性清单已交付**(13 条 cuDeviceGetAttribute,含期望值:MAX_THREADS_PER_SM=2048、MAX_SHARED_PER_SM=98304、MAX_BLOCKS_PER_SM=32 等——G1 代理的测量可对表)。
+
+**Pascal 缺口(只报不修)**:①`VF_CAPABILITY` 拒绝低于 7.0 的值——分支上应接受 6.1;②vf-ptxas 对 -arch 的映射全部落到 sm_70(适配输入被重定为 sm_61 但汇编器默认 sm_70,显式 sm_80 也产 sm_70);③doctor 的 Pascal 误导行:no Volta GPU found、bf16 cuBLAS 变体(Volta 专有!)、Triton 承诺、"compiles for the V100" 文案;④capability 告知:代码与实测都是 **7.5**(无内嵌 GPU 代码的调用方),与计划 §3.1.2 的"默认报 6.1"相反——**协调者裁决:保持 7.5**(CUDA 13 程序按被告知值选 sm_75 代码,由层翻译;报 6.1 会让程序选不存在的 6.1 产物),待记入计划。
+
+**代理未验证**:一切未上 GPU;库数字全是静态读取;cudart 视角与逐 op 派发(229 个 EXIT-only kernel 是否被实际选中、每 op 是否都在 sm_61 项里)待 G2/G3;deflate 路径无真实样本;LTO-IR 只计数不解析。
