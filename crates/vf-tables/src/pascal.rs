@@ -46027,7 +46027,7 @@ pub static SM61_RULES: [(&str, &str, u64, u64, u16, u16, u16, u16, u16, u16, &st
     (
         "f2f_f64_downconvert__RRR_RRR",
         "F2F_2_64",
-        0x5ca8000000000000,
+        0x5ca8000000000e00,
         0x0000000000000000,
         73,
         8,
@@ -46053,7 +46053,7 @@ pub static SM61_RULES: [(&str, &str, u64, u64, u16, u16, u16, u16, u16, u16, &st
     (
         "f2f_f64_downconvert__RUR_RUR",
         "F2F_2_64",
-        0x5ca8000000000000,
+        0x5ca8000000000e00,
         0x0000000000000000,
         89,
         8,

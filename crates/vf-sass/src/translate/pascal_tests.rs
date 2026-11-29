@@ -821,12 +821,14 @@ fn the_retag_fires_on_the_cuda_12_corpus() {
 
 /// The f2f_f64_downconvert rule (F2F_2_64): the produced word carries no source-format code
 /// (fmts 0) where the native F2F.F32.F64 carries 14 - the produced word matches no class of
-/// the sm_61 tables and the finish pass refuses the whole function (mathk of the 12.9 corpus
-/// cannot translate past it; the ignored shift tests above run on a patched mathk for this
-/// reason). The generator's success pass patches the i2f rows per target class and source
-/// width from the native anchors; the f2f rows got no such patch. Un-ignored, the same_but
-/// panics: produced 0x5ca8000000470004 (no class) against the native mathk61 0x0578
-/// `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07 (F2F_2_64, fmts 14).
+/// the sm_61 tables and the finish pass refuses the whole function (the record sits at mathk
+/// 0x7b0, `F2F.F32.F64 R4, R4` - the earlier notes said 0x780, which is the i2f_Rd64__Rb_64b
+/// record the i2f test pins; nvdisasm reads the F2F at 0x7b0). The generator's success pass
+/// patches the i2f rows per target class and source width from the native anchors; the f2f
+/// rows got no such patch. Un-ignored, the same_but panics: produced 0x5ca8000000470004 (no
+/// class) against the native mathk61 0x0578 `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07
+/// (F2F_2_64, fmts 14); the corpus record's source register (Rb=4) differs from the anchor's
+/// (R6) and is named in `differing`.
 #[test]
 #[ignore = "BUG: the f2f_f64_downconvert rule word has no source-format code. The corpus \
 record (mathk 0x780, `F2F.F32.F64 R4, R6`) produced 0x5ca8000000470004 (Rd=4, fmts=0), which \
@@ -836,9 +838,9 @@ Native mathk61 0x0578 `F2F.F32.F64 R7, R6` = 0x5ca8000000670e07 (F2F_2_64, fmts=
 differing field is fmts at bits [8-11], the same family as the fixed i2f rows."]
 fn the_f2f_downconvert_rule_word_carries_the_source_format_the_native_has() {
     let rule_idx = crate::rule::find_rule_61("f2f_f64_downconvert__RRR_RRR", "F2F_2_64").expect("the f2f rule");
-    let record = records(CORPUS_129, "mathk")[0x780 / 16];
+    let record = records(CORPUS_129, "mathk")[0x7b0 / 16];
     assert_eq!(
-        sources(CORPUS_129, "mathk")[0x780 / 16].name,
+        sources(CORPUS_129, "mathk")[0x7b0 / 16].name,
         "f2f_f64_downconvert__RRR_RRR"
     );
     let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
@@ -848,7 +850,7 @@ fn the_f2f_downconvert_rule_word_carries_the_source_format_the_native_has() {
     let anchor = 0x5ca8000000670e07; // mathk61 0x0578 `F2F.F32.F64 R7, R6`
     assert_eq!(decode(anchor).name, "F2F_2_64", "the mathk61 anchor");
     assert_eq!(field(anchor, "fmts"), 14);
-    same_but(out, anchor, &[("Rd", 4, 7)]);
+    same_but(out, anchor, &[("Rd", 4, 7), ("Rb", 4, 6)]);
 }
 
 // ---- the immediate float add (BUG) -----------------------------------------------------------------

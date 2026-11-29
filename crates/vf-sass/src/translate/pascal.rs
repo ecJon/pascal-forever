@@ -646,7 +646,9 @@ pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
     let rb = decoded.op(OP_RB).ok_or_else(|| Refused("mufu: no Rb".into()))? as u64;
     let op = decoded.op_or_name("mufuop", 0) as u64;
     if op > 8 {
-        return Err(Refused(format!("mufu: the function selection {op} is outside the MufuOp enum")));
+        return Err(Refused(format!(
+            "mufu: the function selection {op} is outside the MufuOp enum"
+        )));
     }
     // the Maxwell MUFU's operand positions: Dest [0-7], RegA [8-15] (the FADD family fields).
     // The Turing MUFU's source is Rb (the second operand slot).
