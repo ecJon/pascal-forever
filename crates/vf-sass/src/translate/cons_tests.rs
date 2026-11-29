@@ -371,6 +371,139 @@ fn the_exits_keep_their_guards() {
     }
 }
 
+/// The flow-control words carry the native Test default: the produced EXIT, BRA and NOP are
+/// the native saxpy61 anchor words. Maxwell's low nibble is the floating-point Test the
+/// descriptions name `Test` in the ENCODING (`CCC_1 = Test`) and `CCTest`/`fcomp` in the
+/// FORMAT; the native words carry 15 there (`EXIT` = 0xe30000000007000f at saxpy61 0xf0,
+/// `@P0 EXIT` = 0xe30000000000000f at 0x58, `BRA` = 0xe2400fffff87000f at 0xf8, the NOP
+/// 0x50b0000000070f00 at 0x50 and 0xe8), and a word with 0 is what the hardware rejects
+/// (the G1 launch verification: every kernel faults at its own EXIT, sync 715).
+#[test]
+fn the_flow_control_words_carry_the_native_test_default() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let reg = |u: u32| Some(100 + u);
+    let record = |section: &str, at: u64| {
+        let bytes = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+        let off = {
+            let image = crate::elf::Elf::parse(bytes).unwrap();
+            let mut base = 0u64;
+            for s in &image.sections {
+                if s.name == section {
+                    base = s.offset;
+                    break;
+                }
+            }
+            base + at
+        };
+        u128::from_le_bytes(bytes[off as usize..off as usize + 16].try_into().unwrap())
+    };
+    // The exits are the native anchor words byte for byte (the corpus's own texts: `@P0
+    // EXIT` and `EXIT`; the guard rides the Pg move, Test is the unmoved default).
+    let idx = find_rule_61("exit_", "EXIT").expect("the exit rule is pre-computed");
+    for (at, native, what) in [
+        (0x50u64, 0xe30000000000000fu64, "the guarded exit (@P0 EXIT)"),
+        (0xd0, 0xe30000000007000f, "the unguarded exit (EXIT)"),
+    ] {
+        let produced = match apply_61(idx, record(".text.saxpy", at), &reg, &Some) {
+            Applied::Word(w) => w as u64,
+            other => panic!("{what} did not apply: {other:?}"),
+        };
+        assert_eq!(
+            produced, native,
+            "{what}: 0x{produced:016x} against the native saxpy61 word 0x{native:016x}"
+        );
+    }
+    // The branch: the native Test low nibble, the guard kept, the zero defaults zero. The
+    // native saxpy61 0xf8 word differs only in sImm (each build's own branch target).
+    let idx = find_rule_61("bra_", "BRA").expect("the branch rule is pre-computed");
+    let produced = match apply_61(idx, record(".text.saxpy", 0xe0), &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the branch did not apply: {other:?}"),
+    };
+    assert_eq!(
+        produced & 0xf,
+        0xf,
+        "the branch carries the native Test=15: 0x{produced:016x}"
+    );
+    assert_eq!((produced >> 16) & 7, 7, "the branch keeps its guard: 0x{produced:016x}");
+    // The nop is the emitter's padding word, which is the native's (saxpy61 0x50).
+    let idx = find_rule_61("nop_", "NOP").expect("the nop rule is pre-computed");
+    let produced = match apply_61(idx, record(".text.saxpy", 0xf0), &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the nop did not apply: {other:?}"),
+    };
+    assert_eq!(
+        produced, 0x50b0000000070f00,
+        "the nop: 0x{produced:016x} against the native 0x50b0000000070f00"
+    );
+}
+
+/// The other rules whose target classes carry non-zero unmoved defaults hold them in their
+/// fixed words, each at the field position the native anchors name: the const load's size 4
+/// at [48..50] (flowctl_ldc61 `LDC R0, c[0x3][R4]` = 0xef94003000070400,
+/// CInteger_n64_n128=4), the barrier reduction's barmode 2 at [32..34] (flowctl_barred61
+/// `BAR.RED.AND 0x0, PT` = 0xf0a81b8a00070000, BarRED=2), the barrier arrive's barmode 1
+/// (flowctl_bararv61 `BAR.ARV 0x0, 0x20` = 0xf0a81b8102070000, the same bits = 1), and the
+/// video absolute difference's lane mask 15 across the scattered bits [52,51,37,36]
+/// (flowctl_vabs61 `VABSDIFF4.U8.U8 R0, R0, RZ, RZ` = 0x50187fb44ff70000). The ENCODING
+/// names these operands by words their FORMAT lines spell otherwise (`CInteger_n64_n128`
+/// against `size`, `BarRED` against `barmode`, `LaneMask4` against `laneMsk`), so the
+/// generator's default read was 0 there. No corpus word reaches these pairs (their
+/// rules-sm61.tsv rows carry 0), so the pins are on the table words themselves.
+#[test]
+fn the_rule_fixed_words_carry_the_anchored_operand_defaults() {
+    use crate::rule::find_rule_61;
+    for (sm75, target, want, what) in [
+        (
+            "ldc__RaRZ",
+            "I_LDC",
+            0xef9400000000ff00u64,
+            "the const load's RZ form (the RZ default stays)",
+        ),
+        (
+            "ldc__RaNonRZ",
+            "I_LDC",
+            0xef94000000000000,
+            "the const load's register form",
+        ),
+        (
+            "bar__RED_RI_optionalCount_RI",
+            "BAR_Red_a_b",
+            0xf0a8180200000000,
+            "the barrier reduction",
+        ),
+        (
+            "bar__RED_dfrBlk_RI_optionalCount_RI",
+            "BAR_Red_a_b",
+            0xf0a8180200000000,
+            "the device-scope barrier reduction",
+        ),
+        (
+            "bar__ARV_RI_RI",
+            "BAR_Arv_imm_a",
+            0xf0a8180100000000,
+            "the barrier arrive",
+        ),
+        (
+            "vabsdiff4__RRR_RRR",
+            "SImm_VABSDIFF4",
+            0x50180034f0000000,
+            "the video absolute difference",
+        ),
+        (
+            "vabsdiff4__RRU_RRU",
+            "SImm_VABSDIFF4",
+            0x50180034f0000000,
+            "the video absolute difference (uniform)",
+        ),
+    ] {
+        let idx = find_rule_61(sm75, target).expect(what);
+        let r = crate::generated::pascal::SM61_RULES[idx];
+        let fixed = (u128::from(r.3) << 64) | u128::from(r.2);
+        assert_eq!(fixed, u128::from(want), "{what}: the fixed word of {sm75}");
+    }
+}
+
 /// The pre-computed const-bank rules carry the parameter shift (conv 8) on the address
 /// half of the ConstBankAddress2 move: the Turing words read the kernel parameters at
 /// c[0x0][0x160..] (nvdisasm on this corpus: saxpy 0x40's isetp carries Sb_addr 94 words

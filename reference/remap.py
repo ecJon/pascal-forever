@@ -55,7 +55,27 @@ def default_raw(md, c, name):
     """The raw value of an operand that the instruction does not give."""
     o = c.operands.get(name)
     if o is None:
-        return 0
+        # The Maxwell-family descriptions name an operand in the ENCODING by a word that
+        # is neither of its FORMAT names: EXIT's ENCODING says `CCC_1 = Test` where the
+        # FORMAT line names the operand TestCC/Test (BRA, BRK, JMP, RET, NOP and the BAR
+        # family the same). The plan steps carry the ENCODING word, so the default read
+        # here was 0 for exactly the fields whose native value is not 0 - every rule
+        # produced flow-control words with Test=0 where the native sm_61 words carry 15
+        # (the anchors: saxpy61 EXIT 0xe30000000007000f, BRA 0xe2400fffff87000f, NOP
+        # 0x50b0000000070f00), and the G1 launch verification showed the hardware faulting
+        # on them (sync 715 at the first EXIT). The case variant first (the note at
+        # operand_of), then the type name (Test is the type of CCTest, BarRED the type of
+        # barmode) - only where exactly one operand answers. The sm_70/sm_75 descriptions
+        # have no such name (verified: every plan operand name is in the operands dict),
+        # so the stock route is untouched. Where nothing or more than one answers, the
+        # default stays 0: refuse rather than guess.
+        o = operand_of(c, name)
+        if o is None:
+            by_type = [o2 for o2 in c.operands.values() if o2.type == name]
+            if len(by_type) == 1:
+                o = by_type[0]
+        if o is None:
+            return 0
     values = md.enums.get(o.type)
     if o.args:
         arg = o.args.strip()
