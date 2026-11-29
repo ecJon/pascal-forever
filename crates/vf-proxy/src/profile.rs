@@ -224,6 +224,11 @@ fn query_device_limits() -> Option<SmLimits> {
     // Max warps: 64 on V100, not a device attribute; use the known value.
     // Max threads per multiprocessor / 32 would be it, but we know it is 64 (2048 threads).
     let max_warps = 64u32;
+    // The allocation granularities are not device attributes. The register allocation
+    // granularity the programming guide's occupancy table gives: 4 threads per unit on Pascal
+    // (sm_6x), 8 on Volta (sm_70). The shared-memory granularity is the stock V100 value,
+    // kept until measured on the device (the profiler's numbers only, not correctness).
+    let warp_alloc_granularity = if super::config().policy.device_sm == 61 { 4 } else { 8 };
     log::info(format_args!(
         "profiling: device SM limits: shared_mem={shared_mem} regs={regs} max_blocks={max_blocks} max_warps={max_warps}"
     ));
@@ -232,7 +237,7 @@ fn query_device_limits() -> Option<SmLimits> {
         regs_per_sm: regs,
         max_blocks_per_sm: max_blocks,
         max_warps_per_sm: max_warps,
-        warp_alloc_granularity: 8,   // sm_70: registers allocated in units of 8 per thread
+        warp_alloc_granularity,
         smem_alloc_granularity: 256, // sm_70: shared memory allocated in units of 256 bytes
     })
 }

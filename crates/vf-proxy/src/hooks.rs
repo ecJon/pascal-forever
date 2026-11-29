@@ -120,11 +120,15 @@ unsafe extern "C" fn device_attribute(value: *mut c_int, attribute: c_int, devic
     let Some((major, minor)) = callers::device_capability(caller) else {
         return result;
     };
-    // A single attribute cannot identify Volta: Turing shares its major, Ampere can share its minor.
+    // A single attribute cannot identify the device: Turing shares Volta's major, Ampere can
+    // share its minor. The physical pair is the device the layer targets (the V100 by default,
+    // Pascal where the machine has it): what a caller is answered is the told capability where
+    // the device's own attribute pair matches the physical one.
+    let (physical_major, physical_minor) = callers::device_pair();
     let (physical, reported, other_attr, other_physical) = if attribute == ATTRIBUTE_CAPABILITY_MAJOR {
-        (7, major, ATTRIBUTE_CAPABILITY_MINOR, 0)
+        (physical_major, major, ATTRIBUTE_CAPABILITY_MINOR, physical_minor)
     } else {
-        (0, minor, ATTRIBUTE_CAPABILITY_MAJOR, 7)
+        (physical_minor, minor, ATTRIBUTE_CAPABILITY_MAJOR, physical_major)
     };
     if reported != physical && unsafe { *value } == physical {
         let mut other = -1;
@@ -147,7 +151,7 @@ unsafe extern "C" fn device_capability(major: *mut c_int, minor: *mut c_int, dev
     if result == CUDA_SUCCESS
         && !major.is_null()
         && !minor.is_null()
-        && unsafe { (*major, *minor) } == (7, 0)
+        && unsafe { (*major, *minor) } == callers::device_pair()
         && let Some((reported_major, reported_minor)) = callers::device_capability(caller)
     {
         unsafe {

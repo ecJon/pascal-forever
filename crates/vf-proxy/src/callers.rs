@@ -921,6 +921,14 @@ pub fn device_capability(return_address: usize) -> Option<(i32, i32)> {
     capability(caller(return_address))
 }
 
+/// The compute capability of the device the layer targets, as the driver reports it: the pair
+/// the capability hooks take for the physical GPU (the V100 by default, Pascal where the
+/// machine has it).
+pub fn device_pair() -> (i32, i32) {
+    let sm = config().policy.device_sm;
+    ((sm / 10) as i32, (sm % 10) as i32)
+}
+
 /// A client without embedded GPU code can identify the native architecture of an external kernel.
 pub fn binary_capability(return_address: usize) -> Option<(i32, i32)> {
     match caller(return_address) {
