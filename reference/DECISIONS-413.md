@@ -515,3 +515,15 @@ mathk 的四个 SHF RRR 词分两形:
 - **属性修复落地**:`retarget_param_cbank`(attributes.rs)在 retag 块中把 EIATTR_PARAM_CBANK(0x0a)的偏移半字重写为 sm_61 的 0x140(源为 0x160);未知形状原样保留(宁可查找拒绝也不误补)。sm_70 路径逐字节不变。测试先失败后通过(断言 7 段 .nv.info 全 0x140、银行索引保持;第一次的前提断言曾错以为 0x1c 统一——实测逐 kernel 变,已改)。离线端到端:VF_DEVICE_SM=61 vf-translate adapt 后,两个独立解析器都确认 7 kernel 全 0x140。
 - **代理带出的执行级发现**:修复后查找能过,但**翻译的词仍按 Turing 偏移读参数**(mov__RC/imad__RCR_RCR 等把 SB_ADDR/SC_ADDR 原样搬;cons_tests 钉的词引用 c[0x0][0x160]/[0x16c]),而 sm_61 参数区在 0x140(native 锚 `FFMA R0, R4, c[0x0][0x140], R6`)——真执行会读偏 0x20 字节的参数,每 kernel 静默错。系统区兼容(两代 blockDim 都在 0x8 ✓)。
 - **已派 cbank 代理**:conv 8(param shift:≥0x160 减 0x20,<0x160 原样)+ 生成器成功路径 + 直建 lowering 共用一个 `cbank_addr61` 助手;测试断言产出词引用 0x148(源 0x168 的 histo IADD.CC)、系统区 0x8 原样、sm_70 不变。
+
+### G2 代理交付(未合入前先记录:结果重大,归因清晰)
+
+llama.cpp v1.1.0(CUDA 13.5 nvcc,compute_75 PTX 150 条、0 SASS)在 1070 上经 vf **跑通**:无 kernel 被拒;**tensor-core kernel(mma.sync int8 ×288、ldmatrix ×24)被层的仿真机制正确执行**;cuBLAS 13→12.9 转发器工作(被告知真实 6.1,"has code for this GPU");解码 **210.5 tokens/s**(CPU 参照 1.8-1.9)。
+
+**greedy 对 CPU**:prompt2(127 token)逐 token 一致;prompt1 首 token 分叉(两句都是对的答案);Q4_K_M 26 token 后分叉;**同 commit 的原生 sm_61 构建(12.9 nvcc)两 prompt 都与 CPU 一致**。NLL 界:三方差 ~0.0015 nats/token——分叉是 **compute_75 编译的 kernel 的末位舍入**在近似平局上翻转了 argmax(CUDA 13.5 的下限就是 compute_75,产不出 Pascal 本体),**不是层的错误**。dp4a 派发与仿真 TC 派发给出逐字节相同的 greedy 文本(层内自洽的强校验)。
+
+**capability 视角**:CUDA 13 cudart 被告知 7.5(驱动 llama.cpp 选了 int8-TC MMQ 路径);VF_CAPABILITY=6.1 + VF_CAPABILITY_ALL=1 → 告知 6.1 → llama.cpp 选 dp4a 路径(零仿真 kernel);cuBLAS/cuBLASLt 被告知真实 6.1。
+
+**工具链笔记(BUILD-NOTES.md)**:nvcc-host 遮蔽 glibc mathcalls 冲突;真 CCCL nv/target 取自 13.5 树(替身头在 mmvq.cu 上坏);fatbinary_section.h 需从 12.9 的 crt 树补;一次不可复现的 SOFT_MAX "invalid argument"(增量重建后消失,72 次干净启动)。
+
+**收尾实验(已派回代理)**:12.9 nvcc 可产 **compute_61 PTX**(Pascal 语义的编译器!)——经 vf 时驱动 JIT 编出与原生 sm_61 同语义的代码,greedy 应与 CPU 完全一致。若成立:层的 PTX 路线在"代码以 Pascal 语义编译"时逐位精确,G2 的分叉被完全归因于 CUDA 13.5 编译器下限。
