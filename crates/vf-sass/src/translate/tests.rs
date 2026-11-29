@@ -1650,9 +1650,6 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             let documented = [
                 // dbl: the CALL to the slow-path division (the Maxwell sm_61 tables carry no CALL)
                 "call_rel__RIR",
-                // warp_sum: the uniform-address RED ([UR4] - the sequence lowering is the next
-                // RED work; the register-address RED of histo translates, see the rule test below)
-                "red_uniform__RaRZ",
                 // block_sum: the shared-memory store
                 "sts__sImmOffset",
                 // mathk: the 64-bit immediate multiply
@@ -1732,10 +1729,36 @@ fn the_float_red_rule_moves_the_size_the_native_anchor_carries() {
     ));
 }
 
-/// The uniform-address RED (warp_sum's corpus form, `[UR4]`): Pascal has no uniform registers,
-/// and a rule that drops the uniform address reduces at R0 - the class refuses, honestly.
+/// The uniform-address RED (warp_sum's corpus form, `[UR4]`, float atomicAdd): the sequence
+/// lowering applies the register-address sibling rule to the uniform record - the two classes
+/// carry value/op/size/E at the same record positions (checked field by field) - and the
+/// address slot is overwritten with the UR homes' pool pair. The earlier rule for this class
+/// dropped the uniform address entirely: the produced word reduced at R0 while refusing
+/// nothing. The test pins the rule's share: the value R4, the float size, and the address
+/// landing where the pair register is put.
 #[test]
-fn the_uniform_address_red_refuses() {
+fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
+    // warp_sum's corpus record: RED.E.ADD.F32.FTZ.RN.STRONG.GPU [UR4], R4 (nvdisasm)
+    let record: u128 = 0x000fe2000c11470400000004ff00798e;
+    let rule_idx =
+        crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the red__RaNonRZ -> RED rule is pre-computed");
+    let rule_word = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
+        crate::rule::Applied::Word(w) => w,
+        other => panic!("the sibling rule did not apply to the uniform record: {:?}", other),
+    };
+    // the value R4 at [32-39] rides to the Maxwell value slot [0-7]
+    assert_eq!(rule_word & 0xff, 4, "the value slot does not carry R4");
+    // the float size rides (RedSize [20-22] = 3, the native anchor's encoding)
+    assert_eq!((rule_word >> 20) & 7, 3, "RedSize does not carry the float type");
+    // the address slot is overwritten with the pair register (field id 2, bits [8-15])
+    let out = crate::field::put61(2, rule_word, 0x30) as u64;
+    assert_eq!(
+        (out >> 8) & 0xff,
+        0x30,
+        "the address slot does not carry the pair register"
+    );
+    // the RED refuses when the rule is absent (the absolute-form and the uniform pairs
+    // without a rule must never come back as silently-dropped-address rules)
     assert!(crate::rule::find_rule_61("red_uniform__RaRZ", "I_RED").is_none());
     assert!(crate::rule::find_rule_61("red__RaRZ", "I_RED").is_none());
 }

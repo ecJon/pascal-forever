@@ -270,30 +270,32 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let w = super::pascal::lower_bsync();
             return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
         }
-        // The uniform-addressed RED: the word decodes as red__RaRZ (the RZ-offset form)
-        // while the address actually lives in the uniform-register pair URn:URn+1 - the bits
-        // sit at [64-69] of the 88-bit record, which the red__RaRZ class does not declare.
-        // The lowering: the pair moves into two adjacent pool registers (the Maxwell RED
-        // reads the 64-bit address from the register pair [Ra:Ra+1]), and the I_RED rule
-        // word carries the address slot. The offset (the observed words carry 0) refuses.
-        if name == "red__RaRZ" || name == "red_uniform__RaRZ" {
-            // the class that declares Ra_URc exposes it as an operand; the RZ-offset form
-            // does not, the bits read raw from the record either way
+        // The uniform-addressed RED: the word decodes as red_uniform__RaRZ (warp_sum's
+        // `[UR4], R4`, nvdisasm) while the address lives in the uniform-register pair
+        // URn:URn+1 - the bits sit at [64-69] of the 88-bit record. Pascal has no uniform
+        // registers; the lowering is the native Maxwell pairing (the native build of the
+        // same source: the pair in two adjacent registers, then the register-address RED -
+        // `MOV R2, c[..]; MOV R3, c[..]; RED.E.ADD.F32.FTZ.RN [R2], R7`): the UR homes move
+        // into an adjacent pool pair (the RED reads the 64-bit address from [Ra:Ra+1], and
+        // two unrelated homes need not be adjacent), and the red__RaNonRZ -> RED rule
+        // carries the value, the op, the size and the predicate - the two source classes
+        // name those fields at the same record positions (checked field by field), the
+        // address slot is overwritten with the pair. The offset (the observed words carry
+        // 0) refuses.
+        if name == "red_uniform__RaRZ" {
             let urc = d
                 .op(crate::generated::fields::OP_RA_URC)
                 .unwrap_or(((d.word >> 64) & 0x3f) as u32); // the Ra_URc bits [64-69]
             let offset = d.op_or(OP_RA_OFFSET, 0);
             if offset != 0 {
                 return Err(Refused(
-                    "the uniform-addressed RED with a non-zero offset: the sequence needs the                      offset add first"
-                        .into(),
+                    "the uniform-addressed RED with a non-zero offset: the sequence needs the offset add first".into(),
                 ));
             }
             let r_lo = ctx.r(urc)?;
             let r_hi = ctx.r(urc + 1)?;
             let pg = d.op_or(OP_PG, 7);
             let pair = ctx.pool(2)?;
-            let rd = d.op_or(OP_RD, 255);
             // the address pair copies: IADD3 pair, r_lo, RZ, RZ (the register IADD3 the
             // iadd_test native word verified: base 0x5cc, Pg at [16-18], Rb [20-27], Rc [39-46])
             let iadd3 = |rd: u32, ra: u32| -> u64 {
@@ -305,14 +307,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     | (255 << 39)
             };
             let mut words = vec![iadd3(pair, r_lo), iadd3(pair + 1, r_hi)];
-            // the I_RED rule word, the address slot [8-15] = the pair's first register
-            let rule_idx = rule::find_rule_61(d.name, "I_RED")
-                .ok_or_else(|| Refused(format!("no rule from {} to I_RED on the Pascal target", d.name)))?;
+            // the rule of the register-address sibling: it moves every field the two
+            // classes share and pins the size to the anchored values
+            let rule_idx = rule::find_rule_61("red__RaNonRZ", "RED")
+                .ok_or_else(|| Refused("the red__RaNonRZ -> RED rule is missing".into()))?;
             let out = match rule::apply_61(rule_idx, d.word, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
                 rule::Applied::Word(word) => word,
                 rule::Applied::NotAllowed => {
                     return Err(Refused(
-                        "the RED carries a value the sm_61 encoding does not have".into(),
+                        "the RED carries a size or op the sm_61 anchors do not have".into(),
                     ));
                 }
                 rule::Applied::NoRegister(u) => return Err(super::context::no_register(u)),
@@ -323,7 +326,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             words.push(out);
             return Ok(words
                 .into_iter()
-                .map(|word| Item::new(word as u128, i, "red-uniform->I_RED+pair", true))
+                .map(|word| Item::new(word as u128, i, "red-uniform->RED+pair", true))
                 .collect());
         }
         // The Turing barrier-state clear before the strong atomics: the native Maxwell
