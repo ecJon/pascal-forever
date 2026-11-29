@@ -137,6 +137,13 @@
 - **I_RED 类表格 bug（定位，待修）**：native 锚 `RED.E.ADD [R4], R6` = 0xebf9000000070406 在 Rust sm61 解码器中失败——analyze_class_decode 的输出正确（domain fid=1 含 PT=7、fid=2 全 0..255），但生成的 SM61_DOMAIN_CHECKS 在 I_RED 的 (dco=2499) 处切片错位（读到别的类的 fid/did）——emit_classes 的 dc 偏移计算与实际发射顺序存在错位（下一轮的精确调试）。
 - 587 测试全绿（warp_sum 停在 RED 词的解码拒绝上，钉住）。
 
+## G1 第十轮：RED 规则回退（字段角色互换——拒绝优于错译）
+
+- red_uniform→I_RED 规则预计算后的实测：生成词把**地址放进 Maxwell 的值槽、值放进地址槽**（nvdisasm 判读 `[R0], R4`，正确应为 `[R4], R7`——native2 锚 `RED.E.ADD [R2], R4` = 0xebf9000000000204 确立 Maxwell RED 的槽位：**值在 [0-7]、地址在 [16-23]**，与 Turing 相反）。生成器的 I_RED 字段对应把两槽接反——**静默错译风险，规则已回退为拒绝**（AGENTS.md：拒绝优于错译）。
+- 另定位解码歧义：SM61 表中 `RED` 与 `I_RED` 两个非 alternate 类都接受同一词（生成器对 I_RED 的 RedOp 表查找失败被静默跳过，丢失了区分约束）——Rust 解码器的"恰一匹配"拒绝。两者需一并修复（槽位对应 + 歧义消除），下一轮。
+- 附带产出（本轮有效）：ULDC Pascal 路径、step-6 门控、apply_61 调度位修正、SM61_OP_TYPES/重定位贯通、stock u128 截断回归修复——全部保留。
+- 587 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**
