@@ -517,15 +517,18 @@ pub(super) fn translate_function(
         }
     }
 
-    // Decode all items as sm_70
+    // Decode all items as the target's words (sm_70, or sm_61 on the Pascal target,
+    // whose words are Maxwell machine code)
     for item in &mut items {
+        item.target_sm = target_sm;
         item.d = Some(match ctx.dec70.decode(item.word) {
             Some(d) => d,
             None => {
                 return Err(Refused(format!(
-                    "the translation of the instruction at 0x{:x} ({}) is not an sm_70 instruction: {:032x}",
+                    "the translation of the instruction at 0x{:x} ({}) is not an sm_{} instruction: {:032x}",
                     16 * item.origin,
                     fd.src[item.origin].name,
+                    target_sm,
                     item.word
                 )));
             }
@@ -631,6 +634,10 @@ pub(super) fn follow(fd: &FuncData, tr: &TransResult, list: &[Relocation]) -> Re
             became.entry(item.origin).or_default().push(k);
         }
     }
+    // The Pascal target's stream is 32-byte blocks of one control word and three
+    // 8-byte slots: an instruction of item `k` sits at its slot offset, and a
+    // relocation that pointed into the record's control half has no place there.
+    let pascal = tr.items.first().is_some_and(|item| item.target_sm == 61);
     let mut moved = Vec::with_capacity(list.len());
     for r in list {
         let origin = (r.offset / 16) as usize;
@@ -646,7 +653,16 @@ pub(super) fn follow(fd: &FuncData, tr: &TransResult, list: &[Relocation]) -> Re
                     && source.name == "umov__UI"
                     && item.d.as_ref().is_some_and(|d| d.name == "mov__RuIR_RI")
                     && (item.word >> 32) as u32 == (source.word >> 32) as u32;
-                (as_it_was || half_of_an_address).then_some(16 * k as u64 + r.offset % 16)
+                let place = if pascal {
+                    let in_record = r.offset % 16;
+                    if in_record >= 8 {
+                        return Err(Refused("a relocation on the control half of an sm_61 record".into()));
+                    }
+                    super::finish::slot_offset(k) + in_record
+                } else {
+                    16 * k as u64 + r.offset % 16
+                };
+                (as_it_was || half_of_an_address).then_some(place)
             }
             _ => None,
         };

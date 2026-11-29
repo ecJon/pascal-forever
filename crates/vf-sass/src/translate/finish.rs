@@ -1,10 +1,20 @@
 //! Finish: resolve branch targets and produce the final code bytes, once every
 //! item has its word and its stall.
+//!
+//! For the Volta target (sm_70) the code is one 16-byte record per item, the
+//! control bits in the record's upper half. For the Pascal target (sm_61) the
+//! emitter below packs the same items into the native sm_61 stream instead:
+//! 32-byte blocks of one 64-bit control word and three 8-byte instruction
+//! slots, the control word built here from the dependency structure (the
+//! Volta control bits of the items are another architecture's and are not
+//! carried over). `reference/control61.py` states the layout and asserts it
+//! against the native anchors; its findings are what this emitter follows.
 
 use std::collections::HashMap;
 
 use crate::decode::Decoder;
 use crate::field;
+use crate::generated::pascal::SM61_OP_NAMES;
 
 use super::util::{find_relative, put_operand_by_class};
 use super::{Item, Refused};
@@ -16,7 +26,7 @@ use crate::decode::Decoded;
 pub(super) type Finished = (Vec<u8>, HashMap<u64, u64>, u32);
 
 pub(super) fn finish(
-    items: &mut [Item],
+    items: &mut Vec<Item>,
     src: &[Decoded],
     next_register: u32,
     dec70: &mut Decoder,
@@ -30,6 +40,10 @@ pub(super) fn finish(
                     .ok_or_else(|| Refused("inserted NOP is not a valid sm_70 instruction".into()))?,
             );
         }
+    }
+
+    if dec70.sm() == 61 {
+        return finish61(items, src, next_register, dec70);
     }
 
     let mut new_of: HashMap<u64, u64> = HashMap::new();
@@ -51,12 +65,7 @@ pub(super) fn finish(
             };
             let new_target = new_of[&target];
             let new_offset = (new_target as i64 - 16 * k as i64 - 16).div_euclid(scale as i64);
-            // the Pascal target's field ids index the SM61 field tables (width61/put61)
-            let (width, put) = if dec70.sm() == 61 {
-                (field::width61(rel_fid), field::put61 as fn(u16, u128, u64) -> u128)
-            } else {
-                (field::width(rel_fid), field::put as fn(u16, u128, u64) -> u128)
-            };
+            let (width, put) = (field::width(rel_fid), field::put as fn(u16, u128, u64) -> u128);
             let mask = (1u64 << width) - 1;
             item.word = put(rel_fid, item.word, (new_offset as u64) & mask);
         }
@@ -78,4 +87,1285 @@ pub(super) fn finish(
     let count = next_register + 2;
 
     Ok((code, new_of, count))
+}
+
+// ---- The sm_61 emitter ----
+
+// The layout (reference/control61.py, asserted against the native anchors): a .text
+// section is 32-byte blocks; block b holds one 64-bit control word and the three
+// instruction slots at 8, 16 and 24. Slot k of the function sits at byte
+// 32*(k/3) + 8*(k%3 + 1). The control word packs three 21-bit groups, group k
+// governing the slot at 8*(k+1):
+//   bits  0.. 4  u         0 only on padding NOPs; 1..15 stall cycles; 16 a dual-issue
+//                        pair's first half (this emitter writes no pairs: issuing in
+//                        sequence is always right, pairing is a speed choice whose
+//                        shape the corpus does not fix for translated code); 17..31
+//                        end-of-group codes, written here for the families the native
+//                        anchors carry them for
+//   bits  5.. 7  write_sb  7 = none, else the scoreboard (0..5) the result is
+//                        announced on
+//   bits  8..10  read_sb   7 = none, else where "operand read complete" is announced
+//   bits 11..16  wait      bit b = wait scoreboard b before issuing
+//   bits 17..19  reuse     register-forwarding hints; this emitter writes none (none
+//                        is what the words are without them)
+//   bit  20      coupled; bit 63 of the word: always clear in native code.
+// Branches: target = pc + 8 + sImm, sImm the signed byte distance of the Imm24
+// field [20..43] (a multiple of 8, as every slot is 8 bytes; 66 branch samples of
+// control61.py --selftest agree).
+
+/// The padding NOP of the sm_61 stream, with u = 0 (saxpy61 block 0x1f8 slot 3;
+/// the same word fills every short block of the anchors).
+pub(crate) const NOP61: u128 = 0x50b0000000070f00;
+
+/// The plain EXIT of the corpus (saxpy61 at 0xf0: `EXIT` = 0xe30000000007000f),
+/// for the body of a refused function of the Pascal target.
+pub(crate) const EXIT61: u64 = 0xe30000000007000f;
+
+/// Byte offset of the slot of item `k`.
+pub(crate) fn slot_offset(k: usize) -> u64 {
+    (32 * (k / 3) + 8 * (k % 3 + 1)) as u64
+}
+
+/// The 21-bit group the control word carries for one slot. Scoreboards 4 and 6
+/// are never written and wait bit 4 is never set: native code never does (520
+/// blocks of the anchors), and the emitter allocates none.
+pub(crate) fn group61(u: u32, write_sb: u32, read_sb: u32, wait: u32) -> u64 {
+    debug_assert!(u <= 31 && write_sb <= 7 && read_sb <= 7 && wait <= 63);
+    debug_assert_ne!(write_sb, 4);
+    debug_assert_ne!(write_sb, 6);
+    debug_assert_ne!(read_sb, 4);
+    debug_assert_ne!(read_sb, 6);
+    debug_assert_eq!(wait & (1 << 4), 0);
+    (u as u64 & 31) | ((write_sb as u64 & 7) << 5) | ((read_sb as u64 & 7) << 8) | ((wait as u64 & 63) << 11)
+}
+
+/// (u, write_sb, read_sb, wait) of the control word's group `k`: the inverse of
+/// `group61`, for the block builder's packing check and the tests that decode a
+/// stream back into its fields.
+pub(crate) fn group_of(ctrl: u64, k: usize) -> (u32, u32, u32, u32) {
+    let g = (ctrl >> (21 * k)) & ((1 << 21) - 1);
+    (
+        (g & 31) as u32,
+        ((g >> 5) & 7) as u32,
+        ((g >> 8) & 7) as u32,
+        ((g >> 11) & 63) as u32,
+    )
+}
+
+/// The control word of one block from its three groups. Bits 20 and 63 stay clear.
+pub(crate) fn control_word61(groups: [u64; 3]) -> u64 {
+    groups[0] | (groups[1] << 21) | (groups[2] << 42)
+}
+
+/// The group fields of a padding NOP: u = 0, no boards, no wait
+/// (saxpy61's short blocks, and the NOP fills of block_sum61 at 0x160..).
+pub(crate) fn padding_group() -> u64 {
+    group61(0, 7, 7, 0)
+}
+
+// ---- What an sm_61 instruction reads and writes ----
+//
+// The SM61 tables carry no reads/writes data (`decode_sm61`), so the emitter takes
+// them from the operands: the register and predicate names of `SM61_OP_NAMES`. The
+// test `every_operand_name_of_the_stream_is_classified` holds this table against
+// every name that occurs on a translated word.
+
+fn nid61(name: &str) -> u16 {
+    SM61_OP_NAMES
+        .iter()
+        .position(|&n| n == name)
+        .unwrap_or_else(|| panic!("SM61_OP_NAMES has no {name}")) as u16
+}
+
+/// The register and predicate operands by the first two letters of their names:
+/// reads are the sources Ra, Rb, Rc (with their modifier forms, `Ra@negate`,
+/// `Rb@absolute`, `Rc@invert`, and the RZ alias `Register@RZ` the RED forms take)
+/// and the guards Pa, Pg, Ps; writes are Rd and the guards' Pd/nPd. The names that
+/// share the letters but name fields (`Round1`, `PO`, `PNWord`) and the constant
+/// `Predicate@PT` match none of these two-letter prefixes.
+fn reads_reg61(name: &str) -> bool {
+    name.starts_with("Ra") || name.starts_with("Rb") || name.starts_with("Rc") || name == "Register@RZ"
+}
+fn reads_pred61(name: &str) -> bool {
+    name.starts_with("Pa") || name.starts_with("Pg") || name.starts_with("Ps")
+}
+fn writes_reg61(name: &str) -> bool {
+    name.starts_with("Rd")
+}
+fn writes_pred61(name: &str) -> bool {
+    name == "Pd" || name == "nPd"
+}
+
+/// An XMAD operand in the high half of a register: the `.H1` forms encode the
+/// register with 16 added (DECISIONS-413, the XMAD chain: "`.H1` 后缀 = 操作数高
+/// 16 位,寄存器位 +16 编码差"). A high-half read of R n reads what a write of
+/// R n wrote, so the emitter tracks that name for it as well.
+fn fold_half(mnemonic: &str, reg: u32) -> Option<u32> {
+    (mnemonic.starts_with("XMAD") && (16..32).contains(&reg)).then(|| reg - 16)
+}
+
+/// What an emitted word reads and writes, as (letter, register) lists with letters
+/// 'R' and 'P'.
+type Hands = (Vec<(u8, u32)>, Vec<(u8, u32)>);
+
+/// The reads and writes of an emitted word. RZ (255) and PT (7) are constants and
+/// name nothing.
+pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[(u8, u32)]) -> Hands {
+    let mut reads: Vec<(u8, u32)> = Vec::new();
+    let mut writes: Vec<(u8, u32)> = Vec::new();
+    let push = |list: &mut Vec<(u8, u32)>, letter: u8, reg: u32| {
+        let constant = (letter == b'R' && reg == 255) || (letter == b'P' && reg == 7);
+        if !constant && !list.contains(&(letter, reg)) {
+            list.push((letter, reg));
+        }
+    };
+    for &(name_id, value) in &d.ops {
+        let name = SM61_OP_NAMES[name_id as usize];
+        if reads_reg61(name) {
+            push(&mut reads, b'R', value);
+            if let Some(half) = fold_half(d.mnemonic, value) {
+                push(&mut reads, b'R', half);
+            }
+        } else if reads_pred61(name) {
+            push(&mut reads, b'P', value);
+        } else if writes_reg61(name) {
+            push(&mut writes, b'R', value);
+        } else if writes_pred61(name) {
+            push(&mut writes, b'P', value);
+        }
+    }
+    for &(letter, register, _) in more_reads {
+        push(&mut reads, letter, register);
+    }
+    for &(letter, register) in more_writes {
+        push(&mut writes, letter, register);
+    }
+    (reads, writes)
+}
+
+// ---- The control values of one group ----
+//
+// Everything here is calibrated on the native anchors (`~/code/pascal-forever-anchors`,
+// the 31 cubins reference/control61.py --selftest reads), each value with its source.
+
+/// The end-of-group code of a guarded branch or exit is 29, of an unguarded one 31:
+/// every EXIT and BRA of the anchors follows this (`saxpy61`: @P0 EXIT u=29 at 0x58,
+/// plain EXIT u=31 at 0xf0, BRA u=31 at 0xf8; `block_sum61`: @!P1 BRA u=29 at 0xd8,
+/// @P2 BRA u=29 at 0x158, plain BRA u=31 at 0x1f0; the one exception is a guarded
+/// BRA u=22 in `mathk61`).
+fn guarded61(d: &Decoded) -> bool {
+    // The guard rides Pg (PT = 7 when there is none) and the negated form Pg@not,
+    // whose 0 is the disabled form: the native @!P1 BRA of block_sum61 0xd8
+    // carries Pg = 1 and Pg@not = 1, the translation's bra rule words carry
+    // Pg = 7 with the predicate in Pg@not (an anomaly of the rule reported, not
+    // the emitter's), so both fields are read.
+    let (pg, pg_not) = (nid61("Pg"), nid61("Pg@not"));
+    let mut guarded = false;
+    for &(name_id, value) in &d.ops {
+        if name_id == pg {
+            guarded |= value != 7;
+        } else if name_id == pg_not {
+            guarded |= value != 0;
+        }
+    }
+    guarded
+}
+
+/// u = the end-of-group code of the families the anchors always carry one for, or
+/// None for the instructions whose u is a stall count. Sources, per line:
+/// - EXIT/BRA/RET: 29 guarded, 31 not (the anchors above; RET's one sample, in
+///   `dbl61`, is the unguarded 31).
+/// - BRK/SYNC/CAL: 29 (`block_sum61` BRK u=29; `dbl61` SYNC u=29 when unguarded and
+///   CAL u=29; SYNC's one guarded sample is 30, a single word).
+/// - SSY: 17 (`dbl61` and `block_sum61`, 17 both times); PBK: 15 (`dbl61`).
+/// - BAR: 31 (`block_sum61` BAR.SYNC u=31 both times); MEMBAR: 21 (both times).
+/// - S2R: 17 (`saxpy61` S2R u=17 at 0x10; the anchors' other S2R codes are 22 and
+///   31, the rest of the unestablished 17..31 band).
+/// - SHFL: 31 (all five samples, `warp_sum61` and `block_sum61`).
+/// - the loads and stores, MUFU and the conversions: 17 (LDG 17 in `saxpy61` at
+///   0xb0, LDS 17 in `block_sum61` at 0x1a8, STS 17 at 0xb8, STG 17 at 0x1c8, RED
+///   17 in `histo61`; MUFU/F2F/F2I/I2F/I2I all sample 17 among their codes).
+fn control_u61(d: &Decoded) -> Option<u32> {
+    Some(match d.mnemonic {
+        "EXIT" | "BRA" | "RET" => {
+            if guarded61(d) {
+                29
+            } else {
+                31
+            }
+        }
+        "BRK" | "SYNC" | "CAL" => 29,
+        "SSY" => 17,
+        "PBK" => 15,
+        "BAR" => 31,
+        "MEMBAR" => 21,
+        "S2R" => 17,
+        "SHFL" => 31,
+        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" => 17,
+        _ => return None,
+    })
+}
+
+/// Which writers announce a scoreboard, and where. Sources: the writers the native
+/// anchors announce on, with no exception in 1560 slots (reference/control61.py),
+/// and none of the others ever do, so the emitter follows the native set rather
+/// than announcing more:
+/// - loads (LDG, LDS, LDL and the atomics, which write their old value):
+///   scoreboard 5, the convention of the anchors ("loads conventionally 5";
+///   `saxpy61` LDG w5 at 0xb0, `block_sum61` LDG w5 at 0x90; the analysis recorded
+///   up to six outstanding announcements on 5). A wait releases the board whole
+///   (the hardware counts the announcements down), so a later reader of a second
+///   announcement needs no wait of its own.
+/// - S2R: 0 then 1 (`saxpy61` S2R w0 at 0x10 and w1 at 0x18; `block_sum61` the
+///   same), rotating through 0..3.
+/// - MUFU, the conversions, SHFL and the double-precision arithmetic: the lowest
+///   free of 0, 1, 2, 3, 5 (native MUFU w0/w1/w3, DADD w0, SHFL w0/w1).
+///
+/// Scoreboards 4 and 6 are never allocated: native code never writes them, and
+/// wait bit 4 is never set.
+#[derive(Clone, Copy, PartialEq)]
+enum Announces61 {
+    Loads,
+    S2R,
+    Lowest,
+}
+
+fn announces61(d: &Decoded) -> Option<Announces61> {
+    Some(match d.mnemonic {
+        "LDG" | "LDS" | "LDL" => Announces61::Loads,
+        _ if d.mnemonic.starts_with("ATOM") => Announces61::Loads,
+        "S2R" => Announces61::S2R,
+        "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" | "SHFL" | "DADD" | "DMUL" | "DFMA" | "DSETP" => Announces61::Lowest,
+        _ => return None,
+    })
+}
+
+/// The stall floor of a writer whose family the native anchors never announce: the
+/// smallest u any distance-1 dependent pair of the anchors carries for the family,
+/// taken as the family maximum so that no reader family is served too early (the
+/// reader families differ: SHL->STG u=2 but SHL->STS u=11 in `block_sum61`).
+/// Extracted over all 31 anchors, every distance-1 dependent pair with sub-16 u:
+/// - the predicate setters: 13 (ISETP->BRA 13 three times, ISETP->FFMA/ISCADD/
+///   LOP32I/SHR/SYNC 13, FSETP->BRA/BRK/FADD/FFMA/FSETP/MOV32I 13, PSETP->IADD32I
+///   13; "ISETP-before-branch u=13", the control-word analysis).
+/// - LOP: 13 (LOP->MOV 13; LOP32I->LOP32I/SHF sampled 6, which 13 covers).
+/// - everything else that writes and does not announce: 6 (FFMA->FFMA 6 six times,
+///   FADD->FFMA 6, XMAD->XMAD 6, LEA->IADD 6, LOP32I->SHF 6; the pairs the anchors
+///   cover with 2 are store readers, and 6 is above every minimum of their writer
+///   families).
+fn stall_floor61(d: &Decoded) -> u32 {
+    let m = d.mnemonic;
+    if (m.ends_with("SETP") && !m.starts_with('D')) || m.starts_with("LOP") {
+        13
+    } else {
+        6
+    }
+}
+
+/// What the emitter decided for one item.
+struct Prepared {
+    /// The scoreboard its result is announced on, if its family announces.
+    write_board: Option<u32>,
+    /// The scoreboard it says "operand read complete" on (`late` items: an
+    /// instruction of the program made to say when it has read; the native late
+    /// readers carry a read scoreboard the same way, LDG r0 in the anchors).
+    read_board: Option<u32>,
+    /// The wait mask of its group.
+    wait: u32,
+    /// The u of its group.
+    u: u32,
+}
+
+/// A writer that announces nothing, whose result a reader may still reach:
+/// which registers, how many cycles of its floor the stalls still owe, who wrote
+/// (mnemonic) and where (offset, for the refusal's message).
+type Pending = (Vec<(u8, u32)>, i32, String, u64);
+
+/// One scoreboard free again: a wait releases the board whole (the hardware
+/// counts the announcements on it down to zero), so every announcement on it has
+/// arrived and its later readers are safe without a wait.
+fn release(board: u32, busy: &mut [bool; 8], outstanding: &mut Vec<u32>) {
+    busy[board as usize] = false;
+    outstanding.retain(|&b| b != board);
+}
+
+/// A NOP whose group waits every outstanding scoreboard: the boards all free and
+/// the stream goes on. The item goes in before item `k` (and its record with the
+/// others), so the current item shifts one slot down.
+fn insert_drain61(
+    items: &mut Vec<Item>,
+    k: usize,
+    busy: &mut [bool; 8],
+    outstanding: &mut Vec<u32>,
+    prepared: &mut Vec<Prepared>,
+    dec61: &mut Decoder,
+    pending: &mut [Pending],
+) {
+    let mut wait = 0u32;
+    for board in outstanding.drain(..) {
+        wait |= 1 << board;
+        busy[board as usize] = false;
+    }
+    let origin = items[k].origin;
+    let mut item = Item::new(NOP61, origin, "wait", true);
+    item.d = Some(dec61.decode(NOP61).expect("the sm_61 padding NOP decodes"));
+    items.insert(k, item);
+    for entry in pending.iter_mut() {
+        entry.1 -= 1; // the drain's own stall is a cycle of distance too
+    }
+    prepared.push(Prepared {
+        write_board: None,
+        read_board: None,
+        wait,
+        u: 1,
+    });
+}
+
+/// The emitter's pass over the items: scoreboard allocation, wait masks, the stall
+/// floor, and drain NOPs where the five scoreboards of {0, 1, 2, 3, 5} are all
+/// waiting for a consumer. Scoreboards 4 and 6 are never allocated, so wait bit 4
+/// is never set.
+fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Result<Vec<Prepared>, Refused> {
+    let mut prepared: Vec<Prepared> = Vec::new();
+    // busy[b]: the scoreboard b holds an announcement no one has waited yet.
+    let mut busy = [false; 8];
+    let mut outstanding: Vec<u32> = Vec::new();
+    // The item each register was last written by (indices are of `prepared`).
+    let mut last_writer: HashMap<(u8, u32), usize> = HashMap::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    // The item whose announcements the next one waits whole (`then`/`also`/`says`:
+    // the borrowed-register structure the Volta stream carried in its own bits).
+    let mut force_next: Option<usize> = None;
+    let mut s2r_turn = 0usize;
+
+    let mut k = 0;
+    while k < items.len() {
+        let d = items[k].d.clone().unwrap();
+        let (reads, writes) = hands61(&d, &items[k].more_reads, &items[k].more_writes);
+        let mut wait = 0u32;
+
+        // The announcements of the item before, whole, when the Volta stream said
+        // the next instruction waits them (`then`: a read the instruction made
+        // public; `also`: results written into borrowed registers).
+        if let Some(j) = force_next.take() {
+            for board in [prepared[j].write_board, prepared[j].read_board].into_iter().flatten() {
+                if busy[board as usize] {
+                    wait |= 1 << board;
+                    release(board, &mut busy, &mut outstanding);
+                }
+            }
+        }
+
+        // The announced results this instruction reads: wait each board once.
+        for key in &reads {
+            if let Some(&wi) = last_writer.get(key)
+                && let Some(board) = prepared[wi].write_board
+                && busy[board as usize]
+            {
+                wait |= 1 << board;
+                release(board, &mut busy, &mut outstanding);
+            }
+        }
+
+        // A reader of a result that announces nothing: the floor must be covered
+        // by the stalls since the writer. What is missing is raised on the items
+        // between, which is always safe; where they cannot take it, the function
+        // is refused rather than issued short.
+        for key in &reads {
+            let owing: Vec<usize> = pending
+                .iter()
+                .enumerate()
+                .filter(|(_, (regs, left, _, _))| *left > 0 && regs.contains(key))
+                .map(|(i, _)| i)
+                .collect();
+            for i in owing {
+                let mut left = pending[i].1;
+                let (who, at) = (pending[i].2.clone(), pending[i].3);
+                let mut j = k;
+                while left > 0 && j > 0 {
+                    j -= 1;
+                    let take = (15 - prepared[j].u).min(left as u32);
+                    prepared[j].u += take;
+                    let take = take as i32;
+                    left -= take;
+                    for entry in pending.iter_mut() {
+                        entry.1 -= take;
+                    }
+                }
+                if left > 0 {
+                    return Err(Refused(format!(
+                        "the {} at 0x{:x} reads what the {} at 0x{:x} wrote with {} cycles of the sm_61 stall floor still owed, and nothing between can stall further: the native streams carry such a dependency on end-of-group codes whose parameters are not established",
+                        d.mnemonic,
+                        16 * items[k].origin,
+                        who,
+                        at,
+                        left
+                    )));
+                }
+                pending[i].1 = 0;
+            }
+        }
+
+        // u: the end-of-group code of the family, or the stall: what the schedule
+        // left, and what the source record had (a run of items of one source
+        // instruction shares its stall, on the run's last item). The Volta pair
+        // bit is dropped: this emitter writes no dual-issue pairs.
+        let family_u = control_u61(&d);
+        let next_consumes = items.get(k + 1).is_some_and(|next| {
+            let nd = next.d.clone().unwrap();
+            let (next_reads, _) = hands61(&nd, &next.more_reads, &next.more_writes);
+            next_reads.iter().any(|r| writes.contains(r))
+        });
+        let run_ends = items.get(k + 1).is_none_or(|next| next.origin != items[k].origin)
+            && !super::AROUND.contains(&items[k].what);
+        let origin_stall = if run_ends {
+            src.get(items[k].origin).map_or(0, |s| super::stall_of(s.word)) & 15
+        } else {
+            0
+        };
+        let base = super::stall_of(items[k].word).max(origin_stall).clamp(1, 15);
+        let u = family_u.unwrap_or(if next_consumes {
+            base.max(stall_floor61(&d))
+        } else {
+            base
+        });
+
+        // The board of its result, when its family announces. Where the wanted
+        // boards are all busy, a drain NOP waits them and the allocation starts
+        // over; loads stack on 5 all the same, as the native streams do.
+        let mut write_board = None;
+        if !writes.is_empty()
+            && let Some(kind) = announces61(&d)
+        {
+            let wanted: &[u32] = match kind {
+                Announces61::Loads => &[5],
+                Announces61::S2R => {
+                    let board = [0u32, 1, 2, 3][s2r_turn % 4];
+                    s2r_turn += 1;
+                    &[board, 5]
+                }
+                Announces61::Lowest => &[0, 1, 2, 3, 5],
+            };
+            write_board = wanted
+                .iter()
+                .copied()
+                .find(|b| !busy[*b as usize])
+                .or_else(|| (kind == Announces61::Loads).then_some(5))
+                .or_else(|| {
+                    insert_drain61(
+                        items,
+                        k,
+                        &mut busy,
+                        &mut outstanding,
+                        &mut prepared,
+                        dec61,
+                        &mut pending,
+                    );
+                    Some(5)
+                });
+            let board = write_board.unwrap();
+            busy[board as usize] = true;
+            outstanding.push(board);
+        }
+
+        // The says announcement ("when it has read"): its own board.
+        let mut read_board = None;
+        if items[k].says {
+            let board = [0u32, 1, 2, 3, 5].into_iter().find(|b| !busy[*b as usize]);
+            let board = match board {
+                Some(b) => b,
+                None => {
+                    insert_drain61(
+                        items,
+                        k,
+                        &mut busy,
+                        &mut outstanding,
+                        &mut prepared,
+                        dec61,
+                        &mut pending,
+                    );
+                    5
+                }
+            };
+            busy[board as usize] = true;
+            outstanding.push(board);
+            read_board = Some(board);
+        }
+
+        // Time passes: what future readers still owe of each stall-floor writer
+        // shrinks by u; a new write supersedes the old value.
+        for entry in pending.iter_mut() {
+            entry.1 -= u as i32;
+        }
+        pending.retain(|(regs, left, _, _)| *left > 0 && !regs.iter().any(|r| writes.contains(r)));
+        if write_board.is_none() && !writes.is_empty() {
+            let left = stall_floor61(&d) as i32 - u as i32;
+            if left > 0 {
+                pending.push((
+                    writes.clone(),
+                    left,
+                    d.mnemonic.to_string(),
+                    16 * items[k].origin as u64,
+                ));
+            }
+        }
+        for key in &writes {
+            last_writer.insert(*key, prepared.len());
+        }
+
+        // Whose result the next instruction is made to wait whole.
+        if items[k].then.is_some() || !items[k].also.is_empty() || items[k].says {
+            force_next = Some(prepared.len());
+        }
+
+        prepared.push(Prepared {
+            write_board,
+            read_board,
+            wait,
+            u,
+        });
+        k += 1;
+    }
+    Ok(prepared)
+}
+
+/// The finish of the Pascal target: the items as the native sm_61 stream.
+fn finish61(
+    items: &mut Vec<Item>,
+    src: &[Decoded],
+    next_register: u32,
+    dec61: &mut Decoder,
+) -> Result<Finished, Refused> {
+    let prepared = prepare61(items, src, dec61)?;
+
+    // Where each old offset now is: the slot of the item, in the block stream.
+    let mut new_of: HashMap<u64, u64> = HashMap::new();
+    for (k, item) in items.iter().enumerate() {
+        if item.first {
+            new_of.insert(16 * item.origin as u64, slot_offset(k));
+        }
+    }
+    new_of.insert(16 * src.len() as u64, slot_offset(items.len()));
+
+    // Branches: target = pc + 8 + sImm, with sImm the signed byte distance of the
+    // field (the native word counts bytes; every slot is 8 bytes, so the distance
+    // is a multiple of 8: saxpy61's epilogue BRA at 0xf8, which loops to itself,
+    // carries sImm = -8). The scale the sm_61 operand rows carry is 1: bytes.
+    for (k, item) in items.iter_mut().enumerate() {
+        let Some(d) = item.d.clone() else { continue };
+        if let Some(target) = item.target {
+            let Some((rel_fid, _)) = find_relative(&d, 61) else {
+                return Err(Refused(format!(
+                    "the translation of the branch at 0x{:x} has nowhere to say where it goes",
+                    slot_offset(k)
+                )));
+            };
+            let new_target = new_of[&target] as i64;
+            let new_offset = new_target - slot_offset(k) as i64 - 8;
+            if new_offset % 8 != 0 {
+                return Err(Refused(format!(
+                    "the branch at 0x{:x} targets 0x{:x}, which is not a whole slot away",
+                    slot_offset(k),
+                    new_target
+                )));
+            }
+            let width = field::width61(rel_fid);
+            let mask = (1u64 << width) - 1;
+            item.word = field::put61(rel_fid, item.word, (new_offset as u64) & mask);
+        }
+        if let Some(fix) = item.fix {
+            item.word = put_operand_by_class(d.name, item.word, "Sb", new_of[&fix], 61)?;
+        }
+        if dec61.decode(item.word).is_none() {
+            return Err(Refused(format!(
+                "after its operands were set, the instruction for 0x{:x} is not an sm_61 instruction",
+                slot_offset(k)
+            )));
+        }
+    }
+
+    // The blocks. A branch that targets the end of the function needs the slot
+    // past the last item to exist.
+    let needs_end_slot =
+        items.iter().any(|item| item.target == Some(16 * src.len() as u64)) && items.len().is_multiple_of(3);
+    let slots = items.len() + usize::from(needs_end_slot);
+    let blocks = slots.div_ceil(3);
+    let mut code = Vec::with_capacity(blocks * 32);
+    for b in 0..blocks {
+        let mut groups = [padding_group(), padding_group(), padding_group()];
+        for (j, group) in groups.iter_mut().enumerate() {
+            let k = 3 * b + j;
+            if k < items.len() {
+                let p = &prepared[k];
+                let write_sb = p.write_board.unwrap_or(7);
+                let read_sb = p.read_board.unwrap_or(7);
+                *group = group61(p.u, write_sb, read_sb, p.wait);
+                // the packing carries the fields whole: the group reads back the
+                // same, which is what a reader of the stream (and the tests) decode
+                debug_assert_eq!(group_of(*group, 0), (p.u, write_sb, read_sb, p.wait));
+            }
+        }
+        code.extend_from_slice(&control_word61(groups).to_le_bytes());
+        for j in 0..3 {
+            let k = 3 * b + j;
+            let word = if k < items.len() {
+                items[k].word as u64
+            } else {
+                NOP61 as u64
+            };
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+    }
+    let count = next_register + 2;
+
+    Ok((code, new_of, count))
+}
+
+// ---- The emitter's tests ----
+//
+// The native references are the anchor cubins (`~/code/pascal-forever-anchors`),
+// the words quoted here as control61.py --selftest asserts them; where the corpus
+// and a native anchor carry the same shape, the fields must be the same.
+
+#[cfg(test)]
+mod emit61_tests {
+    use super::*;
+    use crate::generated::pascal::{SM61_CLASSES, SM61_OPERANDS};
+
+    const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
+    const CORPUS_129: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin");
+
+    /// The group fields of one slot: (u, write_sb, read_sb, wait).
+    type GroupFields = (u32, u32, u32, u32);
+
+    /// The control word, the three slot words and their groups of one 32-byte block.
+    fn block_of(data: &[u8], b: usize) -> (u64, [u64; 3], [GroupFields; 3]) {
+        assert_eq!(
+            data.len() % 32,
+            0,
+            "a .text of {} bytes is not whole blocks",
+            data.len()
+        );
+        let at = b * 32;
+        let ctrl = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        let mut words = [0u64; 3];
+        let mut groups = [(0u32, 0u32, 0u32, 0u32); 3];
+        for j in 0..3 {
+            words[j] = u64::from_le_bytes(data[at + 8 + 8 * j..at + 16 + 8 * j].try_into().unwrap());
+            groups[j] = group_of(ctrl, j);
+        }
+        (ctrl, words, groups)
+    }
+
+    fn translate61(bytes: &[u8]) -> crate::translate::TranslateResult {
+        let opts = crate::translate::Options {
+            target_sm: 61,
+            ..crate::translate::Options::default()
+        };
+        crate::translate::translate_with_options(bytes, true, &opts).unwrap()
+    }
+
+    /// The items of one translated function, in stream order: (offset, word, decoded).
+    fn items_of(result: &crate::translate::TranslateResult, kernel: &str) -> Vec<(u64, u64, Decoded)> {
+        let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let si = elf
+            .section(&format!(".text.{kernel}"))
+            .unwrap_or_else(|| panic!("no .text.{kernel}"));
+        let data = &elf.sections[si].data;
+        let mut dec = Decoder::new(61);
+        let mut out = Vec::new();
+        for entry in result.map.as_ref().unwrap().iter().filter(|(name, ..)| name == kernel) {
+            let (off, _, what) = (entry.1, entry.2, &entry.3);
+            let word = u64::from_le_bytes(data[off as usize..off as usize + 8].try_into().unwrap());
+            let d = dec
+                .decode(word as u128)
+                .unwrap_or_else(|| panic!("the word at 0x{off:x} of {kernel} ({what}) is no sm_61 instruction"));
+            out.push((off, word, d));
+        }
+        out
+    }
+
+    /// The group fields of the item at `off`, read out of the section's bytes.
+    fn fields_of(result: &crate::translate::TranslateResult, kernel: &str, off: u64) -> (u32, u32, u32, u32) {
+        let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let si = elf.section(&format!(".text.{kernel}")).unwrap();
+        let data = &elf.sections[si].data;
+        let at = (off / 32 * 32) as usize;
+        let ctrl = u64::from_le_bytes(data[at..at + 8].try_into().unwrap());
+        group_of(ctrl, ((off % 32) / 8 - 1) as usize)
+    }
+
+    /// The field id of the operand `operand` of the sm_61 class `class`.
+    fn field61_fid(class: &str, operand: &str) -> u16 {
+        let nid = SM61_OP_NAMES.iter().position(|&n| n == operand).unwrap() as u16;
+        let cls = SM61_CLASSES
+            .iter()
+            .find(|c| c.0 == class)
+            .unwrap_or_else(|| panic!("no class {class}"));
+        for &(n, fid, _, _) in &SM61_OPERANDS[cls.9 as usize..(cls.9 + cls.10) as usize] {
+            if n == nid {
+                return fid;
+            }
+        }
+        panic!("class {class} has no operand {operand}");
+    }
+
+    /// The value of the sm_61 field `operand` of the class `class` in `word`.
+    fn field61(class: &str, operand: &str, word: u64) -> u64 {
+        field::get61(field61_fid(class, operand), word as u128)
+    }
+
+    // ---- the format ----
+
+    /// The control word packs three 21-bit groups and reads back the same. The
+    /// quote is native: saxpy61's block 1 control word, as control61.py --selftest
+    /// prints it (u=17 wait=01 on the first group, u=22 wait=02 on the second,
+    /// u=22 on the third).
+    #[test]
+    fn the_control_word_packs_three_groups_and_reads_back() {
+        let native = 0x001fd842fec20ff1u64; // saxpy61 block 1
+        let (u0, w0, r0, wait0) = group_of(native, 0);
+        let (u1, w1, r1, wait1) = group_of(native, 1);
+        let (u2, w2, r2, wait2) = group_of(native, 2);
+        assert_eq!((u0, w0, r0, wait0), (17, 7, 7, 1));
+        assert_eq!((u1, w1, r1, wait1), (22, 7, 7, 2));
+        assert_eq!((u2, w2, r2, wait2), (22, 7, 7, 0));
+        let packed = control_word61([
+            group61(u0, w0, r0, wait0),
+            group61(u1, w1, r1, wait1),
+            group61(u2, w2, r2, wait2),
+        ]);
+        // the one difference to the native word is its reuse marks (bits 17..19 of
+        // each group), which the emitter does not carry: clear them and the words
+        // agree.
+        let without_reuse = native & !(0x7u64 << 17) & !(0x7u64 << (21 + 17)) & !(0x7u64 << (42 + 17));
+        assert_eq!(
+            packed, without_reuse,
+            "the packing reproduces the native control word without its reuse marks"
+        );
+        // bit 20 of a group and bit 63 of the word stay clear in native code, so
+        // the emitter's packing cannot set them either.
+        for b in 0..3 {
+            assert_eq!((packed >> (21 * b + 20)) & 1, 0, "group bit 20 set in group {b}");
+        }
+        assert_eq!((packed >> 63) & 1, 0, "word bit 63 set");
+        // the padding group is the u = 0, no-board, no-wait group.
+        assert_eq!(padding_group(), group61(0, 7, 7, 0));
+    }
+
+    /// The slots sit at 8, 16 and 24 of each 32-byte block: five items become two
+    /// blocks, the last block's empty slots padding NOP words with u = 0. The
+    /// words are the native saxpy61 ones (block 0 and the first slots of block 1),
+    /// and the S2R boards follow the native (w0, then w1).
+    #[test]
+    fn five_items_fill_two_blocks_with_padding_nops() {
+        let words: [u64; 5] = [
+            0x4c98078000870001, // MOV R1, c[0x0][0x20]      (saxpy61 0x08)
+            0xf0c8000002570000, // S2R R0, SR_CTAID.X        (saxpy61 0x10)
+            0xf0c8000002170002, // S2R R2, SR_TID.X          (saxpy61 0x18)
+            0x4f107f8000270003, // XMAD.MRG R3, R0, c.H1, RZ (saxpy61 0x28)
+            0x4e00010000270002, // XMAD R2, R0, c[0x8], R2   (saxpy61 0x30)
+        ];
+        let mut dec = Decoder::new(61);
+        let mut items: Vec<Item> = words
+            .iter()
+            .enumerate()
+            .map(|(k, &w)| {
+                let mut item = Item::new(w as u128, k, "same", true);
+                item.first = true;
+                item.d = dec.decode(w as u128);
+                item
+            })
+            .collect();
+        // no source stalls: the src records are bare words.
+        let src: Vec<Decoded> = (0..6)
+            .map(|i| Decoded {
+                word: i as u128,
+                class_id: 0,
+                kind: crate::decode::Kind::OTHER,
+                mnemonic: "",
+                name: "",
+                ops: Vec::new(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+            })
+            .collect();
+        let mut dec61 = Decoder::new(61);
+        let (code, new_of, _) = finish61(&mut items, &src, 8, &mut dec61).unwrap();
+        assert_eq!(code.len(), 64, "two blocks for five items");
+        let (_, w0, g0) = block_of(&code, 0);
+        assert_eq!([w0[0], w0[1], w0[2]], [words[0], words[1], words[2]]);
+        assert_eq!(g0[1].0, 17, "the S2R carries its family code (saxpy61 0x10: u=17)");
+        assert_eq!(g0[1].1, 0, "the first S2R announces scoreboard 0 (saxpy61: w0)");
+        assert_eq!(g0[2].0, 17, "the second S2R carries its family code");
+        assert_eq!(g0[2].1, 1, "the second S2R announces scoreboard 1 (saxpy61: w1)");
+        let (ctrl1, w1, g1) = block_of(&code, 1);
+        assert_eq!(w1[0], words[3]);
+        assert_eq!(w1[1], words[4]);
+        assert_eq!(w1[2], NOP61 as u64, "the empty slot is a padding NOP");
+        assert_eq!(g1[2], (0, 7, 7, 0), "the padding NOP carries u = 0 and no boards");
+        assert_eq!((ctrl1 >> 63) & 1, 0);
+        // the map: each item's slot offset (8, 16, 24, then the next block's 40 and 48).
+        assert_eq!(new_of[&0], 8);
+        assert_eq!(new_of[&16], 16);
+        assert_eq!(new_of[&32], 24);
+        assert_eq!(new_of[&48], 40);
+        assert_eq!(new_of[&64], 48);
+    }
+
+    // ---- the relocation ----
+
+    /// target = pc + 8 + sImm with sImm signed, counting 8-byte units. The native
+    /// word pins the arithmetic: saxpy61's epilogue BRA at 0xf8 targets 0xf0, and
+    /// its Imm24 [20..43] holds (0xf0 - 0xf8 - 8) / 8 = -2.
+    #[test]
+    fn a_branch_relocates_in_bytes_with_base_pc_plus_eight() {
+        let native_bra: u64 = 0xe2400fffff87000f; // saxpy61 0xf8, BRA to 0xf0
+        let imm = field61("BRA", "sImm", native_bra);
+        let signed = if imm >= (1 << 23) {
+            imm as i64 - (1 << 24)
+        } else {
+            imm as i64
+        };
+        // the field counts bytes: the BRA loops to its own slot, so target =
+        // pc + 8 + sImm gives sImm = -8.
+        assert_eq!(signed, -8, "the native word's sImm is (target - pc - 8) in bytes");
+        // the same arithmetic through the emitter: item 1 a BRA to item 0.
+        let mut dec = Decoder::new(61);
+        let s2r = 0xf0c8000002570000u64; // S2R R0 (saxpy61 0x10)
+        let bra = native_bra & !(0xFFFFFFu64 << 20); // the BRA with its target cleared
+        let mut items: Vec<Item> = Vec::new();
+        let mut s2r_item = Item::new(s2r as u128, 0, "same", true);
+        s2r_item.first = true;
+        s2r_item.d = dec.decode(s2r as u128);
+        items.push(s2r_item);
+        let mut bra_item = Item::new(bra as u128, 1, "same", true);
+        bra_item.first = true;
+        bra_item.target = Some(0); // the old offset of item 0
+        bra_item.d = dec.decode(bra as u128);
+        items.push(bra_item);
+        let src: Vec<Decoded> = (0..3)
+            .map(|i| Decoded {
+                word: i as u128,
+                class_id: 0,
+                kind: crate::decode::Kind::OTHER,
+                mnemonic: "",
+                name: "",
+                ops: Vec::new(),
+                reads: Vec::new(),
+                writes: Vec::new(),
+            })
+            .collect();
+        let mut dec61 = Decoder::new(61);
+        let (code, _, _) = finish61(&mut items, &src, 8, &mut dec61).unwrap();
+        // item 0 sits at 8, the BRA at 16: sImm = 8 - 16 - 8 = -16 bytes.
+        let got = field61("BRA", "sImm", u64::from_le_bytes(code[16..24].try_into().unwrap()));
+        assert_eq!(
+            got,
+            (-16i64) as u64 & 0xFFFFFF,
+            "the emitter relocates in bytes like the native word"
+        );
+        // and forward: item 0 a BRA to item 1 (slot 16): sImm = 16 - 8 - 8 = 0.
+        let mut items2: Vec<Item> = Vec::new();
+        let mut b0 = Item::new(bra as u128, 0, "same", true);
+        b0.first = true;
+        b0.target = Some(16);
+        b0.d = dec.decode(bra as u128);
+        items2.push(b0);
+        let mut s1 = Item::new(s2r as u128, 1, "same", true);
+        s1.first = true;
+        s1.d = dec.decode(s2r as u128);
+        items2.push(s1);
+        let (code2, _, _) = finish61(&mut items2, &src, 8, &mut dec61).unwrap();
+        let got2 = field61("BRA", "sImm", u64::from_le_bytes(code2[8..16].try_into().unwrap()));
+        assert_eq!(got2, 0, "a branch to the next slot carries sImm 0 (two slots on)");
+        // and backward over one slot: item 1 a BRA to item 0 is -16 bytes, as the
+        // native self-loop's -8 for a half-slot distance shows the unit.
+    }
+
+    // ---- the corpus streams ----
+
+    /// Every .text of both translated corpora is whole 32-byte blocks whose words
+    /// all decode as sm_61 instructions or are the padding NOP, with the control
+    /// words' invariants of the native streams: bit 63 clear, group bit 20 clear,
+    /// no scoreboard 4 or 6, no wait bit 4, u = 0 only on padding NOPs, and a
+    /// padding NOP carries no boards and no wait.
+    #[test]
+    fn the_translated_corpus_is_whole_native_blocks() {
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+            let mut dec = Decoder::new(61);
+            let mut checked_blocks = 0;
+            for s in &elf.sections {
+                if !s.name.starts_with(".text.") {
+                    continue;
+                }
+                assert_eq!(s.data.len() % 32, 0, "{} is not whole 32-byte blocks", s.name);
+                for b in 0..s.data.len() / 32 {
+                    let (ctrl, words, groups) = block_of(&s.data, b);
+                    checked_blocks += 1;
+                    assert_eq!((ctrl >> 63) & 1, 0, "{} block {b}: bit 63 set", s.name);
+                    for j in 0..3 {
+                        let (u, write_sb, read_sb, wait) = groups[j];
+                        assert_eq!(
+                            (ctrl >> (21 * j + 20)) & 1,
+                            0,
+                            "{} block {b} group {j}: bit 20 set",
+                            s.name
+                        );
+                        assert_ne!(write_sb, 4, "{} block {b} group {j}: scoreboard 4 written", s.name);
+                        assert_ne!(write_sb, 6, "{} block {b} group {j}: scoreboard 6 written", s.name);
+                        assert_ne!(read_sb, 4, "{} block {b} group {j}: read scoreboard 4", s.name);
+                        assert_ne!(read_sb, 6, "{} block {b} group {j}: read scoreboard 6", s.name);
+                        assert_eq!(wait & (1 << 4), 0, "{} block {b} group {j}: wait bit 4 set", s.name);
+                        let word = words[j];
+                        if word == NOP61 as u64 && u == 0 {
+                            assert_eq!(
+                                (write_sb, read_sb, wait),
+                                (7, 7, 0),
+                                "{} block {b} group {j}: a u = 0 NOP with boards",
+                                s.name
+                            );
+                            continue;
+                        }
+                        assert!(
+                            u >= 1,
+                            "{} block {b} group {j}: u = 0 on {:?}",
+                            s.name,
+                            dec.decode(word as u128).map(|d| d.name.to_string())
+                        );
+                        assert!(
+                            dec.decode(word as u128).is_some(),
+                            "{} block {b}: the word {word:#018x} is no sm_61 instruction",
+                            s.name
+                        );
+                    }
+                }
+            }
+            assert!(checked_blocks > 20, "the corpora produced only {checked_blocks} blocks");
+        }
+    }
+
+    /// Every announced result is waited for by its readers: replaying the stream
+    /// register by register, a reader of a register whose last writer announced a
+    /// scoreboard finds that bit in its wait mask (or an instruction since has
+    /// waited the board, which releases the whole board). This is the contract the
+    /// native streams hold (control61.py's check_wait_contract) and the emitter's.
+    #[test]
+    fn the_wait_contract_holds_in_the_translated_stream() {
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            for kernel in ["saxpy", "histo", "warp_sum", "block_sum"] {
+                let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+                let si = match elf.section(&format!(".text.{kernel}")) {
+                    Some(si) => si,
+                    None => continue, // refused: no translated stream
+                };
+                let data = &elf.sections[si].data;
+                let mut dec = Decoder::new(61);
+                // the announcements not waited yet, as (board, registers)
+                let mut outstanding: Vec<(u32, Vec<(u8, u32)>)> = Vec::new();
+                let mut checks = 0;
+                for entry in result.map.as_ref().unwrap().iter().filter(|(name, ..)| name == kernel) {
+                    let off = entry.1 as usize;
+                    let block_at = (off / 32) * 32;
+                    let ctrl = u64::from_le_bytes(data[block_at..block_at + 8].try_into().unwrap());
+                    let (u, write_sb, read_sb, wait) = group_of(ctrl, (off % 32) / 8 - 1);
+                    let _ = u;
+                    let word = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u128;
+                    let Some(d) = dec.decode(word) else { continue };
+                    let (reads, writes) = hands61(&d, &[], &[]);
+                    // the readers wait, and the board is released whole
+                    for key in &reads {
+                        if let Some(&mut (board, _)) = outstanding.iter_mut().find(|(_, regs)| regs.contains(key)) {
+                            let waited_here = (wait >> board) & 1 != 0;
+                            assert!(
+                                waited_here,
+                                "{kernel} at 0x{off:x} ({}) reads {key:?} announced on {board} with wait {:06b}",
+                                d.name, wait
+                            );
+                            checks += 1;
+                            outstanding.retain(|(b, _)| *b != board);
+                            break;
+                        }
+                    }
+                    let _ = read_sb;
+                    if write_sb != 7 && !writes.is_empty() {
+                        outstanding.push((write_sb, writes));
+                    }
+                }
+                // saxpy: two S2R edges and the two loads stacked on one board = 3;
+                // the others have more.
+                assert!(checks >= 3, "{kernel}: only {checks} wait cases");
+            }
+        }
+    }
+
+    /// The saxpy shape where the dependency structure matches the native one:
+    /// the two S2R results announce 0 and 1 (native saxpy61 0x10 w0, 0x18 w1), the
+    /// first readers wait them (native XMAD wait=01 and wait=02 in block 1), the
+    /// loads announce 5 (native LDG w5 at 0xb0) and their consumer waits bit 5
+    /// (native FFMA wait=20 at 0xd0), the guarded EXIT carries 29 and the final
+    /// one 31 (native 0x58 u=29, 0xf0 u=31).
+    #[test]
+    fn the_saxpy_shape_matches_the_native_one() {
+        let result = translate61(CORPUS_135);
+        let items = items_of(&result, "saxpy");
+        // the two S2Rs and their boards
+        let s2rs: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, d))| d.mnemonic == "S2R")
+            .map(|(k, _)| k)
+            .collect();
+        assert!(s2rs.len() >= 2, "saxpy lost its S2Rs");
+        for (n, &k) in s2rs.iter().take(2).enumerate() {
+            let f = fields_of(&result, "saxpy", items[k].0);
+            assert_eq!(f.0, 17, "S2R {n}: the family code (saxpy61: u=17)");
+            assert_eq!(f.1, n as u32, "S2R {n} announces scoreboard {n} (saxpy61: w0 then w1)");
+        }
+        // the first reader of each S2R's destination waits its board
+        for (n, &k) in s2rs.iter().take(2).enumerate() {
+            let (_, _, wd) = &items[k];
+            let dest = wd
+                .ops
+                .iter()
+                .find(|&&(nid, _)| SM61_OP_NAMES[nid as usize].starts_with("Rd"))
+                .unwrap()
+                .1;
+            let reader = items[k + 1..]
+                .iter()
+                .enumerate()
+                .find(|(_, (_, _, d))| {
+                    let (reads, _) = hands61(d, &[], &[]);
+                    reads.contains(&(b'R', dest))
+                })
+                .expect("no reader of the S2R's destination");
+            let f = fields_of(&result, "saxpy", reader.1.0);
+            assert_eq!(
+                f.3 & (1 << n),
+                1 << n,
+                "the first reader of S2R {n}'s register waits its board (native: wait={:06b})",
+                1 << n
+            );
+        }
+        // the loads announce 5, and the instruction that consumes a load waits it
+        let loads: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, d))| matches!(d.mnemonic, "LDG" | "LDS" | "LDL"))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(loads.len() >= 2, "saxpy lost its loads");
+        for &k in &loads {
+            let f = fields_of(&result, "saxpy", items[k].0);
+            assert_eq!(f.1, 5, "the load announces 5 (native saxpy61 LDG: w5)");
+        }
+        let consumer = loads[loads.len() - 1]
+            + 1
+            + items[loads[loads.len() - 1] + 1..]
+                .iter()
+                .enumerate()
+                .find(|(_, (_, _, d))| {
+                    let (reads, _) = hands61(d, &[], &[]);
+                    let (_, lwrites) = hands61(&items[loads[loads.len() - 1]].2, &[], &[]);
+                    reads.iter().any(|r| lwrites.contains(r))
+                })
+                .map(|(dk, _)| dk)
+                .expect("nothing reads the last load's result");
+        let f = fields_of(&result, "saxpy", items[consumer].0);
+        assert_eq!(
+            f.3 & (1 << 5),
+            1 << 5,
+            "the load's consumer waits bit 5 (native FFMA: wait=20)"
+        );
+        // the exits: guarded 29, unguarded 31
+        for (_, _, d) in items.iter().filter(|(_, _, d)| d.mnemonic == "EXIT") {
+            let (_, writes) = hands61(d, &[], &[]);
+            let _ = writes;
+            let pg = d
+                .ops
+                .iter()
+                .find(|&&(nid, _)| SM61_OP_NAMES[nid as usize] == "Pg")
+                .map(|&(_, v)| v);
+            let f = fields_of(&result, "saxpy", {
+                items
+                    .iter()
+                    .find(|(_, _, dd)| std::ptr::eq(dd, d))
+                    .map(|(off, ..)| *off)
+                    .unwrap()
+            });
+            if pg.is_some_and(|v| v != 7) {
+                assert_eq!(f.0, 29, "the guarded EXIT carries 29 (native saxpy61 0x58: u=29)");
+            } else {
+                assert_eq!(f.0, 31, "the unguarded EXIT carries 31 (native saxpy61 0xf0: u=31)");
+            }
+        }
+    }
+
+    /// The block_sum shape: a guarded BRA carries 29 (native 0xd8 @!P1 BRA u=29)
+    /// and an unguarded one 31, BAR.SYNC carries 31 and MEMBAR 21 (native 0xc8 and
+    /// 0xd0), a store reading a loaded register waits bit 5 (native STS 0xb8
+    /// wait=20), and every branch's target is pc + 8 + 8*sImm of where the map
+    /// says it goes.
+    #[test]
+    fn the_block_sum_shape_matches_the_native_one() {
+        let result = translate61(CORPUS_135);
+        let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let si = elf.section(".text.block_sum").expect("block_sum translated");
+        let data = &elf.sections[si].data;
+        let items = items_of(&result, "block_sum");
+        let mut guarded_bras = 0;
+        for (off, _, d) in &items {
+            let f = fields_of(&result, "block_sum", *off);
+            match d.mnemonic {
+                "BRA" => {
+                    let guarded = d.ops.iter().any(|&(nid, v)| {
+                        let name = SM61_OP_NAMES[nid as usize];
+                        (name == "Pg" && v != 7) || (name == "Pg@not" && v != 0)
+                    });
+                    if guarded {
+                        assert_eq!(f.0, 29, "the guarded BRA carries 29 (native block_sum61 0xd8: u=29)");
+                        guarded_bras += 1;
+                    } else {
+                        assert_eq!(f.0, 31, "the unguarded BRA carries 31 (native 0x1f0: u=31)");
+                    }
+                }
+                "BAR" => assert_eq!(f.0, 31, "BAR.SYNC carries 31 (native block_sum61 0xc8: u=31)"),
+                "MEMBAR" => assert_eq!(f.0, 21, "MEMBAR carries 21 (native block_sum61 0xd0: u=21)"),
+                _ => {}
+            }
+        }
+        assert!(guarded_bras >= 1, "block_sum lost its guarded branches");
+        // a store that reads what a load wrote waits bit 5 (native STS wait=20)
+        let stores_reading_loads = items.windows(2).any(|w| {
+            let ld_writes = hands61(&w[0].2, &[], &[]).1;
+            let (reads, _) = hands61(&w[1].2, &[], &[]);
+            matches!(w[0].2.mnemonic, "LDG" | "LDS")
+                && matches!(w[1].2.mnemonic, "STS" | "STG")
+                && reads.iter().any(|r| ld_writes.contains(r))
+        });
+        if stores_reading_loads {
+            let k = items
+                .windows(2)
+                .position(|w| {
+                    let ld_writes = hands61(&w[0].2, &[], &[]).1;
+                    let (reads, _) = hands61(&w[1].2, &[], &[]);
+                    matches!(w[0].2.mnemonic, "LDG" | "LDS")
+                        && matches!(w[1].2.mnemonic, "STS" | "STG")
+                        && reads.iter().any(|r| ld_writes.contains(r))
+                })
+                .unwrap();
+            let f = fields_of(&result, "block_sum", items[k + 1].0);
+            assert_eq!(
+                f.3 & (1 << 5),
+                1 << 5,
+                "the store reading the load waits bit 5 (native STS 0xb8: wait=20)"
+            );
+        }
+        // every branch lands in range and on a whole slot, and where it lands is
+        // an instruction of the map or a padding NOP (the emitter's relocation
+        // arithmetic itself is the unit test above; this is the stream's property).
+        let places: Vec<u64> = result
+            .map
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter(|(name, ..)| name == "block_sum")
+            .map(|entry| entry.1)
+            .collect();
+        let mut branches = 0;
+        for (off, word, d) in &items {
+            if !matches!(d.mnemonic, "BRA" | "SSY" | "PBK") {
+                continue;
+            }
+            let cls = SM61_CLASSES.iter().find(|c| c.1 == "BRA").unwrap();
+            let fid = field61_fid(cls.0, "sImm");
+            let imm = field::get61(fid, *word as u128);
+            let imm = if imm >= 1 << 23 {
+                imm as i64 - (1 << 24)
+            } else {
+                imm as i64
+            };
+            // the field counts bytes (every slot is 8)
+            let landing = *off as i64 + 8 + imm;
+            assert!(
+                landing >= 0 && (landing as usize) < data.len(),
+                "the branch at 0x{off:x} leaves the function"
+            );
+            assert_eq!(landing % 8, 0, "the branch at 0x{off:x} lands off-slot");
+            let on_an_instruction = places.contains(&(landing as u64))
+                || u64::from_le_bytes(data[landing as usize..landing as usize + 8].try_into().unwrap()) == NOP61 as u64;
+            assert!(
+                on_an_instruction,
+                "the branch at 0x{off:x} lands where no instruction is"
+            );
+            branches += 1;
+        }
+        assert!(branches >= 2, "block_sum has only {branches} branches");
+    }
+
+    /// Every operand name that occurs on a translated word is one the emitter
+    /// classifies (a register or predicate read/write) or one named here as a
+    /// field: a new register-like operand name the classifier misses would make
+    /// the dependency tracking blind to it.
+    #[test]
+    fn every_operand_name_of_the_stream_is_classified() {
+        let classified =
+            |name: &str| reads_reg61(name) || reads_pred61(name) || writes_reg61(name) || writes_pred61(name);
+        // names of these letters that are fields, not registers or predicates
+        let ignored: &[&str] = &["Predicate@PT", "PO", "PNWord", "Round1", "RedOp", "POP"];
+        let mut seen: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+            let mut dec = Decoder::new(61);
+            for s in &elf.sections {
+                if !s.name.starts_with(".text.") {
+                    continue;
+                }
+                for b in 0..s.data.len() / 32 {
+                    let (_, words, _) = block_of(&s.data, b);
+                    for word in words {
+                        if word == NOP61 as u64 {
+                            continue;
+                        }
+                        if let Some(d) = dec.decode(word as u128) {
+                            for &(nid, _) in &d.ops {
+                                let name = SM61_OP_NAMES[nid as usize];
+                                if (name.starts_with('R') || name.starts_with('P') || name == "nPd")
+                                    && !classified(name)
+                                {
+                                    assert!(
+                                        ignored.contains(&name),
+                                        "{}: the operand {} of {} is neither classified nor a known field",
+                                        s.name,
+                                        name,
+                                        d.name
+                                    );
+                                }
+                                seen.insert(name.to_string(), classified(name));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the corpus does exercise the classes this is about
+        for name in [
+            "Ra",
+            "Rb",
+            "Rc",
+            "Rd",
+            "Pd",
+            "Pg",
+            "nPd",
+            "Ra@negate",
+            "Rb@absolute",
+            "Ra@invert",
+        ] {
+            assert!(seen.contains_key(name), "the corpus never produced the operand {name}");
+        }
+    }
 }

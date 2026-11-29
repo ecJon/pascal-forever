@@ -1011,9 +1011,16 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
         if let Some(tr) = results.get(&si) {
             if let Some(ref mut map) = listing {
                 for (k, item) in tr.items.iter().enumerate() {
+                    // The Pascal target's stream is blocks: the item's place is its
+                    // slot offset, not 16 bytes a record.
+                    let new = if opts.target_sm == 61 {
+                        super::finish::slot_offset(k)
+                    } else {
+                        16 * k as u64
+                    };
                     map.push((
                         name.clone(),
-                        (16 * k) as u64,
+                        new,
                         (16 * item.origin) as u64,
                         item.what_str().to_string(),
                     ));
@@ -1066,6 +1073,67 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     }
                 }
             }
+        } else if target_sm == 61 {
+            // Refused function of the Pascal target: the same idea, in the native
+            // sm_61 stream - 32-byte blocks of a control word and three slots,
+            // NOP words with u = 0, and a plain EXIT wherever an exit was recorded
+            // (its new slot offset, in place of the old 16-byte offset the 0x1c
+            // attribute keeps). The Volta trap pair is not a word of this
+            // architecture; a body of NOPs and EXITs does nothing and leaves.
+            let info_name = format!(".nv.info.{}", name);
+            let mut exits = Vec::new();
+            if let Some(ii) = e.section(&info_name) {
+                exits = find_exits(&e.sections[ii].data);
+                e.sections[ii].data = strip_attributes(&e.sections[ii].data);
+                // The kept 0x1c offsets name old 16-byte records; they name the
+                // new slots now.
+                let mut data = std::mem::take(&mut e.sections[ii].data);
+                let mut pos = 0;
+                while pos + 4 <= data.len() {
+                    let fmt = data[pos];
+                    let attr = data[pos + 1];
+                    let val = u16::from_le_bytes(data[pos + 2..pos + 4].try_into().unwrap()) as usize;
+                    let size = if fmt == 4 { 4 + val } else { 4 };
+                    if fmt == 4 && attr == 0x1c {
+                        let mut at = pos + 4;
+                        while at + 4 <= (pos + 4 + val).min(data.len()) {
+                            let old = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+                            let slot = old / 16;
+                            data[at..at + 4].copy_from_slice(&(super::finish::slot_offset(slot) as u32).to_le_bytes());
+                            at += 4;
+                        }
+                    }
+                    pos += size;
+                }
+                e.sections[ii].data = data;
+            }
+            let n_insns = e.sections[si].data.len() / 16;
+            let blocks = n_insns.div_ceil(3);
+            let exit_word = super::finish::EXIT61;
+            let mut slots = vec![super::finish::NOP61 as u64; blocks * 3];
+            for &at in &exits {
+                let slot = at as usize / 16;
+                if slot < slots.len() {
+                    slots[slot] = exit_word;
+                }
+            }
+            if exits.is_empty() && !slots.is_empty() {
+                slots[0] = exit_word;
+            }
+            let mut code = Vec::with_capacity(blocks * 32);
+            for b in 0..blocks {
+                let mut groups = [super::finish::padding_group(); 3];
+                for j in 0..3 {
+                    if slots[3 * b + j] == exit_word {
+                        groups[j] = super::finish::group61(31, 7, 7, 0);
+                    }
+                }
+                code.extend_from_slice(&super::finish::control_word61(groups).to_le_bytes());
+                for j in 0..3 {
+                    code.extend_from_slice(&slots[3 * b + j].to_le_bytes());
+                }
+            }
+            e.sections[si].data = code;
         } else {
             // Refused function. Never to run: the proxy refuses its kernels. What reads the file
             // must still find valid sm_70 code that agrees with its attributes (the driver visits
@@ -1185,7 +1253,11 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 paired: refused.is_none() && results.get(&si).is_some_and(|tr| tr.paired),
                 refused,
                 before,
-                after: e.sections[si].data.len() / 16,
+                after: if opts.target_sm == 61 {
+                    e.sections[si].data.len() / 32 * 3
+                } else {
+                    e.sections[si].data.len() / 16
+                },
             }
         })
         .collect();
