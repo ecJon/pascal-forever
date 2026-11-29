@@ -156,6 +156,13 @@
 - **待验证**：op→RedOp 的裸值拷贝要求两侧 ADD 编码一致（Maxwell RedOp 位 [23-25]，实测 ADD 词 = 0x0；Turing op 位值待采——kbasic 的 RED 词全记录重解码时又见解码歧义变体：同词 python 列 red__RaNonRZ、Rust 选 red_uniform__RaRZ——RED/I_RED/RED_x 类族的域约束集合需一并理顺）。
 - 下一轮首项：采齐 Turing RED 词的 op 域值 + 判定裸拷贝是否成立；不成立则 rnd-vals 同型的值映射（把 ADD 的 Maxwell 值建表）。
 
+### RED 槽位的最终定位（本轮收尾）
+
+- **op 值验证**：ADD 两侧编码一致（Turing op 位 [87-89]=0、Maxwell RedOp 位 [23-25]=0）——裸拷贝对 ADD 成立；其余 op 已钉 0 拒绝。
+- **别名优先级修正落地**：pair_alias 的贪心结果覆盖显式框（`{**extra_alias, **pair_alias}` → `{**pair_alias, **extra_alias}`）——贪心首配把 Ra 配到了值槽（两个寄存器类型的槽位）。
+- **槽位实测修正**：Maxwell RED 的槽位是**值 [0-7]、地址 [8-15]**（native2 锚字节判读；[16-23] 是另一字段）——此前 [16-23] 的判读有误。
+- **当前状态**：规则仍产出交换词（0xebf9000000070004：地址 R4 在值槽），但 **sm61 解码检查将其捕获**（解码失败=拒绝，无错译执行）——warp_sum 停在此。下一轮：查 Register@RZ 别名为何未生效（别名字典已带，疑似 analyze 内层的 steps 匹配未走到别名，或该字段 fid 映射需逐字段核对 SM61_FIELDS 位段）。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

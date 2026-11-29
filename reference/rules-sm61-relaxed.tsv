@@ -2,10 +2,10 @@
 # work list of the sm_75 -> sm_61 translator. The reasons name the sm_75 field the
 # Maxwell class has no counterpart for (nothing on sm_61 for X), the type mismatches
 # (type of X) and the width mismatches (width of X).
-atom_uniform__RaRZ	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-atom_uniform__Ra32	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-atom_uniform__Ra64	ATOM	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
-atoms_uniform_	ATOMS	refused: stride (the Maxwell LDS/STS has no stride field) - DECISIONS-413 three
+atom_uniform__RaRZ	ATOM	nothing on sm_70 for op
+atom_uniform__Ra32	ATOM	nothing on sm_70 for op
+atom_uniform__Ra64	ATOM	nothing on sm_70 for op
+atoms_uniform_	ATOMS	nothing on sm_70 for op
 ld_uniform__RaRZ	I_LD	refused: Ra_offset (24 bits against the 20-bit immediate) - DECISIONS-413 two
 ld_uniform__Ra32	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two
 ld_uniform__Ra64	I_LD	refused: Ra (the uniform addressing takes the zero placeholder, not a register) - DECISIONS-413 two

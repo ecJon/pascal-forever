@@ -463,8 +463,10 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # first-fit pairs them the other way and swaps the slots.
     if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
         extra_alias = {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
-    alias_s = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=False)}
-    alias_r = {**extra_alias, **pair_alias(mc, sm75_name, sm61_name, relax=True)}
+    # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
+    # can pick the wrong register slot (the atomics' address and value are both registers).
+    alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
+    alias_r = {**pair_alias(mc, sm75_name, sm61_name, relax=True), **extra_alias}
     saved_alias = dict(remap.ALIAS)
     try:
         strict_drops = ()
@@ -517,6 +519,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     drop = drop + ('Ra_URc',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
                     notes.append('red-URc0')
+                    continue
+                # The atomic op: ADD is the only op whose two encodings are verified equal
+                # (both carry 0 - the native and the Turing words of atomicAdd); the other
+                # ops refuse at application time until their values are calibrated.
+                if why in ('nothing on sm_70 for op',) and sm75_name.startswith(('red__', 'red_uniform__')):
+                    sf, kind, sop = sa['op']
+                    drop = drop + ('op',)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('red-op0')
                     continue
                 if why in ('nothing on sm_70 for Sb', 'nothing on sm_70 for Sc') and sm75_name.startswith('bar__SYNC'):
                     # The barrier id (Sb) and the optional thread count (Sc): the Maxwell
