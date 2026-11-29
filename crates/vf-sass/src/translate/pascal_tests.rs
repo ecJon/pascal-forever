@@ -446,11 +446,12 @@ fn the_register_amount_right_shifts_lower_to_the_native_shr_form() {
     );
 
     // mathk 0x690: SHF.R.U32.HI R5, RZ, R4, R5. Native mathk61 0x04b8:
-    // `SHR.U32 R5, R9, R6` = 0x5c28000000670905.
+    // `SHR.U32 R5, R9, R6` = 0x5c28000000670905. (The corpus record's registers are the
+    // test's own R5/R4; the anchor's R9/R6 are named in `differing`.)
     let produced = became_one(&result, "mathk", 0x690);
     let expected = super::pascal::lower_shift_reg(5, 5, 4, 7, 0, 1, false);
     same_but(produced, expected, &[]);
-    same_but(expected, 0x5c28000000670905, &[]);
+    same_but(expected, 0x5c28000000670905, &[("Ra", 5, 9), ("Rb", 4, 6)]);
 }
 
 /// The register-amount left shifts of mathk (12.9 corpus): what is produced today is the rule
