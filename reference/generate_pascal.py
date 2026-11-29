@@ -440,6 +440,21 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 if key is None:
                     m2 = re.match(r'type of (.+)$', why)
                     key = m2.group(1) if m2 else None
+                # The barrier id of __syncthreads: the Turing bar__SYNC carries it in the
+                # 32-bit Sb, the Maxwell BAR_Sync takes no id (the default barrier 0 bakes
+                # in). The observed words carry 0 (nvdisasm, the block_sum words); a non-zero
+                # barrier refuses at application time.
+                if why in ('nothing on sm_70 for Sb', 'nothing on sm_70 for Sc') and sm75_name.startswith('bar__SYNC'):
+                    # The barrier id (Sb) and the optional thread count (Sc): the Maxwell
+                    # BAR_Sync takes neither (the default barrier 0, all threads). The
+                    # observed __syncthreads words carry 0 for both (nvdisasm); anything
+                    # else refuses at application time.
+                    key2 = 'Sb' if 'Sb' in why else 'Sc'
+                    sf, kind, sop = sa[key2]
+                    drop = drop + (key2,)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('bar-' + key2 + '0')
+                    continue
                 if key and key in drop:
                     break
                 if key and key in sa:

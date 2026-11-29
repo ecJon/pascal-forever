@@ -102,6 +102,15 @@
 - **histo 成为第二个全函数通过的 kernel**（dbl 之后）。剩余：half_dot 的 hmul2（半算术两步）、ushf 漏斗、bmov、ffma/PSignFFMA、LDG 修饰值。
 - 584 测试全绿。
 
+## G1 第六轮：常量移位族落地，BAR 落地
+
+- **常量移位**：`lower_shift_imm` 统一 ushf/shf 两类（漏斗低半在 RZ 的形态）——Maxwell Imm_SHR（IsSigned 位 48）/Imm_SHL，三锚验证（`SHR.U32 R4, R4, 0x1` = 0x3828000000170404、`SHL R4, R0, 0x2` = 0x3848000000270004、sar_test 的 `SHR R6, R0, 0x1f` = 0x3829000001f70006 带符号位）。编译器配对法（同一 C 源的 Turing/Maxwell 双 build 对照）确立语义。真漏斗（低半为寄存器）拒绝。
+- **BAR 落地**：`bar__SYNC → BAR_Sync` 预计算成功——Sb（屏障 id）/Sc（线程数）drop+allowed 钉 0（观测 `__syncthreads` 词全 0；非 0 在 apply 时诚实拒绝）。生成器的 bar-Sb0/bar-Sc0 处理器。
+- **iadd3_noimm__RCR_RCR 行**预计算（bank-B 形）。
+- **Maxwell SHF_R_imm 校准数据已采**：Turing `SHF.R.S64 R7, R6, 0x7, R10` ↔ Maxwell 原生 `SHF.R.S64 R6, R6, 0x7, R11` = 0x38f805e000770606（SHF_R_imm：uImm[20-25]、maxshift[37-38]=3、Rc[39-46]）——dbl 的 64 位漏斗移位是下一校准（Turing Rc=0xfd 描述符编码待解）。
+- ** dbl/histo 全函数通过；warp_sum/mathk 卡 bmov（Turing barrier-move）；block_sum 卡 S64 漏斗；half_dot 卡 hmul2；saxpy 卡 ffma/PSignFFMA。**
+- 585 测试全绿。
+
 ## G1 第三轮（同日续三）：立即数链落地
 
 - **立即数 XMAD 链**：`BSource::Immediate`——≤0xffff 走两指令形（core 0x3600030000570406 锚 + combine 0x3620031000570400 锚，imm 高半为 0 故无需 merge scratch）；宽立即数 MOV32I 进 pool + 寄存器三链。乘法交换律统一了两个类：`imad__RRsI_RRI`（Sc=加数）与 `imad__RsIR_RIR`（Sb=乘源）都以"立即数在 B 位、寄存器加数在 Rc 位"降低。**dbl kernel 现在全函数翻译通过。**

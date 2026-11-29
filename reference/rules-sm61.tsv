@@ -412,6 +412,7 @@ b2r__BAR	B2R_BAR	0
 b2r__WARP	B2R_BAR	0
 b2r__RESULT	B2R_BAR	0
 bar__ARV_RR_RR	BAR_Arv_imm_a	corpus 1/1
+bar__SYNC_II_optionalCount_II	BAR_Sync	0
 bar__RED_RR_RR	BAR_Red_a_b	corpus 1/1
 bar__RED_dfrBlk_RR_RR	BAR_Red_a_b	corpus 1/1
 bar__RED_RI_optionalCount_RI	BAR_Red_a_b	corpus 1/1

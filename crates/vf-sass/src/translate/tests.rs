@@ -1650,7 +1650,10 @@ fn the_pascal_rule_path_reaches_the_documented_refusals_only() {
             let documented = [
                 // half_dot: the scalar fp16 multiply (the two-step half arithmetic, stage two)
                 "hmul2__RR",
-                "ushf__URuIUR_URIR",
+                // block_sum: the 64-bit funnel shift (the Maxwell SHF_R_imm's roles and the
+                // Turing Rc descriptor need their calibration round)
+                "funnel shift with a register low half",
+                "warp_sum",
                 "bmov_clear__Rd",
                 "ffma__RCR_RCR to Const1_FFMA",
                 // a load whose modifier value the Maxwell class's allowed list refuses

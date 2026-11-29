@@ -186,6 +186,60 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
+        // The uniform constant shift: with the funnel's low half at RZ it is the plain
+        // shift of the stand-in register (the compiler pairing of block_sum anchors it).
+        if name == "ushf__URuIUR_URIR" || name == "shf__RuIR_RIR" {
+            let (ura, urd, urc, upg) = if name == "ushf__URuIUR_URIR" {
+                (
+                    d.op_or(OP_URA, 63),
+                    d.op_or(OP_URD, 63),
+                    d.op_or(OP_URC, 63),
+                    d.op_or(OP_UPG, 7),
+                )
+            } else {
+                (
+                    d.op_or(OP_RA, 63),
+                    d.op_or(OP_RD, 63),
+                    d.op_or(OP_RC, 63),
+                    d.op_or(OP_PG, 7),
+                )
+            };
+            let is_uniform = name == "ushf__URuIUR_URIR";
+            let rd = if urd == 63 {
+                255
+            } else if is_uniform {
+                ctx.r(urd)?
+            } else {
+                urd
+            };
+            let rc = if urc == 63 {
+                255
+            } else if is_uniform {
+                ctx.r(urc)?
+            } else {
+                urc
+            };
+            let pg = if upg == 7 {
+                7
+            } else if is_uniform {
+                ctx.p(upg)?
+            } else {
+                upg
+            };
+            // the signedness: the Turing fmt bit (the observed words: U32.HI carries 3,
+            // S32.HI carries 2 - bit 1 clear is signed)
+            let signed = d.op_or(crate::generated::fields::OP_FMT, 0) & 2 == 0;
+            let w = super::pascal::lower_shift_imm(
+                rd,
+                ura,
+                rc,
+                pg,
+                d.op_or(crate::generated::fields::OP_DIR, 0),
+                signed,
+                d.op_or(OP_SB, 0),
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "shf->SHR/SHL", true)]);
+        }
         // The wide-immediate LOP3: the LUT folds into the LOP32I op (the even-bit map of
         // lower_lop32i); a three-input LOP3 or a table beyond AND/OR/XOR/PASS_B refuses.
         if name == "lop3_lut__RuIR_RIR" {

@@ -651,9 +651,7 @@ mod const_family_tests {
 /// no LUT. The anchor is const32's `LOP32I.AND R4, R4, 0x3fffc` = 0x0400003fffc70404.
 pub fn lower_lop32i(rd: u32, ra: u32, rc: u32, pg: u32, imm: u32, lut: u32) -> Result<u64, Refused> {
     if rc != 255 {
-        return Err(Refused(
-            "the three-input LOP3: LOP32I takes two sources".into(),
-        ));
+        return Err(Refused("the three-input LOP3: LOP32I takes two sources".into()));
     }
     let lop = match lut & 0x55 {
         0x40 => 0u64, // AND
@@ -663,14 +661,10 @@ pub fn lower_lop32i(rd: u32, ra: u32, rc: u32, pg: u32, imm: u32, lut: u32) -> R
         _ => {
             return Err(Refused(format!(
                 "the LOP3 truth table {lut:#04x} is not AND/OR/XOR/PASS_B for LOP32I"
-            )))
+            )));
         }
     };
-    Ok(
-        0x0400000000000000u64 | rd as u64 | (ra as u64) << 8 | ((pg as u64 & 7) << 16)
-            | (imm as u64) << 20
-            | lop << 53,
-    )
+    Ok(0x0400000000000000u64 | rd as u64 | (ra as u64) << 8 | ((pg as u64 & 7) << 16) | (imm as u64) << 20 | lop << 53)
 }
 
 #[cfg(test)]
@@ -684,7 +678,11 @@ mod lop32i_tests {
         assert_eq!(w, 0x0400003fffc70404);
         // the saxpy mask: LOP3.LUT R6, R5, 0x7fffffff, RZ, 0xc0 -> AND with the immediate
         let w = lower_lop32i(6, 5, 255, 7, 0x7fffffff, 0xc0).unwrap();
-        assert_eq!(w & 0x3fffc0000000, 0x7fffffffu64 << 20 & 0x3fffc0000000, "the immediate lands");
+        assert_eq!(
+            w & 0x3fffc0000000,
+            0x7fffffffu64 << 20 & 0x3fffc0000000,
+            "the immediate lands"
+        );
         assert_eq!((w >> 53) & 3, 0, "AND");
         // OR, XOR and PASS_B (the full tables 0xfc / 0x3c / 0xf0; the mathk word's XOR
         // carries 0x3c, nvdisasm-confirmed)
@@ -704,22 +702,10 @@ mod lop32i_tests {
 /// a plain word with its third source at RZ takes the single IADD32I; a negated source or
 /// a real third source takes the pool (the immediate moves in, the register IADD3 adds
 /// the rest).
-pub fn lower_iadd3_imm(
-    rd: u32,
-    ra: u32,
-    rc: u32,
-    ra_neg: u32,
-    pg: u32,
-    imm: u32,
-    rt: u32,
-) -> Vec<u64> {
+pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, imm: u32, rt: u32) -> Vec<u64> {
     let pgbits = (pg as u64 & 7) << 16;
     if ra_neg == 0 && rc == 255 {
-        return vec![0x1c00000000000000u64
-            | rd as u64
-            | (ra as u64) << 8
-            | pgbits
-            | (imm as u64) << 20];
+        return vec![0x1c00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (imm as u64) << 20];
     }
     let mut words = Vec::with_capacity(2);
     words.push(lower_mov32i(rt, pg, imm));
@@ -758,6 +744,55 @@ mod iadd32i_tests {
         // adds the third source
         let words = lower_iadd3_imm(4, 2, 3, 0, 7, 0x10, 60);
         assert_eq!(words[0], 0x010000000107f03cu64, "the immediate into the scratch");
-        assert_eq!(words[1], 0x5cc0018003c70204u64, "the register IADD3 with the third source");
+        assert_eq!(
+            words[1], 0x5cc0018003c70204u64,
+            "the register IADD3 with the third source"
+        );
+    }
+}
+
+/// The Maxwell constant shift (Imm_SHR base 0x3828 with the IsSigned bit 48, Imm_SHL base
+/// 0x3848): the Turing `shf`/`ushf` with the funnel's low half at RZ is the plain shift of
+/// the other operand (the compilers pair them so: Turing `USHF.R.U32.HI UR4, URZ, 0x1, UR4`
+/// against Maxwell `SHR.U32 R4, R4, 0x1` for the same `w >>= 1`; the signed `SHF.R.S32.HI
+/// R13, RZ, 0x1f, R0` against `SHR R6, R0, 0x1f` of the IsSigned bit). The true funnel (a
+/// low half that is a register) refuses: the Maxwell SHF's register roles are uncalibrated.
+pub fn lower_shift_imm(rd: u32, ra: u32, rc: u32, pg: u32, dir: u32, signed: bool, shift: u32) -> Result<u64, Refused> {
+    if ra != 63 {
+        return Err(Refused(
+            "the funnel shift with a register low half: the Maxwell SHF's operand roles are \
+             not calibrated"
+                .into(),
+        ));
+    }
+    if shift > 32 {
+        return Err(Refused("a shift over 32 on the clamp-less lowering".into()));
+    }
+    let base = match dir {
+        0 => 0x3848000000000000u64, // SHL
+        _ => {
+            0x3828000000000000u64 | (u64::from(signed) << 48) // IsSigned(Integer32)
+        }
+    };
+    Ok(base | rd as u64 | (rc as u64) << 8 | ((pg as u64 & 7) << 16) | (shift as u64) << 20)
+}
+
+#[cfg(test)]
+mod ushf_tests {
+    use super::*;
+
+    #[test]
+    fn the_shift_lowering_reproduces_the_anchors() {
+        // SHR.U32 R4, R4, 0x1 (the block_sum native word)
+        let w = lower_shift_imm(4, 63, 4, 7, 1, false, 1).unwrap();
+        assert_eq!(w, 0x3828000000170404);
+        // SHL R4, R0, 0x2 (the iadd_test native word)
+        let w = lower_shift_imm(4, 63, 0, 7, 0, false, 2).unwrap();
+        assert_eq!(w, 0x3848000000270004);
+        // SHR R6, R0, 0x1f of the signed bit (the sar_test native word for `x >> 31`)
+        let w = lower_shift_imm(6, 63, 0, 7, 1, true, 31).unwrap();
+        assert_eq!(w, 0x3829000001f70006);
+        // the true funnel refuses
+        assert!(lower_shift_imm(4, 5, 4, 7, 1, false, 1).is_err());
     }
 }
