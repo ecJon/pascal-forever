@@ -510,6 +510,16 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         // left, and what the source record had (a run of items of one source
         // instruction shares its stall, on the run's last item). The Volta pair
         // bit is dropped: this emitter writes no dual-issue pairs.
+        //
+        // The source record's other control bits (the Turing write and read
+        // barriers and its wait mask) do not carry: their numbers are Turing's six
+        // scoreboards, and the Maxwell stream's boards are these own (allocation
+        // below, from the dependency structure). Nothing of the pascal path relies
+        // on those bits — `says` never fires for its items (the sm_61 decode gives
+        // every class kind OTHER, so no instruction is marked as reading late) and
+        // `then`/`also` stand empty; the borrowed-register protection is the
+        // placement's (Borrowed::spans), not the control stream's. So the bits are
+        // discarded rather than mapped, and the emitter refuses nothing for them.
         let family_u = control_u61(&d);
         let next_consumes = items.get(k + 1).is_some_and(|next| {
             let nd = next.d.clone().unwrap();
