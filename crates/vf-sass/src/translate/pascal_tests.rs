@@ -964,26 +964,54 @@ fn the_dadd_rule_moves_the_turing_rc_into_the_maxwell_rb() {
     assert_eq!(became_one(&result, "dbl", 0x240), out);
 }
 
-/// The DFMA const-bank alias: the same Rc-to-Rb frame on the Const1_DFMA target. The corpus
-/// record (dbl 0x220: `DFMA R4, R2, c[0x2][0x0], R4`) against the native dbl61 word
-/// `DFMA R6, R2, R2, c[0x2][0x0]` = 0x5370010800070206.
+/// The DFMA const-bank MULTIPLIER: the Turing form's bank is the SECOND source (the
+/// product's operand - `DFMA R8, R2, c[0x2][0x0], R8` reads R2*const + R8), so the rule
+/// dfma__RCR_RCR targets Const_DFMA (Ra*const + Rc, the bank in the multiplier) - not
+/// Const1_DFMA (Ra*Rb + const), which carries the bank in the ADDEND and the register
+/// addend in the multiplier: dbl's final `fma(x, 1.000001, recip)` went out computing
+/// `x*recip + 1.000001` and every element of dbl carried the constant where the division
+/// result belongs (the GPU run: at x=0 the native says 1.0, the translation said
+/// 1.000001 - bit pattern 0x3ff000010c6f7a0b, the image's own bank word). The record is
+/// the 135 corpus's own word (dbl 0x1c0, the one the GPU run executes); the anchor the
+/// native dbl61 division tail's own Const_DFMA word (0x0178 `DFMA R8, R2, c[0x2][0x10],
+/// R8` = 0x4b70040800470208) - the registers and the bank bank agree, only the offset
+/// differs (each compiler lays its own constant bank out).
 #[test]
-fn the_dfma_const_rule_moves_the_turing_rc_into_the_maxwell_rb() {
-    let rule_idx = crate::rule::find_rule_61("dfma__RCR_RCR", "Const1_DFMA").expect("the dfma const rule");
-    let record = records(CORPUS_129, "dbl")[0x220 / 16];
-    assert_eq!(sources(CORPUS_129, "dbl")[0x220 / 16].name, "dfma__RCR_RCR");
+fn the_dfma_bank_multiplier_rule_keeps_the_bank_in_the_multiplier() {
+    let rule_idx = crate::rule::find_rule_61("dfma__RCR_RCR", "Const_DFMA")
+        .expect("the dfma bank-multiplier rule targets Const_DFMA");
+    let record = records(CORPUS_135, "dbl")[0x1c0 / 16];
+    assert_eq!(sources(CORPUS_135, "dbl")[0x1c0 / 16].name, "dfma__RCR_RCR");
     let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
         crate::rule::Applied::Word(w) => (w & ((1u128 << 64) - 1)) as u64,
         other => panic!("the rule did not apply: {other:?}"),
     };
-    let anchor = 0x5370010800070206; // dbl61 0x00b0 `DFMA R6, R2, R2, c[0x2][0x0]`
-    assert_eq!(decode(anchor).name, "Const1_DFMA", "the dbl61 anchor");
-    assert_eq!(field(anchor, "constBank"), 2, "the bank word c[0x2][0x0]");
-    same_but(out, anchor, &[("Rd", 4, 6), ("Ra", 2, 2), ("Rb", 4, 2)]);
-    // the produced word is what the translation of dbl carries at that offset (patched
-    // driver, as in the DADD test above):
-    let result = pascal(&patched_dbl());
-    assert_eq!(became_one(&result, "dbl", 0x220), out);
+    let anchor = 0x4b70040800470208; // dbl61 0x0178 `DFMA R8, R2, c[0x2][0x10], R8`
+    assert_eq!(decode(anchor).name, "Const_DFMA", "the dbl61 anchor");
+    assert_eq!(field(anchor, "constBank"), 2, "the bank word c[0x2][0x10]");
+    // the offset field counts 4-byte words: the source's c[0x2][0x0] is word 0, the
+    // anchor's c[0x2][0x10] word 4.
+    same_but(out, anchor, &[("immConstOffset", 0, 4)]);
+    // the produced word is what the translation of dbl carries at that offset:
+    let result = pascal(CORPUS_135);
+    assert_eq!(became_one(&result, "dbl", 0x1c0), out);
+}
+
+/// The extended-const sibling (CX, the 20-bit-offset bank in the same multiplier slot)
+/// pairs the same way - never to the Const1_ (bank-addend) class the old table gave it.
+/// Neither corpus carries a word of these classes (map_sm61's own count), so the pin is
+/// the pairing itself: whatever the analysis makes of them, the Const1_ target that
+/// swapped the operands is gone.
+#[test]
+fn the_extended_bank_multiplier_rows_never_pair_to_the_bank_addend_class() {
+    assert!(
+        crate::rule::find_rule_61("ffma__RCxR_RCxR", "Const1_FFMA").is_none(),
+        "ffma__RCxR_RCxR still pairs to the bank-addend Const1_FFMA"
+    );
+    assert!(
+        crate::rule::find_rule_61("dfma__RCxR_RCxR", "Const1_DFMA").is_none(),
+        "dfma__RCxR_RCxR still pairs to the bank-addend Const1_DFMA"
+    );
 }
 
 /// The DFMA immediate form (dbl 0x200: `DFMA R4, R2, R2, 1.0`): `rules-sm61.tsv` carries the
@@ -1297,7 +1325,8 @@ fn no_turing_word_passes_through_as_an_sm61_class_it_is_not() {
 fn the_signed_wide_chain_assembles_the_native_signed_words() {
     // the lowering's registers, chosen beside wide_imm61's: dest lo=R2 hi=R3, Ra=R2, s=R4,
     // t0=R7, tc=R3, m=R5, t1=R6, t3=R8, sign=R0, t4=R9, t5=R11, mid=R12.
-    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, true, [7, 3, 5, 6, 8, 0, 9, 11, 12], 255, false).unwrap();
+    let words =
+        super::pascal::lower_imad_wide(2, 2, 4, 7, true, [7, 3, 5, 6, 8, 0, 9, 11, 12], 255, false, false).unwrap();
     assert_eq!(
         words.len(),
         13,
@@ -1466,6 +1495,46 @@ fn the_wide_chains_multiplier_is_no_destination_of_the_chain() {
     );
 }
 
+/// The chain fold whose addend rides the destination register (the compiled
+/// division/modulo chains' `IMAD.WIDE.U32 Rd, Ra, imm, Rd`): the low product keeps off
+/// `dest` and the fold reads product and addend from two registers. The earlier fold
+/// computed `IADD dest, dest, dest` after the chain's PSL had overwritten the addend -
+/// the GPU probe's `(i * 2654435761) % 1000` answered -38057995632 where the native
+/// twin on the same card answers 761, and dbl's every element carried the multiplier
+/// where the division result belongs (2026-11-30, dbg.adapted61). The record is the
+/// 135 corpus's own dbl word (0x300: `IMAD.WIDE.U32 R4, R7, -0x3e8, R4`, Rd = Rc = 4).
+#[test]
+fn the_wide_chain_fold_reads_the_addend_the_chain_did_not_overwrite() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "dbl").is_none());
+    let got = became(&result, "dbl", 0x300);
+    assert!(got.len() >= 10, "the chain with its fold: {got:#018x?}");
+    let rd = 4u64;
+    // the fold is the pair's first word (the last is its IADD.X into dest+1)
+    let (fold_off, fold, _) = got[got.len() - 2];
+    assert_eq!(decode(fold).name, "IADD", "the fold: {}", describe(fold));
+    assert_eq!(field(fold, "Rb"), rd, "the fold's addend is Rd: {}", describe(fold));
+    assert_eq!(field(fold, "Rd"), rd, "the fold writes Rd: {}", describe(fold));
+    // the product it reads (Ra) is not Rd: the chain kept it off the destination
+    let low_prod = field(fold, "Ra");
+    assert_ne!(
+        low_prod,
+        rd,
+        "the fold reads its product from Rd itself - the chain overwrote the addend: {}",
+        describe(fold)
+    );
+    // the chain's low word (its PSL) writes that register, and sits before the fold
+    let psl = got
+        .iter()
+        .rev()
+        .find(|(_, w, _)| decode(*w).name == "XMAD" && field(*w, "Rd") == low_prod)
+        .unwrap_or_else(|| panic!("no chain word writes the product register R{low_prod}: {got:#018x?}"));
+    assert!(
+        psl.0 < fold_off,
+        "the chain's low word lands after the fold that reads it: {got:#018x?}"
+    );
+}
+
 /// `same_but` for two words whose register fields carry different allocations: names each
 /// field with both sides' values (so a register landing in the wrong field still fails -
 /// Ra=Rb mismatches are visible) but does not demand them equal.
@@ -1506,7 +1575,8 @@ fn same_but_masked(produced: u64, anchor: u64, named: &[(&str, u64, u64)]) {
 /// anchors carry must be produced.
 #[test]
 fn the_unsigned_wide_chain_carries_the_native_modifiers() {
-    let words = super::pascal::lower_imad_wide(2, 2, 4, 7, false, [9, 8, 5, 6, 10, 0, 0, 0, 0], 255, false).unwrap();
+    let words =
+        super::pascal::lower_imad_wide(2, 2, 4, 7, false, [9, 8, 5, 6, 10, 0, 0, 0, 0], 255, false, false).unwrap();
     let named = |produced: u64, anchor: u64| {
         [
             ("Rd", field(produced, "Rd"), field(anchor, "Rd")),

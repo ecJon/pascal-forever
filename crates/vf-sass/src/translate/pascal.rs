@@ -254,6 +254,7 @@ pub fn lower_imad_wide(
     temps: [u32; 9],
     addend: u32,
     xcarry: bool,
+    preserve_dest: bool,
 ) -> Result<Vec<u64>, Refused> {
     let [t0, tc, m, t1, t3, sign, t4, t5, mid] = temps;
     let xm = |base: u64, rd: u32, rra: u32, rb: u32, rc: u32| -> u64 {
@@ -286,7 +287,18 @@ pub fn lower_imad_wide(
     if signed {
         w.push(xm(0x5b300018_00070000, sign, sign, t5, t4)); // the sign fold
     }
-    w.push(xm(0x5b300018_00070000, dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
+    // The low word lands in `dest` - or in `tc` when `preserve_dest`: the fold's addend
+    // then rides the destination register itself (the source `IMAD.WIDE.U32 Rd, Ra, imm,
+    // Rd`, the shape every compiled division/modulo magic chain carries: m_div's
+    // `IMAD.WIDE.U32 R6, P0, R4, 0x20c49ba5, R6`, m_neg/dbl's `IMAD.WIDE.U32 R4, R7,
+    // -0x3e8, R4`). Writing the product into `dest` destroyed the addend before the fold
+    // read it, and the fold computed dest*2 - the GPU run's `(i * 2654435761) % 1000`
+    // answered -38057995632 where the native twin on the same card answers 761 (the
+    // dbg.adapted61 probe, 2026-11-30). `tc` is free here: the PSL reads it as its own
+    // addend below and nothing reads it afterwards (the hi sum is t0 + t1 + t3), so the
+    // product can live in it while the fold runs.
+    let lo_dest = if preserve_dest { tc } else { dest };
+    w.push(xm(0x5b300018_00070000, lo_dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
     if signed {
         // hi = (t0 + t1 + t3) + the sign fold: the native's IADD3.RS then IADD
         w.push(0x5cc00020_00070000 | mid as u64 | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
@@ -300,14 +312,15 @@ pub fn lower_imad_wide(
     }
     // The addend: the 64-bit product plus Rc - the IADD.CC carries the low add with the
     // carry flag out (writeCC [47]), the IADD.X folds it into the high word (xmode [43]).
-    // The Maxwell carry model the iadd3_x lowering already relies on.
+    // The Maxwell carry model the iadd3_x lowering already relies on. The low product
+    // sits in `lo_dest` (`tc` when the addend rides `dest`): the fold reads it there.
     if addend != 255 {
         // the X variant reads the incoming carry as well (xmode) and writes the fresh
         // one for the next chain word
         w.push(
             0x5c10_0000_0007_0000u64
                 | dest as u64
-                | (dest as u64) << 8
+                | (lo_dest as u64) << 8
                 | (addend as u64) << 20
                 | (1 << 47)
                 | ((xcarry as u64) << 43),
@@ -1406,13 +1419,30 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
 /// 0x5c10080001670c04): the earlier unconditional write carried a carry the Turing code
 /// never wrote, and a consumer reading the flag read the wrong chain's carry.
 pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool, guard: u64) -> Vec<u64> {
+    wide_carry_fold_from(dest, dest, addend, xcarry, write_cc, guard)
+}
+
+/// The same fold, where the chain's low product lives in `low_prod` - `dest`, or `tc`
+/// when the addend rode the destination register and the chain preserved it there
+/// (`preserve_dest` in `lower_imad_wide`). The first word reads the product from
+/// `low_prod` and the still-intact addend from `dest` - the native's own arrangement
+/// (native m_div: the chain into R7:R9, then `IADD R6.CC, R6, R7` keeping the addend
+/// in R6; the translation's chain writes `tc` for the same reason).
+pub fn wide_carry_fold_from(
+    dest: u32,
+    low_prod: u32,
+    addend: u32,
+    xcarry: bool,
+    write_cc: bool,
+    guard: u64,
+) -> Vec<u64> {
     // (the guard carries Pg at [16-18] and Pg@not at [19]: the words run under the
     // source instruction's own guard, inversion included)
     vec![
         0x5c10_0000_0000_0000u64
             | guard
             | dest as u64
-            | (dest as u64) << 8
+            | (low_prod as u64) << 8
             | (addend as u64) << 20
             | ((write_cc as u64) << 47)
             | ((xcarry as u64) << 43),
@@ -1484,7 +1514,7 @@ mod asm_tests {
     /// the merge, the IADD3 writing dest+1).
     #[test]
     fn the_wide_chain_assembles_the_native_anchor_words() {
-        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false, false).unwrap();
         let expect = [
             0x5b007f8000570209, // plain: t0 = a.lo * s.lo
             0x5b007f8000570207, // plain: tc = a.lo * s.lo (the PSL's addend; the native anchor word)
@@ -1580,7 +1610,7 @@ mod asm_tests {
             )
         };
         // the addend fold with the carry flag both read (the X variant) and written
-        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true).unwrap();
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true, false).unwrap();
         let (cc, x) = (words[words.len() - 2], words[words.len() - 1]);
         assert_eq!(fields(cc), (12, 12, 6, 7), "the carry-writing add 0x{cc:016x}");
         assert_eq!(fields(x), (13, 13, 255, 7), "the carry-reading add 0x{x:016x}");
@@ -1589,10 +1619,10 @@ mod asm_tests {
         assert_eq!((x >> 43) & 1, 1, "the high add does not read the carry");
         assert_eq!((x >> 47) & 1, 0, "the high add writes a carry nothing reads");
         // no addend: no fold words
-        let plain = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
+        let plain = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false, false).unwrap();
         assert_eq!(plain.len(), 8);
         // the signed form's final add: dest+1 = mid + sign
-        let signed = lower_imad_wide(12, 2, 5, 7, true, [9, 7, 6, 10, 11, 3, 4, 5, 8], 255, false).unwrap();
+        let signed = lower_imad_wide(12, 2, 5, 7, true, [9, 7, 6, 10, 11, 3, 4, 5, 8], 255, false, false).unwrap();
         let last = *signed.last().unwrap();
         assert_eq!(fields(last), (13, 8, 3, 7), "the signed form's final add 0x{last:016x}");
     }

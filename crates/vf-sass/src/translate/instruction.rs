@@ -211,7 +211,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 temps_base + 8,
             ];
             let mut words =
-                super::pascal::lower_imad_wide(rd, d.op_or(OP_RA, 255), rb, pg, fmt == 1, temps9, 255, false)?;
+                super::pascal::lower_imad_wide(rd, d.op_or(OP_RA, 255), rb, pg, fmt == 1, temps9, 255, false, false)?;
             super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
             // the addend's parameter-bank address shifts to the Maxwell's own
             // (cbank_addr61; the bank is 0 - the non-zero ones refuse above)
@@ -1080,14 +1080,41 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             // whenever the word adds an addend, reads a carry, or writes one (the carry of
             // product + RZ is 0: the flag must say so, not keep an older value).
             let addend = d.op_or(crate::generated::fields::OP_RC, 255);
-            let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7);
+            // When the addend rides the destination register (the compiled
+            // division/modulo chains' `IMAD.WIDE.U32 Rd, Ra, imm, Rd`), the chain's low
+            // product keeps off it (in `tc`, free after the PSL reads it) - the fold
+            // then reads product and addend from two registers, the native's own
+            // arrangement (native m_div: the chain into R7:R9, then `IADD R6.CC, R6,
+            // R7`, the addend surviving in R6). The earlier fold read `dest` after the
+            // chain had overwritten it and computed dest + dest: the GPU probe's
+            // `(i * 2654435761) % 1000` answered -38057995632 where the native twin on
+            // the same card answers 761 (2026-11-30).
+            let addend_is_dest = addend == rd && addend != 255;
+            // The fold's low add must publish its carry: the source's 64-bit
+            // IMAD.WIDE carries it internally (its high word includes the carry of
+            // product + addend), and our split's second word is exactly that carry read
+            // (IADD.X). Without the write the X adds whatever stale flag the stream
+            // held - the GPU probe's remainder carried correct low 16 bits with a
+            // garbage high word (2026-11-30, dbg.adapted61).
+            let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7 || addend != 255);
             words.extend(super::pascal::lower_imad_wide(
-                rd, ra, s, pg, signed, temps9, 255, false,
+                rd,
+                ra,
+                s,
+                pg,
+                signed,
+                temps9,
+                255,
+                false,
+                addend_is_dest,
             )?);
             super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
             if wide_x || addend != 255 || write_cc {
                 let guard = ((pg as u64) & 7) << 16 | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
-                words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc, guard));
+                let low_prod = if addend_is_dest { temps9[1] } else { rd };
+                words.extend(super::pascal::wide_carry_fold_from(
+                    rd, low_prod, addend, xcarry, write_cc, guard,
+                ));
             }
             return Ok(words
                 .into_iter()
