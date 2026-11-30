@@ -1,0 +1,18 @@
+[package]
+name = "vf-lift"
+description = "Lifts sm_75 machine code to PTX for the driver's compiler (the Pascal route)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "vf_lift"
+
+[[bin]]
+name = "vf-lift"
+path = "src/bin/vf-lift.rs"
+
+[dependencies]
+vf-sass.workspace = true
