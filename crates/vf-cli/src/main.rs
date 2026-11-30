@@ -201,6 +201,22 @@ fn adapt(input: &str, output: &str) -> Result<(), String> {
             }
             print_stubs(stubs);
         }
+        Outcome::Lifted {
+            entries,
+            from_sm,
+            functions,
+            refused,
+        } => {
+            println!(
+                "{input}: machine code for sm_{from_sm} lifted to PTX for sm_{} ({entries} modules, \
+                 {functions} functions, {} refused: the driver compiles the PTX)",
+                policy.device_sm,
+                refused.len()
+            );
+            for kernel in refused {
+                println!("  refused: {}: {}", kernel.kernel, kernel.reason);
+            }
+        }
         Outcome::NotTranslated { from_sm, reason } => {
             return Err(format!(
                 "{input}: machine code for sm_{from_sm} that could not be read: {reason}"

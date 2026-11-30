@@ -773,6 +773,9 @@ fn made_of(what: &str, outcome: &Outcome) -> Option<String> {
             Some(format!("{source} retargeted by the layer{tensor}"))
         }
         Outcome::Translated { from_sm, .. } => Some(format!("machine code for sm_{from_sm} translated by the layer")),
+        Outcome::Lifted { from_sm, .. } => {
+            Some(format!("machine code for sm_{from_sm} lifted to PTX by the layer"))
+        }
         _ => None,
     }
 }
@@ -906,6 +909,34 @@ fn report(who: &dyn Display, what: &str, outcome: &Outcome) {
                 ));
             }
             report_stubs(who, stubs);
+        }
+        Outcome::Lifted {
+            entries,
+            from_sm,
+            functions,
+            refused,
+        } => {
+            let device = config().policy.device_sm;
+            let modules = if *entries == 1 {
+                String::new()
+            } else {
+                format!(" in {entries} modules")
+            };
+            log::info(format_args!(
+                "{who}: {what} without sm_{device} code: machine code for sm_{from_sm} lifted to PTX, \
+                 which the driver compiles ({} functions{modules})",
+                *functions + refused.len()
+            ));
+            if let Some(first) = refused.first() {
+                log::info(format_args!(
+                    "{who}: {} of these functions cannot be lifted (the first is {}: {}); their kernels are \
+                     refused if the program asks for them",
+                    refused.len(),
+                    first.kernel,
+                    first.reason
+                ));
+            }
+            report_stubs(who, &vf_adapt::Stubs::default());
         }
         Outcome::Translated {
             entries,
@@ -1147,7 +1178,9 @@ fn finish(
     let over_budget = matches!(adapted.outcome, Outcome::Translated { over_budget: true, .. });
     let origin = match &adapted.outcome {
         Outcome::Retargeted { .. } => Some(kernels::Origin::PtxRewritten),
-        Outcome::Translated { .. } => Some(kernels::Origin::MachineCodeTranslated),
+        Outcome::Translated { .. } | Outcome::Lifted { .. } => {
+            Some(kernels::Origin::MachineCodeTranslated)
+        }
         _ => None,
     };
     let how = made_of(what, &adapted.outcome);
@@ -1196,6 +1229,9 @@ fn finish(
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
+        }
+        Outcome::Lifted { refused, .. } => {
+            replacement.refused = refused;
         }
         _ => {}
     }
@@ -1267,7 +1303,7 @@ fn adapt_container(who: &dyn Display, bytes: &[u8], fat: &fatbin::FatBinary<'_>)
 /// later generation than the machine code that `outcome` translated for it: what a lookup that fails
 /// is said of (`kernels::not_given`). The image is named by its caller (`adapt`, `adapt_file`).
 fn elsewhere_of(fat: &fatbin::FatBinary<'_>, outcome: &Outcome) -> Option<kernels::Elsewhere> {
-    let Outcome::Translated { from_sm, .. } = outcome else {
+    let (Outcome::Translated { from_sm, .. } | Outcome::Lifted { from_sm, .. }) = outcome else {
         return None;
     };
     let policy = policy();

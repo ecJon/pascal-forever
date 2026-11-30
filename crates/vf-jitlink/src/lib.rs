@@ -527,7 +527,8 @@ fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>), c_in
             return Err(NVJITLINK_ERROR_UNRECOGNIZED_INPUT);
         }
         // Not of text.
-        vf_adapt::Outcome::Translated { .. } | vf_adapt::Outcome::NotTranslated { .. } => {}
+        vf_adapt::Outcome::Translated { .. } | vf_adapt::Outcome::Lifted { .. }
+        | vf_adapt::Outcome::NotTranslated { .. } => {}
         vf_adapt::Outcome::Unknown => {
             log::error(format_args!("input has no recognisable PTX header"));
             return Err(NVJITLINK_ERROR_INVALID_INPUT);
@@ -608,6 +609,24 @@ fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refu
                         let kernels = fatbin_kernels(image, vf_fatbin::KIND_ELF, policy.device_sm);
                         if refuses_compilation(&kernels, refused, emulated, "fat binary's machine code") {
                             return Err(NVJITLINK_ERROR_UNRECOGNIZED_INPUT);
+                        }
+                    }
+                    vf_adapt::Outcome::Lifted {
+                        from_sm,
+                        functions,
+                        refused,
+                        ..
+                    } => {
+                        log::info(format_args!(
+                            "fatbin adapted: machine code for sm_{from_sm} lifted to PTX, which the driver \
+                             compiles ({functions} functions, {} not liftable)",
+                            refused.len()
+                        ));
+                        // The lifted entries are the PTX for the device of the image.
+                        let kernels =
+                            fatbin_kernels(image, vf_fatbin::KIND_PTX, policy.device_sm);
+                        if refuses_compilation(&kernels, refused, &[], "fat binary's lifted PTX") {
+                            return Err(NVJITLINK_ERROR_PTX_COMPILE);
                         }
                     }
                     vf_adapt::Outcome::NotTranslated { from_sm, reason } => {

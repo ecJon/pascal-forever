@@ -35,6 +35,13 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// The (major, minor) of the PTX ISA the text is written for, as a fat-binary entry records it.
+    pub fn version_tuple(&self) -> (u16, u16) {
+        (self.version_major as u16, self.version_minor as u16)
+    }
+}
+
 /// What became of one function: the kernel entries and the local functions of the module.
 #[derive(Clone, Debug)]
 pub struct FunctionReport {

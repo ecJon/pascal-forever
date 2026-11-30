@@ -35,6 +35,7 @@ version = "0.1.6"
 dependencies = [
  "lz4_flex",
  "vf-fatbin",
+ "vf-lift",
  "vf-ptx",
  "vf-sass",
 ]
@@ -81,6 +82,13 @@ dependencies = [
  "vf-adapt",
  "vf-fatbin",
  "vf-ptx",
+]
+
+[[package]]
+name = "vf-lift"
+version = "0.1.6"
+dependencies = [
+ "vf-sass",
 ]
 
 [[package]]
