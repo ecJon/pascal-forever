@@ -173,9 +173,10 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             // multiply as the shift pair (the widx461 anchors, `lower_wide_shift`), not
             // the general chain - whose sign word shifts by 31 where the native's high
             // word shifts by 30 ((i*4) >> 32 for every i). The multiplier's value is the
-            // one its register was written with (`const_value_of`: saxpy's `MOV R5, 0x4`).
+            // one its register was written with (`const_value_of`: saxpy's `MOV R5, 0x4`,
+            // and the window walk: half_dot's `MOV R11, 0x4` six words before its wide).
             if let (Some(c), Some(ra)) = (
-                super::pascal::const_value_of(ctx.src, i, rb, pg, d.op_or(OP_PG_AT_NOT, 0)),
+                super::pascal::const_value_of(ctx.src, i, rb, pg, d.op_or(OP_PG_AT_NOT, 0), ctx.entered.as_ref()),
                 (d.op_or(OP_RA, 255) != 255).then_some(d.op_or(OP_RA, 255)),
             ) && let Some(k) = super::pascal::wide_shift_amount(c, fmt == 1)
             {

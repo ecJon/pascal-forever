@@ -301,7 +301,7 @@ fn control_u61(d: &Decoded) -> Option<u32> {
         "MEMBAR" => 21,
         "S2R" => 17,
         "SHFL" => 31,
-        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" => 17,
+        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" => 17,
         _ => return None,
     })
 }
@@ -335,7 +335,17 @@ fn announces61(d: &Decoded) -> Option<Announces61> {
         "LDG" | "LDS" | "LDL" => Announces61::Loads,
         _ if d.mnemonic.starts_with("ATOM") => Announces61::Loads,
         "S2R" => Announces61::S2R,
-        "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" | "SHFL" | "DADD" | "DMUL" | "DFMA" | "DSETP" => Announces61::Lowest,
+        // FLO and POPC: the native half_dot61 announces both on the lowest boards
+        // (FLO.U32 w0 at 0xd8, POPC w0 at 0x70) and makes their distance-1 readers
+        // wait whole (IADD32I -R10 wait=01, I2F wait=01). Without the announcement
+        // the reader took the register before the fixed-function write landed, and
+        // the clz term ran with the FLO's input in place of its result: half_dot's
+        // y came out as product + popc(i) + (30 - i) for a run-dependent subset of
+        // the elements (the FLO word itself is the native's, so the board was the
+        // only difference).
+        "FLO" | "POPC" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" | "SHFL" | "DADD" | "DMUL" | "DFMA" | "DSETP" => {
+            Announces61::Lowest
+        }
         _ => return None,
     })
 }

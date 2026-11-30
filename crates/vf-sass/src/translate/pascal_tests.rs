@@ -2229,22 +2229,22 @@ fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
     // own destination pair is no constant, and warp_sum's wide reads its move directly.
     let src = sources(CORPUS_135, "saxpy");
     assert_eq!(src[6].name, "mov__RI");
-    assert_eq!(super::pascal::const_value_of(&src, 7, 5, 7, 0), Some(4));
-    assert_eq!(super::pascal::const_value_of(&src, 8, 5, 7, 0), Some(4));
+    assert_eq!(super::pascal::const_value_of(&src, 7, 5, 7, 0, None), Some(4));
+    assert_eq!(super::pascal::const_value_of(&src, 8, 5, 7, 0, None), Some(4));
     assert_eq!(
-        super::pascal::const_value_of(&src, 7, 2, 7, 0),
+        super::pascal::const_value_of(&src, 7, 2, 7, 0, None),
         None,
         "R2 is the wide's own dest"
     );
     let bs = sources(CORPUS_135, "block_sum");
     assert_eq!(bs[6].name, "mov__RI");
     assert_eq!(
-        super::pascal::const_value_of(&bs, 7, 3, 0, 1),
+        super::pascal::const_value_of(&bs, 7, 3, 0, 1, None),
         Some(4),
         "the guarded move passes under the identical guard"
     );
     assert_eq!(
-        super::pascal::const_value_of(&bs, 7, 3, 7, 0),
+        super::pascal::const_value_of(&bs, 7, 3, 7, 0, None),
         None,
         "a consumer under another guard reads no constant of a guarded move"
     );
@@ -2334,4 +2334,114 @@ fn the_fsetp_predicate_frame_matches_the_native_anchors() {
     assert_eq!(field(w, "Pg"), 7, "the guard (PT)");
     assert_eq!(field(w, "Test"), 2, "the compare EQ");
     assert_eq!(field(w, "bopopt"), 1, "the boolean op OR");
+}
+
+// ---- the const-value window (pascal.rs's const_value_of, the third shape) ------------------------
+
+/// half_dot's store-address wide `IMAD.WIDE R2, R0, R11, c[0x0][0x170]` (0x130) has its
+/// constant `MOV R11, 0x4` six words before (0xd0: its own popc/clz/float words between) -
+/// past the two tight shapes, so the general XMAD expansion chain ran there, and the GP104
+/// executes the chain's CBCC carries unlike the native's schedule of the same forms (the
+/// native wide_imm61 anchor runs the very chain right; the translated one gave half_dot a
+/// run-varying permutation of its output). The window walk reads the move's constant, and
+/// the wide takes the native strength reduction: the widx461 anchor's own words
+/// `SHL R2, R0, 0x2` = 0x3848000000270002 and `SHR R3, R0, 0x1e` = 0x3829000001e70003,
+/// with the addend pair of the anchored caller.
+#[test]
+fn the_wide_const_beyond_the_tight_window_takes_the_native_shift_pair() {
+    let result = pascal(CORPUS_135);
+    let all = became(&result, "half_dot", 0x130);
+    assert_eq!(
+        all.len(),
+        4,
+        "the wide at 0x130 became {} words, not the shift pair and its addend pair: {:016x?}",
+        all.len(),
+        all.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    // the anchor words themselves, registers already the kernel's
+    assert_eq!(all[0].1, 0x3848000000270002, "SHL R2, R0, 0x2: {:016x}", all[0].1);
+    assert_eq!(all[1].1, 0x3829000001e70003, "SHR R3, R0, 0x1e: {:016x}", all[1].1);
+    assert_eq!(decode(all[2].1).name, "Const_IADD", "the low addend");
+    assert_eq!(decode(all[3].1).name, "Const_IADD", "the high addend (IADD.X)");
+    // and the loads' own wides keep their shift pairs: the two tight shapes still pass.
+    let lo = became(&result, "half_dot", 0x70);
+    assert_eq!(lo.len(), 4, "the load's wide stays the shift pair and its addends");
+    assert_eq!(lo[0].1, 0x3848000000170002, "SHL R2, R0, 0x1: {:016x}", lo[0].1);
+}
+
+/// The window walk refuses when a path can enter it and skip the move: a branch aimed
+/// inside the window (half_dot's @P0 EXIT at 0x50 becomes @P0 BRA to 0x110, inside
+/// (0xd0, 0x130]) leaves the wide no readable constant - the general chain stays (which
+/// is correct for every multiplier) rather than a shift pair on a wrong value.
+#[test]
+fn the_wide_const_window_refuses_an_entry_inside_it() {
+    // dbl 0x150's `@P0 BRA (.L_x_1)` is the corpus's guarded branch; its target field is
+    // retargeted at half_dot's 0x110.
+    let bra = with_operand(CORPUS_135, "dbl", 0x150, "sImm", (0x110 - 0x50 - 16) / 16);
+    let bytes = patched(CORPUS_135, "half_dot", &[(0x50, bra)]);
+    let result = pascal(&bytes);
+    let all = became(&result, "half_dot", 0x130);
+    assert!(
+        all.len() != 4 || decode(all[0].1).name != "SHL",
+        "the wide at 0x130 took the shift pair although an entry lands inside its window: {:016x?}",
+        all.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+}
+
+/// half_dot's `FLO.U32 R8, R8` and `POPC R7, R0` announce their results on a scoreboard
+/// the way the native half_dot61 words do (FLO sb=w0 at 0xd8, POPC w0 at 0x70, both their
+/// distance-1 readers carrying wait=01), and their readers wait it: without the
+/// announcement the emitter gave both `sb=w7 wait=00`, and half_dot's clz term ran with
+/// the FLO's input in place of its result - every wrong element carried exactly
+/// `popc(i) + (30 - i)` where `31 - flo(i+1)` belongs, for a run-dependent subset of the
+/// elements (the fixed-function write loses the race against its reader).
+#[test]
+fn the_flo_and_popc_results_are_announced_the_native_way() {
+    let result = pascal(CORPUS_135);
+    let elf = Elf::parse(&result.bytes).unwrap();
+    let section = &elf.sections[elf.section(".text.half_dot").expect("half_dot's section")];
+    // a block: the control word, then three instruction slots.
+    let mut slot: Vec<(u64, u32, u32, u32, u32)> = Vec::new(); // (word, u, wsb, rsb, wait)
+    for block in section.data.chunks(32).filter(|b| b.len() == 32) {
+        let ctrl = u64::from_le_bytes(block[0..8].try_into().unwrap());
+        for k in 0..3 {
+            let w = u64::from_le_bytes(block[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+            let (u, wsb, rsb, wait) = super::finish::group_of(ctrl, k);
+            slot.push((w, u, wsb, rsb, wait));
+        }
+    }
+    let g = |word: u64| -> (u32, u32, u32, u32) {
+        let (_, u, wsb, rsb, wait) = slot
+            .iter()
+            .find(|(w, ..)| *w == word)
+            .unwrap_or_else(|| panic!("no slot carries {:016x}", word));
+        let _ = rsb;
+        (*u, *wsb, *wait, *rsb)
+    };
+    let (_, wsb_flo, wait_flo, _) = g(0x5c30000000870008); // FLO.U32 R8, R8
+    let (_, wsb_popc, wait_popc, _) = g(0x5c08000000070007); // POPC R7, R0
+    let (_, _, wait_flo_reader, _) = g(0x5cc87f8000c70809); // IADD3 R9, -R8, R12, RZ (the clz)
+    let (_, _, wait_popc_reader, _) = g(0x5cb8000000772a07); // I2F.F32.S32 R7, R7
+    // the announced boards are the allocator's lowest free of {0, 1, 2, 3, 5} (the native
+    // carried w0; which board matters less than that one is announced and waited), 4 and 6
+    // are never allocated and 7 is no announcement.
+    assert!(
+        wsb_flo <= 3 || wsb_flo == 5,
+        "the FLO announces its write on a board of the set (native w0), got w{wsb_flo}"
+    );
+    assert!(
+        wsb_popc <= 3 || wsb_popc == 5,
+        "the POPC announces its write on a board of the set (native w0), got w{wsb_popc}"
+    );
+    assert_eq!(
+        wait_flo_reader & (1 << wsb_flo),
+        1 << wsb_flo,
+        "the clz IADD3 waits the FLO's board w{wsb_flo}"
+    );
+    assert_eq!(
+        wait_popc_reader & (1 << wsb_popc),
+        1 << wsb_popc,
+        "the popc I2F waits the POPC's board w{wsb_popc}"
+    );
+    let _ = (wait_flo, wait_popc);
 }

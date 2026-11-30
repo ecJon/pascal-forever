@@ -673,8 +673,9 @@ EXPECTED_RESIDUALS = {
                                                            # imad-constant round moved the words)
                  ('SUSPICIOUS', 'CAL', 'sImm'),            # each side calls its own slowpath place
                  # (the cache-op STRUCT rows left with the plain-load round: Maxwell cop
-                 # carries no hint and the plain rules now pin that)
-                 ('STRUCT', 'IADD', 'PSign(PO,Ra@negate,Rb@negate)'),  # 1 translated IADD beside 5
+                 # carries no hint and the plain rules now pin that; the PSign STRUCT row
+                 # left with the const-window round - it paired the pass-through word the
+                 # translation used to refuse, which now lowers like its native's)
                  ('FORM', 'Imm_DFMA', None),               # the bank constants materialized (the
                                                            # immediate-arithmetic round's pairing):
                  ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
@@ -683,6 +684,15 @@ EXPECTED_RESIDUALS = {
                  ('FORM', 'Imm_DFMA', None),
                  ('FORM', 'ISETP', None),                  # MOV32I + register ISETP (the same round)
                  ('FORM', 'ISETP', None),
+                 # the const-window round: the wide words the translation used to refuse (and
+                 # pass through untranslated, which the old rows above described) now lower -
+                 # the shift pair's own addend pair beside the native's, the division magic
+                 # each compiler materializes (0x20c49ba5 translated, 0xfffffc18 -1000 native
+                 # - nvdisasm on both images; the CAL sImm class again), and the chains'
+                 # carry folds beside the native Const_IADD (48 translated / 1 native):
+                 ('FORM', 'Const_IADD', None),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('FORM', 'IADD', 'xmode'),
                  ('SEQ3', 'IMAD', None),                   # translated-only forms: the XMAD-chain
                                                            # folds' IMAD words, the LEA.HI.CC
                                                            # producer, the IADD3.RS sums, the I2F.F64
