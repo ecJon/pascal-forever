@@ -647,3 +647,15 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 **1070 结果(直接加载与经层同法,g1-logs 参考输出)**:mathk **715 消失**——lookup 0、launch 0、sync 0(经层同),值 DIFFERENT(NaN 1996/2000,**确定性**,x=0 处原生 1.0 译流 NaN,见下);histo、warp_sum **IDENTICAL**(回归保持);half_dot sync 0、差 31/30(fma 代理的 Imm_SHR 坐标,词级与本轮改动前逐字节同);saxpy 差 1994/2000(既有算术残留);block_sum 700(**先在**:改动前同 700,sem2 的未解故障)。**词级无回归**:改动前后 .text 节逐字节同(half_dot/histo/warp_sum/block_sum/saxpy/dbl 全同;仅 mathk 差 25/500 槽词 = 两处修复)。
 
 **下一轮坐标(均已有 GPU/词级证据,未修)**:①**mathk 停顿竞态(非确定 700)**:u15 实验——仅前 2 块(0x00..0x40)的组 u 钉 15、板/等保留,700 即不现(三次复跑 sync 0);竞态边在前奏 XMAD.MRG→XMAD.PSL 索引链。锚集证据:全部 66 锚**没有任何 merge 形 XMAD 之后的 sub-16 stall 样本**(原生在 merge 后以组结束码收组——17..31 的参数语义未建立),stall_floor61 的 merge 家族地板是从"XMAD→XMAD 6"借的;发射器纯停顿模型在该边欠等。修法方向=merge 家族地板抬到 15(15 是编码允许的最大停顿,u15 实验界定了需要)——但 merge 形在 SM61 解码里不可名状(变体位在类未建模区,按词位匹配是 AGENTS.md 禁的手配),且 pending 走回的 `15 - prepared[j].u` 对 u≥16(家族码)项**下溢**(release 环绕会把家族码再抬高),两处都需先修,本轮不猜。②**mathk 值 NaN(确定性)**:sqrt 慢路径区(CAL 目标 0xe78..RET 0xf70),译流 RET 无卫词对原生 @!P0 RET——源(sm75 CUDA 13)结构与 12.9 原生的结构不同,译流是否忠实需对**源**逐词走查(现有 difftab 只对原生配位);x=0 的 sqrt(0) 走 MUFU.RSQ 快路径得 inf→0*inf=NaN,慢路径正是修这个的。③观察:imad__RRR_RRR(Ra=Rb=RZ 的源复制)产出 0x5a 操作码的 IMAD 类词——零原生锚(66 锚 0 个 0x5a 词)、pascal.rs 自己注明 GP104 对 IMAD 形"不按文档执行"(补丁图实测错积);mathk 现带着它们跑,值 NaN 归因前先走②的源孪生走查。
+
+### block_sum 诊断轮(blk 代理交付:诊断无修复,拒绝对)
+
+帧 walk/LDL/STL/参数读假设**全部排除**(核验过的探针直读:常量库全对——blockDim 随 launch 变、共享窗基址 0xfffde0、参数 x.lo/hi/out.lo/hi/n 全对;最初"常量头 garbage"读数是探针自身 bug 已作废)。129/135 同故障。
+
+**两个独立故障站点(NOP 二分 + clean harness ×4 确证)**:
+- 站点 A:**IMAD.WIDE 的 XMAD.PSL.CBCC 乘法展开链内部**——换成原生强度削减三元组(SHR 0x1e/ISCADD.CC/IADD.X)→ clean ×4;保留展开链 → fault ×4;LDG 零访存替换仍 fault(故障在链内)
+- 站点 B:循环伙伴共享装载 0x1d8 `LDS.U R5,[R2]`——NOP 它 clean;NOP 其守卫 ISETP.GE 也 clean(编码地址有界 ≤1020)
+
+**最强理论(未证实)**:原生 nvcc 乘链每条 XMAD 带**组边界端码**(u=17 WAIT1_BOOST、MRG u=19 WAIT3_BOOST,wide_imm61 锚实测),翻译链用普通 stall;XMAD.PSL.CBCC(carry-blind)与相邻共享装载的 MIO 排队时序在翻译调度下违反 GP104 发射模型 → 乘链低位结果被后续改写(LDG 处 R2=随进程变化 garbage,非 x.lo+4i)。
+
+**与 emitsc 的 u≥16 下溢汇聚**:blk 的修复尝试(设端码 u=17/19/20/22)全部失败——而 emitsc 发现 finish 的 `15 - prepared[j].u` 对 u≥16 家族码**下溢**:设了端码但 pending 计算坏掉,探针注定无效。**组边界端码的正确支持(数学卡 2 的 ③)+ 原生全控制词装配(lower_imad_wide 链按 wide_imm61 锚)**是收敛的修复路径,由 mathk2 轮接力。
