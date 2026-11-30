@@ -1726,7 +1726,7 @@ fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
 }
 
 #[test]
-fn the_cuda_13_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
+fn the_cuda_13_corpus_translates_seven_kernels() {
     // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. The counts moved from 5 to 4
     // with the carry investigations (2026-11-30): the Volta-word passthrough ("same") is off
     // on the Pascal target - it wrote Turing words into the sm_61 stream, where they decode
@@ -1735,13 +1735,14 @@ fn the_cuda_13_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
     // pre-computed pair (the passthrough had hidden that). The immediate-arithmetic round
     // (2026-11-30) landed the hmul2 register rule and the immediate float/double lowerings
     // with their FMUL32I / MOV32I+FFMA pairings, the CALL/RET of the slowpath calls and the
-    // lop3 register rule: six of the seven kernels translate. dbl still refuses - at the
-    // sign-extending LEA of its index modulo (`LEA.HI.X.SX32`), whose Maxwell shape has no
-    // anchor: the refusal predates this round (the CUDA 12 corpus carries the same class).
+    // lop3 register rule: six of the seven kernels translate. The sx32 round (2026-11-30)
+    // lands the sign-extending LEA of dbl's index modulo: its high word is Ra shifted right
+    // arithmetically by 32 - scale (the native dbl61 and dblmod997 pairings), so the word
+    // lowers to the signed SHR plus the IADD.X carry read - all seven translate.
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
-        6,
-        &["lea_hi_noimm_sx32_x__RRR_RRR"],
+        7,
+        &[],
     );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
@@ -1794,20 +1795,15 @@ fn the_sm70_func_symbols_say_what_nvccs_images_say() {
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
 /// The counts moved from 6 to 4 with the carry investigations (2026-11-30): dbl now walks
 /// its whole carry chain (the IADD3.X / IMAD.WIDE.X pairs lower to the native IADD.CC/X
-/// words) and refuses at the sign-extending LEA - Maxwell has no sx32 (the earlier state
-/// "translated" dbl by passing its IADD3.X through as a Volta word that decodes as a
-/// Maxwell TLD4S); half_dot's HMUL2 and mathk's FMUL have no pre-computed rule pair (their
-/// words had gone out as the Volta passthrough).
+/// words); half_dot went back to its hmul2 rule and mathk to the honest wide-multiply
+/// refusal its rule documents. The sx32 round (2026-11-30) lands the sign-extending LEA:
+/// dbl translates here too - six of the seven, mathk at its documented refusal.
 #[test]
-fn the_cuda_12_corpus_translates_five_kernels_and_refuses_the_rest_documented() {
-    // dbl refuses at the sign-extending LEA of its index modulo (the same class the CUDA 13
-    // corpus carries); mathk at the honest wide-multiply refusal its rule documents. The
-    // immediate-arithmetic round landed the hmul2 rule and the immediate lowerings: half_dot
-    // translates here too.
+fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
-        5,
-        &["lea_hi_noimm_sx32_x__RRR_RRR", "imad_wide__RRR_RRR"],
+        6,
+        &["imad_wide__RRR_RRR"],
     );
 }
 

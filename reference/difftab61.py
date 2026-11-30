@@ -661,6 +661,37 @@ EXPECTED_RESIDUALS = {
     # no native word at hand runs a shift under @!P0).
     'block_sum': [('SEQ3', 'IMAD', None), ('SEQ3', 'Const_IADD', None),
                   ('SEQ3', 'LEA_LO_REG', None), ('SEQ3', 'Imm_SHL', None)],
+    # dbl's table arrived with the sx32 round (the kernel refused before it): the two compilers'
+    # division epilogues differ in schedule and in which word carries the "+1 if negative"
+    # correction (Turing folds sign(i) into the magic multiply's low chain, Maxwell adds the
+    # top bit of the product's high word - the same value, the constant being odd), so the
+    # class-aligner pairs positionally and the differences below are that pairing's, each read
+    # against nvdisasm on both images:
+    'dbl':      [('SUSPICIOUS', 'Imm_SHR', 'uImm'),        # shift 31 beside native shifts 5/29 of
+                                                           # other division words (positional)
+                 ('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),  # sign(i) SHR.S32 beside the
+                                                           # native top-bit SHR.U32 (positional)
+                 ('SUSPICIOUS', 'CAL', 'sImm'),            # each side calls its own slowpath place
+                 # (the cache-op STRUCT rows left with the plain-load round: Maxwell cop
+                 # carries no hint and the plain rules now pin that)
+                 ('STRUCT', 'IADD', 'PSign(PO,Ra@negate,Rb@negate)'),  # 1 translated IADD beside 5
+                 ('FORM', 'Imm_DFMA', None),               # the bank constants materialized (the
+                                                           # immediate-arithmetic round's pairing):
+                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
+                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
+                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
+                 ('FORM', 'Imm_DFMA', None),
+                 ('FORM', 'ISETP', None),                  # MOV32I + register ISETP (the same round)
+                 ('FORM', 'ISETP', None),
+                 ('SEQ3', 'IMAD', None),                   # translated-only forms: the XMAD-chain
+                                                           # folds' IMAD words, the LEA.HI.CC
+                                                           # producer, the IADD3.RS sums, the I2F.F64
+                                                           # of the remainder, the register ISETPs -
+                                                           # no native anchor cubin carries the forms
+                 ('SEQ3', 'LEA_HI_REG', None),
+                 ('SEQ3', 'IADD3', None),
+                 ('SEQ3', 'I2F_F64', None),
+                 ('SEQ3', 'ISETP', None)],
 }
 
 

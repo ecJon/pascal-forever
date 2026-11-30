@@ -236,6 +236,82 @@ fn the_histo_carry_pair_produces_the_native_words() {
     );
 }
 
+/// The Turing sign-extending LEA of dbl's index modulo (`.text.dbl` 0x2f0, the consumer of
+/// the LEA.HI producer at 0x2e0) lowers to the native sm_61 pairing nvcc emits for the same
+/// source (the dbl61 build; the %997 twin pairs at scale 24 the same way, shift 8):
+///   `LEA.HI.X.SX32 R6, R10, RZ, 0x19, P0` -> `SHR R6, R10, 0x7` (signed) = 0x3829000000770a06
+///                                        -> `IADD.X R6, RZ, R6`            = 0x5c1008000067ff06
+/// the high word of (sx(Ra) << scale) being Ra shifted right arithmetically by 32 - scale,
+/// and the .X the flag read. The earlier state refused the word (the sm_57 description has
+/// no sx32; the pre-computed rule's Maxwell LEA.HI would drop the sign extension).
+#[test]
+fn the_sx32_lea_becomes_the_signed_shift_and_the_carry_read() {
+    let opts = Options {
+        target_sm: 61,
+        ..Options::default()
+    };
+    let result = translate_with_options(CORPUS_135, true, &opts).unwrap();
+    let dbl = result.report.iter().find(|f| f.name == "dbl").unwrap();
+    assert!(dbl.refused.is_none(), "dbl translates: {:?}", dbl.refused);
+    // the premise: the source word is the sign-extending consumer (Ra=R10, Rd=R6, Rb=RZ,
+    // scale 25, the X carry-in)
+    let mut dec75 = Decoder::new(75);
+    let source = records(CORPUS_135)
+        .into_iter()
+        .find(|(s, at, _)| s == ".text.dbl" && *at == 0x2f0)
+        .map(|(_, _, w)| w)
+        .unwrap();
+    let src = dec75.decode(source).unwrap();
+    assert_eq!(src.name, "lea_hi_noimm_sx32_x__RRR_RRR");
+    assert_eq!(src.op_or_name("Ra", 255), 10);
+    assert_eq!(src.op_or_name("Rd", 255), 6);
+    assert_eq!(src.op_or_name("Rb", 255), 255);
+    assert_eq!(src.op_or_name("scaleU5", 0), 25);
+    let image = crate::elf::Elf::parse(&result.bytes).unwrap();
+    let data = &image.sections[image.section(".text.dbl").unwrap()].data;
+    let map = result.map.unwrap();
+    let mut rows: Vec<&(String, u64, u64, String)> = map
+        .iter()
+        .filter(|(fun, _, o, _)| fun == "dbl" && *o == 0x2f0)
+        .collect();
+    rows.sort_by_key(|r| r.1);
+    assert_eq!(rows.len(), 2, "two Maxwell words for the sx32 LEA: {rows:#?}");
+    assert_eq!(
+        rows[0].3, "lea.hi.x.sx32->SHR.S32",
+        "the shift first, the carry read second"
+    );
+    assert_eq!(rows[1].3, "lea.hi.x.sx32->IADD.X");
+    let words: Vec<u64> = rows
+        .iter()
+        .map(|r| u64::from_le_bytes(data[r.1 as usize..r.1 as usize + 8].try_into().unwrap()))
+        .collect();
+    // the anchor words (dbl61's native pairing, the corpus word's own registers)
+    assert_eq!(words[0], 0x3829000000770a06, "SHR.S32 R6, R10, 0x7");
+    assert_eq!(words[1], 0x5c1008000067ff06, "IADD.X R6, RZ, R6");
+    let mut d61 = Decoder::new(61);
+    let shr = d61.decode(words[0] as u128).unwrap();
+    assert_eq!(shr.mnemonic, "SHR", "the shift decodes as the Maxwell SHR");
+    assert_eq!((words[0] >> 48) & 1, 1, "the shift is arithmetic (IsSigned bit 48)");
+    assert_eq!(words[0] & 0xff, 6, "Rd");
+    assert_eq!((words[0] >> 8) & 0xff, 10, "Ra: the LEA's source register");
+    assert_eq!((words[0] >> 20) & 0x3f, 7, "the shift 32 - scale");
+    let addx = d61.decode(words[1] as u128).unwrap();
+    assert_eq!(addx.mnemonic, "IADD", "the carry read decodes as the Maxwell IADD");
+    assert_eq!((words[1] >> 43) & 1, 1, "the carry-in is read");
+    assert_eq!((words[1] >> 47) & 1, 0, "the carry read writes none");
+    assert_eq!(words[1] & 0xff, 6, "Rd");
+    assert_eq!((words[1] >> 8) & 0xff, 255, "Ra = RZ");
+    assert_eq!((words[1] >> 20) & 0xff, 6, "Rb = the shift's own word");
+    // the producer: the LEA.HI.CC write (bit 47) the IADD.X reads
+    let producer_row = map.iter().find(|(fun, _, o, _)| fun == "dbl" && *o == 0x2e0).unwrap();
+    let producer = u64::from_le_bytes(
+        data[producer_row.1 as usize..producer_row.1 as usize + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!((producer >> 47) & 1, 1, "the producer writes the carry flag");
+}
+
 /// The carry scan refuses the chains the single Maxwell carry flag cannot carry: a
 /// producer with no consumer, a consumer with no producer, another carry form between a
 /// producer and its consumer, and a plain read of the carry predicate inside the
