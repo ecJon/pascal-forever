@@ -714,3 +714,27 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 **合并时发现(非本轮所致、未修,交协调者):pascal HEAD 的 dbl 每次启动都非法访存,并毒化下一个进程**。主仓库自己的 dist(pascal HEAD 的构建)即复现:`VF_FAULT_TRACE=1` 时 dbl 的 launch 返回 700;不加时约半数启动自身报 sync 0(差 1080/2000),故障落在 GPU 上**下一个进程的首个启动**——dbl 之后启动 block_sum/saxpy/histo/warp_sum(经层)各 3-4 次全 700,共享或各自全新缓存皆然;dbl 连续启动则 0/700 严格交替。官方闸门在合并树上恰如此停下:cubin-135 的 block_sum IDENTICAL,随后 dbl sync=0(920/2000 对),**下一个 mathk sync=700 → STOP**(mathk 单跑 IDENTICAL 5/5)。**共用 1070 的任何代理,只要前面有人跑过 dbl,下一个 kernel 就会吃 700**——会把虚假的"非确定故障"塞进别人的实验。杂交定位:dbl 译流与合并前差 26 字,其中指令词 4 条;新指令词+旧控制字 → 700 ×7,旧指令词+新控制字 → 干净 6/6——回归在 dblhal2 改的这 4 条指令词里(`01f0 DFMA` 的 Const1→Const 形、`0468 IADD.X R6.CC`、`0518 XMAD.PSL.CBCC` 目的 R4→R15、`0530 IADD R4.CC, R15, R4`),与控制字无关。单点 NOP:换 LDG(0x0b0)→ 无 700,换 STG 或 CAL → 仍故障;4 条词都不是访存,是数据相关地走到了坏地址,具体哪条访存、哪个地址未定位。双精度除法/宽乘链是 dblhal 轮的坐标。
 
 **没验证到的**:XMAD 合并形地板 15(mathk 的 1994/1996/1996 抖动观察仍独自成立,本轮未量;block_sum 那部分证据已作废);`imad_hi`、其余 `imad_wide` 形与 const-X 形现为一律拒绝,未做降低;uniform 数据通路的 UIMAD(`uimad__URURsI_URURI`)仍无翻译;cuda-gdb / dmesg Xid 未做(根因已无需)。探针核 blk54_imad/blk54_mul/blk54_rur/blk54_isetp 的源与 sm_61 构建在锚目录(仓库外),探针脚本与矩阵日志在 /tmp/blk54-work,总报告 /tmp/blk54-report.md。
+
+### 进位修复轮(wt/dblfix,协调者):GP104 的进位标志读延迟与跨 kernel 残留——dbl 的故障与"毒化下一个进程"是同一条硬件定律
+
+**根因(1070 实机探针由 dblfix 代理做出,代理因额度中断;协调者复核了锚统计并落地)**:
+- `.X`(读进位)字在其 `.CC` 生产者之后**不足 6 拍**发出,读到的是**上一个 kernel 留在 warp 槽里的标志**,不是生产者的:把 dbl 的装载地址对(`IADD R2.CC, R2, c[0x0][0x140]` / `IADD.X R3, R3, c[0x0][0x144]`)的生产者停顿钉在 1..5,下一次启动在首个装载处 700(地址 = x + 2^32);钉在 6 则 4/4 正确。
+- 标志**不为新 kernel 清零**:经层的 dbl 跑过一次后(其最后一条 `.CC` 加法留下进位 1),下一次启动 2000 lane 里 1921 个在写任何进位之前读到 1。这就是"dbl 每次启动都非法访存、故障落在下一个进程"的机制;上一轮的杂交定位(回归在 dblhal2 改的 4 条指令词里、与控制字无关)成立——那 4 条词里就有距离 1 拍的进位对。
+- 原生证据:dbl61 同一地址对带 6(`IADD R2.CC, R0, c[0x0][0x140]` @0x88);锚目录全部 104 对地址进位链 ≥6。协调者对锚目录全部 **330 对**进位链的统计(carry61–64.py,脚本在 /tmp/dblfix-work/py):**没有一对中间夹着控制流字**;生产者带组尾码(16..22、29)且消费者紧邻的有 193 对(nvcc 自己就这么发,含 `IADD32I R21.CC` 与 `I2I RZ.CC` 的 u=29);带停顿计数的生产者里有 11 对的"停顿之和"按字面小于 6,但它们中间都夹着组尾码字(17..29)——组尾码给多少时间未立,发射器一律不计。
+
+**修复(`3ef1402`;六个 fail-first 测试,最终版测试跑在 HEAD 实现上全部失败)**:
+- `carry61`:`.CC` 形写;`.X`/xmode/`XMode` 形读;`CSETP` 读。操作数名各类不一(描述里 `Xm`/`Xm2`/`Xm5`/`Xm6`,表里 `X`/`xmode`/`XMode`),任一置位即算。进位标志是 `hands61` 的一只 hand `('C', 0)`。
+- 发射器 `prepare61` 为标志单独记账(不并入寄存器的 pending 表——对地址寄存器的另一次写不该付清标志的欠账):`CARRY_FLOOR = 6`,欠账 = 6 − 生产者停顿,其后每个停顿计数(u<16)的字按 u 递减(自己读进位的字不计,组尾码不计),读者到来时欠账抬到中间槽或生产者上;生产者是组尾码字(现只有 I2I 的 29)时读者等它公告的记分板,原生就是这样携带的。
+- 控制流字(BRA/BRK/RET/CAL/EXIT/JMX/SYNC)之后、或分支目标处,生产者作废:此后读进位的字**拒绝**("reads the carry flag that no word before it on its path wrote")。原生 330 对无一跨控制流。
+- **顺带抓出的静默错译(129 语料的 mathk)**:uniform 通路的进位链在 `carry_role` 框架之外——`UIADD3 UR6, UP0, UR6, 0x4, URZ`(0x230)被降成 `IADD32I R12, R12, 0x4`,不写进位;`UIADD3.X UR7, URZ, UR7, URZ, UP0`(0x260)被无条件装成 IADD3 类的 xmode 词(没有任何原生锚),读一个没人写过的标志。此前该核在 imad_wide 处更早被拒,这对从没跑过。现在 uniform 形进 `carry_role`(uniform 谓词编号 +8,自成一条链,落的仍是同一面标志),生产者是 `IADD32I R.CC`(u64cadd61 锚 0x1c12345678970204),消费者是有锚的 `IADD.X`(mathk61 0x02a8 = 0x5c1008000097ff09,正是这个词的源码);无进位输入的 `UIADD3.X` 拒绝(与普通形一致);`assemble_sm61` 仅测试用(库内唯一调用方已去)。
+- 修复前的失败原文:`dbl 0xa8 reads the carry 1 cycles after the write at 0x98 (producer u 1); the native carries 6`;`the .CC add writes the carry: [(82, 2)]`;`the stalls from the producer to the reader: [1, 1, 1]`;`a carry read no word wrote must not be emitted`;`a carry read after a branch must not be emitted`;`0x1c00000000471212: the uniform carry writes the flag`(left 0,right 1)。
+
+**1070 实机(经层)**:dbl 两份语料各 6/6 次 sync=0,其后启动的原生 kernel IDENTICAL——毒化消失;值仍 DIFFERENT(135 语料 1079/2000 不同,129 语料 1998,确定性):结果 = 原生 − k·2^32(下标 2,3,4,5,8,9,10,11 对应 k = 1,1,2,3,4,5,6,6),即 mod 项的高字,dblhal2 轮点名的缺口,交 dblmod 轮。官方闸门 `tests/gpu/pascal_g1.sh` 全程无 STOP:cubin-135 的 saxpy/histo/warp_sum/block_sum/**mathk IDENTICAL**(mathk 为首次),dbl DIFF(921/2000 对),half_dot DIFF(2/2000 对);cubin-129 另有 mathk 218;两条 PTX 路线 7/7。709 workspace 测试、fmt、clippy -D warnings、compare.sh 20/20、difftab selftest PASS。
+
+**合并时确认的另一事实**:half_dot 在合并 dblfix 之前的主仓库 dist 上就是 DIFF(1996)/DIFF(1995),值为 y 高约 1(原生 31 → 32)——不是本轮引入;合并前(blk54 分支 430476b)的记录是抖动 1723–1996,合并 a84a727 之后变成几乎全错。交 halfdot 轮。
+
+**doctor(合并 `6c11eaf`;wt/doctor2 代理的未提交工作,协调者复核后提交)**:sm_61 目标新增"调用方被告知什么"一行(VF_CAPABILITY 未设:无自有 GPU 代码的程序与 CUDA 13 runtime 被告知 7.5,CUDA 12 runtime 与带本 GPU 机器码的库被告知真实的 6.1,同进程两视图,1070 实测);驱动版本先问 nvidia-smi,两个实测驱动各记其 GPU(580.178.04/V100、580.196.11/1070);缺 CUDA 12.9.2 库的建议补上 VF_CUDA12/--cuda12。launcher 检查 124 绿(bash、dash、bash --posix;六个检查在旧脚本上失败过)。跑这套检查的环境事实:会话的 LD_LIBRARY_PATH 指向 IDE 的私有库目录,须去掉;两块 GPU 能力不同,真 nvidia-smi 须遮蔽(/tmp/vf-no-smi)。
+
+**没验证到的**:组尾码给进位标志多少时间(未量,发射器不计);被守卫的生产者配未守卫的消费者(原生只有 2 对同守卫的);跨分支持有进位的程序(现为拒绝);dbl 的值残差(交 dblmod 轮);half_dot(交 halfdot 轮)。
+
+**多代理共用 1070 的纪律(自本轮起)**:每个 worktree 只用自己基于含本修复的 `pascal` 头构建的 dist(旧构建一跑 dbl 就毒化下一个进程,给别人塞假故障);每次 GPU 运行包在 `/tmp/gpu1070.sh`(flock 互斥)里,`/tmp/gpu1070.env` 按 UUID 选卡;RTX 3060 不碰(除非明确作为参照)。

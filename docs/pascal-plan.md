@@ -314,3 +314,11 @@ G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISION
 - PTX 路线只改了 `.version` 与 `.target` 两行;dbl、mathk 也在内。按本节 G1 的字面判据,这在 k_basic 的 7 个 kernel 上成立;复核后记为通过。
 - SASS 翻译路线的输出阶段(代码布局、控制字、ELF)需要按 sm_61 设计,现有"N/7 翻译"不是运行证据。
 - 本机有 CUDA 13.5 工具链(本地仓库包,已解包到 /home/ecjon/code/cuda-local/13.5.0),G2 的构建可直接用它。
+
+### 2026-11-30(续):进位修复(协调者)与并行代理波次二
+
+- **SASS 路线(cubin-135 经层)现状**:saxpy/histo/warp_sum/block_sum/mathk IDENTICAL(5/7);dbl 无故障但值错(mod 项高字);half_dot 值错(y 高约 1)。官方闸门全程无 STOP;PTX 两条路线 7/7。详见 [DECISIONS-413](../reference/DECISIONS-413.md) "进位修复轮"。
+- **根因一条**:GP104 的进位标志有 6 拍读延迟且跨 kernel 不清零——dbl 的非法访存与"毒化下一个进程"由此而来;发射器把标志当作一只 hand 记账(距离不足即抬停顿),路径上没有生产者的读一律拒绝。顺带抓出 129 语料 mathk 的 uniform 进位链静默错译(生产者不写进位)。
+- **波次二(五个代理并行,共用 1070,flock 互斥)**:`dblmod`(dbl 的 mod 项)、`halfdot`(half_dot 的值)、`ph129`(129 语料 mathk 的 imad_wide 寄存器形 218 + sinf 的 Payne-Hanek 路径)、`g3census`(torch 2.14.1+cu130 的 23,693 个 sm_75 kernel 过 sm_61 翻译的覆盖率普查,纯主机侧)、`g3site`(torch 站点 + 1070 上的首次实跑)。
+- **G3 的裁决性前提**(轮子盘点):torch 轮子里没有一行 PTX,G3 只能走 SASS 路线;覆盖率数字决定后续修复轮的排序。
+
