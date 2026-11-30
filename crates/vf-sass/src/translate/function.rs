@@ -61,11 +61,11 @@ pub(super) fn translate_function(
         gathered_at: gathered,
         scratch_at_reg: scratch,
         src: &fd.src,
-        entered: if has_product_non_pair || q.is_some() {
-            entries(fd)
-        } else {
-            None
-        },
+        // The entries of every function (they were only the product functions' once): the
+        // const-value window walk reasons on them (`const_value_of`) - a constant move is
+        // the multiplier's value at a consumer only when no path can enter the window and
+        // skip the move.
+        entered: entries(fd),
         holds: None,
         next_register: free,
         predicates,

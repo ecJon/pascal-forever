@@ -358,18 +358,34 @@ pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Re
 /// (`imad__RRsI_RRI` with both multiply sources at RZ, whose immediate is the whole value,
 /// the class the imad round lowers to MOV32I).
 ///
-/// Two shapes, nothing between the move and its consumer:
+/// Three shapes:
 /// - the move at `i-1`, or
 /// - the move at `i-2` with the sibling wide between (the first of two `imad_wide__RRC_RRC`
 ///   through the same constant; it writes no predicate - its Pu is PT - and no register of
-///   the pair).
+///   the pair), or
+/// - the move anywhere before `i` while the function's entries are known (`entered`): every
+///   instruction between it and the consumer is independent of `reg` and carries no control
+///   of its own, and no entry of the function lands strictly inside the window (a path that
+///   enters there would skip the move). half_dot's `MOV R11, 0x4` runs its wide store
+///   address six words later, with only its own popc/clz/float words between - the two tight
+///   shapes pass it by and the general XMAD expansion chain that then runs was the kernel's
+///   store-address corruption (the GP104 executes the chain's CBCC carries unlike the
+///   native's schedule of the same forms, which the wide_imm61 anchor runs right).
 ///
 /// The move passes when it is unconditional or runs under exactly the consumer's guard
 /// (the same Pg and inversion: wherever the consumer executes the move has executed, and
 /// nothing between them can redefine the predicate). Everything else - a redefinition of
-/// `reg`, a guarded move under another guard, any other writer of the pair half - returns
-/// None: the general chain stays, which is correct for every multiplier.
-pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32) -> Option<u32> {
+/// `reg` or of its pair half in the tight shapes, a guarded move under another guard, control
+/// flow inside the window - returns None: the general chain stays, which is correct for every
+/// multiplier.
+pub fn const_value_of(
+    src: &[Decoded],
+    i: usize,
+    reg: u32,
+    pg: u32,
+    pg_not: u32,
+    entered: Option<&std::collections::HashSet<usize>>,
+) -> Option<u32> {
     use crate::generated::fields::{OP_PG, OP_PU, OP_RA, OP_RB, OP_RD, OP_SB, OP_SC};
     if i == 0 {
         return None;
@@ -409,7 +425,44 @@ pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32)
         }
         return None;
     }
+    // The window walk: the move anywhere before, when the CFG is known. An instruction that
+    // writes `reg` (its pair half is free here: the consumer reads `reg` as a 32-bit
+    // multiplier alone) ends the search; control flow ends it (the walk reasons along the
+    // straight line only); everything else is passed.
+    let entered = entered?;
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let d = &src[j];
+        if defines(d) {
+            if guard_ok(d)
+                && let Some(c) = constant_of(d)
+            {
+                // An entry strictly inside the window (the move excluded: entering at the
+                // move is entering it) would be a path that reaches the consumer without
+                // the move.
+                if (j + 1..=i).any(|e| entered.contains(&e)) {
+                    return None;
+                }
+                return Some(c);
+            }
+            return None;
+        }
+        if control_word(d.name) {
+            return None;
+        }
+    }
     None
+}
+
+/// The words whose execution is not a step of the straight line the window walk reasons
+/// along: branches and their synchronisation, calls, returns and exits.
+fn control_word(name: &str) -> bool {
+    [
+        "bra", "brx", "brxu", "bssy", "bsync", "jmp", "jmx", "jmxu", "call", "ret", "exit", "warpsync",
+    ]
+    .iter()
+    .any(|p| name.starts_with(p))
 }
 
 /// The float round-to-integral (the Turing frnd__f32_R): Maxwell has no FRND - the
