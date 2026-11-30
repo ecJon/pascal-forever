@@ -505,9 +505,20 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     # The float set-predicate: the comparison operator renames (the Turing fcomp, the
     # Maxwell Test), the boolean op renames (the Turing bop, the Maxwell bopopt), and the
     # 32-bit float immediate renames (the Turing Sb, the Maxwell uImm - both carry the
-    # float bits identically, 32 bits each side).
+    # float bits identically, 32 bits each side). The predicate frame is the set-predicate
+    # frame the isetp row carries: Pu/Pv are the two writes (the Maxwell Pd/nPd pair).
+    # The Turing Pp is the boolean op's operand READ - the corpus nvdisasm prints it last
+    # (`FSETP.GE.AND P0, PT, |R2|, c, PT` and `FSETP.EQ.OR P0, PT, R5, RZ, !P0`: Pd, Pg,
+    # Ra, Rb, Pp), the Maxwell prints the same role after the destination (its Pa) - so
+    # Pp moves to Pa and its inversion bit Pp@not to Pa@not (the corpus's OR word carries
+    # a real operand with its inversion: Pp 0, Pp@not 1; the native mathk61 words carry
+    # Pa 7, Pa@not 0 where the corpus carries Pp 7). Without the frame the greedy fit
+    # put Pp (PT, 7) into the Maxwell Pd and the real destination into Pa: every produced
+    # FSETP wrote its comparison to PT (discarded) and combined with P0 - the G1 GPU
+    # round's mathk answered NaN for every element.
     if a.mnemonic.upper() == 'FSETP':
-        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt', 'Sb': 'uImm'}
+        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt', 'Sb': 'uImm',
+                       'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa', 'Pp@not': 'Pa@not'}
     # The const-bank address: the same function step, the inner field names differ (the
     # Turing Sb_bank/Sb_addr, the Maxwell constBank/immConstOffset) - the full step keys
     # alias across (the sa keys carry the actual Turing inner names).
@@ -663,6 +674,31 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         r['fixed'] |= (3 << 8) | (11 << 10)
                     if sm61_name == 'I2F' and ('_32b' in sm75_name):
                         r['fixed'] |= (2 << 8) | (10 << 10)
+                    # The F2I destination: the Maxwell class carries the destination
+                    # width at [8..9] and its signedness at bit 12, and names neither (the
+                    # class's own steps show the union only as a default), so the rule's
+                    # fixed carried neither and the AUTO_DROP took the Turing dstfmt -
+                    # every produced F2I went out with destination 0, signed 0 (the G1 GPU
+                    # round: mathk executed the wrong-format words, wrong values routing
+                    # execution into words the GPU answers 715 on). The value is the
+                    # native anchors': S32 = 0x5cb0000000671a06 (mathk61: width 2, signed
+                    # 1); U32 = 0x5cb0018000270a08 (float_imm61: width 2, signed 0); U64 =
+                    # 0x5cb0018000670b06 (wide1261: width 3, signed 0). The corpus reaches
+                    # the S32 form alone (both kernels' f2i words carry DSTFMT S32), so
+                    # the fixed carries S32 and the allowed pin keeps every other Turing
+                    # dstfmt refusing at apply time: their Maxwell encodings are known
+                    # (the anchors above) but no rule form here is verified against a
+                    # corpus word - a conv for them is stage two's work, not a guess.
+                    # (The pin's value 5 is the enum index DSTFMT names S32 at, in this
+                    # field's own bit order - the field's bits are 72, 75 and 76, not a
+                    # contiguous run, and the tables read them most-significant first:
+                    # 0x4 bit76 + 0x1 bit72.)
+                    if sm61_name in ('F2I', 'Const_F2I', 'Imm_F2I') and ('_32b' in sm75_name):
+                        r['fixed'] |= (2 << 8) | (1 << 12)
+                        if 'dstfmt' in sa:
+                            fid = fc.add(sa['dstfmt'][0][0])
+                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fid]
+                            r['allowed'].append((fid, [5]))
                     # The f2f downconvert (F64 source, F32 result): the same gap, the same
                     # cure - the fixed carried no source-format code, and the word matched
                     # no class of the sm_61 tables (the finish pass refused the function).

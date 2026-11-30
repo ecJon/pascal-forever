@@ -2152,3 +2152,89 @@ fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
         "a consumer under another guard reads no constant of a guarded move"
     );
 }
+/// The F2I destination: the Maxwell class carries the destination width at [8..9] and its
+/// signedness at bit 12, and its own steps name neither (the class shows the union only as
+/// a default), so the rule's fixed carried neither and the Turing dstfmt dropped - every
+/// produced F2I went out with destination 0, signed 0 (byte1 0x08 against the anchor's
+/// 0x1a). The GPU round answered for mathk 715 with NaNs besides: the wrong-format results
+/// routed execution into words the driver's hardware refuses. The native twin: mathk61
+/// `F2I.S32.F32 R6, R6` = 0x5cb0000000671a06 against the corpus's f2i__Rb_32b
+/// (`F2I.NTZ R9, R6`, DSTFMT S32) at 0xe0.
+#[test]
+fn the_f2i_carries_the_destination_format_the_anchor_names() {
+    let result = pascal(CORPUS_135);
+    let words = became(&result, "mathk", 0xe0);
+    assert_eq!(words.len(), 1, "one word out of the conversion");
+    let w = words[0].1;
+    let anchor = 0x5cb0000000671a06u64;
+    assert_eq!(decode(anchor).name, "F2I", "the mathk61 anchor: F2I.S32.F32 R6, R6");
+    assert_eq!(decode(w).name, "F2I", "the produced conversion");
+    // the operands move as before (the corpus converts R6 into R9; the anchor R6 into R6);
+    // everything unnamed - the format bits at [8..12] among them - must equal the anchor.
+    same_but(w, anchor, &[("Rd", 9, 6)]);
+    // the second corpus instance (0xc90, R4 into R9) carries the same format
+    let words = became(&result, "mathk", 0xc90);
+    assert_eq!(words.len(), 1);
+    same_but(words[0].1, anchor, &[("Rd", 9, 6), ("Rb", 4, 6)]);
+    // the negative control: a non-S32 destination refuses - the anchor for it exists on
+    // the Maxwell side (float_imm61 `F2I.U32.F32.TRUNC` = 0x5cb0018000270a08, signedness
+    // 0) but no rule form here is verified against a corpus word, so the rule pins the
+    // S32 and lets the rest refuse (refuse rather than a guessed conv). The dstfmt field's
+    // bits are 72, 75 and 76; flipping bit 76 turns S32 into S8.
+    let rec = records(CORPUS_135, "mathk")[0xe0 / 16];
+    let flipped = rec ^ (1u128 << 76);
+    let refused = pascal(&patched(CORPUS_135, "mathk", &[(0xe0, flipped)]));
+    assert!(
+        refusal(&refused, "mathk").is_some(),
+        "an F2I of another destination format than the S32 the rule pins must refuse"
+    );
+}
+
+/// The FSETP predicate frame: the comparison's destination Pu rides to the Maxwell Pd, the
+/// second write Pv (PT on every corpus word) to nPd, and the boolean op's operand read Pp
+/// to Pa with its inversion bit Pp@not to Pa@not. The greedy fit before put Pp (PT, 7)
+/// into the Maxwell Pd and the real destination into Pa: every produced FSETP wrote its
+/// comparison to PT - discarded - and every branch read what the register held (the GPU
+/// round: mathk answered NaN for every element). The native twin: mathk61 0x0f8
+/// `FSETP.NEU.AND P0, PT, |R2|, +INF, PT` = 0x36bd03ff80070287 (Pd 0, nPd 7, Pg 7, Pa 7,
+/// Pa@not 0, Ra 2) against the corpus's fsetp__RIR_RIR at 0x140 (`FSETP.NEU.AND P0, PT,
+/// |R2|, 105615, PT`).
+#[test]
+fn the_fsetp_predicate_frame_matches_the_native_anchors() {
+    let result = pascal(CORPUS_135);
+    // the immediate form: P0 destination, |R2| register source, PT boolean operand, PT guard
+    let words = became(&result, "mathk", 0x140);
+    assert_eq!(words.len(), 1, "one word out of the compare");
+    let w = words[0].1;
+    let anchor = 0x36bd03ff80070287u64;
+    assert_eq!(decode(anchor).name, "Imm_FSETP", "the mathk61 anchor");
+    assert_eq!(decode(w).name, "Imm_FSETP", "the produced compare");
+    // the payloads differ (the corpus compares against 105615, the anchor against +INF);
+    // the frame fields - Pd, nPd, Pg, Pa, Pa@not - and the compare operator must match.
+    same_but(
+        w,
+        anchor,
+        &[
+            ("Pd", 0, 0),
+            ("nPd", 7, 7),
+            ("Pg", 7, 7),
+            ("Pa", 7, 7),
+            ("Pa@not", 0, 0),
+            ("Ra", 2, 2),
+            ("uImm", field(w, "uImm"), field(anchor, "uImm")),
+        ],
+    );
+    // the register form with a real boolean operand and its inversion: fsetp__RRR_RRR at
+    // 0xa10 (`FSETP.EQ.OR P0, PT, R5, RZ, !P0`: Pu 0, Pv 7, Pp 0, Pp@not 1)
+    let words = became(&result, "mathk", 0xa10);
+    assert_eq!(words.len(), 1);
+    let w = words[0].1;
+    assert_eq!(decode(w).name, "FSETP");
+    assert_eq!(field(w, "Pd"), 0, "the comparison's destination (Pu)");
+    assert_eq!(field(w, "Pa"), 0, "the boolean op's operand (Pp)");
+    assert_eq!(field(w, "Pa@not"), 1, "its inversion (Pp@not)");
+    assert_eq!(field(w, "nPd"), 7, "the second write (Pv, PT)");
+    assert_eq!(field(w, "Pg"), 7, "the guard (PT)");
+    assert_eq!(field(w, "Test"), 2, "the compare EQ");
+    assert_eq!(field(w, "bopopt"), 1, "the boolean op OR");
+}
