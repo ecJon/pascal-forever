@@ -465,14 +465,45 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | (1 << 57);
                     return Ok(vec![Item::new(w as u128, i, "lea.x.carry->LEA.HI.X", true)]);
                 }
-                // Maxwell has no sign-extending LEA (the sm_57 description has no sx32):
-                // the rule's word drops the sign extension.
+                // `LEA.HI.X.SX32 Rd, Ra, RZ, scale, Pq`: the high word of (sx(Ra) << scale)
+                // is Ra shifted right ARITHMETICALLY by 32 - scale (the identity at both
+                // paired anchors: the corpus modulo's scale 25 and the %997 build's 24), so
+                // the native Maxwell pairing of the same source (the dbl61 words
+                // `SHR R7, R11, 0x7` signed = 0x3829000000770b07 and
+                // `IADD.X R7, RZ, R7` = 0x5c1008000077ff07; the %997 pairing shifts by 8
+                // both sides) lowers the word: the signed shift, then the carry read.
                 (Carry::Consumer(_), "lea_hi_noimm_sx32_x__RRR_RRR") => {
-                    return Err(Refused(format!(
-                        "{} at 0x{:x}: the sign-extending LEA has no Maxwell form - the sm_61 rule word would drop the sign extension",
-                        name,
-                        16 * i
-                    )));
+                    if d.op_or(OP_RB, 255) != 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the sign-extending LEA's second source is a register - the sign word of the sum has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let scale = d.op_or(OP_SCALEU5, 0);
+                    if scale == 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x} shifts by 0 - the sign fill has no single-shift anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let rd = d.op_or(OP_RD, 255);
+                    let pg = d.op_or(OP_PG, 7);
+                    let mut words = vec![super::pascal::lower_shift_imm(
+                        rd,
+                        d.op_or(OP_RA, 255),
+                        pg,
+                        1,
+                        true,
+                        32 - scale,
+                    )?];
+                    words.push(0x5c10_0000_0000_0000u64 | rd as u64 | (255u64) << 8 | (rd as u64) << 20 | (1 << 43));
+                    super::pascal::carry_the_guard(&mut words, pg, d.op_or_name("Pg@not", 0));
+                    return Ok(vec![
+                        Item::new(words[0] as u128, i, "lea.hi.x.sx32->SHR.S32", true),
+                        Item::new(words[1] as u128, i, "lea.hi.x.sx32->IADD.X", true),
+                    ]);
                 }
                 (_, _) => {
                     return Err(Refused(format!(

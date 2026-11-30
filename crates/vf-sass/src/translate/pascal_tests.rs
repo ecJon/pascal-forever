@@ -620,15 +620,13 @@ fn the_register_amount_left_shifts_come_out_as_the_anchored_shf_l_reg_roles() {
 /// sides - the anchor pins it.
 #[test]
 fn the_immediate_right_funnel_low_word_reproduces_the_native_anchor() {
-    // the unpatched kernel now refuses at the sign-extending LEA of its epilogue (no Maxwell
-    // sx32 - the carry merge made this honest); the funnel sits before it, and the patched
-    // driver produces it.
+    // the unpatched kernel translates whole since the sx32 round (its sign-extending LEA
+    // lowers to the native SHR + IADD.X pairing); the funnel sits before it, and the
+    // patched driver produces it.
     let unpatched = pascal(CORPUS_129);
     assert!(
-        refusal(&unpatched, "dbl")
-            .unwrap_or_default()
-            .starts_with("lea_hi_noimm_sx32_x__RRR_RRR at 0x1b0"),
-        "dbl's documented refusal: {:?}",
+        refusal(&unpatched, "dbl").is_none(),
+        "dbl translates: {:?}",
         refusal(&unpatched, "dbl")
     );
     let result = pascal(&patched_dbl());
@@ -1902,11 +1900,9 @@ fn patched_dbl135() -> Vec<u8> {
 fn the_double_immediates_match_the_native_doubles() {
     let result = pascal(CORPUS_135);
     assert!(refusal(&result, "half_dot").is_none());
-    assert_eq!(
-        refusal(&result, "dbl").map(|r| r.contains("lea_hi_noimm_sx32_x")),
-        Some(true),
-        "dbl's only refusal is the documented sign-extending LEA"
-    );
+    // dbl translates whole since the sx32 round (its sign-extending LEA lowers to the
+    // native SHR + IADD.X pairing); the driver donors below still produce the words.
+    assert!(refusal(&result, "dbl").is_none(), "{:?}", refusal(&result, "dbl"));
     let result = pascal(&patched_dbl135());
     assert!(refusal(&result, "dbl").is_none(), "{:?}", refusal(&result, "dbl"));
 
