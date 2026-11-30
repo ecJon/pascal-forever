@@ -1,5 +1,19 @@
 # 413 对剩余规则的决策清单
 
+## difftab 修复轮（wt/fma，2026-11-29）：saxpy 转 IDENTICAL，saxpy/histo/warp_sum 零分歧
+
+difftab61 的第一轮修复，三个坐标全部落地（每个 fail-first 测试先见失败，词级断言原生锚导出）：
+
+1. **FFMA 形选择（saxpy 算术残留的根）**：`ffma__RCR_RCR`（源类名 RCR：bank 在乘位）的规则目标从 Const1_FFMA 改为 **Const_FFMA**。nvdisasm 实锤两类语义相反：Const1_FFMA（opcode 163）是 `Ra × Rb[39-46] + c[bank]`（bank 在加位，mufu61 0x0108 `FFMA R4, R0, R5, c[0x2][0x4]`），Const_FFMA（opcode 147）是 `Ra × c[bank] + Rc[39-46]`（native 锚 `FFMA R0, R4, c[0x0][0x140], R6`）——描述的操作数名（RegC 承载 [39-46]）误导了机械映射，把 saxpy 译成了 x·y+a。测试 `the_ffma_bank_rule_keeps_the_bank_in_the_multiply`（产出词逐位 = 锚词换寄存器）。`ffma__RCxR_RCxR`（CX 立即数族，corpus 0/3）维持原状待锚。
+
+2. **常量宽乘的原生强度降低（修复 B，"Imm_SHR 31/30" 的真相）**：difftab 的 SUSPICIOUS 配对把翻译流的 SHR 31（wide_imm61 锚链的符号字）配上了原生 saxpy 的 SHR 30——两者是**同一算术的两种策略**，不是移量错。锚 `widx461`（(long)i*4、(long long)i*4、unsigned、×16、×3 五 kernel）：原生 ptxas 对**2 的幂常量**一律强度降低为 `SHL i,k` + `SHR i,32-k`（有符号算术 [48]=1、无符号逻辑 [48]=0），非 2 的幂保留全链（wide_imm61 本就是原生形）。修复 = `const_value_of`（向前扫 mov__RI 常量定义，最多隔一条兄弟 wide，卫词一致才收）+ `wide_shift_amount`/`lower_wide_shift`，两个 imad_wide 拦截路径（寄存器形与立即数形）接入；一般常量与无定义寄存器维持锚链。saxpy/histo/warp_sum/block_sum 四 kernel 全部命中。测试 `the_constant_wide_multiply_lowers_to_the_native_shift_pair`（词级 + **≥2^30 大索引语义断言**：hi32(i·4)=i>>a30 对 2^30±、2^31±、全 1 逐点成立）+ `the_wide_shift_pair_is_the_native_strength_reduction` + `the_const_bank_wide_multiply_add_computes_both_words`（更新到新流）。
+
+3. **LDG/STG cache 提示（修复 C）**：翻译流的 `LDG.E.CV`/`STG.E.WT`（LoadCacheOp/StoreCacheOp=3）来自**两个源的原始移入**：Turing SCO 内存作用域（SYS=3）经别名进 cop，SEM 序（WEAK=1）被贪心配进同字段（位宽巧合）——Maxwell 的 cop 是 cache 策略枚举，作用域与序在其 ISA 无字段。原生配对（saxpy61/widx461/warp_sum61 的 `LDG.E`/`STG.E`）= 全默认 0。修复：plain 家族规则丢弃 sco/sem 移入（固定字清默认位），钉 anchored 值 sco=[3]（SYS）、sem=[0,1]（WEAK 与 uniform 载的 CONSTANT），其余值 apply 时拒绝；**uniform __ldg 兄弟路径**按 ldgc61 锚产出 **.CI=2**（`the_uniform_load_takes_the_sibling_rule_and_the_home_register` 更新——此前钉的 "sco 原样进 .CV" 是已记录的碰撞）。测试 `the_plain_loads_and_stores_carry_no_cache_op_hint`。顺带:histo #13 的 MOV32I 4/1 配对假象随流形变化自解（MOV32I(1) 现以 REG 对上原生同值词；翻译流保留源自身的 MOV32I 4 作锚定 SEQ3，死码无害，DCE 另立）。
+
+**分歧计数（difftab61，adapt k_basic.135 对 launch-verify 原生，saxpy 4 catch → 0）**：SUSPICIOUS/STRUCT/FORM 全表 8→0；SEQ3 UNANCHORED 51→7（全部在 block_sum 既有 predicated loop chain 签名内，新增的守卫版 Imm_SHL 由既有 ('SEQ3','Imm_SHL') 签名吸收）。saxpy 翻译流 48 词 → **24 词 = 原生词数**。EXPECTED_RESIDUALS 更新为仅 block_sum 四个 SEQ3 签名，--selftest PASS。**1070 实测**（pascal_g1run，单 kernel 短跑）：saxpy **IDENTICAL**（此前 1994/2000 错——FFMA 形即根因）、warp_sum IDENTICAL、histo IDENTICAL。未验证:block_sum 仍属已知的 716 竞争层（另轮坐标）、≥2^30 大索引未上 GPU（词级语义断言已覆盖）。
+
+## 决策一：Rd2（45 对，TEX 纹理族——身份修正）——拒绝落地 ✓（227125d）
+
 三类：**A. 建议立即拒绝**（语义不可保）、**B. 建议人工映射**（机械可证但需逐对照）、**C. 建议阶段二**（需要翻译器运行时能力）。每组列出对数、原因、选项与推荐。
 
 ## 决策一：Rd2（45 对，TEX 纹理族——身份修正）——拒绝落地 ✓（227125d）
