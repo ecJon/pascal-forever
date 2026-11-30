@@ -652,6 +652,103 @@ fn the_const_bank_chain_carries_the_inversion_too() {
     }
 }
 
+/// The integer compare with an immediate keeps its immediate. `lower_isetp_imm`'s base word
+/// carried its anchor's 4 until the blk54 round, so the compare was against `imm | 4`: mathk's
+/// `ISETP.EQ.AND P0, PT, R12.reuse, 0x8` (135 0x2c0) came out as 0xc and its 0x10 (0x2f0) as
+/// 0x14 - two different cases of the libdevice dispatch on one value. The native words carry
+/// each immediate as it is (mathk61 `ISETP.EQ.AND P2, PT, R10.reuse, 0x8, PT` =
+/// 0x3665038000870a17).
+#[test]
+fn the_immediate_compare_keeps_its_immediate() {
+    // (the 129 corpus's ISETP immediates are mathk's too, and its mathk refuses: a wide
+    // IMAD no lowering takes yet)
+    let ats = [
+        (0x270u64, 4u64),
+        (0x2c0, 8),
+        (0x2d0, 0xc),
+        (0x2f0, 0x10),
+        (0x370, 0x14),
+        (0x3b0, 0x18),
+        (0x400, 0x1c),
+        (0x490, 0x20),
+    ];
+    let result = pascal(CORPUS_135);
+    for &(at, imm) in &ats {
+        let w = became_one(&result, "mathk", at as usize);
+        assert_eq!(decode(w).name, "Imm_ISETP", "mathk 0x{at:x} is {}", describe(w));
+        assert_eq!(
+            field(w, "uImm"),
+            imm,
+            "mathk 0x{at:x} compares with {} for 0x{imm:x}: {}",
+            field(w, "uImm"),
+            describe(w)
+        );
+    }
+    // the fixture's compares are the native words with their own registers and immediates:
+    // imad_cmp 0x80 `ISETP.GE.U32.AND P1, PT, R0, 0x28, PT` and 0x90 `... P3, PT, R0, 0x1b`
+    // against pascal_imad61's `ISETP.NE.U32.AND P0, PT, R0, 0x1, PT` = 0x366a038000170007
+    // (imad_guarded 0x30), and 0xa0 `ISETP.NE.AND P0, PT, R4, 0x1, PT` and 0xb0
+    // `ISETP.NE.AND P2, PT, R4, 0x20, PT` against mathk61's `ISETP.NE.AND P0, PT, R23,
+    // 0x6, PT` = 0x366b038000671707 (0x1e8)
+    let result = pascal(IMAD_129);
+    for (at, imm, pd, ra, anchor) in [
+        (0x80, 0x28, 1, 0, 0x366a038000170007u64),
+        (0x90, 0x1b, 3, 0, 0x366a038000170007),
+        (0xa0, 1, 0, 4, 0x366b038000671707),
+        (0xb0, 0x20, 2, 4, 0x366b038000671707),
+    ] {
+        let w = became_one(&result, "imad_cmp", at);
+        assert_eq!(decode(w).name, "Imm_ISETP", "imad_cmp 0x{at:x} is {}", describe(w));
+        assert_eq!(field(w, "uImm"), imm, "imad_cmp 0x{at:x}: {}", describe(w));
+        same_but(
+            w,
+            anchor,
+            &[
+                ("Pd", pd, 0),
+                ("Ra", ra, if anchor == 0x366a038000170007 { 0 } else { 23 }),
+                ("uImm", imm, if anchor == 0x366a038000170007 { 1 } else { 6 }),
+                ("ICmpAll", field(w, "ICmpAll"), field(anchor, "ICmpAll")),
+            ],
+        );
+    }
+}
+
+/// A negative immediate takes the register form: no native ISETP carries one (the native ISET
+/// words carry its sign at bit 56, `ISET.EQ.AND R9, R0, -0x1, PT` = 0x375503fffff70009), and
+/// the single word built from it was no sm_61 instruction at all - `imm << 20` ran through
+/// the Pa, bop and compare fields (imad_cmp 0xc0 `ISETP.NE.AND P4, PT, R4, -0x1, PT`: the
+/// layer declined the kernel, lookup 218). The value moves into a register of the pool with
+/// the MOV32I and the compare reads it: the native `ISETP.GE.AND P1, PT, R7, R4, PT` =
+/// 0x5b6d03800047070f (isetp61 0x48), the same form the wide immediates take.
+#[test]
+fn the_negative_immediate_compare_takes_the_register_form() {
+    let result = pascal(IMAD_129);
+    let produced = sequence(&result, "imad_cmp", 0xc0);
+    assert_eq!(
+        produced.len(),
+        2,
+        "imad_cmp 0xc0 became {}: {:016x?}",
+        produced.len(),
+        produced.iter().map(|p| p.1).collect::<Vec<_>>()
+    );
+    let (mov, cmp) = (produced[0].1, produced[1].1);
+    assert_eq!(decode(mov).name, "MOV32I", "{}", describe(mov));
+    let temp = field(mov, "Rd");
+    assert_eq!(field(mov, "uImm"), 0xffff_ffff, "the value as it is: {}", describe(mov));
+    assert_eq!(decode(cmp).name, "ISETP", "{}", describe(cmp));
+    same_but(
+        cmp,
+        0x5b6d03800047070f,
+        &[
+            ("Pd", 4, 1),
+            ("Ra", 4, 7),
+            ("Rb", temp, 4),
+            ("Integer32", field(cmp, "Integer32"), 1),
+            ("ICmpAll", field(cmp, "ICmpAll"), field(0x5b6d03800047070f, "ICmpAll")),
+        ],
+    );
+}
+
 /// What has no lowering refuses rather than coming out as the IMAD word: a factor or the
 /// destination at RZ (ptxas writes that as the move; no anchor carries the XMAD with an RZ
 /// operand) and a negated addend (the corpus's negate move `IMAD.MOV R10, RZ, RZ, -R9` is the

@@ -1,8 +1,11 @@
-// The 32-bit IMADs with register and uniform-register sources, for the sm_61 target's tests:
-// the forms whose sm_61 rule word is the IMAD class (opcode 0x5a), which the k_basic corpora
-// carry no real product of (their every imad__RRR_RRR is the copy). The GP104 delivers the
-// result of that word to a fixed-latency reader in only half the launches (the blk54 round's
-// probe, reference/DECISIONS-413.md), so the layer lowers the products to the XMAD chain.
+// The 32-bit IMADs with register and uniform-register sources, and the integer compare with
+// an immediate, for the sm_61 target's tests: forms whose sm_61 rule word is the IMAD class
+// (opcode 0x5a) - the k_basic corpora carry no real product of (their every imad__RRR_RRR is
+// the copy) - and the immediate compare, of which the corpora carry only multiples of four
+// (the blk54 round: the lowering's base word carried its anchor's 4, so `imm | 4` was what
+// every one of them compared with). The GP104 delivers the result of the IMAD word to a
+// fixed-latency reader in only half the launches (the blk54 round's probe,
+// reference/DECISIONS-413.md), so the layer lowers the products to the XMAD chain.
 // Built for sm_75 with the CUDA 12.9 nvcc (the cubin beside this source) and for sm_61 (the
 // native reference, ANCHORS/pascal_imad61.cubin):
 //   source scripts/nvcc-host.sh
@@ -31,4 +34,14 @@ extern "C" __global__ void imad_guarded(const unsigned* x, unsigned* y) {
     unsigned a = x[t];
     if (t & 1) a = a * (t + 3u) + x[t + 256];
     y[t] = a;
+}
+extern "C" __global__ void imad_cmp(const unsigned* x, unsigned* y) {
+    unsigned t = threadIdx.x;
+    int a = (int)(x[t] & 63u) - 32;    // -32..31
+    int b = (int)x[t + 256];
+    y[t] = a == 1 ? b : 0;             // ISETP.NE.AND P, PT, R, 0x1, PT
+    y[t + 256] = a < 8 ? b : 0;        // 0x8
+    y[t + 512] = a == 32 ? b : 0;      // 0x20
+    y[t + 768] = a < -5 ? b : 0;       // -5: beyond the immediate's 19 bits
+    y[t + 1024] = a == -1 ? b : 0;     // -1
 }

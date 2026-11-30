@@ -1281,17 +1281,21 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     16 * i
                 )));
             }
-            // The Maxwell Imm_ISETP's immediate is 20 bits (bits [20..38], the sign at
-            // [56]): an immediate above that runs into the Pa, bop and signedness fields
-            // and garbles them - a word that decodes and compares something else (dbl's
-            // `ISETP.GE.U32.AND P0, PT, R6, 0x7fefffff, PT` was the first wide one). The
-            // wide immediates take the register form: the MOV32I of the value, then the
-            // ISETP with the register B (the native anchor `ISETP.GE.AND P1, PT, R7, R4,
-            // PT` = 0x5b6d03800047070f: Rb [20..27], Pa PT, the compare and the boolean
-            // op at the Imm_ISETP's own positions). The 20-bit-fitting immediates keep
-            // the single Imm_ISETP word.
+            // The Maxwell Imm_ISETP's immediate is 19 bits ([20..38]): a wider one runs into
+            // the Pa, bop and signedness fields (a negative one made a word the sm_61 decoder
+            // refuses - the blk54 fixture's `ISETP.NE.AND P4, PT, R4, -0x1, PT`: the layer
+            // declined the whole kernel), and before that a word that decodes and compares
+            // something else (dbl's `ISETP.GE.U32.AND P0, PT, R6, 0x7fefffff, PT` was the
+            // first wide one). Every immediate from 2^19 up, the negative ones among them,
+            // takes the register form: the MOV32I of the value, then the ISETP with the
+            // register B (the native anchor `ISETP.GE.AND P1, PT, R7, R4, PT` =
+            // 0x5b6d03800047070f: Rb [20..27], Pa PT, the compare and the boolean op at the
+            // Imm_ISETP's own positions). The negative immediate would have its sign at bit
+            // 56 there, as the native ISET words carry it (`ISET.EQ.AND R9, R0, -0x1, PT` =
+            // 0x375503fffff70009), but no native ISETP carries one, and the register form
+            // is anchored. Below 2^19 the single Imm_ISETP word stays.
             let sb = d.op_or(OP_SB, 0);
-            let wide = (1 << 19..0xfff8_0000).contains(&sb);
+            let wide = sb >= 1 << 19;
             let (icmp, bop, signed) = (
                 d.op_or(crate::generated::fields::OP_ICMP, 0),
                 d.op_or(OP_BOP, 0),
