@@ -45,13 +45,13 @@ use vf_tables::pascal::{SM61_CLASSES, SM61_FIELD_BITS, SM61_FIELDS, SM61_OP_NAME
 // ---- helpers ---------------------------------------------------------------------------------------
 
 /// One field of a decoded sm_61 word: its name in the sm_61 description and its bits.
-struct Field {
-    name: &'static str,
-    mask: u64,
+pub(crate) struct Field {
+    pub(crate) name: &'static str,
+    pub(crate) mask: u64,
 }
 
 impl Field {
-    fn value(&self, word: u64) -> u64 {
+    pub(crate) fn value(&self, word: u64) -> u64 {
         (word & self.mask) >> self.mask.trailing_zeros()
     }
 }
@@ -59,7 +59,7 @@ impl Field {
 /// The operands and modifiers of a decoded sm_61 word, by the names the sm_61 description gives
 /// them. (The decoder keys its `ops` by the ids of `SM61_OP_NAMES`, which are not the sm_75
 /// `OP_*` ids: `Decoded::op` reads another operand of a word decoded for 61.)
-fn fields(d: &Decoded) -> Vec<Field> {
+pub(crate) fn fields(d: &Decoded) -> Vec<Field> {
     let cls = SM61_CLASSES[d.class_id as usize];
     (0..cls.10 as usize)
         .map(|k| {
@@ -83,14 +83,14 @@ fn fields(d: &Decoded) -> Vec<Field> {
 }
 
 /// A word of the target, decoded; the panic says when it decodes as nothing.
-fn decode(word: u64) -> Decoded {
+pub(crate) fn decode(word: u64) -> Decoded {
     Decoder::new(61)
         .decode(u128::from(word))
         .unwrap_or_else(|| panic!("0x{word:016x} is no sm_61 instruction"))
 }
 
 /// `0x...`, the class, and the fields that are set, as `reference/anchor61.py` prints a word.
-fn describe(word: u64) -> String {
+pub(crate) fn describe(word: u64) -> String {
     match Decoder::new(61).decode(u128::from(word)) {
         None => format!("0x{word:016x} (no class)"),
         Some(d) => {
@@ -122,7 +122,7 @@ fn get(d: &Decoded, name: &str) -> u64 {
 /// the test does not name); and each named field carries the value the test states for each
 /// side, `(field, in the produced word, in the anchor)`. The names are the sm_61 description's
 /// (`describe` prints them).
-fn same_but(produced: u64, anchor: u64, differing: &[(&str, u64, u64)]) {
+pub(crate) fn same_but(produced: u64, anchor: u64, differing: &[(&str, u64, u64)]) {
     let (a, b) = (decode(produced), decode(anchor));
     assert_eq!(
         a.name,
@@ -268,7 +268,7 @@ fn refusal(result: &TranslateResult, kernel: &str) -> Option<String> {
 }
 
 /// The value of the field `name` of a word; the class and the field from the word's own decode.
-fn field(word: u64, name: &str) -> u64 {
+pub(crate) fn field(word: u64, name: &str) -> u64 {
     get(&decode(word), name)
 }
 

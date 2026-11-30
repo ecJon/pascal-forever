@@ -436,6 +436,41 @@ pub(super) fn translate_matrix_load(
 /// register of B as the last one that gathered, with nothing since that writes it and no
 /// other way to it, does not gather again (`Ctx::kept_gathering`). In floats: 25 instructions
 /// when it gathers, 14 when it does not (33 every time until 2026-11-18).
+/// One SHFL of the gather preamble: the exchange the stock lowering runs (the BFLY of the
+/// stock `shfl__RII` assembly), the lane's own half passing through (Sb = uImm5, 0 as the
+/// prototype's operand set has it) and the 31 mask (the stock's Sc, uImm13), unconditional
+/// (Pg = PT, the result predicate Pd = PT). The fields sit where the sm_61 description and
+/// the native words have them (warp_sum61 0x00b0 `SHFL.DOWN PT, R0, R3, 0x10, 0x1f` =
+/// 0xef17007cb1070300, anchor61.py native): Rd [0-7], Ra [8-15], Pg [16-18], the fixed base
+/// bits at [28-29], shflmd [30-31], uImm13 [34-46], Pd [48-50]. The template base carries
+/// bit 52 alone, so the fixed bits of byte 3 are baked here; the earlier assembly wrote the
+/// values on the Turing bit positions and let the word mask clear the rest, and the word
+/// decoded as another instruction of the class.
+fn gather_shfl_word(shfl_base: u64, dst: u64, src: u64) -> u64 {
+    (shfl_base & 0xffffff0000ffff00_u64)
+        | 0x3000_0000 // the class base's fixed bits [28-29] (the description's base 0xef10000030000000)
+        | dst // Rd
+        | (src << 8) // Ra
+        | (7 << 16) // Pg = PT
+        | (3 << 30) // shflmd = BFLY (the stock exchange's mode)
+        | (31 << 34) // uImm13 = 31 (the lane mask, the stock's Sc)
+        | (7 << 48) // Pd = PT
+}
+
+/// One MOV of the gather preamble: the lane-local half copied from the fragment base,
+/// unconditional (Pg = PT), in the fields the native words have (warp_sum61 0x0050
+/// `MOV R3, RZ` = 0x5c9807800ff70003, anchor61.py native): Rd [0-7], Pg [16-18], the source
+/// Rb [20-27], quadMask [39-42] = 15 - the always-form every native MOV carries, whose bits
+/// the word mask of the earlier hand assembly cleared (quadMask 0 copies no byte), with the
+/// source in a field the class does not name.
+fn gather_mov_word(mov_base: u64, dst: u64, src: u64) -> u64 {
+    (mov_base & 0xffffff0000ffff00_u64)
+        | dst // Rd
+        | (7 << 16) // Pg = PT
+        | (src << 20) // Rb, the source register
+        | (15 << 39) // quadMask 15: all four bytes
+}
+
 pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wait: u128) -> Result<Vec<Item>, Refused> {
     // The Pascal target: the HMMA.884 needs the SASS-level FFMA split (the Volta path
     // below assembles HMMA.884 steps - Volta has the tensor core; Pascal does not). The
@@ -470,22 +505,12 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
             // fragment halves across the lane pairs. The complete operand set per the
             // stock shfl__RII assembly (the shflmd, the Pu=7, the Sb=0, the Sc=31 mask).
             for half in 0..2u64 {
-                let w = (shfl & 0xffffff0000ffff00_u64)
-                    | (a_g as u64 + half)
-                    | ((ra_base + half) << 8)
-                    | (3 << 58)                      // shflmd = BFLY (the exchange mode)
-                    | (7 << 15)                      // Pu = PT (the unconditional SHFL)
-                    | (31 << 20); // Sc = 31 (the lane mask, the stock value)
+                let w = gather_shfl_word(shfl, a_g as u64 + half, ra_base + half);
                 pre.push(w);
             }
             // the B fragment's cross-lane exchange: the same two SHFLs with the BFLY mode
             for half in 0..2u64 {
-                let w = (shfl & 0xffffff0000ffff00_u64)
-                    | (b_g as u64 + half)
-                    | ((rb_base + half) << 8)
-                    | (3 << 58)                      // shflmd = BFLY
-                    | (7 << 15)                      // Pu = PT
-                    | (31 << 20); // Sc = 31
+                let w = gather_shfl_word(shfl, b_g as u64 + half, rb_base + half);
                 pre.push(w);
             }
         }
@@ -512,12 +537,12 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
         // the A fragment's lane-local halves: rows the lane owns copy from Ra (the PTX ISA
         // layout: the lane holds A[row L/4][cols 2*(L%4)..+1] and A[row L/4+8][...])
         for half in 0..2u32 {
-            let w = (mov_base & 0xffffff0000ffff00_u64) | (a_g as u64 + half as u64) | ((ra_base + half as u64) << 8);
+            let w = gather_mov_word(mov_base, a_g as u64 + half as u64, ra_base + half as u64);
             words.push(w);
         }
         // the B fragment's lane-local halves: the same two-register copy
         for half in 0..2u32 {
-            let w = (mov_base & 0xffffff0000ffff00_u64) | (b_g as u64 + half as u64) | ((rb_base + half as u64) << 8);
+            let w = gather_mov_word(mov_base, b_g as u64 + half as u64, rb_base + half as u64);
             words.push(w);
         }
         // the accumulate chain over the gathered bases (the SHFL preamble precedes it)
@@ -1252,4 +1277,51 @@ fn ordinary_back(operand: &str, ops: &[(u16, u32)]) -> u16 {
     }
     // Return the original name ID
     OP_NAMES.iter().position(|&n| n == operand).unwrap_or(0) as u16
+}
+
+#[cfg(test)]
+mod gather_tests {
+    use super::{gather_mov_word, gather_shfl_word};
+    use crate::translate::pascal_tests::{describe, same_but};
+    use vf_tables::pascal::SM61_ASM_TEMPLATES;
+
+    fn template(name: &str) -> u64 {
+        SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == name)
+            .unwrap_or_else(|| panic!("the SM61 {name} template is missing"))
+            .1
+    }
+
+    /// One SHFL of the HMMA gather preamble (a constructed call: no corpus word reaches the
+    /// Pascal HMMA path), against the warp_sum61 native word anchor61.py prints -
+    /// `SHFL.DOWN PT, R0, R3, 0x10, 0x1f` = 0xef17007cb1070300 (Rd 0, Ra 3): the gather's
+    /// exchange differs in the mode the stock lowering names (BFLY 3, not DOWN 2) and the
+    /// delta its operand set names (Sb 0, not the 16 of the warp exchange); every other
+    /// field - the fixed base bits at [28-29] and [52], Pg, Pd, the 31 mask at uImm13, the
+    /// registers - the anchor's own. The earlier hand assembly wrote the values on the
+    /// Turing bit positions and let the word mask clear the base bits: the word decoded as
+    /// another instruction of the class.
+    #[test]
+    fn the_gather_shfl_matches_the_native_anchor_word() {
+        let w = gather_shfl_word(template("SHFL"), 0, 3);
+        same_but(w, 0xef17_007c_b107_0300, &[("shflmd", 3, 2), ("uImm5", 0, 16)]);
+    }
+
+    /// One MOV of the gather preamble (a constructed call), against the warp_sum61 native
+    /// `MOV R3, RZ` = 0x5c9807800ff70003: the source register rides Rb [20-27] as the
+    /// native word has it, Pg PT, and quadMask [39-42] = 15 - the always-form the native
+    /// MOV words carry, whose bits the word mask of the earlier hand assembly cleared
+    /// (quadMask 0 copies no byte).
+    #[test]
+    fn the_gather_mov_matches_the_native_anchor_word() {
+        let w = gather_mov_word(template("MOV"), 64, 8);
+        assert_eq!(
+            super::super::pascal_tests::decode(w).name,
+            "MOV",
+            "{} is not a MOV",
+            describe(w)
+        );
+        same_but(w, 0x5c98_0780_0ff7_0003, &[("Rd", 64, 3), ("Rb", 8, 255)]);
+    }
 }
