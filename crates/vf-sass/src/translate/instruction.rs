@@ -570,30 +570,103 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(w as u128, i, "mov->MOV32I", true)]);
         }
-        // The Turing IMAD.MOV (`IMAD.MOV.U32 Rd, RZ, RZ, Rc`, the register copy through the
-        // multiply - the corpus's every imad__RRR_RRR): the Maxwell pairing is the MOV class
-        // with the source in Rb, the native mathk61 words `@!P0 MOV R6, R4` =
-        // 0x5c98078000480006 and `MOV R4, RZ` = 0x5c9807800ff70004. It lowers to the IMAD
-        // class itself no longer: no anchor of the whole set carries a 0x5a-opcode IMAD word
-        // (nvcc emits XMAD and MOV for sm_61, never IMAD), and the GP104 executes the IMAD
-        // forms unlike their description (the xmad round's patched-cubin run gave a wrong
-        // product). A source modifier refuses: the corpus carries one negate move
-        // (`IMAD.MOV R10, RZ, RZ, -R9`, the 129 corpus) and the MOV names none.
-        if name == "imad__RRR_RRR" && d.op_or(OP_RA, 255) == 255 && d.op_or(OP_RB, 255) == 255 {
-            if (d.word >> 75) & 1 != 0 {
+        // The Turing IMAD with register sources - the copy and the product - never lowers to
+        // the IMAD class. No anchor of the whole set carries a 0x5a-opcode IMAD word (nvcc
+        // emits XMAD and MOV for sm_61, never IMAD), and the word is a race on the GP104: the
+        // blk54 round's probe, a native nvcc stream with one IADD3 flipped to the word, read
+        // the destination back as Ra*Rb + Rc in 12 of 24 launches and as another value in the
+        // other 12 - at nvcc's own stalls, at u = 15 and behind 90 cycles of NOPs alike; the
+        // result reaches a fixed-latency reader on no stall. (Announced on a scoreboard and
+        // waited by its reader it came right 24 of 24: the word is of variable latency, and
+        // the native streams establish no such discipline for it - none carries it.) What a
+        // kernel pays for one: block_sum's `w` came out 0x7f82 for 0x80 in every launch, its
+        // shared loads addressed past their window (sync 700 on either corpus), and the
+        // products of the blk54_mul and blk54_rur kernels read back as other values in 20 of
+        // 20 launches each. The rule path refuses the forms below (translate_rule_61) and the
+        // emitter refuses the word should any other path make one (finish.rs, prepare61).
+        //
+        // - The copy `IMAD.MOV.U32 Rd, RZ, RZ, Rc` (the corpus's every `imad__RRR_RRR`) and
+        //   its uniform sibling `IMAD.U32 Rd, RZ, RZ, URc` (`imad__RRU_RRU`, the uniform
+        //   register in the ordinary one that holds it: block_sum's `w`) are the Maxwell MOV
+        //   with the source in Rb, the native mathk61 words `@!P0 MOV R6, R4` =
+        //   0x5c98078000480006 (0xac8) and `MOV R4, RZ` = 0x5c9807800ff70004 (0x130). Until
+        //   the blk54 round the sibling went out as the IMAD word: the one raw 0x5a word of
+        //   either corpus, and the whole of block_sum's fault. A source modifier refuses: the
+        //   corpus carries one negate move (`IMAD.MOV R10, RZ, RZ, -R9`, the 129 corpus) and
+        //   the MOV names none.
+        // - The product-add `Rd = Ra * Rb + Rc` of real registers (`imad__RRR_RRR`,
+        //   `imad__RRU_RRU` with its addend in a uniform register, `imad__RUR_RUR` with its
+        //   second factor in one) is the XMAD chain, lower_imad_xmad's register form - the
+        //   native blk54_mul61 words for `a * b + c`: `XMAD.MRG R0, R6.H1, R0.H1, RZ` =
+        //   0x5b007fa800070600, `XMAD R11, R6, R0, R3` = 0x5b0001800007060b and `XMAD.PSL.CBCC
+        //   R0, R6.H1, R0.H1, R11` = 0x5b30059800070600 - the chain the RRsI and RsIR forms
+        //   already take. The Turing `fmt` drops: the low 32 bits of a product are the same
+        //   signed and unsigned. A factor or the destination at RZ refuses (ptxas writes that
+        //   as the move, and no anchor carries the XMAD with an RZ operand). A product into
+        //   its first factor's register (the accumulator `a = a * b + c`) runs the chain in a
+        //   second register of the pool and moves the result home: the chain's last word
+        //   reads that factor, and the first has written the destination by then.
+        if matches!(name, "imad__RRR_RRR" | "imad__RRU_RRU" | "imad__RUR_RUR") {
+            // the operand the class names with a U is the uniform register, in the ordinary
+            // one that holds it (URZ is RZ)
+            let home = |u: u32| -> Result<u32, Refused> { if u == 63 { Ok(255) } else { ctx.r(u) } };
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or_name("Pg@not", 0);
+            let (rd, ra) = (d.op_or(OP_RD, 255), d.op_or(OP_RA, 255));
+            let rb = if name == "imad__RUR_RUR" {
+                home(d.op_or(OP_URB, 63))?
+            } else {
+                d.op_or(OP_RB, 255)
+            };
+            let rc = if name == "imad__RRU_RRU" {
+                home(d.op_or(OP_URC, 63))?
+            } else {
+                d.op_or(OP_RC, 255)
+            };
+            if d.op_or_name("Rc@negate", 0) != 0 || d.op_or_name("URc@negate", 0) != 0 {
                 return Err(Refused(format!(
-                    "imad__RRR_RRR at 0x{:x} negates its source (Rc@negate) - the Maxwell MOV has no negate and no anchor word carries one",
+                    "{} at 0x{:x} negates its source (the addend) - the Maxwell MOV and XMAD name no negate and no anchor word carries one",
+                    name,
                     16 * i
                 )));
             }
-            let pg = d.op_or(OP_PG, 7);
-            let w = 0x5c98000000000000u64
-                | (15u64 << 39)
-                | d.op_or(OP_RD, 255) as u64
-                | ((pg as u64 & 7) << 16)
-                | (((d.word >> 15) & 1) as u64) << 19
-                | ((d.op_or(OP_RC, 255) as u64) << 20);
-            return Ok(vec![Item::new(w as u128, i, "imad->MOV", true)]);
+            let mov = |rd: u32, rb: u32| {
+                0x5c98000000000000u64
+                    | (15u64 << 39)
+                    | u64::from(rd)
+                    | ((pg as u64 & 7) << 16)
+                    | (((d.word >> 15) & 1) as u64) << 19
+                    | (u64::from(rb) << 20)
+            };
+            if ra == 255 && rb == 255 {
+                return Ok(vec![Item::new(mov(rd, rc) as u128, i, "imad->MOV", true)]);
+            }
+            if ra == 255 || rb == 255 || rd == 255 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} multiplies or writes RZ - ptxas writes that as the move, and no anchor carries the XMAD with an RZ operand",
+                    name,
+                    16 * i
+                )));
+            }
+            // the chain carries the predicate but not its inversion (carry_the_guard)
+            if rd == ra {
+                let pair = ctx.pool(2)?;
+                let mut words =
+                    super::pascal::lower_imad_xmad(pair, ra, rc, pair + 1, pg, super::pascal::BSource::Register(rb));
+                super::pascal::carry_the_guard(&mut words, pg, pg_not);
+                words.push(mov(rd, pair));
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "imad->XMAD chain+MOV", true))
+                    .collect());
+            }
+            let rt = ctx.pool(1)?;
+            let mut chain = super::pascal::lower_imad_xmad(rd, ra, rc, rt, pg, super::pascal::BSource::Register(rb));
+            super::pascal::carry_the_guard(&mut chain, pg, pg_not);
+            return Ok(chain
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
+                .collect());
         }
         if name == "imad__RCR_RCR" || name == "imad__RRC_RRC" {
             // RCR: Rd = Ra * c[bank] + Rc (the multiply's second source is the bank word);
@@ -621,8 +694,10 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ));
                 (pair + 1, pair, super::pascal::BSource::Register(d.op_or(OP_RB, 255)))
             };
-            let chain = super::pascal::lower_imad_xmad(rd, ra, rc, rt, pg, b);
-            words.extend(chain);
+            // the whole sequence runs under the source's own guard, the const move included
+            // (the inversion too: carry_the_guard)
+            words.extend(super::pascal::lower_imad_xmad(rd, ra, rc, rt, pg, b));
+            super::pascal::carry_the_guard(&mut words, pg, d.op_or_name("Pg@not", 0));
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
@@ -1055,6 +1130,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     pg,
                     super::pascal::BSource::Register(rb),
                 ));
+                super::pascal::carry_the_guard(&mut w, pg, pg_not as u32);
                 w
             };
             return Ok(words
@@ -1068,7 +1144,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let ra = d.op_or(OP_RA, 255);
             let rc = d.op_or(OP_RC, 255);
             let imm = d.op_or(OP_SB, 0);
-            let words = if imm <= 0xffff {
+            let mut words = if imm <= 0xffff {
                 super::pascal::lower_imad_xmad(rd, ra, rc, 0, pg, super::pascal::BSource::Immediate(imm))
             } else {
                 let pair = ctx.pool(2)?;
@@ -1083,6 +1159,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ));
                 words
             };
+            super::pascal::carry_the_guard(&mut words, pg, d.op_or_name("Pg@not", 0));
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
@@ -1959,6 +2036,17 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
 fn translate_rule_61(ctx: &mut Ctx, i: usize, d: &Decoded, target: &str) -> Result<Vec<Item>, Refused> {
     let rule_idx = rule::find_rule_61(d.name, target)
         .ok_or_else(|| Refused(format!("no rule from {} to {} on the Pascal target", d.name, target)))?;
+    // The IMAD class reaches no stream (the reason is at the register IMADs above, in
+    // translate_one: the 0x5a word is a race on the GP104). The forms with a lowering
+    // never come here; this is the rest of them - the const-bank X forms, IMAD.HI - and the
+    // refusal is what they get rather than the word.
+    if matches!(target, "IMAD" | "Imm_IMAD" | "Const1_IMAD") {
+        return Err(Refused(format!(
+            "{} at 0x{:x}: its sm_61 rule word is an IMAD (opcode 0x5a), a word the GP104 delivers to a fixed-latency reader in only half the launches (the blk54 round's probe); nvcc emits XMAD and MOV for sm_61, never IMAD",
+            d.name,
+            16 * i
+        )));
+    }
     let out = match rule::apply_61(rule_idx, d.word, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
         rule::Applied::Word(word) => word,
         rule::Applied::NotAllowed => {

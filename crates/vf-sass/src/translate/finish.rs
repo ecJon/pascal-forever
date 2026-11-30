@@ -476,6 +476,25 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
     let mut k = 0;
     while k < items.len() {
         let d = items[k].d.clone().unwrap();
+        // The IMAD class reaches no stream. No anchor carries a 0x5a-opcode IMAD word (nvcc
+        // emits XMAD and MOV for sm_61), and the word is a race on the GP104: the blk54
+        // round's probe - a native nvcc stream with one IADD3 flipped to the word - read
+        // the destination back as Ra*Rb + Rc in 12 of 24 launches and as another value in the
+        // other 12, at nvcc's own stalls, at u = 15 and behind 90 cycles of NOPs alike; the
+        // result reaches a fixed-latency reader on no stall. Announced on a scoreboard and
+        // waited by its reader it came right 24 of 24, but the native streams establish no
+        // such discipline for the word, so this emitter does not invent one: the register
+        // IMADs lower to the MOV and the XMAD chain (instruction.rs), the other forms refuse
+        // at their rule, and a word of the class that reaches this emitter anyway stops the
+        // function here rather than run as a coin toss (block_sum's `w` was 0x7f82 for 0x80
+        // in every launch: the shared loads addressed past their window, sync 700).
+        if d.name.contains("IMAD") {
+            return Err(Refused(format!(
+                "the IMAD word at 0x{:x} ({}): the GP104 delivers the result of a 0x5a-opcode IMAD to a fixed-latency reader in only half the launches, and no native stream establishes the scoreboard discipline the word would need",
+                slot_offset(k),
+                d.mnemonic
+            )));
+        }
         let (reads, writes) = hands61(&d, &items[k].more_reads, &items[k].more_writes);
         let mut wait = 0u32;
 
@@ -1467,5 +1486,40 @@ mod emit61_tests {
         ] {
             assert!(seen.contains_key(name), "the corpus never produced the operand {name}");
         }
+    }
+    /// The emitter refuses a word of the IMAD class should one reach it. No native anchor
+    /// carries a 0x5a-opcode IMAD word (nvcc emits XMAD and MOV for sm_61), and on the GP104
+    /// the word is a race: the blk54 round's probe, a native nvcc stream with one IADD3
+    /// flipped to the word, read the destination back as Ra*Rb + Rc in 12 of 24 launches and
+    /// as another value in the other 12, at nvcc's own stalls, at u = 15 and behind 90 cycles
+    /// of NOPs alike. The register IMADs lower to the MOV and the XMAD chain before they come
+    /// here and the other forms refuse at their rule; this is what stops a word of the class
+    /// that another path makes. It is block_sum's own word until that round: with it in the
+    /// stream the kernel's `w` was 0x7f82 for 0x80 in every launch (sync 700).
+    #[test]
+    fn the_emitter_refuses_an_imad_word() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "the word", true);
+            item.d = Some(dec61.decode(word).expect("the word decodes"));
+            vec![item]
+        };
+        let word = 0x5a0009000ff7ff03u128; // `IMAD.U32.U32 R3, RZ, RZ, R18`, block_sum's
+        let mut items = one(word, &mut dec61);
+        let refused = match prepare61(&mut items, &[], &mut dec61) {
+            Err(refused) => refused,
+            Ok(_) => panic!("an IMAD word must not be emitted"),
+        };
+        assert!(
+            refused.0.contains("IMAD") && refused.0.contains("half the launches"),
+            "the refusal names the word and the law: {}",
+            refused.0
+        );
+        // the MOV it lowers to passes the same emitter
+        let mut items = one(0x5c98078001270003u128, &mut dec61);
+        assert!(
+            prepare61(&mut items, &[], &mut dec61).is_ok(),
+            "the register MOV is emitted"
+        );
     }
 }
