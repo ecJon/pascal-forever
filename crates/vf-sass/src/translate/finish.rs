@@ -368,6 +368,20 @@ fn stall_floor61(d: &Decoded) -> u32 {
         // the shared window with garbage (the G1 round's block_sum: sync 700/716,
         // nondeterministic with the garbage's low bits).
         11
+    } else if m.starts_with("XMAD") {
+        // The XMAD family's merge forms (`XMAD.MRG`, `XMAD.PSL.CBCC`: the wide
+        // multiply's merge and combine) are not nameable in the SM61 decode - their
+        // variant bits sit where the class description models nothing - so the family
+        // rides the everything-else floor of 6. The GP104 answers them unlike that:
+        // block_sum's merge chain faulted at the floor and ran clean with the first
+        // two blocks' groups pinned at u 15 (the blk round's NOP bisection and the
+        // u15 experiment, DECISIONS-413), and mathk's identical prologue chain made
+        // the element count jitter 1994/1996/1996 across runs (the mathk3 round's
+        // three runs of the same cubin) once its value faults were fixed - the stale
+        // read the floor allows is a race, not a constant. 15 is the largest stall
+        // the encoding stores; a floor only ever adds waiting, so the anchored
+        // XMAD->XMAD 6 is covered.
+        15
     } else {
         6
     }

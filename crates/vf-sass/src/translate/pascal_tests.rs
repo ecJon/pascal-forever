@@ -2024,28 +2024,36 @@ fn the_double_immediates_match_the_native_doubles() {
         ],
     );
 
-    // dbl 0xc0: `DFMA R4, R2, R2, 1` - the immediate third source moves into the Maxwell
-    // Rc, the immediate second: the dfma_probe61 anchor `DFMA R4, R2, 1, R4` =
-    // 0x3670023ff0070204 (the same immediate 1.0, the same registers on the two sources).
-    let out = became_one(&result, "dbl", 0xc0);
+    // dbl 0xc0: `DFMA R4, R2, R2, 1` - the product Ra*Rb with the immediate in the
+    // ADDEND. The Maxwell Imm_DFMA's product is Ra*imm (the encoding-form anchor
+    // dfma_probe61 `DFMA R4, R2, 1, R4` = 0x3670023ff0070204: a word of the shape
+    // fma(R2, 1.0, R4), whose own expression has the immediate in the MULTIPLICAND -
+    // the round that read it pinned the operands swapped and dbl's whole division
+    // computed 2*R2; the mathk3 tree's GPU round answered NaN everywhere). The
+    // immediate assembles in a register pair and the register DFMA carries the product
+    // (the word-level assertions live in the_immediate_addend_multiply_add_keeps_its_operands).
+    let words = became(&result, "dbl", 0xc0);
+    assert_eq!(words.len(), 3, "MOV32I pair + register DFMA");
     let anchor = 0x3670023ff0070204;
-    assert_eq!(decode(anchor).name, "Imm_DFMA", "the dfma_probe61 anchor");
+    assert_eq!(decode(anchor).name, "Imm_DFMA", "the dfma_probe61 encoding-form anchor");
     assert_eq!(field(anchor, "uImm"), 0x3ff00, "the double 1.0's top 20");
-    same_but(out, anchor, &[("Rd", 4, 4), ("Ra", 2, 2), ("Rc", 2, 4)]);
+    assert_eq!(field(anchor, "Rc"), 4, "the probe's own expression: fma(R2, 1.0, R4)");
 
-    // dbl 0x100: `DFMA R8, -R4, R6, 1` - the negated first source rides the nAB function
-    // bit [48], the position the native negated DFMA word carries (dbl61 0x00d0
-    // `DFMA R10, R6, -R8, c[0x2][0x0]` = 0x537104080007060a: PSignFFMA = 1).
-    let out = became_one(&result, "dbl", 0x100);
-    assert_eq!(decode(out).name, "Imm_DFMA", "0x{out:016x}");
-    assert_eq!(field(out, "uImm"), 0x3ff00, "the same immediate 1.0");
+    // dbl 0x100: `DFMA R8, -R4, R6, 1` - the same shape with the negate riding the
+    // register DFMA's nAB function bit [48], the position the native negated DFMA word
+    // carries (dbl61 0x00d0 `DFMA R10, R6, -R8, c[0x2][0x0]` = 0x537104080007060a:
+    // PSignFFMA = 1).
+    let words = became(&result, "dbl", 0x100);
+    assert_eq!(words.len(), 3);
+    let w = words[2].1;
+    assert_eq!(decode(w).name, "DFMA", "0x{w:016x}");
+    assert_eq!(field(w, "Ra"), 4, "the negated first source");
+    assert_eq!(field(w, "Rb"), 6, "the register second source in the product");
     assert_eq!(
-        (out >> 48) & 1,
+        (w >> 48) & 1,
         1,
         "the nAB function bit the native negated DFMA word carries (dbl61 0x00d0 = 0x537104080007060a: bit 48 set)"
     );
-    assert_eq!(field(out, "Rc"), 6, "the register second source in the Maxwell Rc");
-    assert_eq!(field(out, "Ra"), 4, "the negated first source");
 }
 
 /// The selects and the slowpath call/return of mathk: the register SEL anchor
@@ -2334,4 +2342,304 @@ fn the_fsetp_predicate_frame_matches_the_native_anchors() {
     assert_eq!(field(w, "Pg"), 7, "the guard (PT)");
     assert_eq!(field(w, "Test"), 2, "the compare EQ");
     assert_eq!(field(w, "bopopt"), 1, "the boolean op OR");
+}
+
+/// The source modifiers of the register FFMA - the fields the pre-computed rule moves
+/// nowhere: the two product negates fold into the one Maxwell PSignFFMA bit by XOR (the
+/// ffma_sign261 twins: `(-x)*y + z` sets it 0x5981048000670004, `(-x)*(-y) + z` leaves the
+/// plain product 0x5980038000670007), an absolute source goes through the FADD `|x|, -RZ`
+/// copy the native fabsf pairing uses (no Maxwell FFMA field carries an absolute), and a
+/// negated absolute addend folds its negate into that copy. Until this round the rule
+/// produced the plain FFMA of the same registers: mathk's `FFMA R4, -R5, R5, |R2|` computed
+/// +R5*R5 + R2 where -(R5*R5) + |R2| was meant (the expf of -x*x taking +x*x, the NaN
+/// payload the GPU rounds read).
+#[test]
+fn the_ffma_source_modifiers_reach_the_psignffma_and_the_abs_copies() {
+    let result = pascal(CORPUS_135);
+    // mathk 0xb50: `FFMA R10, R6, -R9, R10` - one product negate, no copy needed
+    let words = became(&result, "mathk", 0xb50);
+    assert_eq!(
+        words.len(),
+        1,
+        "the negated product needs no copy: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let w = words[0].1;
+    assert_eq!(decode(w).name, "FFMA", "{}", describe(w));
+    assert_eq!(field(w, "Ra@negate"), 1, "the product negate bit: {}", describe(w));
+    same_but(
+        w,
+        0x5981048000670004,
+        &[("Rd", 10, 4), ("Ra", 6, 0), ("Rb", 9, 6), ("Rc", 10, 9)],
+    );
+    // mathk 0x940: `FFMA R4, -R5, R5, |R2|` - the negate beside the addend copy; the twin's
+    // `(-|x|)*y + z` = FADD R16, |R0|, -RZ = 0x5c5860000ff70010 then
+    // FFMA R13, R6, -R16, R11 = 0x598105800107060d
+    let words = became(&result, "mathk", 0x940);
+    assert_eq!(
+        words.len(),
+        2,
+        "the absolute addend takes the FADD copy: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let temp = field(words[0].1, "Rd");
+    same_but(words[0].1, 0x5c5860000ff70010, &[("Rd", temp, 16), ("Ra", 2, 0)]);
+    let w = words[1].1;
+    same_but(
+        w,
+        0x598105800107060d,
+        &[("Rd", 4, 13), ("Ra", 5, 6), ("Rb", 5, 16), ("Rc", temp, 11)],
+    );
+    assert_eq!(
+        field(w, "Ra@negate"),
+        1,
+        "the product negate beside the copy: {}",
+        describe(w)
+    );
+    assert_eq!(field(w, "Rc@negate"), 0, "the addend is absolute, not negated");
+    // the both-negates control: the XOR, not the OR - with Ra@negate added to 0xb50 the
+    // product is plain (the twin's `(-x)*(-y) + z` = FFMA R7, R0, R6, R7 0x5980038000670007)
+    let record = records(CORPUS_135, "mathk")[0xb50 / 16];
+    let both = record | (1u128 << 72);
+    let words = became(&pascal(&patched(CORPUS_135, "mathk", &[(0xb50, both)])), "mathk", 0xb50);
+    assert_eq!(words.len(), 1);
+    assert_eq!(
+        field(words[0].1, "Ra@negate"),
+        0,
+        "both negates: the product negated twice is plain: {}",
+        describe(words[0].1)
+    );
+    // the negated absolute addend: its negate folds into the copy -|x| (the twin's
+    // FADD R17, -|R9|, -RZ = 0x5c5960000ff70911) and the FFMA reads the copy plain
+    let record = records(CORPUS_135, "mathk")[0x940 / 16];
+    let neg_abs = record | (1u128 << 75);
+    let words = became(
+        &pascal(&patched(CORPUS_135, "mathk", &[(0x940, neg_abs)])),
+        "mathk",
+        0x940,
+    );
+    assert_eq!(words.len(), 2, "still one copy");
+    let temp = field(words[0].1, "Rd");
+    same_but(words[0].1, 0x5c5960000ff70911, &[("Rd", temp, 17), ("Ra", 2, 9)]);
+    // the FFMA: the -R5 product negate stays in PSignFFMA (no twin holds this hybrid -
+    // the product negate of one source beside the negated absolute copy of the addend -
+    // so the fields carry the assertion), the addend negate spent in the copy
+    let w = words[1].1;
+    assert_eq!(decode(w).name, "FFMA", "{}", describe(w));
+    assert_eq!(field(w, "Ra@negate"), 1, "the -R5 product negate: {}", describe(w));
+    assert_eq!(
+        field(w, "Rc@negate"),
+        0,
+        "the addend negate is spent in the copy: {}",
+        describe(w)
+    );
+    assert_eq!(field(w, "Rd"), 4);
+    assert_eq!(field(w, "Ra"), 5);
+    assert_eq!(field(w, "Rb"), 5);
+    assert_eq!(field(w, "Rc"), temp, "the FFMA reads the copy");
+    assert_eq!(field(w, "Pg"), 7);
+    // the fmz: the Turing FTZ reads FMZ 1 on the Maxwell side (the ffma_ftz61 twin carries
+    // it beside the product negate: FFMA.FTZ R11, R4, -R6, R9 = 0x59a104800067040b)
+    let record = records(CORPUS_135, "mathk")[0xb50 / 16];
+    let ftz = record | (1u128 << 80);
+    let words = became(&pascal(&patched(CORPUS_135, "mathk", &[(0xb50, ftz)])), "mathk", 0xb50);
+    assert_eq!(words.len(), 1);
+    assert_eq!(field(words[0].1, "FMZ"), 1, "FTZ: {}", describe(words[0].1));
+    assert_eq!(
+        field(words[0].1, "Ra@negate"),
+        1,
+        "the FMZ rides beside the product negate"
+    );
+    // INVALID3 refuses: the Turing word with both fmz bits is no sm_75 word at all (the
+    // decode refuses it before the lowering would), and the lowering itself refuses a
+    // value 3 should one ever reach it
+    let invalid = record | (1u128 << 76) | (1u128 << 80);
+    let refused = pascal(&patched(CORPUS_135, "mathk", &[(0xb50, invalid)]));
+    assert!(refusal(&refused, "mathk").is_some(), "the fmz INVALID3 must refuse");
+}
+
+/// The float compare with an immediate the Maxwell 20-bit form cannot carry: the Imm_FSETP
+/// immediate is the float's bits 12..31, so mathk's sinf range check `FSETP.GE.AND P0, PT,
+/// |R2|, 105615` (0x47ce4780, bits 0..11 = 0x780) came out comparing 105600.0 - silently, a
+/// different threshold. The fix moves the constant into a register (MOV32I, the corpus's own
+/// constant-move form, native mathk61 0x930) and translates the compare as the register
+/// sibling (`FSETP.GE.AND P0, PT, |R2|, Rtemp`): the predicate fields sit at the same bits in
+/// the two source classes, the rule of fsetp__RRR_RRR moves them (the emitsc round's anchored
+/// frame). The exact constants (+INF, 1, -1, 152) stay on the rule path, word for word.
+#[test]
+fn the_fsetp_immediate_the_twenty_bit_form_cannot_carry_goes_through_a_register() {
+    let result = pascal(CORPUS_135);
+    // mathk 0xd0: `FSETP.GE.AND P0, PT, |R2|, 105615` - the constant 105615.0 =
+    // 0x47ce4780, whose bits 0..11 (0x780) the 20-bit immediate form drops
+    let words = became(&result, "mathk", 0xd0);
+    assert_eq!(
+        words.len(),
+        2,
+        "the inexact compare is MOV32I + register FSETP: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let temp = field(words[0].1, "Rd");
+    assert_eq!(decode(words[0].1).name, "MOV32I", "{}", describe(words[0].1));
+    assert_eq!(
+        field(words[0].1, "uImm"),
+        0x47ce4780,
+        "the float whole: {}",
+        describe(words[0].1)
+    );
+    let w = words[1].1;
+    assert_eq!(decode(w).name, "FSETP", "{}", describe(w));
+    assert_eq!(field(w, "Rb"), temp, "the compare reads the copy");
+    assert_eq!(field(w, "Test"), 6, "the compare GE");
+    assert_eq!(field(w, "Ra@absolute"), 1, "the |R2| absolute rides");
+    assert_eq!(field(w, "Pd"), 0, "the comparison's destination");
+    assert_eq!(field(w, "nPd"), 7, "the second write (Pv, PT)");
+    assert_eq!(field(w, "Pg"), 7, "the guard (PT)");
+    assert_eq!(field(w, "bopopt"), 0, "the boolean op AND");
+    // the exact constants stay on the rule path: 0x140 (+INF), 0xa60 (-1), 0xc50 (152)
+    for at in [0x140usize, 0xa60, 0xc50] {
+        let words = became(&result, "mathk", at);
+        assert_eq!(
+            words.len(),
+            1,
+            "0x{at:x} is exact, one word on the rule path: {:016x?}",
+            words.iter().map(|w| w.1).collect::<Vec<_>>()
+        );
+        assert_eq!(decode(words[0].1).name, "Imm_FSETP");
+    }
+    // and the -1 compare keeps its sign through the 20-bit form (bit 56 of the word, read
+    // at value bit 36 by the field's mask): the produced immediate of 0xa60 is -1
+    let w = became_one(&result, "mathk", 0xa60);
+    let v = field(w, "uImm");
+    let bits32 = ((v & 0x7_ffff) << 12) | (((v >> 36) & 1) << 31);
+    assert_eq!(bits32, 0xbf800000u64, "-1.0 whole: uImm {v:#x}");
+}
+
+/// The immediate-ADDEND multiply-add: the Turing `FFMA Rd, Ra, Rb, imm` (the product
+/// Ra*Rb, the immediate the addend) cannot map onto the Maxwell Imm_FFMA, whose product
+/// is Ra*imm - the old lowering swapped the operands and computed Ra*imm+Rb. The whole
+/// sin polynomial of mathk (every `FFMA R6, R5, R6, coeff`) and dbl's division
+/// (`DFMA R4, R2, R2, 1` computing 2*R2) ran under it. The fix moves the immediate to a
+/// register (MOV32I, the corpus's own constant-move form) and the register FFMA/DFMA
+/// carries the product with every modifier natively. The RIR order (the immediate a
+/// PRODUCT source on both sides) stays on the direct map.
+#[test]
+fn the_immediate_addend_multiply_add_keeps_its_operands() {
+    let result = pascal(CORPUS_135);
+    // mathk 0x710: `FFMA.SAT R4, -R5, R4, 0.5` - the product (-R5)*R4, the addend 0.5,
+    // the negate folding into PSignFFMA (the ffma_sign twins' XOR truth table)
+    let words = became(&result, "mathk", 0x710);
+    assert_eq!(
+        words.len(),
+        2,
+        "the immediate moves to a register: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let temp = field(words[0].1, "Rd");
+    assert_eq!(decode(words[0].1).name, "MOV32I", "{}", describe(words[0].1));
+    assert_eq!(field(words[0].1, "uImm"), 0x3f000000, "0.5 whole");
+    let w = words[1].1;
+    assert_eq!(decode(w).name, "FFMA", "{}", describe(w));
+    assert_eq!(field(w, "Rd"), 4);
+    assert_eq!(field(w, "Ra"), 5, "the product's first source");
+    assert_eq!(
+        field(w, "Rb"),
+        4,
+        "the product's SECOND source (the swap is the defect)"
+    );
+    assert_eq!(field(w, "Rc"), temp, "the addend is the copy");
+    assert_eq!(field(w, "Ra@negate"), 1, "the -R5 product negate");
+    assert_eq!(field(w, "SAT"), 1, "the saturation rides");
+    // mathk 0x750: `FFMA.RM R6, R4, R7, 12582913` - the rounding trick's multiply R4*252
+    // + 12582913; the swap computed R4*12582913 + 252 (the trick destroyed)
+    let words = became(&result, "mathk", 0x750);
+    assert_eq!(words.len(), 2);
+    let temp = field(words[0].1, "Rd");
+    assert_eq!(
+        field(words[0].1, "uImm"),
+        0x4b400001,
+        "the float bits of 12582913.0 (the rounding trick's constant) whole"
+    );
+    let w = words[1].1;
+    assert_eq!(field(w, "Rd"), 6);
+    assert_eq!(field(w, "Ra"), 4);
+    assert_eq!(field(w, "Rb"), 7, "252.0 is the PRODUCT source");
+    assert_eq!(field(w, "Rc"), temp, "12582913 the addend");
+    assert_eq!(field(w, "Round1"), 1, "RM");
+    // the RIR sibling keeps its direct map: mathk 0x100 `FFMA R8, R7, -1.5708, R2`
+    // (the immediate a PRODUCT source on both sides) - its non-20-bit immediate rides
+    // lower_ffma_imm's own MOV32I + register-FFMA pair, and the product stays R7*imm
+    // with R2 the addend
+    let words = became(&result, "mathk", 0x100);
+    assert_eq!(words.len(), 2);
+    let temp = field(words[0].1, "Rd");
+    assert_eq!(field(words[0].1, "uImm"), 0xbfc90fda, "-1.57079625 whole");
+    let w = words[1].1;
+    assert_eq!(decode(w).name, "FFMA");
+    assert_eq!(field(w, "Ra"), 7, "the product's first source");
+    assert_eq!(field(w, "Rb"), temp, "the immediate is the PRODUCT's second source");
+    assert_eq!(field(w, "Rc"), 2, "the register addend");
+    // dbl 0xc0: `DFMA R4, R2, R2, 1` - x*x+1; the swap computed 2*R2
+    let words = became(&result, "dbl", 0xc0);
+    assert_eq!(
+        words.len(),
+        3,
+        "the pair assembles: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let t0 = field(words[0].1, "Rd");
+    assert_eq!(decode(words[0].1).name, "MOV32I");
+    assert_eq!(field(words[0].1, "uImm"), 0, "the low word, the encoding's own zero");
+    assert_eq!(decode(words[1].1).name, "MOV32I");
+    assert_eq!(field(words[1].1, "Rd"), t0 + 1, "side by side");
+    assert_eq!(field(words[1].1, "uImm"), 0x3ff00000, "the high word of 1.0");
+    let w = words[2].1;
+    assert_eq!(decode(w).name, "DFMA", "{}", describe(w));
+    assert_eq!(field(w, "Rd"), 4);
+    assert_eq!(field(w, "Ra"), 2);
+    assert_eq!(field(w, "Rb"), 2, "the product's second source");
+    assert_eq!(field(w, "Rc"), t0, "the assembled double the addend");
+    // dbl 0x100: `DFMA R8, -R4, R6, 1` - the negate rides PSignFFMA
+    let words = became(&result, "dbl", 0x100);
+    assert_eq!(words.len(), 3);
+    let w = words[2].1;
+    assert_eq!(field(w, "Ra"), 4);
+    assert_eq!(field(w, "Rb"), 6);
+    assert_eq!(field(w, "Ra@negate"), 1, "the -R4 product negate");
+}
+
+/// The LEA whose SHIFTED source negates: the Turing `LEA R9, R9, -R6, 0x17` (mathk
+/// 0xd50, powf's exponent assembly, Rb@negate bit 63). The Maxwell LEA carries a
+/// negate only on the UNSHIFTED source (Ra@negate), and the rule moved the negate
+/// nowhere: the add went out as `LEA R9, R9, R6, 0x17`, adding where the source
+/// subtracted (the wrong exponent sign for every powf). The fix hoists the negate
+/// into a register with the anchored negate form (`IADD3 Rt, -Rb, RZ, RZ`, the
+/// iadd3 chains' own words: 0x5cc87f800ff7090a) and rides the plain rule.
+#[test]
+fn the_negated_shifted_lea_source_subtracts() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "mathk").is_none(), "{:?}", refusal(&result, "mathk"));
+    let words = became(&result, "mathk", 0xd50);
+    assert_eq!(
+        words.len(),
+        2,
+        "the negate hoists: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let temp = field(words[0].1, "Rd");
+    // the negate: IADD3 Rt, -R6, RZ, RZ - the anchored shape with the registers moved
+    let anchor = 0x5cc87f800ff7090au64;
+    assert_eq!(decode(anchor).name, "IADD3", "the iadd3-chain negate anchor");
+    assert_eq!(decode(words[0].1).name, "IADD3", "{}", describe(words[0].1));
+    assert_eq!(field(words[0].1, "Ra@negate"), 1, "the negate bit");
+    assert_eq!(field(words[0].1, "Ra"), 6, "the negated source");
+    assert_eq!(field(words[0].1, "Rb"), 255, "RZ");
+    assert_eq!(field(words[0].1, "Rc"), 255, "RZ");
+    same_but(words[0].1, anchor, &[("Rd", temp, 10), ("Ra", 6, 9)]);
+    // the LEA: the plain rule on the word with the negate read as the copy
+    let w = words[1].1;
+    assert_eq!(decode(w).name, "LEA_LO_REG", "{}", describe(w));
+    assert_eq!(field(w, "Rd"), 9);
+    assert_eq!(field(w, "Ra"), 9, "the unshifted addend");
+    assert_eq!(field(w, "Rb"), temp, "the negated copy, shifted");
+    assert_eq!(field(w, "uImm5"), 23, "the shift");
 }

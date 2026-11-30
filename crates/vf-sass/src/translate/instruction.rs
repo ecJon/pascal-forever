@@ -1496,35 +1496,22 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // the second source on the Maxwell side either way - the third register moves into
         // Rc), the MOV32I + register-FFMA pair for the rest. The register sources' negates
         // ride nAB [48] and Rc@negate [49]; the fmz reads off [76, 80].
-        if name == "ffma__RRI_RRI" || name == "ffma__RIR_RIR" {
-            let (imm, rb, rc_neg, ra_neg) = if name == "ffma__RRI_RRI" {
-                (
-                    d.op_or(OP_SC, 0),
-                    d.op_or(OP_RB, 255),
-                    ((d.word >> 75) & 1) as u64,
-                    ((d.word >> 72) & 1) as u64,
-                )
-            } else {
-                (
-                    d.op_or(OP_SB, 0),
-                    d.op_or(OP_RC, 255),
-                    ((d.word >> 75) & 1) as u64,
-                    ((d.word >> 72) & 1) as u64,
-                )
-            };
+        if name == "ffma__RIR_RIR" {
+            // the word's product is Ra*imm with the register addend Rc: the Maxwell
+            // Imm_FFMA is the same shape (FFMA Rd, Ra, uImm, Rc), so it maps directly
             let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
             let words = super::pascal::lower_ffma_imm(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
-                rb,
+                d.op_or(OP_RC, 255),
                 d.op_or(OP_PG, 7),
                 ((d.word >> 15) & 1) as u64,
-                imm,
+                d.op_or(OP_SB, 0),
                 fmz,
                 ((d.word >> 78) & 3) as u64,
                 ((d.word >> 77) & 1) as u64,
-                ra_neg,
-                rc_neg,
+                ((d.word >> 72) & 1) as u64,
+                ((d.word >> 75) & 1) as u64,
                 ctx.pool(1)?,
             );
             return Ok(words
@@ -1532,29 +1519,144 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "ffma->Imm_FFMA", true))
                 .collect());
         }
+        if name == "ffma__RRI_RRI" {
+            // the word's product is Ra*Rb with the immediate in the ADDEND, but the
+            // Maxwell Imm_FFMA's product is Ra*imm - the immediate form cannot express
+            // it, and the old mapping went out as Ra*imm+Rb, the operands swapped (the
+            // whole sin polynomial of mathk computed the wrong products, dbl's too).
+            // The immediate moves to a register (MOV32I, the corpus's own constant-move
+            // form) and the register FFMA carries the product, every modifier natively
+            // (the nAB XOR and the SAT/Round/FMZ fields, lower_ffma_mod's anchored
+            // forms). The modifiers: Ra at [72/73], Rb at [75/74] on this class.
+            let imm = d.op_or(OP_SC, 0);
+            let ra_neg = ((d.word >> 72) & 1) as u64;
+            let ra_abs = ((d.word >> 73) & 1) as u64;
+            let rb_neg = ((d.word >> 75) & 1) as u64;
+            let rb_abs = ((d.word >> 74) & 1) as u64;
+            let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            let abs_temps = (ra_abs + rb_abs) as u32;
+            let temp = ctx.pool(1 + abs_temps)?;
+            let mov =
+                super::pascal::lower_mov32i(temp + abs_temps, d.op_or(OP_PG, 7), ((d.word >> 15) & 1) as u64, imm);
+            let mut words = vec![Item::new(mov as u128, i, "ffma->MOV32I+FFMA", true)];
+            words.extend(
+                super::pascal::lower_ffma_mod(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_RB, 255),
+                    temp + abs_temps,
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    ra_neg,
+                    ra_abs,
+                    rb_neg,
+                    rb_abs,
+                    0,
+                    0,
+                    fmz,
+                    ((d.word >> 78) & 3) as u64,
+                    ((d.word >> 77) & 1) as u64,
+                    temp,
+                )?
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "ffma->MOV32I+FFMA", true)),
+            );
+            return Ok(words);
+        }
+        // The register float multiply-add whose modifiers the pre-computed rule drops
+        // silently: the two product negates fold into the one Maxwell PSignFFMA field (the
+        // XOR lower_ffma_mod anchors on the native twins), the absolutes and the fmz have
+        // no rule move at all. The plain words stay on the rule path (their produced words
+        // are the rule's own); a negated addend without an absolute rides the rule's
+        // Rc@negate move, so it stays too.
+        if matches!(name, "ffma__RRR_RRR" | "ffma__RRU_RRU" | "ffma__RUR_RUR") {
+            let ra_neg = ((d.word >> 72) & 1) as u64;
+            let ra_abs = ((d.word >> 73) & 1) as u64;
+            let rb_neg = ((d.word >> 63) & 1) as u64;
+            let rb_abs = ((d.word >> 62) & 1) as u64;
+            let rc_neg = ((d.word >> 75) & 1) as u64;
+            let rc_abs = ((d.word >> 74) & 1) as u64;
+            // the fmz reads off the scattered bits [76, 80] (the neighbours' idiom)
+            let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            if fmz != 0 || (ra_neg | ra_abs | rb_neg | rb_abs | rc_abs) != 0 {
+                let (rb, rc) = match name {
+                    "ffma__RRR_RRR" => (d.op_or(OP_RB, 255), d.op_or(OP_RC, 255)),
+                    // the uniform variants name the uniform source URb/URc (6 bits, the
+                    // context's stand-in maps it like the rule's register move does)
+                    "ffma__RRU_RRU" => (d.op_or(OP_RB, 255), ctx.r(d.op_or(OP_URC, 63))?),
+                    _ => (ctx.r(d.op_or(OP_URB, 63))?, d.op_or(OP_RC, 255)),
+                };
+                let abs_temps = ra_abs + rb_abs + rc_abs;
+                let words = super::pascal::lower_ffma_mod(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    rb,
+                    rc,
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    ra_neg,
+                    ra_abs,
+                    rb_neg,
+                    rb_abs,
+                    rc_neg,
+                    rc_abs,
+                    fmz,
+                    ((d.word >> 78) & 3) as u64,
+                    ((d.word >> 77) & 1) as u64,
+                    if abs_temps > 0 { ctx.pool(abs_temps as u32)? } else { 0 },
+                )?;
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "ffma->FADD+FFMA", true))
+                    .collect());
+            }
+        }
         // The immediate double arithmetic: DFMA (both operand orders), DMUL, DSETP - the
         // Imm_ classes whose 20-bit immediate carries the double's high word's top 20
         // (lower_dfma_imm / lower_dmul_imm / lower_dsetp_imm). The low 12 bits of the high
         // word are the encoding's own zeros: an immediate outside that refuses (the family
         // has no wider class), as does a negate modifier the corpus words never carry.
-        if name == "dfma__RRsI_RRI" || name == "dfma__RsIR_RIR" {
-            let (imm, rc, rc_neg) = if name == "dfma__RRsI_RRI" {
-                (d.op_or(OP_SC, 0), d.op_or(OP_RB, 255), (d.word >> 75) & 1)
-            } else {
-                (d.op_or(OP_SB, 0), d.op_or(OP_RC, 255), (d.word >> 75) & 1)
-            };
+        if name == "dfma__RsIR_RIR" {
+            // the word's product is Ra*imm with the register addend Rc: the Maxwell
+            // Imm_DFMA is the same shape, so it maps directly
             let w = super::pascal::lower_dfma_imm(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
-                rc,
+                d.op_or(OP_RC, 255),
                 d.op_or(OP_PG, 7),
                 ((d.word >> 15) & 1) as u64,
-                imm,
+                d.op_or(OP_SB, 0),
                 ((d.word >> 78) & 3) as u64,
                 ((d.word >> 72) & 1) as u64,
-                rc_neg as u64,
+                ((d.word >> 75) & 1) as u64,
             )?;
             return Ok(vec![Item::new(w as u128, i, "dfma->Imm_DFMA", true)]);
+        }
+        if name == "dfma__RRsI_RRI" {
+            // the word's product is Ra*Rb with the immediate in the ADDEND, but the
+            // Maxwell Imm_DFMA's product is Ra*imm - the immediate form cannot express
+            // it, and the old mapping went out as Ra*imm+Rb, the operands swapped (every
+            // `DFMA R4, R2, R2, 1` of dbl's division computed 2*R2). The immediate
+            // assembles in a register pair and the register DFMA carries the product
+            // (lower_dfma_rrs, the corpus's own register words and rule).
+            let words = super::pascal::lower_dfma_rrs(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RB, 255),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SC, 0),
+                ((d.word >> 72) & 1) as u64,
+                ((d.word >> 75) & 1) as u64,
+                ((d.word >> 74) & 1) as u64,
+                ((d.word >> 73) & 1) as u64,
+                ((d.word >> 78) & 3) as u64,
+                ctx.pool(2)?,
+            )?;
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "dfma->MOV32I+DFMA", true))
+                .collect());
         }
         if name == "dmul__RsIR_RI" {
             let w = super::pascal::lower_dmul_imm(
@@ -1638,6 +1740,90 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, what, true))
                 .collect());
+        }
+        // The float compare whose immediate the Maxwell 20-bit form cannot carry: the
+        // Imm_FSETP immediate is the float's bits 12..31 (bits [12..30] at the field's
+        // [20..38], the sign alone at [56]), and a constant with bits 0..11 set came out
+        // silently rounded - mathk's sinf range check went out comparing |x| against
+        // 105600.0 where the source compares 105615.0 (0x47ce4800: bits 0x800 drop). The
+        // constant moves into a register (MOV32I, the corpus's own constant-move form) and
+        // the register sibling's rule translates the compare: the same word with the
+        // immediate read as a register, so the predicate frame and the comparison move as
+        // the corpus's own register compares do. The exact constants stay on the rule path.
+        if name == "fsetp__RIR_RIR" && ((d.word >> 32) & 0xfff) != 0 {
+            let temp = ctx.pool(1)?;
+            let imm = ((d.word >> 32) & 0xffff_ffff) as u32;
+            let mov = super::pascal::lower_mov32i(temp, d.op_or(OP_PG, 7), ((d.word >> 15) & 1) as u64, imm);
+            // the register sibling: the predicate fields (Pu, Pv, Pp, bop, fcomp, ftz) sit
+            // at the same bits in the two source classes - only the Sb span becomes Rb
+            let rrr = (d.word & !0xffff_ffff_0000_0000u128) | ((temp as u128) << 32);
+            let rule_idx = rule::find_rule_61("fsetp__RRR_RRR", "FSETP")
+                .ok_or_else(|| Refused("the fsetp__RRR_RRR -> FSETP rule is missing".into()))?;
+            let out = match rule::apply_61(rule_idx, rrr, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
+                rule::Applied::Word(word) => word as u64,
+                rule::Applied::NotAllowed => {
+                    return Err(Refused(
+                        "the synthesized register FSETP carries a comparison value the rule pins out".into(),
+                    ));
+                }
+                rule::Applied::NoRegister(u) => return Err(super::context::no_register(u)),
+                rule::Applied::NoPredicate(q) => return Err(super::context::no_predicate(q)),
+            };
+            return Ok(vec![
+                Item::new(mov as u128, i, "fsetp->MOV32I+FSETP", true),
+                Item::new(out as u128, i, "fsetp->MOV32I+FSETP", true),
+            ]);
+        }
+        // The LEA whose SHIFTED source negates (`LEA Rd, Ra, -Rb, #s`): the Maxwell LEA
+        // carries a negate only on the UNSHIFTED source (Ra@negate), so the rule dropped
+        // the bit silently and the add went out as a subtract-less add - mathk's powf
+        // exponent assembly `LEA R9, R9, -R6, 0x17` computed R9 + (R6 << 23) where
+        // R9 - (R6 << 23) was meant. The negate hoists into a register with the anchored
+        // negate form (`IADD3 Rt, -Rb, RZ, RZ`, the shape the iadd3 chains' own words
+        // carry: 0x5cc87f800ff7090a), and the plain rule translates the word with the
+        // negate read as that copy.
+        if matches!(
+            name,
+            "lea_lo_noimm__RRR_RRR" | "lea_hi_noimm__RRR_RRR" | "lea_hi_noimm_sx32__RRR_RRR"
+        ) && ((d.word >> 63) & 1) != 0
+        {
+            let target = match name {
+                "lea_lo_noimm__RRR_RRR" => "LEA_LO_REG",
+                _ => "LEA_HI_REG",
+            };
+            let temp = ctx.pool(1)?;
+            let rb = d.op_or(OP_RB, 255);
+            let pg = d.op_or(OP_PG, 7) as u64;
+            let pg_not = ((d.word >> 15) & 1) as u64;
+            let negate = 0x5cc8_0000_0000_0000u64
+                | (255u64 << 20)
+                | (255u64 << 39)
+                | temp as u64
+                | (rb as u64) << 8
+                | ((pg & 7) << 16)
+                | (pg_not << 19)
+                | (1 << 45);
+            let plain = (d.word & !(1u128 << 63)) | ((temp as u128) << 32);
+            let rule_idx = rule::find_rule_61(d.name, target)
+                .ok_or_else(|| Refused(format!("no rule from {} to {} on the Pascal target", d.name, target)))?;
+            let out = match rule::apply_61(rule_idx, plain, &|u| ctx.r(u).ok(), &|q| ctx.p(q).ok()) {
+                rule::Applied::Word(word) => word as u64,
+                rule::Applied::NotAllowed => {
+                    return Err(Refused(
+                        "the negated-source LEA carries a value the rule pins out".into(),
+                    ));
+                }
+                rule::Applied::NoRegister(u) => return Err(super::context::no_register(u)),
+                rule::Applied::NoPredicate(q) => return Err(super::context::no_predicate(q)),
+            };
+            // the shifted source: the rule's register move reads the uniform stand-in,
+            // so the copy's slot is forced back to the pool register the negate wrote
+            // (the red lowering's own pattern: put61 of the field's id over the output)
+            let out = crate::field::put61(3, out as u128, temp as u64) as u64;
+            return Ok(vec![
+                Item::new(negate as u128, i, "lea->IADD3-negate+LEA", true),
+                Item::new(out as u128, i, "lea->IADD3-negate+LEA", true),
+            ]);
         }
         // The call (`CALL.REL.NOINC `(...)`, the Turing call_rel__RIR): the Maxwell CAL,
         // the offset the finish pass relocates from the item's target (the machinery that

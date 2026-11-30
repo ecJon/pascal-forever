@@ -698,6 +698,99 @@ pub fn lower_ffma_imm(
     vec![mov, ffma]
 }
 
+/// The register float multiply-add whose source modifiers the pre-computed rule cannot
+/// express (it moves the registers, the rounding, the saturation and the addend's plain
+/// negate, and silently drops the rest). The Maxwell PSignFFMA field is one bit for both
+/// product sources: its truth table is the XOR of the Turing negates, and rule moves
+/// cannot compute a derivation. The native twins (ffma_sign261.cubin, every combination
+/// compiled): one negate - `(-x)*y + z` - sets the bit (FFMA R4, R0, -R6, R9 =
+/// 0x5981048000670004), both clear it (`(-x)*(-y) + z` is the plain product FFMA
+/// 0x5980038000670007; the bit is the negate of the product, not of each source).
+/// An absolute source has no Maxwell FFMA field at all: it goes through the FADD
+/// `|Ra|, -RZ` copy the native fabsf pairing itself uses (0x5c5860000ff70204 shape,
+/// +0 + -0 = +0 leaves every value its own bits). The product sources' negates stay in
+/// the produced FFMA's PSignFFMA beside the copy (`(-|x|)*y + z` is FADD |x| then FFMA
+/// with the bit - the twin never folds the negate into the copy). The addend's plain
+/// negate rides Rc@negate [49] (0x5982048000670008); a negated absolute addend folds
+/// both into the copy `FADD -|Ra|, -RZ` (the FADD's Ra@negate [48] beside its absolute
+/// [46]: 0x5c5960000ff70911) and the produced FFMA reads it plain (0x5980088000670009).
+/// The fmz reads off the scattered bits [76, 80] and swaps per fmz61 (ffma_ftz61: FTZ = 1
+/// beside the negate bit), the rounding moves raw (ffma_rnd61: RM 1, RP 2, RZ 3 - the
+/// Turing Round1 enum's own order), the saturation [50]. `temp` is the pool base the
+/// copies write (one register per absolute source, the caller's `Ctx::pool` of that
+/// width); every produced word carries the source's guard.
+#[allow(clippy::too_many_arguments)] // the multiply-add's own fields, each its own parameter
+pub fn lower_ffma_mod(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    rc: u32,
+    pg: u32,
+    pg_not: u64,
+    ra_neg: u64,
+    ra_abs: u64,
+    rb_neg: u64,
+    rb_abs: u64,
+    rc_neg: u64,
+    rc_abs: u64,
+    fmz: u64,
+    rnd: u64,
+    sat: u64,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    let fmz = fmz61(fmz).ok_or_else(|| Refused("the fmz value 3 is no member of either enum".into()))?;
+    let guard = (((pg as u64) & 7) << 16) | (pg_not << 19);
+    // The absolute copies, one per absolute source: |x| for a product source (its negate
+    // stays for the FFMA's PSignFFMA), -|x| for the addend when it is negated (the negate
+    // is spent in the copy - the anchor twin 0x5c5960000ff70911 - and the FFMA reads the
+    // addend plain).
+    let mut copies: Vec<(u32, u64, u32)> = Vec::new();
+    if ra_abs != 0 {
+        copies.push((ra, 0, temp));
+    }
+    if rb_abs != 0 {
+        copies.push((rb, 0, temp + 1));
+    }
+    if rc_abs != 0 {
+        copies.push((rc, rc_neg, temp + ra_abs as u32 + rb_abs as u32));
+    }
+    let mut words = Vec::with_capacity(copies.len() + 1);
+    for (source, negated, home) in &copies {
+        words.push(
+            0x5c58_0000_0000_0000u64
+                | *home as u64
+                | (*source as u64) << 8
+                | guard
+                | (255u64) << 20
+                | (negated << 48) // the FADD's Ra@negate: -|x| only for the negated addend
+                | (1 << 45)       // Rb@negate: the -RZ addend (the fabsf pairing's +0)
+                | (1 << 46), // Ra@absolute
+        );
+    }
+    // The product negate: the XOR of the two negates (the twins' truth table); the addend's
+    // plain negate rides its own bit - an absolute addend's went into the copy.
+    let nab = ra_neg ^ rb_neg;
+    let addend = if rc_abs != 0 {
+        temp + ra_abs as u32 + rb_abs as u32
+    } else {
+        rc
+    };
+    words.push(
+        0x5980_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | guard
+            | (rb as u64) << 20
+            | (addend as u64) << 39
+            | (nab << 48)
+            | ((rc_neg & (1 - rc_abs)) << 49)
+            | (sat << 50)
+            | (rnd << 51)
+            | (fmz << 53),
+    );
+    Ok(words)
+}
+
 /// The immediate double multiply-add (`DFMA Rd, Ra, Rb, F64Imm` and `DFMA Rd, F64Imm, Rc` in
 /// the Turing's two orders; the immediate rides `imm`, the register sources `ra` and `rc`).
 /// The Maxwell Imm_DFMA is `DFMA Rd, Ra, uImm, Rc` - the immediate the second source, the
@@ -736,6 +829,55 @@ pub fn lower_dfma_imm(
         | (ra_neg << 48)
         | (rc_neg << 49)
         | (rnd << 50))
+}
+
+/// The double multiply-add whose word is `DFMA Rd, Ra, Rb, F64Imm` - the product is
+/// Ra*Rb with the immediate in the ADDEND. The Maxwell Imm_DFMA's product is Ra*imm
+/// (the immediate the second source), so the immediate form cannot express it, and the
+/// old mapping went out as Ra*imm+Rb, the operands swapped (every `DFMA R4, R2, R2, 1`
+/// of dbl's division computed 2*R2). The immediate rides the encoding as the HIGH word
+/// of the double (the low word is the encoding's own zero), so it assembles in a
+/// register pair - `MOV32I Rt, 0` beside `MOV32I Rt+1, imm` (the corpus's own
+/// constant-move forms, dbl's `MOV32I R5, 0` among them) - and the register DFMA
+/// carries the product: the corpus's own `DFMA R8, R8, R10, R8` words and the rule
+/// that translates them, the PSignFFMA field taking the XOR of the negates (the
+/// ffma_sign twins' truth table; the Maxwell DFMA carries the same field at [48]),
+/// the rounding moving raw to Round1 [50..51] as on the immediate path. `temp` is the
+/// register the LOW word goes to (the caller's `Ctx::pool` of 2). An absolute or a
+/// negate on Rb refuses: no anchor at hand carries one.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_dfma_rrs(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    pg: u32,
+    pg_not: u64,
+    imm_high: u32,
+    ra_neg: u64,
+    rb_neg: u64,
+    rb_abs: u64,
+    ra_abs: u64,
+    rnd: u64,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if rb_neg != 0 || rb_abs != 0 || ra_abs != 0 {
+        return Err(Refused(
+            "the DFMA's product sources negate or absolutize in a form no sm_61 anchor carries".into(),
+        ));
+    }
+    let guard = (((pg as u64) & 7) << 16) | (pg_not << 19);
+    Ok(vec![
+        lower_mov32i(temp, pg, pg_not, 0),
+        lower_mov32i(temp + 1, pg, pg_not, imm_high),
+        0x5b70_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | guard
+            | (rb as u64) << 20
+            | (temp as u64) << 39
+            | ((ra_neg ^ rb_neg) << 48)
+            | (rnd << 50),
+    ])
 }
 
 /// The immediate double multiply (`DMUL Rd, Ra, F64Imm`, the Turing dmul__RsIR_RI: the
