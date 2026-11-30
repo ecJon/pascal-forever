@@ -394,7 +394,9 @@ case $out in
         fail "$name" "got: $out" ;;
 esac
 
-# doctor: without cuBLAS's own CUDA 12.9.2 library something is wrong.
+# doctor: without cuBLAS's own CUDA 12.9.2 library something is wrong; and the advice names the
+# two ways: vf fetch, or another directory with VF_CUDA12 or --cuda12 (a toolkit unpacked from a
+# local repository package, which vf fetch does not read).
 name="doctor-no-cublas"
 arch_nob=$tmp/archive-no-cublas
 mk_archive "$arch_nob" cuda12
@@ -402,7 +404,7 @@ rm "$arch_nob/cuda-12.9.2/lib/libcublas.so.12"
 _dstat=0
 out=$("$arch_nob/bin/vf" doctor 2>&1) || _dstat=$?
 case $out in
-    *"MISSING the CUDA 12.9.2 library that libcublas.so.13 forwards to"*"vf fetch"*)
+    *"MISSING the CUDA 12.9.2 library that libcublas.so.13 forwards to"*"run vf fetch, or name a directory that has it with VF_CUDA12 or --cuda12)"*)
         if [ "$_dstat" != 0 ]; then
             pass "$name"
         else
@@ -411,6 +413,25 @@ case $out in
     *)
         fail "$name" "got: $out" ;;
 esac
+
+# doctor: where no CUDA 12.9.2 library is found at all, the advice says the same (the line read
+# "run vf fetch" alone, which cannot serve a machine that holds the toolkit as a local repository
+# package). Skipped on a machine whose system CUDA 12.9 the launcher finds by itself.
+name="doctor-cuda12-how"
+if [ -f /usr/local/cuda-12.9/lib64/libcublas.so.12 ]; then
+    echo "SKIP  $name (the system's /usr/local/cuda-12.9 is found: nothing is missing here)"
+else
+    arch_none=$tmp/archive-no-cuda12
+    mk_archive "$arch_none"
+    _dstat=0
+    out=$("$arch_none/bin/vf" doctor 2>&1) || _dstat=$?
+    if [ "$_dstat" != 0 ] \
+        && printf '%s\n' "$out" | grep -qF "MISSING CUDA 12.9.2 libraries (run vf fetch, or name a directory that holds them with VF_CUDA12 or --cuda12: a toolkit unpacked from NVIDIA's local repository package, which vf fetch does not read)"; then
+        pass "$name"
+    else
+        fail "$name" "status $_dstat; got: $out"
+    fi
+fi
 
 # 4. User's VF_AUDIT_MAP keeps priority (is first in the combined map).
 
@@ -858,9 +879,11 @@ else
 fi
 
 # 17c. doctor says what is true of a Pascal machine: the measured capability, the sm_61 target,
-# the no-Volta notice naming the Pascal GPU (it did not, before the branch targeted Pascal), the
-# bf16 cuBLAS variants said to be Volta-built, and the Triton line with its all-Volta condition.
-# A stand-in for nvidia-smi answers what the case sets, so nothing here asks a device.
+# what callers are told of the GPU on that target (a program with no code of its own and a CUDA 13
+# runtime 7.5, a CUDA 12 runtime and a library with code for the GPU the real 6.1: two views in one
+# process), the no-Volta notice naming the Pascal GPU (it did not, before the branch targeted
+# Pascal), the bf16 cuBLAS variants said to be Volta-built, and the Triton line with its all-Volta
+# condition. A stand-in for nvidia-smi answers what the case sets, so nothing here asks a device.
 
 smi=$tmp/fake-smi
 mkdir -p "$smi" "$arch_ok/forward/bf16tc"
@@ -873,20 +896,28 @@ mkdir -p "$arch_ok/python"
 for _f in sitecustomize.py volta_forever_triton.py volta_forever_triton_client.py volta_forever_triton_helper.py; do
     : >"$arch_ok/python/$_f"
 done
+# (The driver version too: the first case of doctor-driver-tested below says why it is asked of
+# nvidia-smi first.)
 cat >"$smi/nvidia-smi" <<'SMI'
 #!/bin/sh
 case $1 in
     --query-gpu=compute_cap) printf '%s\n' "${VF_TEST_GPU_CAPS-}" ;;
     --query-gpu=name) printf '%s\n' "${VF_TEST_GPU_NAME-}" ;;
+    --query-gpu=driver_version) printf '%s\n' "${VF_TEST_GPU_DRIVER-}" ;;
     *) : ;;
 esac
 SMI
 chmod +x "$smi/nvidia-smi"
+# What doctor says of the capability told on the sm_61 target with VF_CAPABILITY unset (measured
+# through the layer on a GTX 1070: the CUDA 12 runtime and cuBLAS 12.9 see 6.1, a program with no
+# code of its own and the CUDA 13 runtime see 7.5, in one process).
+_told61="ok    capability told on the sm_61 target: a program with no GPU code of its own, and a CUDA 13 runtime (libcudart.so.13), are told 7.5, so that the program takes its code for sm_75, which the layer translates to sm_61; a CUDA 12 runtime (libcudart.so.12), and a library with machine code for this GPU (the CUDA 12.9.2 ones the forwarding libraries serve to), is told the real 6.1: two views in one process"
 
 name="doctor-pascal"
-out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
 if [ "$(printf '%s\n' "$out" | grep -c 'compute capability: 1 6.1')" = 1 ] \
     && printf '%s\n' "$out" | grep -qF "ok    target: sm_61 (Pascal), of the GPU(s) the launcher measured" \
+    && printf '%s\n' "$out" | grep -qF "$_told61" \
     && printf '%s\n' "$out" | grep -q "a Pascal GPU is there, which this branch targets" \
     && printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
     && printf '%s\n' "$out" | grep -q "their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
@@ -902,23 +933,64 @@ fi
 # machine), the same two notices: the artifacts serve a V100, whatever the machine's own
 # GPUs would say.
 name="doctor-pascal-explicit"
-out=$(PATH="$smi:$PATH" VF_TRITON_TC=1 VF_DEVICE_SM=61 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_DEVICE_SM=61 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
 if printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
     && printf '%s\n' "$out" | grep -q "VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
-    && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves"; then
+    && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves" \
+    && printf '%s\n' "$out" | grep -qF "$_told61"; then
     pass "$name"
 else
     fail "$name" "got: $out"
 fi
 
-# On the V100 target the two lines keep their ok verdicts: the artifacts are the ones it serves.
+# With VF_CAPABILITY set, doctor does not state the two views as if they held: it says that the
+# variable is set, where the layer says what it makes of it for each caller, and what holds unset.
+# (An 8.x value keeps its own notice about what a program compiles while it runs.)
+name="doctor-pascal-capability-set"
+out=$(env -u VF_DEVICE_SM -u VF_JIT_LINEINFO PATH="$smi:$PATH" VF_CAPABILITY=6.1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+out8=$(env -u VF_DEVICE_SM -u VF_JIT_LINEINFO PATH="$smi:$PATH" VF_CAPABILITY=8.0 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+_toldset="ok    capability told on the sm_61 target: VF_CAPABILITY="
+_toldunset="unset, a program with no GPU code of its own and a CUDA 13 runtime are told 7.5, and a CUDA 12 runtime and a library with machine code for this GPU the real 6.1"
+if printf '%s\n' "$out" | grep -qF "${_toldset}6.1 is set" \
+    && printf '%s\n' "$out" | grep -qF "$_toldunset" \
+    && ! printf '%s\n' "$out" | grep -qF "$_told61" \
+    && printf '%s\n' "$out8" | grep -qF "${_toldset}8.0 is set" \
+    && printf '%s\n' "$out8" | grep -q "NOTICE VF_CAPABILITY is 8.0: a program that compiles CUDA while it runs"; then
+    pass "$name"
+else
+    fail "$name" "6.1: $out / 8.0: $out8"
+fi
+
+# On the V100 target the two lines keep their ok verdicts: the artifacts are the ones it serves;
+# and the line about what callers are told is the Pascal target's alone (it was measured there).
 name="doctor-volta-ok"
-out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
 if printf '%s\n' "$out" | grep -qF "ok    bf16 cuBLAS variants in $arch_ok/forward/bf16tc (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)" \
-    && printf '%s\n' "$out" | grep -q "ok    VF_TRITON_TC=1: a Python started through the launcher has Triton compile its products of these types for sm_80"; then
+    && printf '%s\n' "$out" | grep -q "ok    VF_TRITON_TC=1: a Python started through the launcher has Triton compile its products of these types for sm_80" \
+    && ! printf '%s\n' "$out" | grep -q "capability told on the sm_61 target"; then
     pass "$name"
 else
     fail "$name" "got: $out"
+fi
+
+# Two drivers were measured: 580.178.04 on a Tesla V100 (the project's), and 580.196.11 on the
+# GTX 1070 this branch was measured on (it was a NOTICE beside the V100's driver, which read as
+# if nothing had been tried on it). The version is asked of nvidia-smi first, so that a stand-in
+# can answer for a machine that is not here; /sys/module/nvidia/version is read when it does not
+# answer. Another driver is a NOTICE that names both.
+name="doctor-driver-tested"
+_d61="ok    driver 580.196.11 (tested, on a GTX 1070)"
+_d70="ok    driver 580.178.04 (tested, on a Tesla V100)"
+_dno="NOTICE driver 999.00.00 (tested: 580.178.04 on a Tesla V100, 580.196.11 on a GTX 1070)"
+_o1=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" VF_TEST_GPU_DRIVER=580.196.11 "$arch_ok/bin/vf" doctor 2>&1) || true
+_o2=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" VF_TEST_GPU_DRIVER=580.178.04 "$arch_ok/bin/vf" doctor 2>&1) || true
+_o3=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" VF_TEST_GPU_DRIVER=999.00.00 "$arch_ok/bin/vf" doctor 2>&1) || true
+if printf '%s\n' "$_o1" | grep -qF "$_d61" && ! printf '%s\n' "$_o1" | grep -q "^NOTICE driver" \
+    && printf '%s\n' "$_o2" | grep -qF "$_d70" && ! printf '%s\n' "$_o2" | grep -q "^NOTICE driver" \
+    && printf '%s\n' "$_o3" | grep -qF "$_dno" && ! printf '%s\n' "$_o3" | grep -q "^ok    driver"; then
+    pass "$name"
+else
+    fail "$name" "1070's: $_o1 / V100's: $_o2 / other: $_o3"
 fi
 
 name="doctor-no-pascal"
