@@ -675,13 +675,16 @@ EXPECTED_RESIDUALS = {
                  # (the cache-op STRUCT rows left with the plain-load round: Maxwell cop
                  # carries no hint and the plain rules now pin that)
                  ('STRUCT', 'IADD', 'PSign(PO,Ra@negate,Rb@negate)'),  # 1 translated IADD beside 5
-                 ('FORM', 'Imm_DFMA', None),               # the bank constants materialized (the
-                                                           # immediate-arithmetic round's pairing):
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'ISETP', None),                  # MOV32I + register ISETP (the same round)
+                 ('FORM', 'DFMA', None),                   # the two compilers' different DFMA forms
+                                                           # pairing positionally (the mathk3 round:
+                                                           # the corpus's immediate-ADDEND DFMA words
+                                                           # move to the register form the swap fix
+                                                           # builds - the native materializes the same
+                                                           # constants in the bank):
+                 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+                 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+                 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+                 ('FORM', 'DFMA', None), ('FORM', 'ISETP', None),                  # MOV32I + register ISETP (the same round)
                  ('FORM', 'ISETP', None),
                  ('SEQ3', 'IMAD', None),                   # translated-only forms: the XMAD-chain
                                                            # folds' IMAD words, the LEA.HI.CC
@@ -691,7 +694,73 @@ EXPECTED_RESIDUALS = {
                  ('SEQ3', 'LEA_HI_REG', None),
                  ('SEQ3', 'IADD3', None),
                  ('SEQ3', 'I2F_F64', None),
-                 ('SEQ3', 'ISETP', None)],
+                 ('SEQ3', 'ISETP', None),
+                 # the mathk3 round: the float compare whose immediate the Maxwell 20-bit
+                 # form cannot carry lowers as MOV32I + register FSETP (the register
+                 # sibling's rule applied to the word with the immediate read as a
+                 # register; dbl's sinf-epilogue GEU with the |Ra| absolute and a real
+                 # register operand - the fsetp_reg61 twin anchors the frame at GE, and
+                 # GEU's Test number rides the same field the corpus's own GEU words
+                 # carry - but no native cubin at hand runs GEU in that frame)
+                 ('SEQ3', 'FSETP', None)],
+    # The mathk residual after the mathk3 round (the ffma source modifiers and the
+    # inexact FSETP immediate both fixed - the STRUCT PSignFFMA row and the 105600.0
+    # compare are gone). What the table still catches, read against nvdisasm on both
+    # images, is the two compilers: every translated immediate equals its own source
+    # word's immediate (checked word for word in the round), and the native constants
+    # beside them are the 12.9 compiler's own choices - the pairing is positional.
+    #   MOV32I x6: the lower_ffma_imm copies of the source's own float immediates
+    #   (0x3bbb989d <- source 0x6c0, 0x437c0000 <- 0x6e0, 0x37cbac00 <- 0x780,
+    #   0x3fb8aa3b <- 0x790/0xb10/0xb70/0xba0, 0x3a2c32e4 <- 0xa40, 0x3c93bb73 <- 0xb60)
+    #   beside the native's 0.5, 0.0180337, 1e-5, 0.001388, 0.00065 - each compiler
+    #   materializes its own sinf/expf/powf coefficient set.
+    #   Imm_FFMA x3: the same constants inside the immediate FFMAs (the SAT+negate word
+    #   is source 0x710's own modifiers, faithfully carried); Imm_ISETP x3: the source's
+    #   own classification thresholds (20, 28, 28) beside the native's 4, 12, 16 - the
+    #   two compilers test at different points of the range selection; Imm_SHR: the
+    #   source's own shift 23 (beside the SHL 8) against the native's 5. CAL: each side
+    #   calls its own slowpath place (dbl's same row). FORM: the form choices - the
+    #   source's register FFMA/SEL where the native used the Const_ bank forms (the two
+    #   compilers pick per constant) and the SHF direction pair of the reduction.
+    #   SEQ3: the inserted lowerings' words (the IADD3 wrap sums, the LOP3_LUT sign
+    #   clears, the SHF_L_reg, the LEA_LO_REG, the I2F_F64 of the double path, the
+    #   register ISETP the fold kept, the register FSETP of the inexact-immediate
+    #   lowering above) - no native anchor cubin at hand carries the forms.
+    'mathk':    [('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'MOV32I', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_ISETP', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_ISETP', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_ISETP', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_FFMA', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_FFMA', 'uImm'),
+                 ('SUSPICIOUS', 'Imm_SHR', 'uImm'),
+                 ('SUSPICIOUS', 'CAL', 'sImm'),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', None),
+                 ('FORM', 'FFMA', 'Rc@negate'),
+                 ('FORM', 'SEL', 'Pa@not'),
+                 ('FORM', 'SEL', 'Pa@not'),
+                 ('FORM', 'SHF_R_imm', 'uImm'),
+                 ('SEQ3', 'IADD3', None),
+                 ('SEQ3', 'LOP3_LUT', None),
+                 ('SEQ3', 'SHF_L_reg', None),
+                 ('SEQ3', 'LEA_LO_REG', None),
+                 ('SEQ3', 'I2F_F64', None),
+                 ('SEQ3', 'ISETP', None),
+                 ('SEQ3', 'FSETP', None)],
 }
 
 

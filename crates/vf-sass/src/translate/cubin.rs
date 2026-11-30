@@ -238,6 +238,54 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     if fd.src.iter().any(|d| d.name.starts_with("imad_wide")) {
                         fd.pool_need = fd.pool_need.max(super::pascal::WIDE_CHAIN_POOL);
                     }
+                    // The register FFMA with an absolute source (lower_ffma_mod): one pool
+                    // register per absolute (the FADD |x|, -RZ copy the Maxwell FFMA has no
+                    // field for), up to the three sources of one word.
+                    let abs_temps = fd
+                        .src
+                        .iter()
+                        .filter(|d| matches!(d.name, "ffma__RRR_RRR" | "ffma__RRU_RRU" | "ffma__RUR_RUR"))
+                        .map(|d| (((d.word >> 73) & 1) + ((d.word >> 62) & 1) + ((d.word >> 74) & 1)) as u32)
+                        .max()
+                        .unwrap_or(0);
+                    if abs_temps > 0 {
+                        fd.pool_need = fd.pool_need.max(abs_temps);
+                    }
+                    // The float compare with an immediate the 20-bit form cannot carry
+                    // (fsetp->MOV32I+FSETP): the constant's copy takes one register.
+                    if fd
+                        .src
+                        .iter()
+                        .any(|d| d.name == "fsetp__RIR_RIR" && ((d.word >> 32) & 0xfff) != 0)
+                    {
+                        fd.pool_need = fd.pool_need.max(1);
+                    }
+                    // The immediate-ADDEND multiply-adds (ffma->MOV32I+FFMA and
+                    // dfma->MOV32I+DFMA): the immediate's copy behind the absolutes'
+                    // copies of one word, the DFMA's pair.
+                    let rri_temps = fd
+                        .src
+                        .iter()
+                        .filter(|d| d.name == "ffma__RRI_RRI")
+                        .map(|d| 1 + (((d.word >> 73) & 1) + ((d.word >> 74) & 1)) as u32)
+                        .max()
+                        .unwrap_or(0);
+                    if rri_temps > 0 {
+                        fd.pool_need = fd.pool_need.max(rri_temps);
+                    }
+                    if fd.src.iter().any(|d| d.name == "dfma__RRsI_RRI") {
+                        fd.pool_need = fd.pool_need.max(2);
+                    }
+                    // The negated-shifted-source LEA (lea->IADD3-negate+LEA): the
+                    // negate's copy takes one register.
+                    if fd.src.iter().any(|d| {
+                        matches!(
+                            d.name,
+                            "lea_lo_noimm__RRR_RRR" | "lea_hi_noimm__RRR_RRR" | "lea_hi_noimm_sx32__RRR_RRR"
+                        ) && ((d.word >> 63) & 1) != 0
+                    }) {
+                        fd.pool_need = fd.pool_need.max(1);
+                    }
                 }
                 functions.insert(si, fd);
                 report.push((name, None));
