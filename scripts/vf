@@ -987,28 +987,43 @@ cmd_doctor() {
         echo "NOTICE nvidia-smi not found (cannot check GPUs)"
     fi
 
-    # Driver version.
-    if [ -f /sys/module/nvidia/version ]; then
-        _drv=$(cat /sys/module/nvidia/version)
-        if [ "$_drv" = "580.178.04" ]; then
-            echo "ok    driver $_drv (tested)"
-        else
-            echo "NOTICE driver $_drv (tested: 580.178.04)"
-        fi
-    elif command -v nvidia-smi >/dev/null 2>&1; then
-        _drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)
-        if [ -n "$_drv" ]; then
-            if [ "$_drv" = "580.178.04" ]; then
-                echo "ok    driver $_drv (tested)"
-            else
-                echo "NOTICE driver $_drv (tested: 580.178.04)"
-            fi
-        else
-            echo "NOTICE cannot determine driver version"
-        fi
-    else
-        echo "NOTICE cannot determine driver version"
+    # The target the layer runs with, for the lines below that differ by it: what setup_device
+    # measured, or the VF_DEVICE_SM the user gave.
+    _doctor_target=70
+    if [ "${VF_DEVICE_SM-}" = 61 ] || [ "${_device_sm-}" = 61 ]; then
+        _doctor_target=61
     fi
+    # What the layer tells callers on the sm_61 target, VF_CAPABILITY unset (measured through the
+    # layer on a GTX 1070, 2026-11-30): the driver's API answers 7.5 to a program with no GPU code
+    # of its own and to the CUDA 13 runtime, so that the program takes its code for sm_75, which the
+    # layer translates to sm_61; the CUDA 12 runtime, and a library with machine code for this GPU,
+    # the real 6.1. Two views in one process. (VF_CAPABILITY set, the layer says of each caller what
+    # it is told at VF_LOG_LEVEL=2; LIMITS.md, "The capability told with VF_CAPABILITY".) The line
+    # is the Pascal target's: none of this was measured on a V100.
+    if [ "$_doctor_target" = 61 ]; then
+        if [ -z "${VF_CAPABILITY:-}" ]; then
+            echo "ok    capability told on the sm_61 target: a program with no GPU code of its own, and a CUDA 13 runtime (libcudart.so.13), are told 7.5, so that the program takes its code for sm_75, which the layer translates to sm_61; a CUDA 12 runtime (libcudart.so.12), and a library with machine code for this GPU (the CUDA 12.9.2 ones the forwarding libraries serve to), is told the real 6.1: two views in one process"
+        else
+            echo "ok    capability told on the sm_61 target: VF_CAPABILITY=$VF_CAPABILITY is set (the layer says what it tells each caller at VF_LOG_LEVEL=2); unset, a program with no GPU code of its own and a CUDA 13 runtime are told 7.5, and a CUDA 12 runtime and a library with machine code for this GPU the real 6.1"
+        fi
+    fi
+
+    # Driver version: of nvidia-smi first, and of the kernel module when it does not answer. Two
+    # drivers were measured, each on its GPU: 580.178.04 on a Tesla V100 (the project's),
+    # 580.196.11 on the GTX 1070 this branch was measured on (docs/pascal-plan.md).
+    _drv=
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        _drv=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1) || _drv=
+    fi
+    if [ -z "$_drv" ] && [ -r /sys/module/nvidia/version ]; then
+        _drv=$(cat /sys/module/nvidia/version) || _drv=
+    fi
+    case $_drv in
+        '') echo "NOTICE cannot determine driver version" ;;
+        580.178.04) echo "ok    driver $_drv (tested, on a Tesla V100)" ;;
+        580.196.11) echo "ok    driver $_drv (tested, on a GTX 1070)" ;;
+        *) echo "NOTICE driver $_drv (tested: 580.178.04 on a Tesla V100, 580.196.11 on a GTX 1070)" ;;
+    esac
 
     # glibc.
     _glibc=
@@ -1065,7 +1080,7 @@ cmd_doctor() {
         for _fwd in $_unserved; do
             case $_fwd in
                 libcublas.so.*|libcublasLt.so.*)
-                    echo "MISSING the CUDA 12.9.2 library that $_fwd forwards to (not in $_cuda12; run vf fetch)"
+                    echo "MISSING the CUDA 12.9.2 library that $_fwd forwards to (not in $_cuda12; run vf fetch, or name a directory that has it with VF_CUDA12 or --cuda12)"
                     _ok=0 ;;
                 *)
                     _others="$_others $_fwd"
@@ -1077,20 +1092,18 @@ cmd_doctor() {
             echo "       a program keeps its own libraries of these names, and the layer translates their kernels; vf fetch --all downloads the CUDA 12.9.2 builds"
         fi
     else
-        echo "MISSING CUDA 12.9.2 libraries (run vf fetch)"
+        # (vf fetch downloads NVIDIA's redistributable archives and reads no local repository
+        # package: a toolkit unpacked from one is named with VF_CUDA12 or --cuda12.)
+        echo "MISSING CUDA 12.9.2 libraries (run vf fetch, or name a directory that holds them with VF_CUDA12 or --cuda12: a toolkit unpacked from NVIDIA's local repository package, which vf fetch does not read)"
         _ok=0
     fi
 
     # The bf16 cuBLAS variants: whether the three files are there; and when a switch is set,
     # the files that libcublas.so.13 and libcublasLt.so.13 will be (the first entry of each in
     # the map, which the audit library takes), or why the launcher refuses to run.
-    # (The target the layer runs with - what setup_device measured, or the VF_DEVICE_SM the
-    # user gave - decides the verdict of the two Volta-built artifacts below: on the sm_61
-    # target neither runs, and the report says so instead of ok.)
-    _doctor_target=70
-    if [ "${VF_DEVICE_SM-}" = 61 ] || [ "$_device_sm" = 61 ]; then
-        _doctor_target=61
-    fi
+    # (The target the layer runs with - $_doctor_target, set after the GPUs were measured -
+    # decides the verdict of the two Volta-built artifacts below: on the sm_61 target neither
+    # runs, and the report says so instead of ok.)
     if [ "$_bf16_absent_n" = 0 ]; then
         if [ "$_doctor_target" = 61 ]; then
             echo "NOTICE bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100)"
