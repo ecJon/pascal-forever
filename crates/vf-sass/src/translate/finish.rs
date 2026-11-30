@@ -261,11 +261,38 @@ fn pairs61(d: &Decoded) -> (bool, bool) {
     }
 }
 
+/// Whether the word reads and writes the carry flag: (reads, writes).
+///
+/// The flag is one piece of state a word reaches without naming a register. A word in
+/// a `.CC` form writes it (`IADD R2.CC, R2, c[0x0][0x140]` = 0x4c10800005070202;
+/// `I2I.S32.S32 RZ.CC, R5` = 0x5ce0800000573aff, the native test of a sign bit); a word
+/// in an `.X` form reads it (`IADD.X R3, R3, c[0x0][0x144]` = 0x4c10080005170303, the
+/// other half of every 64-bit address; `LEA.HI.X`, `ISETP.GE.X.AND`, `IADD32I.X`), and
+/// `CSETP` reads nothing else (`CSETP.SFT.AND P0, PT, CC, PT` = 0x50a0038000071507).
+/// The descriptions name the read operand `Xm`, `Xm2`, `Xm5` or `Xm6` by class, and
+/// the tables carry it as `X`, `xmode` or `XMode`: any of the three set is a read.
+/// The GTX 1070 evidence (the dblfix round, 2026-11-30, DECISIONS-413): the flag is
+/// not cleared for a new kernel, and an `.X` word issued less than six cycles after its
+/// `.CC` producer reads what the previous kernel on the warp slot left.
+pub(crate) fn carry61(d: &Decoded) -> (bool, bool) {
+    let set = |name: &str| {
+        SM61_OP_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .is_some_and(|p| d.op(p as u16) == Some(1))
+    };
+    (
+        d.mnemonic == "CSETP" || set("X") || set("xmode") || set("XMode"),
+        set("writeCC"),
+    )
+}
+
 /// The reads and writes of an emitted word. RZ (255) and PT (7) are constants and
-/// name nothing.
+/// name nothing. The carry flag is the hand ('C', 0).
 pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[(u8, u32)]) -> Hands {
     let mut reads: Vec<(u8, u32)> = Vec::new();
     let mut writes: Vec<(u8, u32)> = Vec::new();
+    let (reads_carry, writes_carry) = carry61(d);
     let push = |list: &mut Vec<(u8, u32)>, letter: u8, reg: u32| {
         let constant = (letter == b'R' && reg == 255) || (letter == b'P' && reg == 7);
         if !constant && !list.contains(&(letter, reg)) {
@@ -299,6 +326,12 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
     }
     for &(letter, register) in more_writes {
         push(&mut writes, letter, register);
+    }
+    if reads_carry {
+        push(&mut reads, b'C', 0);
+    }
+    if writes_carry {
+        push(&mut writes, b'C', 0);
     }
     (reads, writes)
 }
@@ -519,6 +552,7 @@ fn release(board: u32, busy: &mut [bool; 8], outstanding: &mut Vec<u32>) {
 /// A NOP whose group waits every outstanding scoreboard: the boards all free and
 /// the stream goes on. The item goes in before item `k` (and its record with the
 /// others), so the current item shifts one slot down.
+#[allow(clippy::too_many_arguments)]
 fn insert_drain61(
     items: &mut Vec<Item>,
     k: usize,
@@ -527,6 +561,7 @@ fn insert_drain61(
     prepared: &mut Vec<Prepared>,
     dec61: &mut Decoder,
     pending: &mut [Pending],
+    carry_owed: &mut i32,
 ) {
     let mut wait = 0u32;
     for board in outstanding.drain(..) {
@@ -540,12 +575,32 @@ fn insert_drain61(
     for entry in pending.iter_mut() {
         entry.1 -= 1; // the drain's own stall is a cycle of distance too
     }
+    *carry_owed -= 1; // for the carry flag as well
     prepared.push(Prepared {
         write_board: None,
         read_board: None,
         wait,
         u: 1,
     });
+}
+
+/// The stall cycles a carry reader must sit behind the word that wrote the flag.
+/// The GTX 1070 evidence (the dblfix round, DECISIONS-413): with the load-address pair
+/// of the translated dbl (`IADD R2.CC, R2, c[0x0][0x140]`, `IADD.X R3, R3, c[0x0][0x144]`)
+/// pinned at a producer stall of 1..5, the next launch faulted (700) at its first load,
+/// the address x + 2^32 - the `.X` word read the carry a previous kernel left, 1 in 1921
+/// of 2000 lanes after one run of the translated dbl - and at 6 it loaded right (4 of 4
+/// each). The native dbl61 carries 6 on the same pair (`IADD R2.CC, R0, c[0x0][0x140]`
+/// at 0x88, u 6), and so does every one of the 104 address pairs of the anchors; the
+/// 330 native carry pairs never hold the flag across a control-flow word.
+const CARRY_FLOOR: u32 = 6;
+
+/// Whether the word transfers control: after it, the flag was last written by a word
+/// of another path, or by none.
+fn transfers61(d: &Decoded) -> bool {
+    matches!(d.mnemonic, "BRK" | "RET" | "CAL" | "EXIT" | "SYNC")
+        || d.mnemonic.starts_with("BRA")
+        || d.mnemonic.starts_with("JMX")
 }
 
 /// The emitter's pass over the items: scoreboard allocation, wait masks, the stall
@@ -564,6 +619,13 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
     // the borrowed-register structure the Volta stream carried in its own bits).
     let mut force_next: Option<usize> = None;
     let mut s2r_turn = 0usize;
+    // The carry flag: the item that last wrote it (an index of `prepared`), and how many
+    // of the CARRY_FLOOR cycles the stalls since still owe a reader. A word that
+    // transfers control, or that a branch can enter, ends the producer: what the flag
+    // holds there was written on another path or by another kernel.
+    let targets: std::collections::HashSet<u64> = items.iter().filter_map(|item| item.target).collect();
+    let mut carry: Option<usize> = None;
+    let mut carry_owed: i32 = 0;
 
     let mut k = 0;
     while k < items.len() {
@@ -588,7 +650,53 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             )));
         }
         let (reads, writes) = hands61(&d, &items[k].more_reads, &items[k].more_writes);
+        let (reads_carry, writes_carry) = carry61(&d);
         let mut wait = 0u32;
+
+        // The flag after a control transfer or at a branch target: not this path's.
+        let is_target = items[k].first && targets.contains(&(16 * items[k].origin as u64));
+        if transfers61(&d) || is_target {
+            carry = None;
+            carry_owed = 0;
+        }
+
+        // A reader of the carry flag. The flag must have its producer on this straight
+        // path, and CARRY_FLOOR cycles of stall between them: the producer's own and
+        // the stalls of the slots between (a word that reads the flag itself adds
+        // nothing: its own read may be the early one; an end-of-group code, u >= 16, is
+        // not a cycle count). What is missing is raised on the slots between, or on the
+        // producer itself where they cannot take it.
+        if reads_carry {
+            let producer = carry.ok_or_else(|| {
+                Refused(format!(
+                    "the {} at 0x{:x} reads the carry flag that no word before it on its path wrote: on the GP104 the flag is not cleared for a new kernel, and the word would read what the previous kernel on the warp slot left",
+                    d.mnemonic,
+                    slot_offset(k)
+                ))
+            })?;
+            let mut left = carry_owed.max(0);
+            let mut j = k;
+            while left > 0 && j > producer {
+                j -= 1;
+                let take = (15u32.saturating_sub(prepared[j].u)).min(left as u32);
+                prepared[j].u += take;
+                left -= take as i32;
+            }
+            if left > 0 {
+                let take = (15u32.saturating_sub(prepared[producer].u)).min(left as u32);
+                prepared[producer].u += take;
+                left -= take as i32;
+            }
+            if left > 0 {
+                return Err(Refused(format!(
+                    "the {} at 0x{:x} reads the carry flag {} cycles closer to the word that wrote it than the GP104 delivers it, and no slot between can stall further",
+                    d.mnemonic,
+                    slot_offset(k),
+                    left
+                )));
+            }
+            carry_owed = 0;
+        }
 
         // The announcements of the item before, whole, when the Volta stream said
         // the next instruction waits them (`then`: a read the instruction made
@@ -616,8 +724,12 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         // A reader of a result that announces nothing: the floor must be covered
         // by the stalls since the writer. What is missing is raised on the items
         // between, which is always safe; where they cannot take it, the function
-        // is refused rather than issued short.
+        // is refused rather than issued short. (The carry flag has its own accounting
+        // above: its debt is not a register's.)
         for key in &reads {
+            if *key == (b'C', 0) {
+                continue;
+            }
             let owing: Vec<usize> = pending
                 .iter()
                 .enumerate()
@@ -727,6 +839,7 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                         &mut prepared,
                         dec61,
                         &mut pending,
+                        &mut carry_owed,
                     );
                     Some(5)
                 });
@@ -750,6 +863,7 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                         &mut prepared,
                         dec61,
                         &mut pending,
+                        &mut carry_owed,
                     );
                     5
                 }
@@ -782,7 +896,7 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             let left = stall_floor61(&d) as i32 - u as i32;
             if left > 0 {
                 pending.push((
-                    writes.clone(),
+                    writes.iter().copied().filter(|&key| key != (b'C', 0)).collect(),
                     left,
                     d.mnemonic.to_string(),
                     16 * items[k].origin as u64,
@@ -791,6 +905,28 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         }
         for key in &writes {
             last_writer.insert(*key, prepared.len());
+        }
+
+        // Time passes for the carry flag too, by stall counts only, and a word that
+        // reads the flag pays nothing of its own. A word that writes the flag is the
+        // producer from here: what it still owes is the floor less its own stall (a
+        // producer ending its group in a family code owes nothing: its reader waits its
+        // announced board, the natives carry such producers with the reader in the next
+        // slot - `IADD.CC` at 16..22, `I2I RZ.CC` at 29).
+        if carry.is_some() {
+            carry_owed = if u < 16 && !reads_carry {
+                (carry_owed - u as i32).max(0)
+            } else {
+                carry_owed.max(0)
+            };
+        }
+        if writes_carry {
+            carry = Some(prepared.len());
+            carry_owed = if u < 16 {
+                (CARRY_FLOOR as i32 - u as i32).max(0)
+            } else {
+                0
+            };
         }
 
         // Whose result the next instruction is made to wait whole.
@@ -1784,5 +1920,226 @@ mod emit61_tests {
             }
             assert!(ex2s >= 1, "no EX2 found in the translated mathk");
         }
+    }
+
+    // ---- the carry flag ----
+
+    /// The slots of one translated function in stream order: (offset, u, decoded). The
+    /// control words are not slots.
+    fn slots_of(result: &crate::translate::TranslateResult, kernel: &str) -> Vec<(u64, u32, Decoded)> {
+        let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+        let si = elf.section(&format!(".text.{kernel}")).unwrap();
+        let data = &elf.sections[si].data;
+        let mut dec = Decoder::new(61);
+        let mut out = Vec::new();
+        for off in (0..data.len() as u64).step_by(8) {
+            if off % 32 == 0 {
+                continue;
+            }
+            let word = u64::from_le_bytes(data[off as usize..off as usize + 8].try_into().unwrap());
+            let d = dec.decode(word as u128).expect("every slot is an sm_61 word");
+            out.push((off, fields_of(result, kernel, off).0, d));
+        }
+        out
+    }
+
+    /// The carry flag is a hand of its own, ('C', 0): a word in a `.CC` form writes it and a
+    /// word in an `.X` form reads it. dbl's own address pair (the adapted 135 stream): `IADD
+    /// R2.CC, R2, c[0x0][0x140]` at 0x98 and `IADD.X R3, R3, c[0x0][0x144]` at 0xa8.
+    #[test]
+    fn the_carry_flag_is_a_hand() {
+        let mut dec = Decoder::new(61);
+        let hands = |word: u128, dec: &mut Decoder| {
+            let d = dec.decode(word).expect("the word decodes");
+            hands61(&d, &[], &[])
+        };
+        let (reads, writes) = hands(0x4c10800005070202, &mut dec); // IADD R2.CC, R2, c[0x0][0x140]
+        assert!(writes.contains(&(b'C', 0)), "the .CC add writes the carry: {writes:?}");
+        assert!(!reads.contains(&(b'C', 0)));
+        let (reads, writes) = hands(0x4c10080005170303, &mut dec); // IADD.X R3, R3, c[0x0][0x144]
+        assert!(reads.contains(&(b'C', 0)), "the .X add reads the carry: {reads:?}");
+        assert!(!writes.contains(&(b'C', 0)));
+        let (reads, writes) = hands(0x5c10880000c70606, &mut dec); // IADD.X R6.CC, R6, R12: both
+        assert!(reads.contains(&(b'C', 0)) && writes.contains(&(b'C', 0)));
+        let (reads, writes) = hands(0x5c10000000470404, &mut dec); // IADD R4, R4, R4: neither
+        assert!(!reads.contains(&(b'C', 0)) && !writes.contains(&(b'C', 0)));
+        let (_, writes) = hands(0x5ce0800000573aff, &mut dec); // the native I2I.S32.S32 RZ.CC, R5
+        assert!(writes.contains(&(b'C', 0)));
+        let (reads, _) = hands(0x50a0038000071507, &mut dec); // the native CSETP.SFT.AND P0, PT, CC, PT
+        assert!(reads.contains(&(b'C', 0)));
+    }
+
+    /// Every carry read of the translated streams sits at least the native's six cycles of stall
+    /// behind the word that wrote the carry: the producer's stall and the stalls of every slot
+    /// between (an end-of-group code, u >= 16, is not a cycle count and adds nothing). The
+    /// GTX 1070 evidence (the dblfix round, 2026-11-30): the flag is not cleared for a new
+    /// kernel - after one run of the translated dbl, whose last `.CC` add leaves a carry of 1,
+    /// 1921 of 2000 lanes of the next launch read 1 before writing any carry - and a `.X`
+    /// add issued one cycle after its `.CC` producer reads that leftover, not the producer's:
+    /// with the load address pair of dbl pinned at u 1..5 the next launch faulted (700) at its
+    /// first load, the address x + 2^32, and at 6 it loaded right (4 of 4 each). The native
+    /// dbl61 carries 6 on the same pair (`IADD R2.CC, R0, c[0x0][0x140]` at 0x88, u 6), and so
+    /// does every one of the 104 address pairs of the anchors.
+    #[test]
+    fn the_carry_reaches_its_reader_after_the_native_six() {
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+            let kernels: Vec<String> = elf
+                .sections
+                .iter()
+                .filter(|s| s.name.starts_with(".text."))
+                .map(|s| s.name[6..].to_string())
+                .collect();
+            let mut pairs = 0;
+            for kernel in &kernels {
+                let slots = slots_of(&result, kernel);
+                // where the branches of the stream go (pc + 8 + sImm, bytes): a word there is
+                // the entry of a path
+                let entries: std::collections::HashSet<u64> = slots
+                    .iter()
+                    .filter_map(|(off, _, d)| {
+                        let (fid, scale) = find_relative(d, 61)?;
+                        Some((*off as i64 + 8 + field::signed61(fid, d.word) * scale as i64) as u64)
+                    })
+                    .collect();
+                let mut producer: Option<(u64, u32, u32)> = None; // (offset, distance, the producer's u)
+                for (off, u, d) in &slots {
+                    // read off the words themselves, not through the emitter's hands
+                    let flag = |name: &str| d.op(nid61(name)) == Some(1);
+                    let reads = d.mnemonic == "CSETP"
+                        || flag("X")
+                        || flag("XMode")
+                        || (matches!(d.mnemonic, "IADD" | "IADD32I" | "ISCADD" | "LEA" | "IADD3") && flag("xmode"));
+                    let writes = flag("writeCC");
+                    if reads {
+                        let (at, distance, producer_u) = producer.unwrap_or_else(|| {
+                            panic!("{kernel} 0x{off:x}: a carry read follows no carry write on its path")
+                        });
+                        pairs += 1;
+                        assert!(
+                            distance >= 6,
+                            "{kernel} 0x{off:x} reads the carry {distance} cycles after the write at 0x{at:x} (producer u {producer_u}); the native carries 6"
+                        );
+                    }
+                    if transfers61(d) || entries.contains(off) {
+                        producer = None; // another path's flag, or none
+                    }
+                    if writes {
+                        producer = Some((*off, if *u < 16 { *u } else { 6 }, *u));
+                    } else if let Some(p) = producer.as_mut()
+                        && !reads
+                        && *u < 16
+                    {
+                        p.1 += *u;
+                    }
+                }
+            }
+            assert!(pairs >= 6, "the corpus carries carry chains");
+        }
+    }
+
+    /// The emitter's own accounting on hand-made words: a write to the address register
+    /// between the pair does not pay the flag's debt (the flag is not that register), and a
+    /// slot between that ends its group in a family code takes no stall and cannot be raised:
+    /// in both the producer holds the six.
+    #[test]
+    fn the_carry_debt_is_not_the_registers() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "the word", true);
+            item.d = Some(dec61.decode(word).expect("the word decodes"));
+            item
+        };
+        let producer = 0x4c10800005070202u128; // IADD R2.CC, R2, c[0x0][0x140]
+        let consumer = 0x4c10080005170303u128; // IADD.X R3, R3, c[0x0][0x144]
+        let mov = 0x5c98078000470006u128; // MOV R6, R4 (the native mathk61 word)
+
+        let mut items = vec![
+            one(producer, &mut dec61),
+            one(mov, &mut dec61),
+            one(consumer, &mut dec61),
+        ];
+        let prepared = prepare61(&mut items, &[], &mut dec61).expect("the pair is emitted");
+        let stalls: Vec<u32> = prepared.iter().map(|p| p.u).collect();
+        assert!(
+            stalls[0] + stalls[1] >= 6,
+            "the stalls from the producer to the reader: {stalls:?}"
+        );
+    }
+
+    /// A carry read after a control transfer, or at a branch target, has no producer on its
+    /// path: the flag there is another path's, or the previous kernel's. Both refuse.
+    #[test]
+    fn a_carry_read_across_control_flow_refuses() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder, origin: usize| {
+            let mut item = Item::new(word, origin, "the word", true);
+            item.d = Some(dec61.decode(word).expect("the word decodes"));
+            item
+        };
+        let producer = 0x4c10800005070202u128; // IADD R2.CC, R2, c[0x0][0x140]
+        let consumer = 0x4c10080005170303u128; // IADD.X R3, R3, c[0x0][0x144]
+        let bra = 0xe2400fffff87000fu128; // BRA, the native saxpy61 epilogue (to itself)
+        assert!(dec61.decode(bra).is_some(), "the BRA decodes");
+
+        // after a control transfer
+        let mut items = vec![
+            one(producer, &mut dec61, 0),
+            one(bra, &mut dec61, 1),
+            one(consumer, &mut dec61, 2),
+        ];
+        let refused = match prepare61(&mut items, &[], &mut dec61) {
+            Err(refused) => refused,
+            Ok(_) => panic!("a carry read after a branch must not be emitted"),
+        };
+        assert!(
+            refused.0.contains("carry") && refused.0.contains("IADD"),
+            "{}",
+            refused.0
+        );
+
+        // at a branch target: a branch above jumps to the reader over its producer
+        let mut items = vec![
+            one(bra, &mut dec61, 0),
+            one(producer, &mut dec61, 1),
+            one(consumer, &mut dec61, 2),
+        ];
+        items[0].target = Some(16 * items[2].origin as u64);
+        items[2].first = true; // the reader is where the branch lands
+        let refused = match prepare61(&mut items, &[], &mut dec61) {
+            Err(refused) => refused,
+            Ok(_) => panic!("a carry read at a branch target must not be emitted"),
+        };
+        assert!(refused.0.contains("carry"), "{}", refused.0);
+    }
+
+    /// A carry read that no word of the stream wrote refuses: the flag holds what the previous
+    /// kernel on the warp slot left (the probe above), so such a read is a coin toss on the
+    /// value and on the address it may build.
+    #[test]
+    fn a_carry_read_no_word_wrote_refuses() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "the word", true);
+            item.d = Some(dec61.decode(word).expect("the word decodes"));
+            item
+        };
+        let consumer = 0x4c10080005170303u128; // IADD.X R3, R3, c[0x0][0x144]
+        let mut items = vec![one(consumer, &mut dec61)];
+        let refused = match prepare61(&mut items, &[], &mut dec61) {
+            Err(refused) => refused,
+            Ok(_) => panic!("a carry read no word wrote must not be emitted"),
+        };
+        assert!(
+            refused.0.contains("carry") && refused.0.contains("IADD"),
+            "the refusal names the flag and the word: {}",
+            refused.0
+        );
+        // with its producer the same word is emitted, and the producer holds the native six
+        let producer = 0x4c10800005070202u128; // IADD R2.CC, R2, c[0x0][0x140]
+        let mut items = vec![one(producer, &mut dec61), one(consumer, &mut dec61)];
+        let prepared = prepare61(&mut items, &[], &mut dec61).expect("the pair is emitted");
+        assert_eq!(prepared[0].u, 6, "the producer's stall");
     }
 }

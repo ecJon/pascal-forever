@@ -330,6 +330,37 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | (1 << 52);
                     return Ok(vec![Item::new(w as u128, i, "iadd3.carry->IADD32I.CC", true)]);
                 }
+                // `UIADD3 URd, UPq, URa, imm, URZ` -> `IADD32I R(home).CC, R(home), imm`: the
+                // native pairing of this very word's source (mathk61: `IADD32I R21.CC, R21,
+                // 0x4`, its `IADD.X R9, RZ, R9` two slots behind) and the u64cadd61 anchor's
+                // carry bit (0x1c12345678970204). The homes arithmetic: both registers carry
+                // the source's home, as the carry-less form below does.
+                (Carry::Producer(_), "uiadd3__URsIUR_RIR") => {
+                    if d.op_or(OP_URC, 63) != 63 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (URc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or_name("URa@negate", 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the negated carry-producing add has no anchor of its own",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    ctx.r(d.op_or(OP_URD, 63))?;
+                    let r = ctx.r(d.op_or(OP_URA, 63))?;
+                    let w = 0x1c00_0000_0000_0000u64
+                        | r as u64
+                        | (r as u64) << 8
+                        | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                        | (((d.op_or(OP_UPG_AT_NOT, 0) as u64) & 1) << 19)
+                        | ((d.op_or(OP_SB, 0) as u64) << 20)
+                        | (1 << 52);
+                    return Ok(vec![Item::new(w as u128, i, "uiadd3.carry->IADD32I.CC", true)]);
+                }
                 // `LEA Rd, Pq, Ra, c[0x0][off], scale` -> `LEA Rd.CC, Ra, c[0x0][off], scale`
                 // (the native mathk61 word 0x4bd7810005270002).
                 (Carry::Producer(_), "lea_lo_noimm__RCR_RCR") => {
@@ -455,6 +486,66 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | (other as u64) << 20
                         | (1 << 43);
                     return Ok(vec![Item::new(w as u128, i, "iadd3.x.carry->IADD.X", true)]);
+                }
+                // `UIADD3.X URd, URa, URb, URc, UPq`: the same two forms in the homes of the
+                // uniform registers - `IADD.X Rd, RZ, Rb` (the native mathk61 0x02a8 `IADD.X
+                // R9, RZ, R9`, this very word's source) or `IADD.X Rd, Ra, Rb` (u64add61
+                // `IADD.X R7, R3, R5`); URc a register refuses as the plain form's does. (The
+                // earlier lowering assembled the IADD3 class with its xmode bit, a form no
+                // native anchor carries, and the producer above wrote no carry for it.)
+                (Carry::Consumer(_), "uiadd3_x__URURUR_URURUR") => {
+                    if d.op_or(OP_URC, 63) != 63 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the three-source carry add (URc a register) has no Maxwell anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or_name("URa@invert", 0) != 0 || d.op_or_name("URb@invert", 0) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the inverted carry-consuming add has no anchor of its own",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    // a uniform register through its home; URZ is RZ
+                    let homes = [
+                        (d.op_or(OP_URA, 63), "URa"),
+                        (d.op_or(OP_URB, 63), "URb"),
+                        (d.op_or(OP_URD, 63), "URd"),
+                    ]
+                    .map(|(u, what)| match u {
+                        63 => Ok(255),
+                        _ => ctx
+                            .r(u)
+                            .map_err(|e| Refused(format!("{} at 0x{:x}, {what}: {}", name, 16 * i, e.0))),
+                    });
+                    let [ra, rb, rd] = match homes {
+                        [Ok(ra), Ok(rb), Ok(rd)] => [ra, rb, rd],
+                        [Err(e), ..] | [_, Err(e), _] | [.., Err(e)] => return Err(e),
+                    };
+                    if ra == 255 && rb == 255 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: the carry consumer adds no register - the form has no anchor",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    let (value, other) = if ra == 255 {
+                        (rb, 255u32)
+                    } else if rb == 255 {
+                        (ra, 255u32)
+                    } else {
+                        (ra, rb)
+                    };
+                    let w = 0x5c10_0000_0000_0000u64
+                        | rd as u64
+                        | (value as u64) << 8
+                        | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                        | (((d.op_or(OP_UPG_AT_NOT, 0) as u64) & 1) << 19)
+                        | (other as u64) << 20
+                        | (1 << 43);
+                    return Ok(vec![Item::new(w as u128, i, "uiadd3.x.carry->IADD.X", true)]);
                 }
                 // `IADD3.X Rd, Ra, imm, Rc, Pq` with Rc = RZ -> `IADD32I.X Rd, Ra, imm`
                 // (the u64cadd61 anchor 0x1c20000000170305).
@@ -1387,27 +1478,19 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 16 * i
             )));
         }
-        // The uniform carry-chained add (the UIADD3 x form, the Turing carry pair's
-        // consumer half on the uniform homes): the Maxwell IADD3 with the xmode bit,
-        // the homes arithmetic - the iadd3_x pattern.
+        // The uniform carry add's consumer half (`UIADD3.X URd, URa, URb, URc, UPq`): the
+        // carry form (a real UPq and the X flag) lives in the carry section above, as the
+        // native `IADD.X`. What reaches here has no carry-in predicate, or no X flag: it
+        // refuses, as the plain form does - the earlier lowering assembled the IADD3 class
+        // with its xmode bit unconditionally, reading a carry flag nobody wrote (and its
+        // producer wrote none: the 12.9 corpus's mathk pair came out as `IADD32I R12, R12,
+        // 0x4` then `IADD3.X R13, RZ, R13, RZ`, the emitter's carry check caught the read).
         if name == "uiadd3_x__URURUR_URURUR" {
-            let rd = ctx.r(d.op_or(OP_URD, 63))?;
-            let ra = ctx.r(d.op_or(OP_URA, 63))?;
-            let rb = ctx.r(d.op_or(OP_URB, 63))?;
-            let rc = ctx.r(d.op_or(OP_URC, 63))?;
-            let word = super::pascal::assemble_sm61(
-                "IADD3",
-                &[
-                    ("Rd", rd),
-                    ("Ra", ra),
-                    ("Rb", rb),
-                    ("Rc", rc),
-                    ("Pg", d.op_or(OP_UPG, 7)),
-                    ("xmode", 1),
-                ],
-            )
-            .ok_or_else(|| Refused("cannot assemble IADD3.X for the uniform carry add".into()))?;
-            return Ok(vec![Item::new(word as u128, i, "uiadd3.x->IADD3.X", true)]);
+            return Err(Refused(format!(
+                "{} at 0x{:x}: the X carry-in predicate is UPT, or the X flag is clear - no carry form applies",
+                d.name,
+                16 * i
+            )));
         }
         // The uniform move (`UMOV UR4, URZ` - the corpus word): the home register takes
         // the zero (the plain MOV32I immediate form). A register-source UMOV (URd, URb

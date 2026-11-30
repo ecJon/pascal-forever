@@ -1264,10 +1264,22 @@ pub enum Carry {
     Consumer(u32),
 }
 
-/// The carry role of an sm_75 instruction, or None when it carries no predicate carry.
+/// The carry role of an sm_75 instruction, or None when it carries no predicate carry. The
+/// uniform datapath carries the same way, in its own predicates (the 12.9 corpus's mathk:
+/// `UIADD3 UR6, UP0, UR6, 0x4, URZ` writes UP0, `UIADD3.X UR7, URZ, UR7, URZ, UP0, !UPT`
+/// reads it); a uniform predicate rides as its number plus 8 (UP0 is 8), so that a chain
+/// of the uniform file is a chain of its own - and the flag it lowers to is the one flag.
 pub fn carry_role(d: &Decoded) -> Option<Carry> {
     use crate::generated::fields::{OP_PP, OP_PU};
     let name = d.name;
+    if name.starts_with("uiadd3_x__") {
+        let upp = d.op_or_name("UPp", 7);
+        return (upp != 7 && d.op_or_name("X", 0) == 1).then_some(Carry::Consumer(upp + 8));
+    }
+    if name.starts_with("uiadd3__") {
+        let upu = d.op_or_name("UPu", 7);
+        return (upu != 7).then_some(Carry::Producer(upu + 8));
+    }
     let consumer = name.starts_with("imad_x__")
         || name.starts_with("iadd3_x_")
         || name.starts_with("imad_wide_x__")
@@ -1293,13 +1305,33 @@ pub fn carry_role(d: &Decoded) -> Option<Carry> {
     None
 }
 
+/// The carry predicate as the refusals name it: `P3`, or `UP0` for a uniform one.
+fn carry_name(p: u32) -> String {
+    if p >= 8 {
+        format!("UP{}", p - 8)
+    } else {
+        format!("P{p}")
+    }
+}
+
 /// A plain read of predicate `p` (a guard or a boolean input), as opposed to the carry-in
 /// of a carry consumer, which reads the flag.
 fn plain_predicate_read(d: &Decoded, p: u32) -> bool {
     use crate::generated::fields::{OP_PG, OP_PP, OP_PV};
+    let (uniform, p) = (p >= 8, p & 7);
     if matches!(carry_role(d), Some(Carry::Consumer(_))) {
         // the consumer's carry-in is the flag read; its guard would be a plain read
-        return d.op_or(OP_PG, 7) == p;
+        return if uniform {
+            d.op_or_name("UPg", 7) == p
+        } else {
+            d.op_or(OP_PG, 7) == p
+        };
+    }
+    if uniform {
+        // the uniform file's plain reads: the guard and the boolean inputs, by name
+        return ["UPg", "UPq", "UPr", "UPp"]
+            .iter()
+            .any(|name| d.op_or_name(name, 7) == p);
     }
     // (Pq and Pr, the boolean inputs of the IADD3.X forms, ride the same rule through
     // their names: the OP_ constants the generator emits do not carry them)
@@ -1313,6 +1345,9 @@ fn plain_predicate_read(d: &Decoded, p: u32) -> bool {
 /// window in which a plain read would read the carry.
 fn plain_predicate_write(d: &Decoded, p: u32) -> bool {
     use crate::generated::fields::OP_PU;
+    if p >= 8 {
+        return carry_role(d).is_none() && d.op_or_name("UPu", 7) == p - 8;
+    }
     carry_role(d).is_none() && d.op_or(OP_PU, 7) == p
 }
 
@@ -1327,8 +1362,9 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
     };
     let interpose = |at: usize, first: usize, second: usize| {
         Refused(format!(
-            "the carry of P{p} written at 0x{:x} and read at 0x{:x} has the carry form at 0x{:x} between: \
+            "the carry of {} written at 0x{:x} and read at 0x{:x} has the carry form at 0x{:x} between: \
              Maxwell's single carry flag would hold the wrong carry",
+            carry_name(p),
             16 * first,
             16 * second,
             16 * at
@@ -1354,7 +1390,8 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
                 .collect();
             if consumers.is_empty() {
                 return Err(Refused(format!(
-                    "the carry predicate P{p} written at 0x{:x} is read by no carry consumer",
+                    "the carry predicate {} written at 0x{:x} is read by no carry consumer",
+                    carry_name(p),
                     16 * i
                 )));
             }
@@ -1365,8 +1402,9 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
                 }
                 if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
                     return Err(Refused(format!(
-                        "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                        "the carry predicate {} written at 0x{:x} is read as a predicate at 0x{:x}: \
                          the translation writes the carry flag, not the predicate",
+                        carry_name(p),
                         16 * i,
                         16 * j
                     )));
@@ -1382,8 +1420,9 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
             {
                 if plain_predicate_read(s, p) {
                     return Err(Refused(format!(
-                        "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                        "the carry predicate {} written at 0x{:x} is read as a predicate at 0x{:x}: \
                          the translation writes the carry flag, not the predicate",
+                        carry_name(p),
                         16 * i,
                         16 * j
                     )));
@@ -1403,7 +1442,8 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
                 .find(|(_, s)| matches!(carry_role(s), Some(Carry::Producer(q)) if q == p));
             let Some((prod, _)) = producer else {
                 return Err(Refused(format!(
-                    "the carry-in P{p} read at 0x{:x} is written by no carry producer before it",
+                    "the carry-in {} read at 0x{:x} is written by no carry producer before it",
+                    carry_name(p),
                     16 * i
                 )));
             };
@@ -1413,8 +1453,9 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
             }
             if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
                 return Err(Refused(format!(
-                    "the carry predicate P{p} written at 0x{:x} is read as a predicate at 0x{:x}: \
+                    "the carry predicate {} written at 0x{:x} is read as a predicate at 0x{:x}: \
                      the translation writes the carry flag, not the predicate",
+                    carry_name(p),
                     16 * prod,
                     16 * j
                 )));
@@ -1480,6 +1521,10 @@ pub fn carry_the_guard(words: &mut [u64], pg: u32, pg_not: u32) {
 /// operands. The template's base word carries the opcode and the constant fields; each
 /// setter names the operand and the SM61 field the value lands in. The fields must be
 /// contiguous (the Maxwell fields are); a scattered field refuses - the caller reports.
+/// (Test-only since the dblfix round: its one caller in the library, the uniform carry
+/// consumer's assembled IADD3, gave way to the anchored `IADD.X`; the lowerings build
+/// their words from the anchors' own bits.)
+#[cfg(test)]
 pub fn assemble_sm61(name: &str, operands: &[(&str, u32)]) -> Option<u64> {
     use vf_tables::pascal::{SM61_ASM_SETTERS, SM61_ASM_TEMPLATES, SM61_FIELD_BITS, SM61_FIELDS, SM61_OP_NAMES};
 

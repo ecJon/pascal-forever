@@ -2053,14 +2053,20 @@ fn the_uniform_load_takes_the_sibling_rule_and_the_home_register() {
     );
 }
 
-/// The uniform home add (`UIADD3 UR6, UR6, 0x4, URZ`, mathk 0x230): the plain IADD32I into
-/// the home. Native anchor: mathk61 0x0198 `IADD32I R23, R23, 0x1` = 0x1c00000000171717.
+/// The uniform home add without a carry (`UIADD3 UR6, UR6, 0x4, URZ`): the plain IADD32I into
+/// the home. Native anchor: mathk61 0x0198 `IADD32I R23, R23, 0x1` = 0x1c00000000171717. The
+/// corpus's own word at mathk 0x230 carries a carry out (`UIADD3 UR6, UP0, UR6, 0x4, URZ`, the
+/// test below); this test reads it as the carry-less form the corpus has no instance of: its
+/// UPu set to UPT, and its consumer at 0x260 replaced by the donor record.
 #[test]
 fn the_uniform_home_add_lowers_to_the_iadd32i() {
-    let result = pascal(&patched_mathk());
-    assert!(refusal(&result, "mathk").is_none());
+    let bytes = patch_kernel(&patched_mathk(), "mathk", &[], &[(0x260, "mov__RI")]);
+    let no_carry = with_operand(&bytes, "mathk", 0x230, "UPu", 7);
+    let result = pascal(&patched(&bytes, "mathk", &[(0x230, no_carry)]));
+    assert!(refusal(&result, "mathk").is_none(), "{:?}", refusal(&result, "mathk"));
     let produced = became_one(&result, "mathk", 0x230);
     assert_eq!(decode(produced).name, "IADD32I", "0x{produced:016x}");
+    assert_eq!(field(produced, "writeCC"), 0, "no carry out: the flag stays unwritten");
     assert_eq!(field(produced, "sImm"), 4);
     let home = field(produced, "Rd");
     assert_eq!(field(produced, "Ra"), home, "the home adds to itself");
@@ -2071,41 +2077,88 @@ fn the_uniform_home_add_lowers_to_the_iadd32i() {
     );
 }
 
-/// The uniform carry adds assemble the Maxwell IADD3 with the xmode bit (the homes
-/// arithmetic): mathk 0x260 (`UIADD3.X UR7, URZ, UR7, URZ` - URd = URb, both RZ elsewhere)
-/// and mathk 0x2e0 (`IADD3 R11, R5, UR4, RZ` with the X - the mixed form, Rd and Ra plain,
-/// URb uniform, Rc RZ). The produced words must decode as IADD3, carry xmode 1, and place
-/// every register in the role the corpus record names. The native pairing of a carry add is
-/// the two-source IADD.X (u64add61: `IADD R6.CC, R2, R4` = 0x5c10800000470206, `IADD.X R7,
-/// R3, R5` = 0x5c10080000570307; mathk61 0x02a8 `IADD.X R9, RZ, R9` = 0x5c1008000097ff09) -
-/// a different class from the assembled IADD3. The sm_61 description's IADD3 carries the
-/// xmode field and the decoder accepts the words; that they run right on a GP104 is not
-/// verified by anything here (no anchor cubin carries an IADD3 with xmode).
+/// The uniform carry chain is the native pairing. The 12.9 corpus's mathk carries an address
+/// arithmetic on the uniform datapath: `UIADD3 UR6, UP0, UR6, 0x4, URZ` (0x230) writes the
+/// uniform carry UP0, `UIADD3.X UR7, URZ, UR7, URZ, UP0, !UPT` (0x260) reads it. The native
+/// build of the same source (mathk61) pairs `IADD32I R21.CC, R21, 0x4` with `IADD.X R9, RZ,
+/// R9` = 0x5c1008000097ff09 (0x02a8), and the translation produces those two shapes in the
+/// homes of the uniform registers. What this test replaced (seen to fail before the fix): the
+/// producer came out as `IADD32I R12, R12, 0x4` with no carry write - its lowering was outside
+/// the carry framework (`carry_role` knew no uniform form) - and the consumer as the IADD3
+/// class with its xmode bit, a form no native anchor carries, reading a flag nobody wrote.
 #[test]
-fn the_uniform_carry_adds_assemble_the_iadd3_x_form() {
+fn the_uniform_carry_chain_is_the_native_pairing() {
     let result = pascal(&patched_mathk());
-    assert!(refusal(&result, "mathk").is_none());
+    assert!(
+        refusal(&result, "mathk").is_none(),
+        "the patched mathk refuses: {:?}",
+        refusal(&result, "mathk")
+    );
 
-    // the anchor that pins the native carry-add shape:
-    let native = 0x5c10800000470206u64; // u64add61 `IADD R6.CC, R2, R4`
-    assert_eq!(decode(native).name, "IADD", "the u64add61 anchor");
-    assert_eq!(field(native, "Ra"), 2);
-    assert_eq!(field(native, "Rb"), 4);
-    assert_eq!(field(native, "writeCC"), 1);
+    // the native anchors of the pair
+    let native_consumer = 0x5c1008000097ff09u64; // mathk61 0x02a8 `IADD.X R9, RZ, R9`
+    assert_eq!(decode(native_consumer).name, "IADD", "the mathk61 anchor");
+    assert_eq!(field(native_consumer, "xmode"), 1, "it reads the carry");
+    assert_eq!(field(native_consumer, "Ra"), 255);
+    let native_producer = 0x1c12345678970204u64; // u64cadd61 `IADD32I R4.CC, R2, 0x23456789`
+    assert_eq!(decode(native_producer).name, "IADD32I", "the u64cadd61 anchor");
+    assert_eq!(
+        field(native_producer, "writeCC"),
+        1,
+        "the IADD32I anchor writes the carry"
+    );
 
-    // mathk 0x260: the home carry add. URd = URb = 7 (one home), URa = URc = URZ.
-    let produced = became_one(&result, "mathk", 0x260);
-    assert_eq!(decode(produced).name, "IADD3", "0x{produced:016x}");
-    assert_eq!(field(produced, "xmode"), 1, "the carry reads");
-    assert_eq!(field(produced, "Pg"), 7);
-    assert_eq!(field(produced, "Ra"), 255, "URZ passes through as RZ");
-    assert_eq!(field(produced, "Rc"), 255);
+    // mathk 0x230: the producer writes the flag. URd = URa = 6 (one home), the immediate 4.
+    let produced = became_one(&result, "mathk", 0x230);
+    assert_eq!(decode(produced).name, "IADD32I", "0x{produced:016x}");
+    assert_eq!(
+        field(produced, "writeCC"),
+        1,
+        "0x{produced:016x}: the uniform carry writes the flag"
+    );
     assert_eq!(
         field(produced, "Rd"),
-        field(produced, "Rb"),
+        field(produced, "Ra"),
+        "URd = URa: the home adds to itself"
+    );
+    assert_eq!(field(produced, "sImm"), 4);
+    assert_ne!(field(produced, "Rd"), 0);
+    same_but(
+        produced,
+        native_producer,
+        &[
+            ("Rd", field(produced, "Rd"), 4),
+            ("Ra", field(produced, "Ra"), 2),
+            ("sImm", 4, 0x23456789),
+        ],
+    );
+
+    // mathk 0x260: the consumer is the native word's class and carry bit, in UR7's home. The
+    // single source rides in Ra, as the plain carry consumers place it (`IADD.X R9, R9, RZ`
+    // in the translated 13.5 mathk, bit-identical to the native run on the GTX 1070 since the
+    // mathk4 round): the anchor's `IADD.X R9, RZ, R9` with its two addends exchanged.
+    let produced = became_one(&result, "mathk", 0x260);
+    assert_eq!(
+        decode(produced).name,
+        "IADD",
+        "0x{produced:016x}: the carry consumer is the anchored IADD.X, not the IADD3 class"
+    );
+    assert_eq!(field(produced, "Rb"), 255, "the other addend is RZ");
+    assert_eq!(
+        field(produced, "Rd"),
+        field(produced, "Ra"),
         "URd = URb: the home adds to itself"
     );
     assert_ne!(field(produced, "Rd"), 0);
+    same_but(
+        produced,
+        native_consumer,
+        &[
+            ("Rd", field(produced, "Rd"), 9),
+            ("Ra", field(produced, "Ra"), 255),
+            ("Rb", 255, 9),
+        ],
+    );
 
     // mathk 0x2e0 (the mixed form: Rd=11 and Ra=5 plain, URb=4 uniform, Rc=RZ, X=1) no
     // longer produces - see the ignored BUG test below.
