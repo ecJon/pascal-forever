@@ -667,10 +667,10 @@ EXPECTED_RESIDUALS = {
     # top bit of the product's high word - the same value, the constant being odd), so the
     # class-aligner pairs positionally and the differences below are that pairing's, each read
     # against nvdisasm on both images:
-    'dbl':      [('SUSPICIOUS', 'Imm_SHR', 'uImm'),        # shift 31 beside native shifts 5/29 of
-                                                           # other division words (positional)
-                 ('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),  # sign(i) SHR.S32 beside the
-                                                           # native top-bit SHR.U32 (positional)
+    'dbl':      [('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),  # sign(i) SHR.S32 beside the
+                                                           # native top-bit SHR.U32 (positional;
+                                                           # the amounts agree 0x1f since the
+                                                           # imad-constant round moved the words)
                  ('SUSPICIOUS', 'CAL', 'sImm'),            # each side calls its own slowpath place
                  # (the cache-op STRUCT rows left with the plain-load round: Maxwell cop
                  # carries no hint and the plain rules now pin that)

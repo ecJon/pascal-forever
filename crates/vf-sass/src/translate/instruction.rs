@@ -558,8 +558,41 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             return Ok(vec![Item::new(w as u128, i, "mov->bank MOV", true)]);
         }
         if name == "mov__RI" {
-            let w = super::pascal::lower_mov32i(d.op_or(OP_RD, 255), d.op_or(OP_PG, 7), d.op_or(OP_SB, 0));
+            // the guard's inversion rides bit 15 of the Turing word and bit 19 of the
+            // Maxwell one; dropped, `@!P0 MOV R4, 0x7fffffff` ran on the wrong side of its
+            // compare (the mathk2 round's NaN).
+            let w = super::pascal::lower_mov32i(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SB, 0),
+            );
             return Ok(vec![Item::new(w as u128, i, "mov->MOV32I", true)]);
+        }
+        // The Turing IMAD.MOV (`IMAD.MOV.U32 Rd, RZ, RZ, Rc`, the register copy through the
+        // multiply - the corpus's every imad__RRR_RRR): the Maxwell pairing is the MOV class
+        // with the source in Rb, the native mathk61 words `@!P0 MOV R6, R4` =
+        // 0x5c98078000480006 and `MOV R4, RZ` = 0x5c9807800ff70004. It lowers to the IMAD
+        // class itself no longer: no anchor of the whole set carries a 0x5a-opcode IMAD word
+        // (nvcc emits XMAD and MOV for sm_61, never IMAD), and the GP104 executes the IMAD
+        // forms unlike their description (the xmad round's patched-cubin run gave a wrong
+        // product). A source modifier refuses: the corpus carries one negate move
+        // (`IMAD.MOV R10, RZ, RZ, -R9`, the 129 corpus) and the MOV names none.
+        if name == "imad__RRR_RRR" && d.op_or(OP_RA, 255) == 255 && d.op_or(OP_RB, 255) == 255 {
+            if (d.word >> 75) & 1 != 0 {
+                return Err(Refused(format!(
+                    "imad__RRR_RRR at 0x{:x} negates its source (Rc@negate) - the Maxwell MOV has no negate and no anchor word carries one",
+                    16 * i
+                )));
+            }
+            let pg = d.op_or(OP_PG, 7);
+            let w = 0x5c98000000000000u64
+                | (15u64 << 39)
+                | d.op_or(OP_RD, 255) as u64
+                | ((pg as u64 & 7) << 16)
+                | (((d.word >> 15) & 1) as u64) << 19
+                | ((d.op_or(OP_RC, 255) as u64) << 20);
+            return Ok(vec![Item::new(w as u128, i, "imad->MOV", true)]);
         }
         if name == "imad__RCR_RCR" || name == "imad__RRC_RRC" {
             // RCR: Rd = Ra * c[bank] + Rc (the multiply's second source is the bank word);
@@ -973,6 +1006,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(OP_RC, 255),
                 d.op_or(OP_RA_AT_NEGATE, 0),
                 d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
                 d.op_or(OP_SB, 0),
                 rt,
             );
@@ -981,25 +1015,63 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "iadd3->IADD32I", true))
                 .collect());
         }
-        // The immediate multiply-adds: RRsI carries the immediate as the addend (Sc), RsIR as
-        // the second multiply source (Sb). The multiplication commutes: both lower with the
-        // immediate in the XMAD's B position and the register addend in Rc. A small immediate
-        // takes the two-instruction form (no merge, no scratch); a wide one moves through the
-        // pool first.
-        if name == "imad__RRsI_RRI" || name == "imad__RsIR_RIR" {
+        // The immediate multiply-adds. RRsI carries the immediate as the ADDEND (Sc, the
+        // class's own reading - nvdisasm prints `IMAD.MOV.U32 R13, RZ, RZ, 0x4` and the
+        // trailing value adds: Rd = Ra * Rb + Sc); RsIR as the second multiply source (Sb:
+        // Rd = Ra * Sb + Rc). Until this round both lowered with the immediate in the XMAD's
+        // multiply position, so an RRsI word computed Ra * imm + Rb - for the constant moves
+        // (the corpus's every RRsI: `IMAD.MOV.U32 R13, RZ, RZ, 0x4`) 0 instead of the
+        // constant, every wide address multiply multiplied by nothing, and every thread of
+        // mathk read x[0] (the mathk2 round's GPU probes: y=|x| gave 0, y=i gave the right
+        // index, y=address gave the pointer unmultiplied). The Maxwell has no addend
+        // immediate, so the roles lower differently:
+        // - RRsI with both multiply sources at RZ (the constant move) is the MOV32I the
+        //   native pairing itself uses for constants (mathk61 0x930 `MOV32I R9, 0x3aaf85ed`
+        //   = 0x0103aaf85ed7f009, quadMask 15); the Turing `fmt` drops (a 32-bit copy is the
+        //   same signed and unsigned).
+        // - RRsI with a real multiply source moves the immediate into a register (MOV32I)
+        //   and runs the register chain against it: Rd = Ra * Rb + imm (k_pair_bits' only
+        //   shape; the chain is the anchored register form).
+        // - RsIR keeps the immediate in the B position - there it IS the multiplier
+        //   (Rd = Ra * imm + Rc), which is what the two-instruction form computes.
+        if name == "imad__RRsI_RRI" {
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = ((d.word >> 15) & 1) as u64;
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let rb = d.op_or(OP_RB, 255);
+            let imm = d.op_or(OP_SC, 0);
+            let words = if ra == 255 && rb == 255 {
+                vec![super::pascal::lower_mov32i(rd, pg, pg_not, imm)]
+            } else {
+                let pair = ctx.pool(2)?;
+                let mut w = vec![super::pascal::lower_mov32i(pair, pg, pg_not, imm)];
+                w.extend(super::pascal::lower_imad_xmad(
+                    rd,
+                    ra,
+                    pair,
+                    pair + 1,
+                    pg,
+                    super::pascal::BSource::Register(rb),
+                ));
+                w
+            };
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad->MOV32I/XMAD chain", true))
+                .collect());
+        }
+        if name == "imad__RsIR_RIR" {
             let pg = d.op_or(OP_PG, 7);
             let rd = d.op_or(OP_RD, 255);
             let ra = d.op_or(OP_RA, 255);
-            let (rc, imm) = if name == "imad__RRsI_RRI" {
-                (d.op_or(OP_RB, 255), d.op_or(OP_SC, 0))
-            } else {
-                (d.op_or(OP_RC, 255), d.op_or(OP_SB, 0))
-            };
+            let rc = d.op_or(OP_RC, 255);
+            let imm = d.op_or(OP_SB, 0);
             let words = if imm <= 0xffff {
                 super::pascal::lower_imad_xmad(rd, ra, rc, 0, pg, super::pascal::BSource::Immediate(imm))
             } else {
                 let pair = ctx.pool(2)?;
-                let mut words = vec![super::pascal::lower_mov32i(pair, pg, imm)];
+                let mut words = vec![super::pascal::lower_mov32i(pair, pg, ((d.word >> 15) & 1) as u64, imm)];
                 words.extend(super::pascal::lower_imad_xmad(
                     rd,
                     ra,
@@ -1087,7 +1159,12 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 temps_base + 8,
             ];
             let s = base + super::pascal::WIDE_CHAIN_TEMPS;
-            let mut words = vec![super::pascal::lower_mov32i(s, pg, d.op_or(OP_SB, 0))];
+            let mut words = vec![super::pascal::lower_mov32i(
+                s,
+                pg,
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SB, 0),
+            )];
             // The chain only; the fold's carry flag follows the Turing word's own Pu/Pp:
             // the fold's first word writes the flag only when the word writes a carry (Pu)
             // and reads it only when the word has the X carry-in (Pp) - the earlier
@@ -1144,7 +1221,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             if wide {
                 let temp = ctx.pool(1)?;
-                let mov = super::pascal::lower_mov32i(temp, d.op_or(OP_PG, 7), sb);
+                let mov = super::pascal::lower_mov32i(temp, d.op_or(OP_PG, 7), 0, sb);
                 let word = 0x5b68_0000_0000_0000u64
                     | ((d.op_or(OP_PU, 7) as u64) & 7) << 3
                     | 7 // nPd: PT (the inverse write the native words leave disabled)
@@ -1330,7 +1407,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let r = ctx.r(urd)?;
-            let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0);
+            let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0, 0);
             return Ok(vec![Item::new(w as u128, i, "umov->MOV32I 0", true)]);
         }
         // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell pairing picks
