@@ -495,7 +495,18 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                 let mut j = k;
                 while left > 0 && j > 0 {
                     j -= 1;
-                    let take = (15 - prepared[j].u).min(left as u32);
+                    // Only a stall count takes more stall: `u >= 16` is a family end code
+                    // (control61: 15 PBK, 16 a dual-issue pair, 17..31 the group ends),
+                    // whose parameters the native anchors do not establish - raising it
+                    // would corrupt the code the group ends with. As written this walk
+                    // never reaches such an item anyway (the entry's debt decays by every
+                    // intermediate item's own u, and 17 pays more than the largest floor
+                    // of 13 - a live entry never survives past a family-code item, and the
+                    // walk always covers before it reaches the writer, whose pushed debt
+                    // floor - its own u is below its 15 - u headroom); saturating here
+                    // keeps it honest if that ever changes, and the refusal below stays
+                    // the contract for a dependency nothing between can serve.
+                    let take = (15u32.saturating_sub(prepared[j].u)).min(left as u32);
                     prepared[j].u += take;
                     let take = take as i32;
                     left -= take;

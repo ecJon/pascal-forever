@@ -295,6 +295,100 @@ fn with_operand(bytes: &[u8], kernel: &str, at: usize, name: &str, value: u64) -
 const CORPUS_129: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin");
 const CORPUS_135: &[u8] = include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin");
 
+/// The Turing `IMAD.MOV.U32 Rd, RZ, RZ, imm` (the corpus's every `imad__RRsI_RRI`, the
+/// constant move through the multiply-add) is the MOV32I the native pairing itself uses
+/// for constants: mathk61 0x930 `MOV32I R9, 0x3aaf85ed` = 0x0103aaf85ed7f009. Until this
+/// round the lowering put the immediate in the XMAD's multiply position (`RZ * imm + RZ`),
+/// computing 0 - mathk's wide address multiply multiplied by nothing and every thread read
+/// x[0] (the mathk2 round's GPU probes: y=|x| gave 0, y=i gave the right index, y=address
+/// gave the pointer unmultiplied). The immediate of the class is the ADDEND (Sc, nvdisasm's
+/// own reading), so the move is the whole computation.
+#[test]
+fn the_imad_constant_move_is_the_mov32i_the_native_uses() {
+    let result = pascal(CORPUS_135);
+    // mathk 0x60: `IMAD.MOV.U32 R13, RZ, RZ, 0x4` (the wide address multiply's multiplier)
+    let w = became_one(&result, "mathk", 0x60);
+    let anchor = 0x0103aaf85ed7f009u64; // native mathk61 0x930, `MOV32I R9, 0x3aaf85ed`
+    assert_eq!(decode(w).name, "MOV32I", "{} is not the constant move", describe(w));
+    assert_eq!(field(w, "quadMask"), 15, "the MOV32I's always-form");
+    assert_eq!(field(w, "Pg"), 7, "unguarded, as the source is");
+    assert_eq!(field(w, "uImm"), 4, "the constant 4 as the whole value");
+    same_but(
+        w,
+        anchor,
+        &[("Rd", 13, 9), ("uImm", field(w, "uImm"), field(anchor, "uImm"))],
+    );
+    // a second one with a float payload: mathk 0x9c0 `IMAD.MOV.U32 R4, RZ, RZ, 0x3f800000`
+    let w = became_one(&result, "mathk", 0x9c0);
+    assert_eq!(decode(w).name, "MOV32I", "{} is not the constant move", describe(w));
+    assert_eq!(field(w, "uImm"), 0x3f800000, "the float constant whole");
+    // and one that loads zero: dbl 0x600 `IMAD.MOV.U32 R5, RZ, RZ, 0x0`
+    let w = became_one(&result, "dbl", 0x600);
+    assert_eq!(decode(w).name, "MOV32I");
+    assert_eq!(w, 0x010000000007f005, "MOV32I R5, 0, the zero constant");
+}
+
+/// The guard's inversion rides the Turing word's bit 15 and the Maxwell word's bit 19, and
+/// `mov__RI`'s MOV32I carries it: block_sum 135 0x60 `@!P0 MOV R3, 0x4` against the native
+/// mathk61 anchor `@!P0 MOV32I R6, 0x7fffffff` = 0x0107fffffff8f006 (0xae8). Dropped, the
+/// constant loaded on the wrong side of its compare (the produced word ran `@P0`, the
+/// mathk2 round found it word-walking the slowpath).
+#[test]
+fn the_mov32i_keeps_the_guards_inversion() {
+    let result = pascal(CORPUS_135);
+    let w = became_one(&result, "block_sum", 0x60);
+    let anchor = 0x0107fffffff8f006u64;
+    assert_eq!(decode(w).name, "MOV32I");
+    assert_eq!(field(w, "Pg@not"), 1, "the inversion bit 19: {}", describe(w));
+    assert_eq!(field(w, "Pg"), 0, "the guard P0");
+    assert_eq!(field(w, "uImm"), 4, "the constant");
+    same_but(
+        w,
+        anchor,
+        &[("Rd", 3, 6), ("uImm", field(w, "uImm"), field(anchor, "uImm"))],
+    );
+    // the unguarded neighbour stays unguarded: mathk 0xfc0's `MOV R5, 0x0` keeps Pg 7 and
+    // no inversion.
+    let w = became_one(&result, "mathk", 0xfc0);
+    assert_eq!(field(w, "Pg@not"), 0, "no inversion where the source has none");
+    assert_eq!(field(w, "Pg"), 7, "PT");
+}
+
+/// The Turing `IMAD.MOV.U32 Rd, RZ, RZ, Rc` (the register copy through the multiply, the
+/// corpus's every `imad__RRR_RRR`) is the Maxwell MOV with the source in Rb: the native
+/// mathk61 words `@!P0 MOV R6, R4` = 0x5c98078000480006 (0xac8) and `MOV R4, RZ` =
+/// 0x5c9807800ff70004 (0x130). Until this round it lowered to the IMAD class (opcode 0x5a),
+/// a form no anchor holds and one the GP104 executes unlike its description; the produced
+/// words are MOV now. The negate move (`IMAD.MOV R10, RZ, RZ, -R9`, Rc@negate) refuses -
+/// the MOV names no negate.
+#[test]
+fn the_imad_register_move_is_the_mov_the_native_uses() {
+    let result = pascal(CORPUS_135);
+    // mathk 0xe80: `@!P0 IMAD.MOV.U32 R4, RZ, RZ, R12` - the guarded one
+    let w = became_one(&result, "mathk", 0xe80);
+    assert_eq!(w, 0x5c98078000c80004, "MOV R4, R12 under !P0 (the native 0xac8 shape)");
+    let anchor = 0x5c98078000480006u64;
+    same_but(w, anchor, &[("Rd", 4, 6), ("Rb", 12, 4)]);
+    // mathk 0xfa0: `IMAD.MOV.U32 R8, RZ, RZ, R4` - the unguarded one
+    let w = became_one(&result, "mathk", 0xfa0);
+    assert_eq!(w, 0x5c98078000470008, "MOV R8, R4, PT (the Pg 7 of 0x5c9807800ff70004)");
+    assert_eq!(field(w, "Pg"), 7, "PT");
+    assert_eq!(field(w, "Pg@not"), 0, "no inversion");
+    // the negate move refuses rather than passing as a plain copy (the corpus's negate
+    // form is `IMAD.MOV R0, RZ, RZ, -R7` with Rc@negate at record bit 75; the k_fit kernel
+    // that carries it natively refuses earlier, at an iabs this round did not touch, so
+    // mathk's own 0xfa0 move patched with that bit fires the refusal)
+    let record = records(CORPUS_135, "mathk")[0xfa0 / 16];
+    let negated = record | (1u128 << 75);
+    let bytes = patched(CORPUS_135, "mathk", &[(0xfa0, negated)]);
+    let refused = pascal(&bytes);
+    let message = refusal(&refused, "mathk").unwrap_or_else(|| panic!("the negate move must refuse, not pass as MOV"));
+    assert!(
+        message.contains("negates its source"),
+        "the refusal names the negate: {message}"
+    );
+}
+
 /// The register count the ELF declares covers every register the translated words name. The
 /// GTX 1070 faults a kernel at its first sync (715) whose words touch a register above the
 /// count declared in the global `.nv.info` attribute 0x2f (the function named by the index
@@ -403,6 +497,9 @@ fn patched_mathk() -> Vec<u8> {
             "f2f_f64_downconvert__RRR_RRR",
             "fadd__RRI_RI",
             "lop3_lut__RRR_RRR",
+            // the negate register move refuses since the imad__RRR_RRR round (the MOV
+            // names no negate): this patch's purpose is the other classes' words.
+            "imad__RRR_RRR",
         ],
         &[],
     )

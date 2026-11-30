@@ -90,7 +90,10 @@ pub fn cbank_addr61(bank: u32, off: u64) -> u64 {
 
 /// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
 /// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in; the
-/// parameter bank's address shifts to the Maxwell's own (cbank_addr61).
+/// parameter bank's address shifts to the Maxwell's own (cbank_addr61). `pg_not` is the
+/// guard's inversion (the Turing word's bit 15, the Maxwell's bit 19): the corpus carries
+/// guarded constant-bank words only unguarded, so this one passes as it comes and keeps the
+/// parameter for the forms that do not.
 pub fn lower_mov_const(rd: u32, pg: u32, bank: u32, word: u32) -> u64 {
     let word = cbank_addr61(bank, u64::from(word)) as u32;
     0x4c98000000000000u64
@@ -101,9 +104,18 @@ pub fn lower_mov_const(rd: u32, pg: u32, bank: u32, word: u32) -> u64 {
         | (0xfu64 << 39)
 }
 
-/// The Maxwell MOV32I (`Rd = imm32`, the literal moves).
-pub fn lower_mov32i(rd: u32, pg: u32, imm: u32) -> u64 {
-    0x0100000000000000u64 | rd as u64 | (0xfu64 << 12) | ((pg as u64 & 7) << 16) | (imm as u64) << 20
+/// The Maxwell MOV32I (`Rd = imm32`, the literal moves). `pg_not` is the guard's inversion:
+/// the Turing word keeps it at bit 15, the Maxwell at bit 19 - `@!P0 MOV R4, 0x7fffffff`
+/// (mathk 0xeb0) produced `@P0 MOV32I R4, 0x7fffffff` until it was carried, and the NaN
+/// payload then loaded on the wrong side of the compare (the mathk2 round's GPU runs). The
+/// native anchored shape is `@!P0 MOV32I R6, 0x7fffffff` = 0x0107fffffff8f006 (mathk61 0xae8).
+pub fn lower_mov32i(rd: u32, pg: u32, pg_not: u64, imm: u32) -> u64 {
+    0x0100000000000000u64
+        | rd as u64
+        | (0xfu64 << 12)
+        | ((pg as u64 & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | (imm as u64) << 20
 }
 
 /// The Maxwell 32-bit multiply-add `Rd = Ra * B + Rc` as the three XMADs nvcc emits: the
@@ -339,9 +351,12 @@ pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Re
 }
 
 /// The compile-time value of `reg` at the instruction `i`, when it was written by the
-/// Turing compiler's own constant materialization (`mov__RI`): saxpy's `MOV R5, 0x4`
+/// Turing compiler's own constant materialization: saxpy's `MOV R5, 0x4` (`mov__RI`)
 /// feeding both its `IMAD.WIDE` words through R5, histo's and warp_sum's the same,
-/// block_sum's under the very guard its wide runs (`@!P0 MOV R3, 0x4`).
+/// block_sum's under the very guard its wide runs (`@!P0 MOV R3, 0x4`), and mathk's and
+/// block_sum's `IMAD.MOV.U32 R13, RZ, RZ, 0x4` - the same move through the multiply-add
+/// (`imad__RRsI_RRI` with both multiply sources at RZ, whose immediate is the whole value,
+/// the class the imad round lowers to MOV32I).
 ///
 /// Two shapes, nothing between the move and its consumer:
 /// - the move at `i-1`, or
@@ -355,7 +370,7 @@ pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Re
 /// `reg`, a guarded move under another guard, any other writer of the pair half - returns
 /// None: the general chain stays, which is correct for every multiplier.
 pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32) -> Option<u32> {
-    use crate::generated::fields::{OP_PG, OP_PU, OP_RD, OP_SB};
+    use crate::generated::fields::{OP_PG, OP_PU, OP_RA, OP_RB, OP_RD, OP_SB, OP_SC};
     if i == 0 {
         return None;
     }
@@ -367,6 +382,17 @@ pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32)
         let (mpg, mnot) = (d.op_or(OP_PG, 7), d.op_or_name("Pg@not", 0));
         (mpg == 7 && mnot == 0) || (mpg == pg && mnot == pg_not)
     };
+    // the constant of a constant move: the literal move's immediate, or the multiply-add
+    // move's addend immediate (its whole computation: RZ * RZ + Sc).
+    let constant_of = |d: &Decoded| -> Option<u32> {
+        if d.name == "mov__RI" {
+            return Some(d.op_or(OP_SB, 0));
+        }
+        if d.name == "imad__RRsI_RRI" && d.op_or(OP_RA, 255) == 255 && d.op_or(OP_RB, 255) == 255 {
+            return Some(d.op_or(OP_SC, 0));
+        }
+        None
+    };
     let at = |back: usize| -> Option<&Decoded> { (i >= back).then(|| &src[i - back]) };
     let sibling_ok = |d: &Decoded| d.name == "imad_wide__RRC_RRC" && d.op_or(OP_PU, 7) == 7 && !defines(d);
     for (back, sibling) in [(1usize, false), (2, true)] {
@@ -375,8 +401,11 @@ pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32)
             continue;
         }
         let straight = !sibling || sibling_ok(at(back - 1)?);
-        if d.name == "mov__RI" && straight && guard_ok(d) {
-            return Some(d.op_or(OP_SB, 0));
+        if straight
+            && guard_ok(d)
+            && let Some(c) = constant_of(d)
+        {
+            return Some(c);
         }
         return None;
     }
@@ -653,7 +682,7 @@ pub fn lower_ffma_imm(
     // MOV32I (lower_mov32i) of the float's own bits, then the register FFMA: the sequence
     // reads the exact value back, so every rounding, saturation and negate modifier the
     // register form carries is the source's own.
-    let mov = lower_mov32i(temp, pg, imm);
+    let mov = lower_mov32i(temp, pg, pg_not, imm);
     let ffma = 0x5980_0000_0000_0000u64
         | rd as u64
         | (ra as u64) << 8
@@ -811,7 +840,7 @@ pub fn lower_fsel_imm(
     // register negate is set - that register XORed with the sign bit (the IEEE negate:
     // the Turing modifier flips the sign bit alone, the XOR with 0x80000000 does the same
     // for every value including the NaN payloads).
-    let mut words = vec![lower_mov32i(temp, pg, imm)];
+    let mut words = vec![lower_mov32i(temp, pg, pg_not, imm)];
     let mut ra = ra;
     if neg != 0 {
         let lop = lower_lop32i(temp, ra, 255, pg, 0x8000_0000, 0x96)?;
@@ -863,7 +892,7 @@ pub fn lower_fsel_reg(
 /// then the SEL register anchor shape.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_sel_imm(rd: u32, ra: u32, pg: u32, pg_not: u64, imm: u32, pa: u32, pa_not: u64, temp: u32) -> Vec<u64> {
-    let mut words = vec![lower_mov32i(temp, pg, imm)];
+    let mut words = vec![lower_mov32i(temp, pg, pg_not, imm)];
     words.push(assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not));
     words
 }
@@ -1752,7 +1781,7 @@ mod const_family_tests {
         // MOV R1, c[0x0][0x20] = 0x4c98078000870001 (0x20 = 8 words)
         assert_eq!(lower_mov_const(1, 7, 0, 8), 0x4c98078000870001);
         // MOV32I R5, 0x3fbb7c = 0x010003fbb7c7f005
-        assert_eq!(lower_mov32i(5, 7, 0x3fbb7c), 0x010003fbb7c7f005);
+        assert_eq!(lower_mov32i(5, 7, 0, 0x3fbb7c), 0x010003fbb7c7f005);
         // the register chain: R10 = R7*R6 + R9, scratch R0 (the imad_test kernel nvcc built
         // and the 1070 ran right)
         let words = lower_imad_xmad(10, 7, 9, 0, 7, BSource::Register(6));
@@ -2038,14 +2067,16 @@ mod lop32i_tests {
 /// nvdisasm reads back as `-Ra` from the patched cubin). The Turing `iadd3_imm` lowers:
 /// a plain word with its third source at RZ takes the single IADD32I; a negated source or
 /// a real third source takes the pool (the immediate moves in, the register IADD3 adds
-/// the rest).
-pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, imm: u32, rt: u32) -> Vec<u64> {
-    let pgbits = (pg as u64 & 7) << 16;
+/// the rest). `pg_not` is the guard inversion (the Turing bit 15, the Maxwell bit 19) -
+/// every word of the sequence carries it.
+#[allow(clippy::too_many_arguments)] // the add's own fields, each its own parameter
+pub fn lower_iadd3_imm(rd: u32, ra: u32, rc: u32, ra_neg: u32, pg: u32, pg_not: u64, imm: u32, rt: u32) -> Vec<u64> {
+    let pgbits = (pg as u64 & 7) << 16 | ((pg_not & 1) << 19);
     if ra_neg == 0 && rc == 255 {
         return vec![0x1c00000000000000u64 | rd as u64 | (ra as u64) << 8 | pgbits | (imm as u64) << 20];
     }
     let words = vec![
-        lower_mov32i(rt, pg, imm),
+        lower_mov32i(rt, pg, pg_not, imm),
         0x5cc0000000000000u64
             | rd as u64
             | (ra as u64) << 8
@@ -2064,11 +2095,11 @@ mod iadd32i_tests {
     #[test]
     fn the_iadd32i_lowering_reproduces_the_anchors() {
         // IADD32I R6, R2, 0x300402 (the iadd32i_test word nvdisasm read)
-        let words = lower_iadd3_imm(6, 2, 255, 0, 7, 0x300402, 60);
+        let words = lower_iadd3_imm(6, 2, 255, 0, 7, 0, 0x300402, 60);
         assert_eq!(words, vec![0x1c00030040270206u64]);
         // the negated form through the pool: IADD3 R9, -R8, R10, RZ - the patched-cubin
         // word nvdisasm read back (the immediate rides the B register, the negate on Ra)
-        let words = lower_iadd3_imm(9, 8, 255, 1, 7, 0x1f, 10);
+        let words = lower_iadd3_imm(9, 8, 255, 1, 7, 0, 0x1f, 10);
         assert_eq!(
             words,
             vec![
@@ -2078,7 +2109,7 @@ mod iadd32i_tests {
         );
         // a real third source: the IADD32I computes into the scratch, the register IADD3
         // adds the third source
-        let words = lower_iadd3_imm(4, 2, 3, 0, 7, 0x10, 60);
+        let words = lower_iadd3_imm(4, 2, 3, 0, 7, 0, 0x10, 60);
         assert_eq!(words[0], 0x010000000107f03cu64, "the immediate into the scratch");
         assert_eq!(
             words[1], 0x5cc0018003c70204u64,
