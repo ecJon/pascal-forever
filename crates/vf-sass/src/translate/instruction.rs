@@ -1048,15 +1048,50 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     16 * i
                 )));
             }
+            // The Maxwell Imm_ISETP's immediate is 20 bits (bits [20..38], the sign at
+            // [56]): an immediate above that runs into the Pa, bop and signedness fields
+            // and garbles them - a word that decodes and compares something else (dbl's
+            // `ISETP.GE.U32.AND P0, PT, R6, 0x7fefffff, PT` was the first wide one). The
+            // wide immediates take the register form: the MOV32I of the value, then the
+            // ISETP with the register B (the native anchor `ISETP.GE.AND P1, PT, R7, R4,
+            // PT` = 0x5b6d03800047070f: Rb [20..27], Pa PT, the compare and the boolean
+            // op at the Imm_ISETP's own positions). The 20-bit-fitting immediates keep
+            // the single Imm_ISETP word.
+            let sb = d.op_or(OP_SB, 0);
+            let wide = (1 << 19..0xfff8_0000).contains(&sb);
+            let (icmp, bop, signed) = (
+                d.op_or(crate::generated::fields::OP_ICMP, 0),
+                d.op_or(OP_BOP, 0),
+                d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
+            );
+            if wide {
+                let temp = ctx.pool(1)?;
+                let mov = super::pascal::lower_mov32i(temp, d.op_or(OP_PG, 7), sb);
+                let word = 0x5b68_0000_0000_0000u64
+                    | ((d.op_or(OP_PU, 7) as u64) & 7) << 3
+                    | 7 // nPd: PT (the inverse write the native words leave disabled)
+                    | (d.op_or(OP_RA, 255) as u64) << 8
+                    | ((d.op_or(OP_PG, 7) as u64) & 7) << 16
+                    | ((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19
+                    | (temp as u64) << 20
+                    | (7u64 << 39) // Pa: PT (the trailing predicate, unused)
+                    | ((bop as u64) & 3) << 45
+                    | ((signed as u64) << 48)
+                    | ((icmp as u64) & 7) << 49;
+                return Ok(vec![
+                    Item::new(mov as u128, i, "isetp.wide MOV32I", true),
+                    Item::new(word as u128, i, "isetp.wide->ISETP", true),
+                ]);
+            }
             let word = super::pascal::lower_isetp_imm(
                 d.op_or(OP_PU, 7),
                 7,
                 d.op_or(OP_PG, 7),
                 d.op_or(OP_RA, 255),
                 d.op_or(OP_SB, 0),
-                d.op_or(crate::generated::fields::OP_ICMP, 0),
-                d.op_or(OP_BOP, 0),
-                d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
+                icmp,
+                bop,
+                signed,
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
@@ -1236,6 +1271,227 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ((d.word >> 73) & 1) as u64,
             );
             return Ok(vec![Item::new(w as u128, i, "fadd->FADD32I", true)]);
+        }
+        // The immediate float multiply (`FMUL Rd, Ra, F32Imm`): Imm_FMUL for the aligned
+        // floats, FMUL32I for the rest - lower_fmul_imm, the same pairing lower_fadd_imm
+        // documents. The fmz reads off the scattered bits [76, 80] (the Turing FMZ enum
+        // numbers FTZ above FMZ; the lowering swaps), the scale off [84..86] (noscale 4
+        // only), the rounding off [78..79].
+        if name == "fmul__RIR_RI" {
+            let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            let w = super::pascal::lower_fmul_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SB, 0),
+                fmz,
+                ((d.word >> 78) & 3) as u64,
+                ((d.word >> 77) & 1) as u64,
+                ((d.word >> 84) & 7) as u64,
+                ((d.word >> 72) & 1) as u64,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "fmul->FMUL32I", true)]);
+        }
+        // The register float multiply whose modifiers the pre-computed rule drops (the
+        // fmz pin [0], the absolute and the negates attr0-pinned): the FTZ word, the
+        // absolute-source word take the sequences lower_fmul_mod builds (the FADD of the
+        // absolute value is the native pairing's own fabsf shape); the plain words stay
+        // on the rule path.
+        if name == "fmul__RRR_RR" {
+            let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            let abs_ = ((d.word >> 73) & 1) as u64;
+            let neg = (((d.word >> 72) & 1) | ((d.word >> 63) & 1) | ((d.word >> 62) & 1)) as u64;
+            if fmz != 0 || abs_ != 0 {
+                let temp = ctx.pool(1)?;
+                let words = super::pascal::lower_fmul_mod(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_RB, 255),
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    fmz,
+                    ((d.word >> 78) & 3) as u64,
+                    ((d.word >> 77) & 1) as u64,
+                    ((d.word >> 84) & 7) as u64,
+                    abs_,
+                    neg,
+                    temp,
+                )?;
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "fmul.fabs->FADD+FMUL", true))
+                    .collect());
+            }
+        }
+        // The immediate float multiply-add, both operand orders (`FFMA Rd, Ra, Rb, F32Imm`
+        // and `FFMA Rd, Ra, F32Imm, Rc`): Imm_FFMA for the aligned floats (the immediate
+        // the second source on the Maxwell side either way - the third register moves into
+        // Rc), the MOV32I + register-FFMA pair for the rest. The register sources' negates
+        // ride nAB [48] and Rc@negate [49]; the fmz reads off [76, 80].
+        if name == "ffma__RRI_RRI" || name == "ffma__RIR_RIR" {
+            let (imm, rb, rc_neg, ra_neg) = if name == "ffma__RRI_RRI" {
+                (
+                    d.op_or(OP_SC, 0),
+                    d.op_or(OP_RB, 255),
+                    ((d.word >> 75) & 1) as u64,
+                    ((d.word >> 72) & 1) as u64,
+                )
+            } else {
+                (
+                    d.op_or(OP_SB, 0),
+                    d.op_or(OP_RC, 255),
+                    ((d.word >> 75) & 1) as u64,
+                    ((d.word >> 72) & 1) as u64,
+                )
+            };
+            let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            let words = super::pascal::lower_ffma_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                rb,
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                imm,
+                fmz,
+                ((d.word >> 78) & 3) as u64,
+                ((d.word >> 77) & 1) as u64,
+                ra_neg,
+                rc_neg,
+                ctx.pool(1)?,
+            );
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "ffma->Imm_FFMA", true))
+                .collect());
+        }
+        // The immediate double arithmetic: DFMA (both operand orders), DMUL, DSETP - the
+        // Imm_ classes whose 20-bit immediate carries the double's high word's top 20
+        // (lower_dfma_imm / lower_dmul_imm / lower_dsetp_imm). The low 12 bits of the high
+        // word are the encoding's own zeros: an immediate outside that refuses (the family
+        // has no wider class), as does a negate modifier the corpus words never carry.
+        if name == "dfma__RRsI_RRI" || name == "dfma__RsIR_RIR" {
+            let (imm, rc, rc_neg) = if name == "dfma__RRsI_RRI" {
+                (d.op_or(OP_SC, 0), d.op_or(OP_RB, 255), (d.word >> 75) & 1)
+            } else {
+                (d.op_or(OP_SB, 0), d.op_or(OP_RC, 255), (d.word >> 75) & 1)
+            };
+            let w = super::pascal::lower_dfma_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                rc,
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                imm,
+                ((d.word >> 78) & 3) as u64,
+                ((d.word >> 72) & 1) as u64,
+                rc_neg as u64,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "dfma->Imm_DFMA", true)]);
+        }
+        if name == "dmul__RsIR_RI" {
+            let w = super::pascal::lower_dmul_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SB, 0),
+                ((d.word >> 78) & 3) as u64,
+                ((d.word >> 72) & 1) as u64,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "dmul->Imm_DMUL", true)]);
+        }
+        if name == "dsetp__RRsI_RI" {
+            let w = super::pascal::lower_dsetp_imm(
+                d.op_or(OP_PU, 7),
+                d.op_or(OP_PV, 7),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_SC, 0),
+                ((d.word >> 76) & 0xf) as u64,
+                ((d.word >> 74) & 3) as u64,
+                d.op_or(OP_PP, 7),
+                ((d.word >> 90) & 1) as u64,
+                ((d.word >> 73) & 1) as u64,
+                ((d.word >> 72) & 1) as u64,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "dsetp->Imm_DSETP", true)]);
+        }
+        // The float selects (`FSEL Rd, Ra, F32Imm, !Pp` and `FSEL Rd, Ra, -Rb, !Pp`) and the
+        // integer select with an immediate (`SEL Rd, Ra, 0x83000000, Pp`): the Maxwell SEL
+        // names neither a float immediate nor a negate, so the constant moves into a
+        // register (MOV32I) and the negate becomes the sign-bit XOR (LOP32I, the native
+        // LOP32I.XOR shape) before the register SEL. The predicates: the source's trailing
+        // Pp/Pp@not are the SEL's Pa/Pa@not (the same frame the ISETP rules move).
+        if name == "fsel__RIR_RIR" || name == "fsel__RRR_RRR" || name == "sel__RuIR_RIR" {
+            let temp = ctx.pool(1)?;
+            let (pa, pa_not) = (d.op_or(OP_PP, 7), ((d.word >> 90) & 1) as u64);
+            let words = match name {
+                "fsel__RIR_RIR" => super::pascal::lower_fsel_imm(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    d.op_or(OP_SB, 0),
+                    pa,
+                    pa_not,
+                    ((d.word >> 72) & 1) as u64,
+                    ((d.word >> 73) & 1) as u64,
+                    temp,
+                )?,
+                "fsel__RRR_RRR" => super::pascal::lower_fsel_reg(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_RB, 255),
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    pa,
+                    pa_not,
+                    ((d.word >> 63) & 1) as u64,
+                    ((d.word >> 62) & 1) as u64,
+                    temp,
+                )?,
+                _ => super::pascal::lower_sel_imm(
+                    d.op_or(OP_RD, 255),
+                    d.op_or(OP_RA, 255),
+                    d.op_or(OP_PG, 7),
+                    ((d.word >> 15) & 1) as u64,
+                    d.op_or(OP_SB, 0),
+                    pa,
+                    pa_not,
+                    temp,
+                ),
+            };
+            let what = match name {
+                "fsel__RIR_RIR" | "fsel__RRR_RRR" => "fsel->MOV32I+SEL",
+                _ => "sel->MOV32I+SEL",
+            };
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, what, true))
+                .collect());
+        }
+        // The call (`CALL.REL.NOINC `(...)`, the Turing call_rel__RIR): the Maxwell CAL,
+        // the offset the finish pass relocates from the item's target (the machinery that
+        // fixes every branch). The corpus's calls are unconditional; the return address is
+        // the MOV after the call, which the return-address machinery already rewrites.
+        if name == "call_rel__RIR" {
+            let w = super::pascal::lower_cal(d.op_or(OP_PG, 7), ((d.word >> 15) & 1) as u64)?;
+            return Ok(vec![Item::new(w as u128, i, "call->CAL", true)]);
+        }
+        // The return (`RET.REL.NODEC R4`, the Turing ret__REL): the registerless Maxwell
+        // RET (the address is the call stack the ABI's CALL laid down - the native pairing
+        // after the same CALL + MOV protocol). The corpus's return is the outermost one
+        // (depth 1, no decrement): anything else refuses.
+        if name == "ret__REL" {
+            let w = super::pascal::lower_ret(
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                ((d.word >> 86) & 1) as u64,
+                ((d.word >> 85) & 1) as u64,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "ret->RET", true)]);
         }
         // The register carry-chained add (the iadd3_x_noimm__RRR_RRR): the carry forms live
         // in the carry section above. What reaches here has the X flag with no carry-in

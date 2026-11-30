@@ -1726,18 +1726,22 @@ fn check_corpus(bytes: &[u8], translated: usize, documented: &[&str]) {
 }
 
 #[test]
-fn the_cuda_13_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
+fn the_cuda_13_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
     // k_basic.135.sm75.cubin: the CUDA 13 build of k_basic.cu. The counts moved from 5 to 4
     // with the carry investigations (2026-11-30): the Volta-word passthrough ("same") is off
     // on the Pascal target - it wrote Turing words into the sm_61 stream, where they decode
     // as other Maxwell instructions (the SHFL as an FADD32I, the IADD3.X as a TLD4S) - and
     // the words now fall to the sm_61 rules, of which DFMA's, HMUL2's and FMUL's have no
-    // pre-computed pair (the passthrough had hidden that). dbl refuses at the DFMA; mathk
-    // still carries its CALL further down.
+    // pre-computed pair (the passthrough had hidden that). The immediate-arithmetic round
+    // (2026-11-30) landed the hmul2 register rule and the immediate float/double lowerings
+    // with their FMUL32I / MOV32I+FFMA pairings, the CALL/RET of the slowpath calls and the
+    // lop3 register rule: six of the seven kernels translate. dbl still refuses - at the
+    // sign-extending LEA of its index modulo (`LEA.HI.X.SX32`), whose Maxwell shape has no
+    // anchor: the refusal predates this round (the CUDA 12 corpus carries the same class).
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.135.sm75.cubin"),
-        4,
-        &["dfma__RRsI_RRI", "hmul2__RR", "fmul__RIR_RI"],
+        6,
+        &["lea_hi_noimm_sx32_x__RRR_RRR"],
     );
     // The S2R rule (the thread-index reads every kernel begins with) applies: a word of the
     // corpus anchor S2R R0, SR_CTAID.X maps to the Maxwell form through find_rule_61.
@@ -1795,11 +1799,15 @@ fn the_sm70_func_symbols_say_what_nvccs_images_say() {
 /// Maxwell TLD4S); half_dot's HMUL2 and mathk's FMUL have no pre-computed rule pair (their
 /// words had gone out as the Volta passthrough).
 #[test]
-fn the_cuda_12_corpus_translates_four_kernels_and_refuses_the_rest_documented() {
+fn the_cuda_12_corpus_translates_five_kernels_and_refuses_the_rest_documented() {
+    // dbl refuses at the sign-extending LEA of its index modulo (the same class the CUDA 13
+    // corpus carries); mathk at the honest wide-multiply refusal its rule documents. The
+    // immediate-arithmetic round landed the hmul2 rule and the immediate lowerings: half_dot
+    // translates here too.
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
-        4,
-        &["lea_hi_noimm_sx32_x__RRR_RRR", "hmul2__RR", "fmul__RIR_RI"],
+        5,
+        &["lea_hi_noimm_sx32_x__RRR_RRR", "imad_wide__RRR_RRR"],
     );
 }
 
@@ -1913,9 +1921,21 @@ fn the_uniform_address_red_takes_the_sibling_rule_and_the_pair_address() {
 fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
     // Provenance: kernel block_sum, record at 0xd0, byte for byte - and it is the same record
     // at 0xd0 in BOTH corpora (k_basic.129.sm75.cubin and k_basic.135.sm75.cubin, checked):
-    // nvdisasm: `STS [R7], R0` 32-bit (stride 1, sz 4).
+    // nvdisasm: `STS [R7], R0` 32-bit (stride 1, sz 4). That record's stride field is nonzero
+    // (raw 3 at [78-79]) - the scaled form the shared-stride interceptor takes (instruction.rs)
+    // - and the rule's own stride pin [0] refuses it since the dropped fields' pins enforce
+    // (rule.rs): the rule path owns the stride-0 words only. Driven here on the stride-cleared
+    // word; the record as it stands refuses.
     let record: u128 = 0x004fe800000048000000000007007388;
     let rule_idx = crate::rule::find_rule_61("sts__sImmOffset", "STS").expect("the sts rule is pre-computed");
+    assert!(
+        matches!(
+            crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some),
+            crate::rule::Applied::NotAllowed
+        ),
+        "the scaled record belongs to the interceptor; the rule's stride pin refuses it"
+    );
+    let record = record & !(3u128 << 78);
     let out = match crate::rule::apply_61(rule_idx, record, &|u| Some(u), &Some) {
         crate::rule::Applied::Word(w) => w,
         other => panic!("the rule did not apply: {:?}", other),
