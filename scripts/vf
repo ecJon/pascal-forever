@@ -1084,8 +1084,19 @@ cmd_doctor() {
     # The bf16 cuBLAS variants: whether the three files are there; and when a switch is set,
     # the files that libcublas.so.13 and libcublasLt.so.13 will be (the first entry of each in
     # the map, which the audit library takes), or why the launcher refuses to run.
+    # (The target the layer runs with - what setup_device measured, or the VF_DEVICE_SM the
+    # user gave - decides the verdict of the two Volta-built artifacts below: on the sm_61
+    # target neither runs, and the report says so instead of ok.)
+    _doctor_target=70
+    if [ "${VF_DEVICE_SM-}" = 61 ] || [ "$_device_sm" = 61 ]; then
+        _doctor_target=61
+    fi
     if [ "$_bf16_absent_n" = 0 ]; then
-        echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)"
+        if [ "$_doctor_target" = 61 ]; then
+            echo "NOTICE bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100)"
+        else
+            echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)"
+        fi
     elif [ "$_bf16_absent_n" = 3 ]; then
         echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused"
     else
@@ -1200,7 +1211,11 @@ cmd_doctor() {
                     [ -f "$python_dir/$_f" ] || _py_missing="${_py_missing:+$_py_missing, }$_f"
                 done
                 if [ -z "$_py_missing" ]; then
-                    echo "ok    $_py_how: a Python started through the launcher has Triton compile its products of these types for sm_80 ($python_dir first in PYTHONPATH; on a machine whose GPUs are not all Volta it declines and says so)"
+                    if [ "$_doctor_target" = 61 ]; then
+                        echo "NOTICE $_py_how: on the sm_61 target this is not the path it serves - the hook compiles a kernel's products for sm_80 only on a machine whose GPUs are all Volta and declines elsewhere (it says so at the first kernel); a kernel it does compile rides the layer's translation to the target"
+                    else
+                        echo "ok    $_py_how: a Python started through the launcher has Triton compile its products of these types for sm_80 ($python_dir first in PYTHONPATH; on a machine whose GPUs are not all Volta it declines and says so)"
+                    fi
                 else
                     echo "MISSING $python_dir: $_py_missing, which $_py_how needs"
                     _ok=0
