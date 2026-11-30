@@ -628,52 +628,30 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
                 .collect());
         }
+        // The SHF records: one lowering, one place (pascal.rs's lower_shf, the case analysis
+        // beside the builders it drives - the DECISIONS-413 lesson's merge, after a widening
+        // of the earlier two copies went into the uniform entry block, dead code). This side
+        // keeps only the register homes: the uniform record's UR fields map through Ctx, the
+        // plain record's own fields are the words'.
         // The register-amount funnel shift (`shf__RRR_RRR` - only mathk's corpus words
         // carry it): the amount lives in Rb, one half in Ra or Rc with the other at RZ.
-        // The .HI right form (dir 1, hilo 1, Ra at RZ) is the plain SHR with the register
-        // B: the native pairing's own word (the mathk61 anchor `SHR.U32 R8, R8, R6` =
-        // 0x5c28000000670808, lower_shift_reg). The low word of the left shift (dir 0,
-        // hilo 0) stays on the rule path below: its SHF_L_reg funnel computes it (the
-        // low word of (Ra:Rc) << Rb is Ra << Rb; the word-level test pins the words).
-        // The uncalibrated forms refuse rather than come out as the funnel: the .HI left
-        // with a register amount, the low word of a right funnel with both halves real,
-        // and the right shift with a zero high half.
         if name == "shf__RRR_RRR" {
-            let dir = d.op_or(crate::generated::fields::OP_DIR, 0);
-            let hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
-            let cw = d.op_or(crate::generated::fields::OP_CW, 0);
-            let rb = d.op_or(OP_RB, 255);
-            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
-            // the signedness from the fmt (FMT_shf: S64 0, U64 1, S32 2, U32 3)
-            let Some(signed) = super::pascal::shf_fmt_signed(fmt) else {
-                return Err(Refused(format!(
-                    "{} at 0x{:x} carries an unknown shift fmt {}",
-                    d.name,
-                    16 * i,
-                    fmt
-                )));
-            };
-            if dir == 1 {
-                let ra = d.op_or(OP_RA, 255);
-                let rc = d.op_or(OP_RC, 255);
-                if rc == 255 {
-                    return Err(Refused(
-                        "the funnel-shift right with a zero high half and a register amount: the form is not calibrated".into(),
-                    ));
-                }
-                if hilo != 1 || ra != 255 {
-                    return Err(Refused(
-                        "the low word of a register-amount right funnel with both halves in registers: the SHF_R_reg roles are not calibrated".into(),
-                    ));
-                }
-                let w = super::pascal::lower_shift_reg(d.op_or(OP_RD, 255), rc, rb, d.op_or(OP_PG, 7), cw, 1, signed);
-                return Ok(vec![Item::new(w as u128, i, "shf reg->SHR", true)]);
-            }
-            if hilo != 0 {
-                return Err(Refused(
-                    "the funnel-shift left's high word with a register amount: the SHF_L_reg roles are not calibrated"
-                        .into(),
-                ));
+            let taken = super::pascal::lower_shf(
+                name,
+                16 * i,
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RC, 255),
+                d.op_or(OP_RB, 255),
+                0,
+                d.op_or(OP_PG, 7),
+                d.op_or(crate::generated::fields::OP_CW, 0),
+                d.op_or(crate::generated::fields::OP_FMT, 0),
+                d.op_or(crate::generated::fields::OP_DIR, 0),
+                d.op_or(crate::generated::fields::OP_HILO, 0),
+            )?;
+            if let Some((w, what)) = taken {
+                return Ok(vec![Item::new(w as u128, i, what, true)]);
             }
             // dir 0, hilo 0: the low word of the left shift - the rule path's funnel.
         }
@@ -724,94 +702,22 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else {
                 upg
             };
-            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
-            let shf_dir = d.op_or(crate::generated::fields::OP_DIR, 0);
-            let shf_hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
-            // The immediate-amount right funnel's low word (dir 1, hilo 0: the low word of
-            // (Ra:Rc) >> Sb), which the Maxwell SHF_R_imm computes directly (lower_shf_s64,
-            // the anchor `SHF.R.S64 R6, R6, 0x7, R11` = 0x38f805e000770606). The anchored
-            // form is the signed 64-bit one; its low word equals the unsigned forms' only
-            // while Sb stays below 32 (a larger amount fills with the high word's sign
-            // instead of zeros), so the unsigned forms refuse from 32 up.
-            if !is_uniform && shf_dir == 1 && shf_hilo == 0 {
-                let sb = d.op_or(OP_SB, 0);
-                let Some(signed) = super::pascal::shf_fmt_signed(fmt) else {
-                    return Err(Refused(format!(
-                        "{} at 0x{:x} carries an unknown shift fmt {}",
-                        d.name,
-                        16 * i,
-                        fmt
-                    )));
-                };
-                if !signed && sb >= 32 {
-                    return Err(Refused(format!(
-                        "{} at 0x{:x} shifts an unsigned pair by {} - only the signed form has a native anchor for amounts of 32 and above",
-                        d.name,
-                        16 * i,
-                        sb
-                    )));
-                }
-                let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, sb)?;
-                return Ok(vec![Item::new(w as u128, i, "shf->SHF_R_imm", true)]);
-            }
-            // The funnel pair (low = Ra, high = Rc): with either half at RZ the instruction
-            // is the plain shift of the other (the .L form carries the shifted in Ra, the
-            // .HI right form in Rc). Both halves real: the true funnel refuses.
-            let shifted = if ra == 255 {
-                if rc == 255 {
-                    return Err(Refused("the shift of RZ".into()));
-                }
-                rc
-            } else if rc == 255 {
-                ra
-            } else {
-                // The true funnel with both halves in registers. The .HI left form (the
-                // corpus word `SHF.L.U64.HI Rd, Ra, Sb, Rc`): the high word of the left
-                // shift is the low word of the RIGHT shift by 32 - Sb over the same pair
-                // - the Maxwell SHF_R_imm with the reversed amount (the dbl pairing's
-                // class, the roles it already anchors). The other funnel forms refuse:
-                // their Maxwell roles are not calibrated.
-                let dir = d.op_or(crate::generated::fields::OP_DIR, 0);
-                let hilo = d.op_or(crate::generated::fields::OP_HILO, 0);
-                if dir == 0 && hilo == 1 {
-                    let sb = d.op_or(OP_SB, 0);
-                    if sb == 0 || sb > 32 {
-                        return Err(Refused(format!(
-                            "{} at 0x{:x} shifts by {} - the reversed-amount form covers 1..=32",
-                            d.name,
-                            16 * i,
-                            sb
-                        )));
-                    }
-                    let w = super::pascal::lower_shf_s64(rd, ra, rc, pg, 32 - sb)?;
-                    return Ok(vec![Item::new(w as u128, i, "shf.hi-left->SHF_R_rev", true)]);
-                }
-                return Err(Refused(
-                    "the funnel shift with both halves in registers: the Maxwell SHF's \
-                     register roles are not calibrated"
-                        .into(),
-                ));
-            };
-            // the signedness from the fmt: FMT_shf is S64 0, U64 1, S32 2, U32 3 - bit 0
-            // clear is signed (nvdisasm: `SHF.R.S32.HI` carries 2, `SHF.L.U32` 3). The
-            // earlier "bit 1 clear" reading turned the sign extraction into a logical shift.
-            let signed = super::pascal::shf_fmt_signed(fmt).ok_or_else(|| {
-                Refused(format!(
-                    "{} at 0x{:x} carries an unknown shift fmt {}",
-                    d.name,
-                    16 * i,
-                    fmt
-                ))
-            })?;
-            let w = super::pascal::lower_shift_imm(
+            let (w, what) = super::pascal::lower_shf(
+                name,
+                16 * i,
                 rd,
-                shifted,
-                pg,
-                d.op_or(crate::generated::fields::OP_DIR, 0),
-                signed,
+                ra,
+                rc,
+                255,
                 d.op_or(OP_SB, 0),
-            )?;
-            return Ok(vec![Item::new(w as u128, i, "shf->SHR/SHL", true)]);
+                pg,
+                0,
+                d.op_or(crate::generated::fields::OP_FMT, 0),
+                d.op_or(crate::generated::fields::OP_DIR, 0),
+                d.op_or(crate::generated::fields::OP_HILO, 0),
+            )?
+            .expect("the immediate-amount SHF lowers or refuses, it has no rule-path form");
+            return Ok(vec![Item::new(w as u128, i, what, true)]);
         }
         // The divergence barrier set: the Maxwell SSY (the target rides item.target, the
         // finish pass rewrites it through the SM61 tables' RSImm field)

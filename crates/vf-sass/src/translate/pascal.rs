@@ -2428,6 +2428,125 @@ mod shf64_tests {
     }
 }
 
+/// The whole SHF lowering, one place: the Turing `shf__RRR_RRR` (the amount a register,
+/// `rb`) and the `shf__RuIR_RIR`/`ushf__URuIUR_URIR` (the amount an immediate, `sb`), the
+/// case analysis beside the word builders it drives (lower_shift_reg, lower_shf_s64,
+/// lower_shift_imm, shf_fmt_signed) - the merge DECISIONS-413 asks for, where a widening
+/// that went into one of the two earlier copies sat in dead code (the uniform entry block).
+///
+/// The register homes are the caller's (Ctx's; the uniform record's UR fields map through
+/// it), 255 naming RZ. `at` is the record's offset, `name` the source class - both ride the
+/// refusal texts. `Ok(None)`: the register-amount left shift's low word, which stays on the
+/// rule path (its SHF_L_reg funnel computes it; the word-level test pins it).
+#[allow(clippy::too_many_arguments)] // the record's own fields, each its own parameter
+pub fn lower_shf(
+    name: &str,
+    at: usize,
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    rb: u32,
+    sb: u32,
+    pg: u32,
+    cw: u32,
+    fmt: u32,
+    dir: u32,
+    hilo: u32,
+) -> Result<Option<(u64, &'static str)>, Refused> {
+    if name == "shf__RRR_RRR" {
+        // the signedness from the fmt (FMT_shf: S64 0, U64 1, S32 2, U32 3)
+        let Some(signed) = shf_fmt_signed(fmt) else {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} carries an unknown shift fmt {fmt}"
+            )));
+        };
+        if dir == 1 {
+            if rc == 255 {
+                return Err(Refused(
+                    "the funnel-shift right with a zero high half and a register amount: the form is not calibrated"
+                        .into(),
+                ));
+            }
+            if hilo != 1 || ra != 255 {
+                return Err(Refused(
+                    "the low word of a register-amount right funnel with both halves in registers: the SHF_R_reg roles are not calibrated".into(),
+                ));
+            }
+            return Ok(Some((lower_shift_reg(rd, rc, rb, pg, cw, 1, signed), "shf reg->SHR")));
+        }
+        if hilo != 0 {
+            return Err(Refused(
+                "the funnel-shift left's high word with a register amount: the SHF_L_reg roles are not calibrated"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let is_uniform = name == "ushf__URuIUR_URIR";
+    // The immediate-amount right funnel's low word (dir 1, hilo 0: the low word of
+    // (Ra:Rc) >> Sb), which the Maxwell SHF_R_imm computes directly (lower_shf_s64,
+    // the anchor `SHF.R.S64 R6, R6, 0x7, R11` = 0x38f805e000770606). The anchored
+    // form is the signed 64-bit one; its low word equals the unsigned forms' only
+    // while Sb stays below 32 (a larger amount fills with the high word's sign
+    // instead of zeros), so the unsigned forms refuse from 32 up.
+    if !is_uniform && dir == 1 && hilo == 0 {
+        let Some(signed) = shf_fmt_signed(fmt) else {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} carries an unknown shift fmt {fmt}"
+            )));
+        };
+        if !signed && sb >= 32 {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} shifts an unsigned pair by {sb} - only the signed form has a native anchor for amounts of 32 and above"
+            )));
+        }
+        return Ok(Some((lower_shf_s64(rd, ra, rc, pg, sb)?, "shf->SHF_R_imm")));
+    }
+    // The funnel pair (low = Ra, high = Rc): with either half at RZ the instruction
+    // is the plain shift of the other (the .L form carries the shifted in Ra, the
+    // .HI right form in Rc). Both halves real: the true funnel refuses.
+    let shifted = if ra == 255 {
+        if rc == 255 {
+            return Err(Refused("the shift of RZ".into()));
+        }
+        rc
+    } else if rc == 255 {
+        ra
+    } else {
+        // The true funnel with both halves in registers. The .HI left form (the
+        // corpus word `SHF.L.U64.HI Rd, Ra, Sb, Rc`): the high word of the left
+        // shift is the low word of the RIGHT shift by 32 - Sb over the same pair
+        // - the Maxwell SHF_R_imm with the reversed amount (the dbl pairing's
+        // class, the roles it already anchors). The other funnel forms refuse:
+        // their Maxwell roles are not calibrated.
+        if dir == 0 && hilo == 1 {
+            if sb == 0 || sb > 32 {
+                return Err(Refused(format!(
+                    "{name} at 0x{at:x} shifts by {sb} - the reversed-amount form covers 1..=32"
+                )));
+            }
+            return Ok(Some((
+                lower_shf_s64(rd, ra, rc, pg, 32 - sb)?,
+                "shf.hi-left->SHF_R_rev",
+            )));
+        }
+        return Err(Refused(
+            "the funnel shift with both halves in registers: the Maxwell SHF's \
+             register roles are not calibrated"
+                .into(),
+        ));
+    };
+    // the signedness from the fmt: FMT_shf is S64 0, U64 1, S32 2, U32 3 - bit 0
+    // clear is signed (nvdisasm: `SHF.R.S32.HI` carries 2, `SHF.L.U32` 3). The
+    // earlier "bit 1 clear" reading turned the sign extraction into a logical shift.
+    let signed =
+        shf_fmt_signed(fmt).ok_or_else(|| Refused(format!("{name} at 0x{at:x} carries an unknown shift fmt {fmt}")))?;
+    Ok(Some((
+        lower_shift_imm(rd, shifted, pg, dir, signed, sb)?,
+        "shf->SHR/SHL",
+    )))
+}
+
 /// The Turing `BMOV.32.CLEAR RZ, Bn` (the barrier-state bookkeeping of the strong atomic):
 /// the native Maxwell build of the same source (warp_sum's atomicAdd) emits only the RED -
 /// no barrier move - so the lower is a NOP (the corpus word; the instruction count stays
