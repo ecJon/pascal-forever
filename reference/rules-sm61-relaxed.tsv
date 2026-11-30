@@ -88,7 +88,7 @@ fadd__RRU_RU	FADD	nothing on sm_70 for URc
 fchk__RIR_RI	Imm_FCHK	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 fchk__RCxR_RCx	Const_FCHK	nothing on sm_70 for URb
 ffma__RIR_RIR	Imm_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-ffma__RCxR_RCxR	Const1_FFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+ffma__RCxR_RCxR	Const_FFMA	nothing on sm_70 for URb
 ffma__RRI_RRI	Imm_FFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 ffma__RRCx_RRCx	Const1_FFMA	nothing on sm_70 for URc
 fmnmx__RIR_RIR	Imm_FMNMX	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
@@ -106,7 +106,7 @@ dadd__RRsI_RI	Imm_DADD	refused: Sc (the 64-bit arithmetic arity) - DECISIONS-413
 dadd__RRCx_RCx	Const_DADD	nothing on sm_70 for URc
 dadd__RRU_RU	DADD	nothing on sm_70 for URc
 dfma__RsIR_RIR	Imm_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
-dfma__RCxR_RCxR	Const1_DFMA	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
+dfma__RCxR_RCxR	Const_DFMA	nothing on sm_70 for URb
 dfma__RRsI_RRI	Imm_DFMA	refused: Rb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two
 dfma__RRCx_RRCx	Const1_DFMA	nothing on sm_70 for URc
 dmul__RsIR_RI	Imm_DMUL	refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two

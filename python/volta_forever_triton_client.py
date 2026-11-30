@@ -221,9 +221,9 @@ def _ptx_lines(text):
 
 
 def ptx_problem(cubin, ptx):
-    """Why the PTX that the cubin keeps (what the layer will compile for the V100) is not the PTX
-    of the answer, compared line by line as ptxas keeps it, or None (a few ms for a kernel of
-    Triton's; a PTX of more than 16 MiB is not compared)."""
+    """Why the PTX that the cubin keeps (what the layer compiles for the GPU it targets) is not
+    the PTX of the answer, compared line by line as ptxas keeps it, or None (a few ms for a
+    kernel of Triton's; a PTX of more than 16 MiB is not compared)."""
     if len(ptx) > 16 << 20:
         return None
     kept = kept_ptx(cubin)

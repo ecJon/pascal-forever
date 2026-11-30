@@ -71,6 +71,26 @@ def form75(name):
     return 'plain'
 
 
+def const_slot(name, m75):
+    """Which Maxwell const class the bank-slot of the sm_75 source asks for. Maxwell's
+    Const_ classes carry the bank as the MULTIPLIER (Ra*const + Rc), the Const1_ ones as
+    the ADDEND (Ra*Rb + const) - the descriptions' own operand maps, nvdisasm-read (the
+    native dbl61: `DFMA R8, R2, c[0x2][0x10], R8` is Const_DFMA, `DFMA R6, R2, R2,
+    c[0x2][0x0]` Const1_DFMA). The Turing bank in the B slot (the operand named Sb) is
+    the multiplier's, in the C slot (Sc) the addend's. The three-source families where
+    the two forms both exist are where this decides: the old single-letter form read
+    ('C' anywhere -> const) and the corpus-count tie-break paired Turing's bank
+    multiplier with Const1_ - which carried the bank into the addend and the register
+    addend into the multiplier (dbl's `fma(x, 1.000001, recip)` computed
+    `x*recip + 1.000001` on the GPU; the ffma twin was fixed by hand in the fma round,
+    the dfma rows and the CX siblings here)."""
+    c = m75.by_name[name]
+    bank = 'Sc' if 'Sc' in c.operands else ('Sb' if 'Sb' in c.operands else None)
+    if bank == 'Sc':
+        return 'Const1_'
+    return 'Const_'
+
+
 def mnemonic61(c):
     """The mnemonic of an sm_57 class, with the Maxwell pipe suffixes stripped
     (HFMA2fp16g0_pipe -> HFMA2): the family classes name their opcode keys by pipe."""
@@ -132,6 +152,13 @@ def main():
             # positions - the assembly test verified) - the target candidates keyed by the
             # source mnemonic are absent only when the family truly has no counterpart
             return None
+        if form == 'const':
+            # the bank's slot decides between the Const_ (multiplier) and Const1_ (addend)
+            # forms where the family carries both: see const_slot.
+            want = const_slot(src_name, m75)
+            by_slot = [c for c in cands if c.name.startswith(want)]
+            if by_slot:
+                cands = by_slot
         words = corpus.get(mn, [])
         if not words or len(cands) == 1:
             return cands[0]

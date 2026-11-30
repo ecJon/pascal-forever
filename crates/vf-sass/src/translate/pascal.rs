@@ -254,6 +254,7 @@ pub fn lower_imad_wide(
     temps: [u32; 9],
     addend: u32,
     xcarry: bool,
+    preserve_dest: bool,
 ) -> Result<Vec<u64>, Refused> {
     let [t0, tc, m, t1, t3, sign, t4, t5, mid] = temps;
     let xm = |base: u64, rd: u32, rra: u32, rb: u32, rc: u32| -> u64 {
@@ -286,7 +287,18 @@ pub fn lower_imad_wide(
     if signed {
         w.push(xm(0x5b300018_00070000, sign, sign, t5, t4)); // the sign fold
     }
-    w.push(xm(0x5b300018_00070000, dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
+    // The low word lands in `dest` - or in `tc` when `preserve_dest`: the fold's addend
+    // then rides the destination register itself (the source `IMAD.WIDE.U32 Rd, Ra, imm,
+    // Rd`, the shape every compiled division/modulo magic chain carries: m_div's
+    // `IMAD.WIDE.U32 R6, P0, R4, 0x20c49ba5, R6`, m_neg/dbl's `IMAD.WIDE.U32 R4, R7,
+    // -0x3e8, R4`). Writing the product into `dest` destroyed the addend before the fold
+    // read it, and the fold computed dest*2 - the GPU run's `(i * 2654435761) % 1000`
+    // answered -38057995632 where the native twin on the same card answers 761 (the
+    // dbg.adapted61 probe, 2026-11-30). `tc` is free here: the PSL reads it as its own
+    // addend below and nothing reads it afterwards (the hi sum is t0 + t1 + t3), so the
+    // product can live in it while the fold runs.
+    let lo_dest = if preserve_dest { tc } else { dest };
+    w.push(xm(0x5b300018_00070000, lo_dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
     if signed {
         // hi = (t0 + t1 + t3) + the sign fold: the native's IADD3.RS then IADD
         w.push(0x5cc00020_00070000 | mid as u64 | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
@@ -300,14 +312,15 @@ pub fn lower_imad_wide(
     }
     // The addend: the 64-bit product plus Rc - the IADD.CC carries the low add with the
     // carry flag out (writeCC [47]), the IADD.X folds it into the high word (xmode [43]).
-    // The Maxwell carry model the iadd3_x lowering already relies on.
+    // The Maxwell carry model the iadd3_x lowering already relies on. The low product
+    // sits in `lo_dest` (`tc` when the addend rides `dest`): the fold reads it there.
     if addend != 255 {
         // the X variant reads the incoming carry as well (xmode) and writes the fresh
         // one for the next chain word
         w.push(
             0x5c10_0000_0007_0000u64
                 | dest as u64
-                | (dest as u64) << 8
+                | (lo_dest as u64) << 8
                 | (addend as u64) << 20
                 | (1 << 47)
                 | ((xcarry as u64) << 43),
@@ -465,25 +478,19 @@ fn control_word(name: &str) -> bool {
     .any(|p| name.starts_with(p))
 }
 
-/// The float round-to-integral (the Turing frnd__f32_R): Maxwell has no FRND - the
-/// native roundf pairing (the rnd61 build) is the four-word sequence: the sign OR the
-/// 0.5 exponent added to the value, the FADD rounded toward zero, the truncation.
-/// Every base word is the native anchor with its register fields cleared; patching the
-/// native's own registers back reproduces all four anchors exactly (the word-level test
-/// checks the sequence). The modifiers the corpus words carry 0 of refuse at the caller.
-pub fn lower_frnd(dest: u32, src: u32, temp: u32, pg: u32) -> Vec<u64> {
-    let pgb = ((pg as u64) & 7) << 16;
-    vec![
-        // LOP32I.AND temp, src, 0x80000000 (the sign bit)
-        (0x0408_0000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8,
-        // LOP32I.OR temp, temp, 0x3f000000 (the 0.5 exponent)
-        (0x0423_f000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (temp as u64) << 8,
-        // FADD.RZ temp, src, temp
-        (0x5c58_0180_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8 | (temp as u64) << 20,
-        // F2F.F32.F32.TRUNC dest, temp (the source-format code sits at [8-11]: the
-        // anchor carries 10 there, fmts in the class's decode)
-        0x5ca8_0580_0000_0a00u64 | pgb | dest as u64 | (temp as u64) << 20,
-    ]
+/// The float round-to-integral (the Turing frnd__f32_R): the Maxwell one-word lowering
+/// is the native powf's own `F2F.F32.F32.ROUND` (`k_basic.sm61` mathk 0x958 =
+/// 0x5ca8040000870a05, rnd=8 in the F2F_1 class, the integral round-to-nearest-even the
+/// FRND names). The earlier four-word sequence (the sign OR the 0.5 exponent, the
+/// FADD.RZ, the truncation) is the native roundf's own construction - roundf rounds
+/// ties AWAY from zero, and the borrowed sequence did the same: powf's k extraction at
+/// the exact-tie inputs (x = 2^31, where 1.5*log2(m) lands on .5) came out with the
+/// exponent one high, the result exactly double the native's. The modifiers the corpus
+/// words carry 0 of refuse at the caller.
+pub fn lower_frnd(dest: u32, src: u32, pg: u32) -> u64 {
+    // F2F.F32.F32.ROUND dest, src: the anchor with its register fields cleared, the
+    // source at Rb [20..27], the guard at Pg [16..18]
+    0x5ca8_0400_0000_0a00u64 | (((pg as u64) & 7) << 16) | (src as u64) << 20 | dest as u64
 }
 
 /// The register-amount shift of a 32-bit word: `dir` 0 is `value << amount` (the SHL with
@@ -1016,11 +1023,11 @@ pub fn lower_dsetp_imm(
 /// The float select with an immediate second source (`FSEL Rd, Ra, F32Imm, !Pp`, the Turing
 /// fsel__RIR_RIR). The Maxwell SEL has no immediate class that carries a float (Imm_SEL's
 /// immediate is a 20-bit SIGNED INTEGER) - the constant goes into a register first
-/// (MOV32I, the literal move), the source's negate becomes a register XOR with the sign
-/// bit (`LOP32I.XOR RZ.CC, R5, 0x20c49ba5` is the native LOP32I.XOR shape, k_basic.sm61
-/// 0x250; the truth table of the XOR is 0x96), and the select is the register form
-/// (`SEL R7, R7, R5, P0` = 0x5ca0000000570707, the native anchor). Ra's absolute modifier
-/// refuses: the SEL names none and no anchor word carries it.
+/// (MOV32I, the literal move), and the select is the register form (`SEL R7, R7, R5, P0` =
+/// 0x5ca0000000570707, the native anchor). With the source's register negate set, the
+/// negate folds into the constant's move and into an XOR of the result (the body's
+/// comment; the old XOR-into-the-temp shape overwrote the constant). Ra's absolute
+/// modifier refuses: the SEL names none and no anchor word carries it.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_fsel_imm(
     rd: u32,
@@ -1039,19 +1046,30 @@ pub fn lower_fsel_imm(
             "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
         ));
     }
-    // the select, and what feeds it: the immediate's register, and - when the source's
-    // register negate is set - that register XORed with the sign bit (the IEEE negate:
-    // the Turing modifier flips the sign bit alone, the XOR with 0x80000000 does the same
-    // for every value including the NaN payloads).
-    let mut words = vec![lower_mov32i(temp, pg, pg_not, imm)];
-    let mut ra = ra;
-    if neg != 0 {
-        let lop = lower_lop32i(temp, ra, 255, pg, 0x8000_0000, 0x96)?;
-        words.push(lop);
-        ra = temp;
-    }
-    let sel = assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not);
-    words.push(sel);
+    // The select and what feeds it. With the source's register negate set, the negated
+    // register is the DESTINATION's own value before the select: the XOR writes Rd first
+    // (Rd = -Ra), the constant moves into the temporary, and the SEL reads its two arms
+    // from Rd and the temporary. One register serves the whole sequence. The earlier
+    // shape XORed the register into the immediate's own temporary before the SEL read
+    // it - both SEL sources were the same register, the constant was gone - and the sinf
+    // quadrant select of the source-twin round read the sin coefficient on the cos
+    // branch (sinf of every odd quadrant off). The XOR with 0x80000000 is the IEEE
+    // negate: the Turing modifier flips the sign bit alone, the XOR does the same for
+    // every value including the NaN payloads. Writing Rd early is safe: nothing between
+    // reads it, and the SEL's own read of Ra is unharmed even when Rd == Ra (the arm it
+    // feeds is the negated register).
+    let words = if neg != 0 {
+        vec![
+            lower_lop32i(rd, ra, 255, pg, 0x8000_0000, 0x96)?,
+            lower_mov32i(temp, pg, pg_not, imm),
+            assemble_sel(rd, rd, temp, pg, pg_not, pa, pa_not),
+        ]
+    } else {
+        vec![
+            lower_mov32i(temp, pg, pg_not, imm),
+            assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not),
+        ]
+    };
     Ok(words)
 }
 
@@ -1414,13 +1432,30 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
 /// 0x5c10080001670c04): the earlier unconditional write carried a carry the Turing code
 /// never wrote, and a consumer reading the flag read the wrong chain's carry.
 pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool, guard: u64) -> Vec<u64> {
+    wide_carry_fold_from(dest, dest, addend, xcarry, write_cc, guard)
+}
+
+/// The same fold, where the chain's low product lives in `low_prod` - `dest`, or `tc`
+/// when the addend rode the destination register and the chain preserved it there
+/// (`preserve_dest` in `lower_imad_wide`). The first word reads the product from
+/// `low_prod` and the still-intact addend from `dest` - the native's own arrangement
+/// (native m_div: the chain into R7:R9, then `IADD R6.CC, R6, R7` keeping the addend
+/// in R6; the translation's chain writes `tc` for the same reason).
+pub fn wide_carry_fold_from(
+    dest: u32,
+    low_prod: u32,
+    addend: u32,
+    xcarry: bool,
+    write_cc: bool,
+    guard: u64,
+) -> Vec<u64> {
     // (the guard carries Pg at [16-18] and Pg@not at [19]: the words run under the
     // source instruction's own guard, inversion included)
     vec![
         0x5c10_0000_0000_0000u64
             | guard
             | dest as u64
-            | (dest as u64) << 8
+            | (low_prod as u64) << 8
             | (addend as u64) << 20
             | ((write_cc as u64) << 47)
             | ((xcarry as u64) << 43),
@@ -1492,7 +1527,7 @@ mod asm_tests {
     /// the merge, the IADD3 writing dest+1).
     #[test]
     fn the_wide_chain_assembles_the_native_anchor_words() {
-        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false, false).unwrap();
         let expect = [
             0x5b007f8000570209, // plain: t0 = a.lo * s.lo
             0x5b007f8000570207, // plain: tc = a.lo * s.lo (the PSL's addend; the native anchor word)
@@ -1580,20 +1615,14 @@ mod asm_tests {
         assert_eq!(wide_shift_amount(12, false), None, "no power of two, no pair");
     }
 
-    /// The FRND sequence reproduces the native roundf words (the rnd61 build: `LOP32I.AND
-    /// R0, R2, 0x80000000`, `LOP32I.OR R0, R0, 0x3f000000`, `FADD.RZ R0, R2, R0`,
-    /// `F2F.F32.F32.TRUNC R6, R0`) word for word. An earlier base of the fourth word
-    /// lacked the source-format code at [8-11] and still decoded - as another conversion.
+    /// The FRND lowers to the native powf's own F2F.F32.F32.ROUND word (mathk61 0x958)
+    /// with the corpus's registers.
     #[test]
-    fn the_frnd_sequence_reproduces_the_native_words() {
+    fn the_frnd_lowers_to_the_native_f2f_round() {
         assert_eq!(
-            lower_frnd(6, 2, 0, 7),
-            vec![
-                0x0408000000070200,
-                0x0423f00000070000,
-                0x5c58018000070200,
-                0x5ca8058000070a06
-            ]
+            lower_frnd(5, 8, 7),
+            0x5ca8040000870a05,
+            "the mathk61 0x958 anchor, byte for byte"
         );
     }
 
@@ -1619,7 +1648,7 @@ mod asm_tests {
             )
         };
         // the addend fold with the carry flag both read (the X variant) and written
-        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true).unwrap();
+        let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true, false).unwrap();
         let (cc, x) = (words[words.len() - 2], words[words.len() - 1]);
         assert_eq!(fields(cc), (12, 12, 6, 7), "the carry-writing add 0x{cc:016x}");
         assert_eq!(fields(x), (13, 13, 255, 7), "the carry-reading add 0x{x:016x}");
@@ -1628,10 +1657,10 @@ mod asm_tests {
         assert_eq!((x >> 43) & 1, 1, "the high add does not read the carry");
         assert_eq!((x >> 47) & 1, 0, "the high add writes a carry nothing reads");
         // no addend: no fold words
-        let plain = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false).unwrap();
+        let plain = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 255, false, false).unwrap();
         assert_eq!(plain.len(), 8);
         // the signed form's final add: dest+1 = mid + sign
-        let signed = lower_imad_wide(12, 2, 5, 7, true, [9, 7, 6, 10, 11, 3, 4, 5, 8], 255, false).unwrap();
+        let signed = lower_imad_wide(12, 2, 5, 7, true, [9, 7, 6, 10, 11, 3, 4, 5, 8], 255, false, false).unwrap();
         let last = *signed.last().unwrap();
         assert_eq!(fields(last), (13, 8, 3, 7), "the signed form's final add 0x{last:016x}");
     }
@@ -1805,10 +1834,129 @@ pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
             "mufu: the function selection {op} is outside the MufuOp enum"
         )));
     }
+    // the absolute-value source modifier rides: the Maxwell MUFU names it at bit 46
+    // (`Ra@absolute`), and the native pairing pins the move - `k_basic.sm61` mathk
+    // 0x6c8 `MUFU.RSQ R6, |R2|` = 0x5080400000570206 against 0xb38 `MUFU.RSQ R6, R7` =
+    // 0x5080000000500706: the same word with bit 46 alone. The layer dropped it, and the
+    // translated sqrtf of every negative input came out NaN where the native gives the
+    // positive root (the fast path's RSQ ran on the negative float). The negated source
+    // refuses: no native anchor word carries one.
+    if decoded.op_or_name("Rb@negate", 0) != 0 {
+        return Err(Refused("mufu: the negated source has no Maxwell anchor word".into()));
+    }
+    let rb_abs = (decoded.op_or_name("Rb@absolute", 0) as u64) << 46;
     // the Maxwell MUFU's operand positions: Dest [0-7], RegA [8-15] (the FADD family fields).
     // The Turing MUFU's source is Rb (the second operand slot).
     let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
-    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20))
+    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20) | rb_abs)
+}
+
+/// The Maxwell EX2 is two words: the `RRO.EX2` range-reduction word, then the MUFU word.
+/// The layer used to emit the lone MUFU word for Turing's `MUFU.EX2`, and the GP104
+/// answered it with garbage - through the layer, the expf of every input came out as a
+/// bare power of two (the 2^k scale without the EX2(frac) product; exp(-1) = 2^-2
+/// exactly), the t_expf twin 1998 of 2000 elements wrong, exp(0) = 0, exp(-inf) = +inf.
+/// The native pairing (`k_basic.sm61` mathk 0x6d0 `RRO.EX2 R11, R11` = 0x5c90008000b7000b
+/// then 0x6e8 the MUFU.EX2 with the same source; the t_expf twin's own native 0x108/0x118
+/// the same shape) pins the lowering: the RRO carries RROOp=1 (EX2, bit 39), the source in
+/// Rb [20..27] and its own Rd holding the same register (the self-form the anchor spells;
+/// the field is no write), and the MUFU word keeps its operand and destination. The pair
+/// rides one guard: the RRO carries the MUFU's own Pg/Pg@not (the class names the fields;
+/// no anchor word carries a guarded RRO, and the pairing is one operation - a guard on the
+/// MUFU alone would leave the RRO computing on paths the MUFU never consumes). An
+/// absolute-value or negated source refuses: no native anchor carries one on an EX2.
+pub fn lower_mufu_ex2(decoded: &Decoded) -> Result<(u64, u64), Refused> {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RB};
+    if decoded.op_or_name("Rb@absolute", 0) != 0 || decoded.op_or_name("Rb@negate", 0) != 0 {
+        return Err(Refused(
+            "mufu: the EX2 with an absolute-value or negated source has no Maxwell anchor word".into(),
+        ));
+    }
+    let rb = decoded.op(OP_RB).ok_or_else(|| Refused("mufu: no Rb".into()))? as u64;
+    let mufu_base = crate::generated::pascal::SM61_ASM_TEMPLATES
+        .iter()
+        .find(|t| t.0 == "MUFU")
+        .ok_or_else(|| Refused("the SM61 MUFU template is missing".into()))?
+        .1;
+    let w = lower_mufu(decoded, mufu_base)?;
+    let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
+    // the RRO: base | Rd = Rb (the self-form) | Pg | Rb [20..27] | RROOp=1 (EX2) at bit 39
+    let rro = 0x5c90000000000000_u64 | rb | ((rb & 0xff) << 20) | pg | (1 << 39);
+    Ok((rro, w))
+}
+
+#[cfg(test)]
+mod fsel_tests {
+    use super::lower_fsel_imm;
+
+    /// The sinf quadrant select of the source-twin round: the corpus's own
+    /// `FSEL R7, -R11, -0.4999999701976776123, !P0` (k_basic.135 mathk 0x7e0, the
+    /// record `Pg=7 Pp@not=1 Ra=11 Ra@negate=1 Rd=7 Sb=3204448255`) must lower with
+    /// the constant's register and the negated register as the SEL's two DIFFERENT
+    /// sources. The old shape XORed the register into the immediate's own temporary
+    /// before the SEL read it - both sources the same register, the -0.5 coefficient
+    /// gone - and the sinf of every odd quadrant computed with the sin coefficient.
+    /// The fixed sequence: the constant loads negated (0x3EFFFFFF = +0.49999997), the
+    /// SEL picks with the plain predicate, the XOR negates the result.
+    #[test]
+    fn the_fsel_negate_does_not_clobber_the_immediate() {
+        let words = lower_fsel_imm(
+            7,           // rd
+            11,          // ra
+            7,           // pg
+            0,           // pg_not
+            0xBEFF_FFFF, // imm: -0.4999999701976776123
+            0,           // pa (the select's predicate P0)
+            1,           // pa_not: the source's !P0
+            1,           // neg: the Ra negate
+            0,           // abs: none
+            20,          // temp
+        )
+        .expect("lowers");
+        assert_eq!(words.len(), 3, "XOR, MOV32I, SEL");
+        // the negated register lands in the destination first
+        let lop = words[0];
+        assert_eq!(lop & 0xFF, 7, "the XOR writes the destination");
+        assert_eq!((lop >> 8) & 0xFF, 11, "the XOR reads the source register");
+        // the constant loads unflipped into the temporary
+        let mov = words[1];
+        assert_eq!((mov >> 20) & 0xFFFF_FFFF, 0xBEFF_FFFF, "the immediate as it is");
+        assert_eq!(mov & 0xFF, 20, "the constant's register is the temporary");
+        // the SEL's two sources are the negated destination and the temporary - not one
+        // register twice. The source's !P0 rides as the operands' swap (assemble_sel):
+        // the SEL picks the temporary (-0.5) on P0 and the destination (-R11) on !P0.
+        let sel = words[2];
+        let (ra, rb) = ((sel >> 8) & 0xFF, (sel >> 20) & 0xFF);
+        assert_eq!(ra, 20, "the SEL's Ra = the constant (picked on P0)");
+        assert_eq!(rb, 7, "the SEL's Rb = the destination (holding -R11, picked on !P0)");
+        assert_ne!(ra, rb, "the SEL's sources must differ");
+        assert_eq!((sel >> 39) & 7, 0, "the select predicate is P0");
+        assert_eq!((sel >> 42) & 1, 0, "the inversion is the swap, not a predicate bit");
+    }
+
+    /// The select without a negate keeps the two-word shape (MOV32I + SEL).
+    #[test]
+    fn the_plain_fsel_stays_two_words() {
+        let words = lower_fsel_imm(
+            5,           // rd
+            8,           // ra
+            7,           // pg
+            0,           // pg_not
+            0x3F80_0000, // imm: 1.0
+            1,           // pa: P1
+            1,           // pa_not: !P1
+            0,           // neg: none
+            0,           // abs: none
+            9,           // temp
+        )
+        .expect("lowers");
+        assert_eq!(words.len(), 2, "MOV32I, SEL");
+        let sel = words[1];
+        // the inversion is the sources' swap (assemble_sel): with pa_not the SEL reads
+        // the temporary as Ra and the register as Rb
+        assert_eq!((sel >> 8) & 0xFF, 9, "the swapped Ra = the constant");
+        assert_eq!((sel >> 20) & 0xFF, 8, "the swapped Rb = the register");
+    }
 }
 
 #[cfg(test)]
@@ -1834,6 +1982,109 @@ mod mufu_tests {
         assert_eq!(w & 0xFF, 30, "Dest = Rd");
         assert_eq!((w >> 8) & 0xFF, 7, "RegA = Rb (the source register)");
     }
+
+    /// The absolute-value source reaches the Maxwell word: the corpus's own
+    /// `MUFU.RSQ R6, |R2|` (k_basic.135 mathk 0x860, the record `Pg=7 Rb=2
+    /// Rb@absolute=1 Rd=9 mufuop=5`) lowers to the native twin byte for byte
+    /// (`k_basic.sm61` mathk 0x6c8 = 0x5080400000570206). The old lowering dropped
+    /// the modifier, and the translated sqrtf of every negative input came out NaN
+    /// where the native gives the positive root.
+    #[test]
+    fn the_mufu_keeps_the_absolute_the_native_word_carries() {
+        const RB_AT_ABSOLUTE: u16 = 67; // OP_NAMES[67] == "Rb@absolute"
+        const MUFUOP: u16 = 129; // OP_NAMES[129] == "mufuop"
+        assert_eq!(vf_tables::fields::OP_NAMES[RB_AT_ABSOLUTE as usize], "Rb@absolute");
+        assert_eq!(vf_tables::fields::OP_NAMES[MUFUOP as usize], "mufuop");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 6), (OP_RB, 2), (MUFUOP, 5), (RB_AT_ABSOLUTE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let base = crate::generated::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "MUFU")
+            .expect("the SM61 MUFU template")
+            .1;
+        let w = lower_mufu(&decoded, base).expect("lowers");
+        assert_eq!(w, 0x5080400000570206, "the native mathk61 0x6c8 word, bit 46 set");
+    }
+
+    /// The negated source refuses: no native anchor carries a MUFU with one.
+    #[test]
+    fn the_negated_mufu_source_refuses() {
+        const RB_AT_NEGATE: u16 = 68; // OP_NAMES[68] == "Rb@negate"
+        assert_eq!(vf_tables::fields::OP_NAMES[RB_AT_NEGATE as usize], "Rb@negate");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 6), (OP_RB, 2), (RB_AT_NEGATE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let base = crate::generated::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "MUFU")
+            .expect("the SM61 MUFU template")
+            .1;
+        let err = lower_mufu(&decoded, base).expect_err("the negated source refuses");
+        assert!(err.0.contains("no Maxwell anchor"), "{}", err.0);
+    }
+
+    /// The EX2 lowers to the two-word native pairing (`k_basic.sm61` mathk 0x6d0
+    /// `RRO.EX2 R11, R11` = 0x5c90008000b7000b, then 0x6e8 the MUFU.EX2 with the same
+    /// source): the RRO carries RROOp=1 at bit 39, the source in Rb [20..27], its own
+    /// Rd holding the source register (the anchor's self-form; the field is no write),
+    /// and the MUFU word keeps operand, destination and function. The lone MUFU word
+    /// the old lowering emitted converted garbage on the GP104: the expf of every
+    /// input came out as a bare power of two (exp(-1) = 2^-2 exactly, exp(0) = 0,
+    /// exp(-inf) = +inf; the t_expf twin 1998 of 2000 elements wrong).
+    #[test]
+    fn the_ex2_lowers_to_the_rro_pair_the_native_pairs() {
+        const MUFUOP: u16 = 129; // OP_NAMES[129] == "mufuop"
+        assert_eq!(vf_tables::fields::OP_NAMES[MUFUOP as usize], "mufuop");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 10), (OP_RB, 10), (MUFUOP, 2)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let (rro, w) = super::lower_mufu_ex2(&decoded).expect("lowers");
+        assert_eq!(rro, 0x5c90008000a7000a, "the RRO.EX2 self-form with Rb=Rd=R10");
+        assert_eq!(rro & (1 << 39), 1 << 39, "RROOp = EX2");
+        assert_eq!(w, 0x5080000000270a0a, "the MUFU word keeps EX2, R10 -> R10");
+    }
+
+    /// The EX2 with an absolute-value or negated source refuses: no native anchor
+    /// carries one on an EX2.
+    #[test]
+    fn the_ex2_with_a_modified_source_refuses() {
+        const MUFUOP: u16 = 129;
+        const RB_AT_ABSOLUTE: u16 = 67;
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 10), (OP_RB, 10), (MUFUOP, 2), (RB_AT_ABSOLUTE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let err = super::lower_mufu_ex2(&decoded).expect_err("the modified EX2 source refuses");
+        assert!(err.0.contains("no Maxwell anchor"), "{}", err.0);
+    }
 }
 
 // ---- The Pu predicate synthesis: the bra-wrapped basic-block expansion (stage-two design 2) ----
@@ -1847,14 +2098,20 @@ mod mufu_tests {
 /// relocation pass (the fix field of the stock Items) - this prototype emits the structure.
 pub fn wrap_predicated(body: &[u64], pu: u32, bra_base: u64) -> Vec<u64> {
     let mut out = Vec::with_capacity(body.len() + 2);
-    // the guard: @!Pu BRA skip  - the BRA's Pg field carries the negated predicate: the
-    // field is Pg 3 bits + Pg@not 1 bit; the not bit set, the register in the Pg field.
-    let guard = (bra_base & 0xffffff0000ffff00_u64) | ((pu as u64) << 12) | (1 << 15);
+    // the guard: @!Pu BRA skip - the native form's own fields (block_sum61 0x00d8
+    // `@!P1 BRA `(.L_x_0)` = 0xe24000000809000f, anchor61.py native): Pg [16-18] carries the
+    // register, Pg@not [19] its negation, and Test [0-4] stays 15, the always-form every
+    // native flow-control word carries (the flowctl round's finding on the rules' side; the
+    // word mask clears the low byte, so the default is baked here). The earlier assembly
+    // wrote the register on the Turing bits 12-15 - a word the sm_61 decoder refuses.
+    let guard = (bra_base & 0xffffff0000ffff00_u64) | ((pu as u64) << 16) | (1 << 19) | 0xF;
     out.push(guard);
     out.extend_from_slice(body);
-    // the landing: BRA skip inverse (the unconditional branch back to the fall-through the
-    // relocation pass fixes); in the final form the relocation rewrites both targets.
-    let landing = (bra_base & 0xffffff0000ffff00_u64) | (1 << 15);
+    // the landing: the unconditional BRA back to the fall-through (the relocation pass
+    // rewrites both targets), in the native words' own form (saxpy61 0x00f8
+    // `BRA `(.L_x_0)` = 0xe2400fffff87000f): Pg = 7 (PT), Test = 15. The earlier assembly
+    // had Pg clear with the not bit set - a branch on !P0 where the native is unconditional.
+    let landing = (bra_base & 0xffffff0000ffff00_u64) | (7 << 16) | 0xF;
     out.push(landing);
     out
 }
@@ -1886,15 +2143,52 @@ mod wrap_tests {
         let body = [0x5c58_0000_0027_0200_u64, 0x5c58_0000_0027_0201_u64];
         let out = wrap_predicated(&body, 2, 0xe240_0000_0000_0000);
         assert_eq!(out.len(), 4, "guard + 2 body + landing");
-        // the guard carries the negated predicate register 2
+        // the guard: @!P2 BRA, the native form's fields - Pg = 2, Pg@not = 1, and Test = 15,
+        // the always-form the native flow-control words carry (the earlier wrap wrote the
+        // register on the Turing bits 12-15 and let the word mask clear Test; the word
+        // decoded as a branch by a test register that nothing sets).
         assert_eq!(
-            (out[0] >> 12) & 0xF,
-            (2 | 8) & 0xF,
-            "the guard's Pg+not field (Pg bits 12-14, the not bit 15)"
+            crate::translate::pascal_tests::field(out[0], "Pg"),
+            2,
+            "the guard's Pg (bits 16-18)"
+        );
+        assert_eq!(
+            crate::translate::pascal_tests::field(out[0], "Pg@not"),
+            1,
+            "the guard's negation (bit 19)"
+        );
+        assert_eq!(
+            crate::translate::pascal_tests::field(out[0], "Test"),
+            15,
+            "the guard's BRA carries Test=15 as the native words do"
+        );
+        // the landing: the unconditional BRA of the native words - Pg = PT, Pg@not clear,
+        // Test = 15 (the earlier wrap had Pg clear and the not bit set: a branch on !P0
+        // where the native form is unconditional).
+        assert_eq!(
+            crate::translate::pascal_tests::field(out[3], "Pg"),
+            7,
+            "the landing is unconditional (Pg = PT)"
+        );
+        assert_eq!(crate::translate::pascal_tests::field(out[3], "Pg@not"), 0);
+        assert_eq!(
+            crate::translate::pascal_tests::field(out[3], "Test"),
+            15,
+            "the landing's BRA carries Test=15 as the native words do"
         );
         // the body words pass through unchanged
         assert_eq!(out[1], body[0]);
         assert_eq!(out[2], body[1]);
+    }
+
+    #[test]
+    fn the_wrap_branches_match_the_native_anchor_words() {
+        // block_sum61 0x00d8 `@!P1 BRA `(.L_x_0)` = 0xe24000000809000f and saxpy61's
+        // unconditional `BRA `(.L_x_0)` = 0xe2400fffff87000f, registers aside (anchor61.py
+        // native): the targets are the relocation pass's business, so only sImm differs.
+        let out = wrap_predicated(&[0x1_u64], 1, 0xe240_0000_0000_0000);
+        crate::translate::pascal_tests::same_but(out[0], 0xe240_0000_0809_000f, &[("Pg", 1, 1), ("sImm", 0, 128)]);
+        crate::translate::pascal_tests::same_but(out[2], 0xe240_0fff_ff87_000f, &[("sImm", 0, 0xff_fff8)]);
     }
 
     #[test]
@@ -2422,6 +2716,125 @@ mod shf64_tests {
         assert_eq!(w, 0x38f805e000770606);
         assert!(lower_shf_s64(6, 6, 11, 7, 64).is_err());
     }
+}
+
+/// The whole SHF lowering, one place: the Turing `shf__RRR_RRR` (the amount a register,
+/// `rb`) and the `shf__RuIR_RIR`/`ushf__URuIUR_URIR` (the amount an immediate, `sb`), the
+/// case analysis beside the word builders it drives (lower_shift_reg, lower_shf_s64,
+/// lower_shift_imm, shf_fmt_signed) - the merge DECISIONS-413 asks for, where a widening
+/// that went into one of the two earlier copies sat in dead code (the uniform entry block).
+///
+/// The register homes are the caller's (Ctx's; the uniform record's UR fields map through
+/// it), 255 naming RZ. `at` is the record's offset, `name` the source class - both ride the
+/// refusal texts. `Ok(None)`: the register-amount left shift's low word, which stays on the
+/// rule path (its SHF_L_reg funnel computes it; the word-level test pins it).
+#[allow(clippy::too_many_arguments)] // the record's own fields, each its own parameter
+pub fn lower_shf(
+    name: &str,
+    at: usize,
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    rb: u32,
+    sb: u32,
+    pg: u32,
+    cw: u32,
+    fmt: u32,
+    dir: u32,
+    hilo: u32,
+) -> Result<Option<(u64, &'static str)>, Refused> {
+    if name == "shf__RRR_RRR" {
+        // the signedness from the fmt (FMT_shf: S64 0, U64 1, S32 2, U32 3)
+        let Some(signed) = shf_fmt_signed(fmt) else {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} carries an unknown shift fmt {fmt}"
+            )));
+        };
+        if dir == 1 {
+            if rc == 255 {
+                return Err(Refused(
+                    "the funnel-shift right with a zero high half and a register amount: the form is not calibrated"
+                        .into(),
+                ));
+            }
+            if hilo != 1 || ra != 255 {
+                return Err(Refused(
+                    "the low word of a register-amount right funnel with both halves in registers: the SHF_R_reg roles are not calibrated".into(),
+                ));
+            }
+            return Ok(Some((lower_shift_reg(rd, rc, rb, pg, cw, 1, signed), "shf reg->SHR")));
+        }
+        if hilo != 0 {
+            return Err(Refused(
+                "the funnel-shift left's high word with a register amount: the SHF_L_reg roles are not calibrated"
+                    .into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let is_uniform = name == "ushf__URuIUR_URIR";
+    // The immediate-amount right funnel's low word (dir 1, hilo 0: the low word of
+    // (Ra:Rc) >> Sb), which the Maxwell SHF_R_imm computes directly (lower_shf_s64,
+    // the anchor `SHF.R.S64 R6, R6, 0x7, R11` = 0x38f805e000770606). The anchored
+    // form is the signed 64-bit one; its low word equals the unsigned forms' only
+    // while Sb stays below 32 (a larger amount fills with the high word's sign
+    // instead of zeros), so the unsigned forms refuse from 32 up.
+    if !is_uniform && dir == 1 && hilo == 0 {
+        let Some(signed) = shf_fmt_signed(fmt) else {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} carries an unknown shift fmt {fmt}"
+            )));
+        };
+        if !signed && sb >= 32 {
+            return Err(Refused(format!(
+                "{name} at 0x{at:x} shifts an unsigned pair by {sb} - only the signed form has a native anchor for amounts of 32 and above"
+            )));
+        }
+        return Ok(Some((lower_shf_s64(rd, ra, rc, pg, sb)?, "shf->SHF_R_imm")));
+    }
+    // The funnel pair (low = Ra, high = Rc): with either half at RZ the instruction
+    // is the plain shift of the other (the .L form carries the shifted in Ra, the
+    // .HI right form in Rc). Both halves real: the true funnel refuses.
+    let shifted = if ra == 255 {
+        if rc == 255 {
+            return Err(Refused("the shift of RZ".into()));
+        }
+        rc
+    } else if rc == 255 {
+        ra
+    } else {
+        // The true funnel with both halves in registers. The .HI left form (the
+        // corpus word `SHF.L.U64.HI Rd, Ra, Sb, Rc`): the high word of the left
+        // shift is the low word of the RIGHT shift by 32 - Sb over the same pair
+        // - the Maxwell SHF_R_imm with the reversed amount (the dbl pairing's
+        // class, the roles it already anchors). The other funnel forms refuse:
+        // their Maxwell roles are not calibrated.
+        if dir == 0 && hilo == 1 {
+            if sb == 0 || sb > 32 {
+                return Err(Refused(format!(
+                    "{name} at 0x{at:x} shifts by {sb} - the reversed-amount form covers 1..=32"
+                )));
+            }
+            return Ok(Some((
+                lower_shf_s64(rd, ra, rc, pg, 32 - sb)?,
+                "shf.hi-left->SHF_R_rev",
+            )));
+        }
+        return Err(Refused(
+            "the funnel shift with both halves in registers: the Maxwell SHF's \
+             register roles are not calibrated"
+                .into(),
+        ));
+    };
+    // the signedness from the fmt: FMT_shf is S64 0, U64 1, S32 2, U32 3 - bit 0
+    // clear is signed (nvdisasm: `SHF.R.S32.HI` carries 2, `SHF.L.U32` 3). The
+    // earlier "bit 1 clear" reading turned the sign extraction into a logical shift.
+    let signed =
+        shf_fmt_signed(fmt).ok_or_else(|| Refused(format!("{name} at 0x{at:x} carries an unknown shift fmt {fmt}")))?;
+    Ok(Some((
+        lower_shift_imm(rd, shifted, pg, dir, signed, sb)?,
+        "shf->SHR/SHL",
+    )))
 }
 
 /// The Turing `BMOV.32.CLEAR RZ, Bn` (the barrier-state bookkeeping of the strong atomic):
