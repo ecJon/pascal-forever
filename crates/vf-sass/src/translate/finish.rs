@@ -208,6 +208,59 @@ fn fold_half(mnemonic: &str, reg: u32) -> Option<u32> {
 /// 'R' and 'P'.
 type Hands = (Vec<(u8, u32)>, Vec<(u8, u32)>);
 
+/// Which of the word's register hands are 64-bit register pairs: (reads pairs,
+/// writes pairs). The Maxwell classes are anchor-read (the native dbl61 division,
+/// nvdisasm and control61.py's wait-contract replay):
+/// - DFMA/DADD/DMUL: the double arithmetic - every register source and the
+///   destination is a pair (the descriptions: IDEST_SIZE/ISRC_*_SIZE = 64; their
+///   MISALIGNED_REG_ERROR demands even registers).
+/// - DSETP: reads two pairs, writes predicates.
+/// - the loads and stores of 8 bytes: the size fields say it (LDInteger/CInteger 5;
+///   the adapted LDG.E.64/STG.E.64 words carry 5 where the 32-bit words carry 2/4).
+///   The load's address read stays a single register (the pair is the data).
+/// - I2F with the F64 destination (dstfmt 3, the class the dbl/mathk conversions
+///   take): the destination is a pair. The S64 SOURCE reads stay single-named here:
+///   the class models no source-width field the hands could read, its producers in
+///   the corpus announce no scoreboard (fixed-latency ALU), and the stall floor
+///   covers them - recorded, not guessed.
+///
+/// The pairs are why the 2026-11-30 GPU run's dbl division came out garbage under
+/// the correct words: the t-DFMA's write named R4 alone, the MUFU.RCP64H read R5
+/// (the pair's high half) found no writer, waited nothing and read the register's
+/// leftover context value - the reciprocal was garbage, deterministically per
+/// process, on the fast path and behind it every element.
+fn pairs61(d: &Decoded) -> (bool, bool) {
+    match d.mnemonic {
+        "DFMA" | "DADD" | "DMUL" => (true, true),
+        "DSETP" => (true, false),
+        "LDG" | "LDL" => {
+            let sz = d
+                .ops
+                .iter()
+                .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "LDInteger")
+                .map(|&(_, v)| v);
+            (false, sz == Some(5))
+        }
+        "STG" => {
+            let sz = d
+                .ops
+                .iter()
+                .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "CInteger")
+                .map(|&(_, v)| v);
+            (sz == Some(5), false)
+        }
+        "I2F" => {
+            let f = d
+                .ops
+                .iter()
+                .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "dstfmt")
+                .map(|&(_, v)| v);
+            (false, f == Some(3))
+        }
+        _ => (false, false),
+    }
+}
+
 /// The reads and writes of an emitted word. RZ (255) and PT (7) are constants and
 /// name nothing.
 pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[(u8, u32)]) -> Hands {
@@ -219,10 +272,14 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
             list.push((letter, reg));
         }
     };
+    let (read_pairs, write_pairs) = pairs61(d);
     for &(name_id, value) in &d.ops {
         let name = SM61_OP_NAMES[name_id as usize];
         if reads_reg61(name) {
             push(&mut reads, b'R', value);
+            if read_pairs && value != 255 {
+                push(&mut reads, b'R', value + 1);
+            }
             if let Some(half) = fold_half(d.mnemonic, value) {
                 push(&mut reads, b'R', half);
             }
@@ -230,6 +287,9 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
             push(&mut reads, b'P', value);
         } else if writes_reg61(name) {
             push(&mut writes, b'R', value);
+            if write_pairs && value != 255 {
+                push(&mut writes, b'R', value + 1);
+            }
         } else if writes_pred61(name) {
             push(&mut writes, b'P', value);
         }
@@ -917,10 +977,73 @@ mod emit61_tests {
 
     // ---- the format ----
 
-    /// The control word packs three 21-bit groups and reads back the same. The
-    /// quote is native: saxpy61's block 1 control word, as control61.py --selftest
-    /// prints it (u=17 wait=01 on the first group, u=22 wait=02 on the second,
-    /// u=22 on the third).
+    /// The 64-bit classes move whole register pairs: the emitter's hands must name
+    /// both halves, or the second half's readers wait nothing. The GPU evidence
+    /// (the dbl division, 2026-11-30): the t-DFMA wrote the pair (R4,R5) while the
+    /// hands named R4 alone - the MUFU.RCP64H reading R5 found no writer, waited
+    /// nothing, and took R5's leftover context value as the high word of t; the
+    /// reciprocal came out garbage (-4.2e12 at x=0 where the native says 1.0),
+    /// deterministically per process. The anchors: the native dbl61 division's own
+    /// control words (DFMA t w0 wait - its MUFU reader wait=01 one slot later; the
+    /// refinement DFMA reading the seed pair wait=01; the STG.E.64 reading the DADD's
+    /// result pair), replayed register by register by control61.py's
+    /// check_wait_contract.
+    #[test]
+    fn the_64bit_classes_move_whole_pairs_in_the_hands() {
+        let mut dec = Decoder::new(61);
+        // the adapted dbl's own words (Fix A's Const_DFMA stream): the t-DFMA, the
+        // MUFU.RCP64H, the final DADD and the STG.E.64.
+        let dfma = dec.decode(0x5b70070000270204u128).expect("the DFMA decodes");
+        let (reads, writes) = hands61(&dfma, &[], &[]);
+        assert!(
+            writes.contains(&(b'R', 4)) && writes.contains(&(b'R', 5)),
+            "the DFMA's write names the pair: {writes:?}"
+        );
+        assert!(
+            reads.contains(&(b'R', 2)) && reads.contains(&(b'R', 3)),
+            "the DFMA's x read names the pair: {reads:?}"
+        );
+        let mufu = dec.decode(0x5080000000670507u128).expect("the MUFU decodes");
+        let (mureads, muwrites) = hands61(&mufu, &[], &[]);
+        assert!(
+            mureads.contains(&(b'R', 5)) && muwrites.contains(&(b'R', 7)),
+            "the MUFU.RCP64H reads t's high half and writes the seed high half: {mureads:?} {muwrites:?}"
+        );
+        // and the translated dbl carries the waits the contract then demands: the
+        // MUFU waits the t-writer's board, the STG.E.64 waits its value pair's.
+        let result = translate61(CORPUS_135);
+        let items = items_of(&result, "dbl");
+        let mufu_at = items
+            .iter()
+            .position(|(_, _, d)| d.mnemonic == "MUFU")
+            .expect("dbl has its MUFU");
+        let t_writer = items[..mufu_at]
+            .iter()
+            .rev()
+            .find(|(_, _, d)| d.mnemonic == "DFMA")
+            .expect("the t-DFMA before the MUFU");
+        let (_, tboard, _, _) = fields_of(&result, "dbl", t_writer.0);
+        let (_, _, _, mufu_wait) = fields_of(&result, "dbl", items[mufu_at].0);
+        assert!(
+            tboard != 7 && mufu_wait & (1 << tboard) != 0,
+            "the MUFU waits the t-pair writer's board {tboard}: its wait is {mufu_wait:#06b}"
+        );
+        let stg_at = items
+            .iter()
+            .rposition(|(_, _, d)| d.mnemonic == "STG")
+            .expect("dbl has its store");
+        let dadd = items[..stg_at]
+            .iter()
+            .rev()
+            .find(|(_, _, d)| d.mnemonic == "DADD")
+            .expect("the DADD before the store");
+        let (_, dboard, _, _) = fields_of(&result, "dbl", dadd.0);
+        let (_, _, _, stg_wait) = fields_of(&result, "dbl", items[stg_at].0);
+        assert!(
+            dboard != 7 && stg_wait & (1 << dboard) != 0,
+            "the STG.E.64 waits the value pair's writer's board {dboard}: its wait is {stg_wait:#06b}"
+        );
+    }
     #[test]
     fn the_control_word_packs_three_groups_and_reads_back() {
         let native = 0x001fd842fec20ff1u64; // saxpy61 block 1

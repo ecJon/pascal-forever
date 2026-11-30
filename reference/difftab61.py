@@ -672,7 +672,12 @@ EXPECTED_RESIDUALS = {
                   # constants), each compiler calls its own slowpath, the +1-if-negative
                   # correction rides different words, and the translated-only forms (the
                   # LEA.HI.CC producer, the IADD3.RS sums, the register ISETPs) have no
-                  # native anchor cubin at hand
+                  # native anchor cubin at hand. The Const_DFMA row is the bank-multiplier
+                  # fix's own words (dfma__RCR_RCR -> Const_DFMA now): the word carries the
+                  # source image's bank offset, where the paired native word carries the
+                  # 12.9 image's - each faithful to its own constant bank (the adapted
+                  # image's bank holds 1.000001 at +0x0, the native's at +0x10; nvdisasm
+                  # on both images, 2026-11-30)
 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
 ('SEQ3', 'FSETP', None),
 ('FORM', 'DFMA', None),
@@ -687,7 +692,8 @@ EXPECTED_RESIDUALS = {
 ('FORM', 'ISETP', None), ('FORM', 'ISETP', None),
 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
 ('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
-('FORM', 'DFMA', None)],                 # remainder convert, the register ISETP
+('FORM', 'DFMA', None),
+('SUSPICIOUS', 'Const_DFMA', 'ConstBankAddress2(constBank,immConstOffset)')],  # remainder convert, the register ISETP
     # The mathk residual after the mathk3 round (the ffma source modifiers and the
     # inexact FSETP immediate both fixed - the STRUCT PSignFFMA row and the 105600.0
     # compare are gone). What the table still catches, read against nvdisasm on both
