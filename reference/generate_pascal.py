@@ -917,7 +917,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # guarded branch or exit unconditional - that was the warp_sum/bra_ state
                 # the G1 rerun ran with (the `@P0 BRA` of warp_sum 0x80 produced a PT
                 # guard: the load was skipped for every thread and the output read zero).
-                if key == 'Pp' and a.mnemonic.upper() in ('EXIT', 'BRA') and 'Pp' in sa \
+                if key == 'Pp' and a.mnemonic.upper() in ('EXIT', 'BRA', 'LOP3') and 'Pp' in sa \
                         and a.mnemonic.upper() != 'ISETP':
                     sf, kind, sop = sa['Pp']
                     drop = drop + ('Pp',)
@@ -931,7 +931,11 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 # Pr@not, the FORMAT's second trailing pair (default PT, PT and 0 on every
                 # corpus word), drop with their pins - the Maxwell ISETP has no second
                 # trailing predicate.
-                if key == 'Pp@not' and a.mnemonic.upper() == 'ISETP' and key in sa:
+                if key == 'Pp@not' and a.mnemonic.upper() in ('ISETP', 'LOP3') and key in sa:
+                    # the trailing predicate read targets PT on every corpus word: the
+                    # inversion of a PT read is unobservable either way (the ISETP native
+                    # words carry Pa@not = 0, the saxpy61 anchor), and the LOP3 target has
+                    # no such bit at all
                     sf, kind, sop = sa[key]
                     drop = drop + (key,)
                     notes.append('isetp-Pp@not-drop')

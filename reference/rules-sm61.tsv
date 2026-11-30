@@ -124,7 +124,14 @@ hadd2__RU	hadd2__v1	corpus 2/2
 hfma2__RUR	HFMA2_CCST	corpus 1/1
 hfma2__RRR	HFMA2_CCST	corpus 1/1
 hfma2__RRU	HFMA2_CCST	corpus 1/1
-hmul2__RR	hmul2__v1	corpus 1/1
+hmul2__RR	hmul2__v2	0
+# the v1 row was the mechanical name-match's pick (both classes take the HMUL2 opcode; the
+# raw word happens to decode as v1 on the sm_61 tables) - v1's second operand is F16Imm,Sb2
+# where hmul2__RR's is a register: the pair refused as "the half-arithmetic second source".
+# The register-register form of the same mnemonic is hmul2__v2 (the sm_57 descriptions;
+# its Ra/Rb/iswz/ofmt/fmz/sat fields correspond one to one). The anchor is the native sm_61
+# __hmul build (float_imm61.cubin): HMUL2.F32 R10, R8.H0_H0, R10.H0_H0 =
+# 0x5d0b000020a7080a, hmul2__v2, the corpus word's own form.
 hmul2__RU	hmul2__v1	corpus 1/1
 hset2__RR	hset2__v0	0
 hset2__RU	hset2__v0	0
@@ -308,7 +315,15 @@ lea_hi_noimm_sx32__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_sx32__RUR_RUR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_sx32_x__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm_sx32_x__RUR_RUR	LEA_HI_REG	corpus 2/2
-lop3_lut__RRR_RRR	LOP3_LUT_BConst	corpus 4/4
+lop3_lut__RRR_RRR	LOP3_LUT	0
+# the BConst row was the mechanical name-match's pick: its operand B is the class's own
+# constant, and the source's register B moved into the LUT field slot where the LUT's own
+# move overwrote it - a dead move that read right only while the words ran through the
+# dropped-pins skip. The register-register form of the same mnemonic is LOP3_LUT (the sm_57
+# descriptions name all three register sources and the LUT separately); the anchor is the
+# native sm_61 k_basic.sm61 word `SEL R7, R7, R5, P0`'s neighbour class (the descriptions'
+# LOP3_LUT FORMAT) and the corpus's own words (`LOP3.LUT R4, RZ, R4, RZ, 0x33`: LUT 0x33
+# passes B, the register form holds it).
 lop3_lut__RUR_RUR	LOP3_LUT_BConst	corpus 4/4
 lop3_lut__RuIR_RIR	LOP3_LUT_BImm	0
 mov__RR	MOV	corpus 24/64

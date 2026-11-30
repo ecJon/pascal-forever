@@ -76,7 +76,6 @@ hadd2__RU	hadd2__v1	nothing on sm_70 for URc
 hfma2__RUR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hfma2__RRR	HFMA2_CCST	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hfma2__RRU	HFMA2_CCST	nothing on sm_70 for URc
-hmul2__RR	hmul2__v1	refused: Rb (the half-arithmetic second source - the two-step lowering is stage two)
 hmul2__RU	hmul2__v1	nothing on sm_70 for URb
 hset2__RR	hset2__v0	refused: Rc (the half-arithmetic third source - the two-step lowering is stage two)
 hset2__RU	hset2__v0	nothing on sm_70 for URc

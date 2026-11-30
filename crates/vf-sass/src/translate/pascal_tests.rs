@@ -384,7 +384,10 @@ fn the_declared_register_count_covers_every_register_the_words_name() {
 /// BUG test) and the fadd__RI words whose lowering builds words that fail the decode (5, the
 /// ignored BUG test); and the regressed mixed carry add at 0x2e0 with its carry producer at
 /// 0x2d0 (the ignored BUG test: the merged carry frame looks the plain Ra=5 up in the
-/// uniform homes). The mov__RI record at 0x810 is the donor.
+/// uniform homes). The mov__RI record at 0x810 is the donor. The lop3_lut__RRR_RRR records
+/// (0x730, 0x740: `LOP3.LUT R4, RZ, R4, RZ, 0x33, !PT`) joined the list when the dropped
+/// fields' pins began to enforce (rule.rs): their trailing Pp@not = 1 sits on the rule's
+/// attr0 pin [0], and the modified words refuse rather than ride with the inversion dropped.
 fn patched_mathk() -> Vec<u8> {
     patch_kernel(
         CORPUS_129,
@@ -399,6 +402,7 @@ fn patched_mathk() -> Vec<u8> {
             "imad_wide__RRR_RRR",
             "f2f_f64_downconvert__RRR_RRR",
             "fadd__RRI_RI",
+            "lop3_lut__RRR_RRR",
         ],
         &[],
     )
@@ -977,17 +981,30 @@ fn the_pascal_symbols_say_what_nvccs_sm61_images_say() {
                     assert_eq!(sym.value, 0, "{name}: {function}: a refused helper's st_value");
                     assert_eq!(sym.size, 0, "{name}: {function}: a refused helper's st_size");
                 }
-            } else {
-                // The translated function: nvcc's own entry symbol - at the section's
-                // first byte, with the whole section as its size.
-                assert_eq!(
-                    sym.value, 0,
-                    "{name}: {function}: the entry's st_value (the driver loads the entry from it)"
-                );
+            } else if sym.value == 0 {
+                // The translated function's entry: nvcc's own - at the section's first
+                // byte, with the whole section as its size.
                 assert_eq!(
                     sym.size,
                     s.data.len() as u64,
                     "{name}: {function}: the entry's st_size is the section's"
+                );
+            } else {
+                // A local helper of a translated function (the weak `$__internal..`
+                // slowpath): moved with its code, covering the tail - the rule of every
+                // native image, and the shape the symbol pass gives it (mathk of the CUDA
+                // 13 corpus translates since the immediate-arithmetic round; its slowpath
+                // helper rides the translated body).
+                assert!(
+                    sym.value < s.data.len() as u64,
+                    "{name}: {function}: a helper at {}, past the section's {} bytes",
+                    sym.value,
+                    s.data.len()
+                );
+                assert_eq!(
+                    sym.size,
+                    s.data.len() as u64 - sym.value,
+                    "{name}: {function}: a helper's st_size covers to the section's end"
                 );
             }
             assert!(
@@ -1783,4 +1800,248 @@ fn the_mixed_carry_add_keeps_lowering_through_the_uniform_home() {
     let home = field(produced, "Rb");
     assert_ne!(home, 0, "the uniform register fell to R0");
     assert_ne!(home, 255);
+}
+
+// ---- the immediate arithmetic round (hmul2, the float/double immediates, the selects,
+// ---- the slowpath call and return) ---------------------------------------------------------
+
+/// The corpus words translate, and their words are the native anchors': half_dot's HMUL2
+/// against the native `__hmul` build (float_imm61 0x0128), the immediates against the
+/// native sm_61 words the same source operations produce. Every corpus kernel of the CUDA
+/// 13 build but dbl now translates (the two documented-refusal tests in tests.rs pin dbl's
+/// remaining LEA); these pin the words.
+#[test]
+fn the_immediate_arithmetic_kernels_translate_and_carry_the_native_words() {
+    let result = pascal(CORPUS_135);
+    for kernel in ["half_dot", "mathk"] {
+        assert!(
+            refusal(&result, kernel).is_none(),
+            "{kernel} refuses: {:?}",
+            refusal(&result, kernel)
+        );
+    }
+
+    // half_dot 0x120: `HMUL2.F32 R6, R2.H0_H0, R5.H0_H0` - the hmul2__RR -> hmul2__v2 rule.
+    // The anchor is the native __hmul build's own word (float_imm61 0x0128):
+    // `HMUL2.F32 R10, R8.H0_H0, R10.H0_H0` = 0x5d0b000020a7080a.
+    let out = became_one(&result, "half_dot", 0x120);
+    let anchor = 0x5d0b000020a7080a;
+    assert_eq!(decode(anchor).name, "hmul2__v2", "the float_imm61 anchor");
+    assert_eq!(field(anchor, "ofmt"), 1, "the anchor's .F32 output format");
+    assert_eq!(field(anchor, "iswz_Ra_mod"), 2, "the anchor's H0_H0 swizzle");
+    same_but(out, anchor, &[("Rd", 6, 10), ("Ra", 2, 8), ("Rb", 5, 10)]);
+
+    // mathk 0xc0: `FMUL R6, R2.reuse, 0.63661974668502807617` - the float's low 12 bits
+    // are not zero, so the pairing takes FMUL32I: the native mul_imm61 word
+    // `FMUL32I R6, R2, 0.63661974668502807617` = 0x1e03f22f98370206, byte for byte.
+    let out = became_one(&result, "mathk", 0xc0);
+    assert_eq!(decode(out).name, "FMUL32I", "0x{out:016x}");
+    assert_eq!(out, 0x1e03f22f98370206, "the mul_imm61 anchor, same registers");
+
+    // mathk 0x930: `FMUL.FTZ R9, R9, 0.5` - aligned, FTZ: Imm_FMUL, the fmz swap (the
+    // Turing FTZ 2 reads Maxwell FMZ 1). Anchor: mathk61 0x0758
+    // `FMUL.FTZ R6, R6, 0.5` = 0x3868103f00070606.
+    let out = became_one(&result, "mathk", 0x930);
+    let anchor = 0x3868103f00070606;
+    assert_eq!(decode(anchor).name, "Imm_FMUL", "the mathk61 anchor");
+    assert_eq!(field(anchor, "uImm") >> 19, 0, "the anchor's sign bit clear (0.5)");
+    assert_eq!(field(anchor, "FMZ"), 1, "the anchor's FTZ");
+    same_but(out, anchor, &[("Rd", 9, 6), ("Ra", 9, 6)]);
+
+    // mathk 0x8c0: `@P0 FFMA R6, R6, -1, RZ` - aligned immediate, register third: Imm_FFMA.
+    // Anchor: mathk61 0x0728 `@P0 FFMA R5, R5, -1, RZ` = 0x33807fbf80000505.
+    let out = became_one(&result, "mathk", 0x8c0);
+    let anchor = 0x33807fbf80000505;
+    assert_eq!(decode(anchor).name, "Imm_FFMA", "the mathk61 anchor");
+    same_but(out, anchor, &[("Rd", 6, 5), ("Ra", 6, 5), ("Pg", 0, 0)]);
+
+    // mathk 0xad0: `FFMA R5, R4, 1.1920928955078125e-07, RZ` - aligned: Imm_FFMA. Anchor:
+    // mathk61 0x0870 `FFMA R6, R5, 1.1920928955078125e-07, RZ` = 0x32807fb400070506.
+    let out = became_one(&result, "mathk", 0xad0);
+    let anchor = 0x32807fb400070506;
+    same_but(out, anchor, &[("Rd", 5, 6), ("Ra", 4, 5)]);
+
+    // mathk 0x100: `FFMA R8, R7, -1.5707962512969970703, R2` - the immediate's low 12 bits
+    // are not zero, so the pairing takes MOV32I (the float's own bits) + the register FFMA.
+    let words = became(&result, "mathk", 0x100);
+    assert_eq!(
+        words.len(),
+        2,
+        "the two-word pairing: {:016x?}",
+        words.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let (mov, ffma) = (words[0].1, words[1].1);
+    assert_eq!(decode(mov).name, "MOV32I", "0x{mov:016x}");
+    assert_eq!(
+        field(mov, "uImm"),
+        3217625050,
+        "the float's own bits (the corpus immediate -1.5707962513)"
+    );
+    assert_eq!(decode(ffma).name, "FFMA", "0x{ffma:016x}");
+    assert_eq!(field(ffma, "Ra"), 7, "the first source");
+    assert_eq!(field(ffma, "Rd"), 8, "the destination");
+    assert_eq!(field(ffma, "Rc"), 2, "the register third source");
+    let temp = field(ffma, "Rb");
+    assert_eq!(field(mov, "Rd"), temp, "the MOV32I writes the register the FFMA reads");
+}
+
+/// dbl of the CUDA 13 corpus with the sign-extending LEA pair (0x2e0 writes the carry
+/// predicate 0x2f0 reads - both go: a lone producer refuses, its carry read by no one)
+/// replaced by translating donors: the kernel's words reach the output only through a
+/// driver like this - a refused kernel's code is a trap.
+fn patched_dbl135() -> Vec<u8> {
+    patch_kernel(
+        CORPUS_135,
+        "dbl",
+        &["lea_hi_noimm__RRR_RRR", "lea_hi_noimm_sx32_x__RRR_RRR"],
+        &[],
+    )
+}
+
+#[test]
+fn the_double_immediates_match_the_native_doubles() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "half_dot").is_none());
+    assert_eq!(
+        refusal(&result, "dbl").map(|r| r.contains("lea_hi_noimm_sx32_x")),
+        Some(true),
+        "dbl's only refusal is the documented sign-extending LEA"
+    );
+    let result = pascal(&patched_dbl135());
+    assert!(refusal(&result, "dbl").is_none(), "{:?}", refusal(&result, "dbl"));
+
+    // dbl 0x3e0: `ISETP.GE.U32.AND P0, PT, R6, 0x7fefffff, PT` - the immediate wider than
+    // the Maxwell Imm_ISETP's 20 bits takes the register form: the MOV32I of the value,
+    // then the ISETP whose register B reads it (the native anchor `ISETP.GE.AND P1, PT,
+    // R7, R4, PT` = 0x5b6d03800047070f).
+    let words = became(&result, "dbl", 0x3e0);
+    assert_eq!(words.len(), 2, "MOV32I + ISETP");
+    let (mov, isetp) = (words[0].1, words[1].1);
+    assert_eq!(decode(mov).name, "MOV32I");
+    assert_eq!(field(mov, "uImm"), 2146435071, "0x7fefffff, the compare's own value");
+    assert_eq!(decode(isetp).name, "ISETP", "0x{isetp:016x}");
+    let anchor = 0x5b6d03800047070f;
+    assert_eq!(decode(anchor).name, "ISETP", "the k_basic.sm61 anchor");
+    assert_eq!(field(anchor, "ICmpAll"), 6, "the anchor's GE");
+    assert_eq!(field(anchor, "Integer32"), 1, "the anchor's signed form");
+    same_but(
+        isetp,
+        anchor,
+        &[
+            ("Pd", 0, 1),
+            ("Ra", 6, 7),
+            ("Rb", field(mov, "Rd"), 4),
+            ("Integer32", 0, 1),
+            ("ICmpAll", 6, 6),
+        ],
+    );
+
+    // dbl 0xc0: `DFMA R4, R2, R2, 1` - the immediate third source moves into the Maxwell
+    // Rc, the immediate second: the dfma_probe61 anchor `DFMA R4, R2, 1, R4` =
+    // 0x3670023ff0070204 (the same immediate 1.0, the same registers on the two sources).
+    let out = became_one(&result, "dbl", 0xc0);
+    let anchor = 0x3670023ff0070204;
+    assert_eq!(decode(anchor).name, "Imm_DFMA", "the dfma_probe61 anchor");
+    assert_eq!(field(anchor, "uImm"), 0x3ff00, "the double 1.0's top 20");
+    same_but(out, anchor, &[("Rd", 4, 4), ("Ra", 2, 2), ("Rc", 2, 4)]);
+
+    // dbl 0x100: `DFMA R8, -R4, R6, 1` - the negated first source rides the nAB function
+    // bit [48], the position the native negated DFMA word carries (dbl61 0x00d0
+    // `DFMA R10, R6, -R8, c[0x2][0x0]` = 0x537104080007060a: PSignFFMA = 1).
+    let out = became_one(&result, "dbl", 0x100);
+    assert_eq!(decode(out).name, "Imm_DFMA", "0x{out:016x}");
+    assert_eq!(field(out, "uImm"), 0x3ff00, "the same immediate 1.0");
+    assert_eq!(
+        (out >> 48) & 1,
+        1,
+        "the nAB function bit the native negated DFMA word carries (dbl61 0x00d0 = 0x537104080007060a: bit 48 set)"
+    );
+    assert_eq!(field(out, "Rc"), 6, "the register second source in the Maxwell Rc");
+    assert_eq!(field(out, "Ra"), 4, "the negated first source");
+}
+
+/// The selects and the slowpath call/return of mathk: the register SEL anchor
+/// (k_basic.sm61 0x0258 `SEL R7, R7, R5, P0` = 0x5ca0000000570707), the LOP32I sign flip
+/// (k_basic.sm61 0x0250 `LOP32I.XOR RZ.CC, R5, 0x20c49ba5`'s class), the CAL
+/// (k_basic.sm61 0x0738) and the registerless RET (k_basic.sm61 0x0758
+/// `RET` = 0xe32000000007000f).
+#[test]
+fn the_selects_call_and_ret_are_the_native_shapes() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "mathk").is_none());
+
+    // mathk 0x670: `FSEL R8, R4, -R4, !P0` - the negate becomes the sign-bit XOR
+    // (LOP32I, the truth table of the XOR), the select the register form under !P0.
+    let words = became(&result, "mathk", 0x670);
+    assert_eq!(words.len(), 2, "LOP32I + SEL");
+    let (lop, sel) = (words[0].1, words[1].1);
+    assert_eq!(decode(lop).name, "LOP32I", "0x{lop:016x}");
+    assert_eq!(field(lop, "uImm"), 0x80000000, "the sign bit");
+    assert_eq!(field(lop, "Ra"), 4, "the negated source");
+    let temp = field(lop, "Rd");
+    assert_eq!(decode(sel).name, "SEL", "0x{sel:016x}");
+    let anchor = 0x5ca0000000570707;
+    assert_eq!(decode(anchor).name, "SEL", "the k_basic.sm61 anchor");
+    assert_eq!(field(anchor, "Pa"), 0, "the anchor's selected predicate");
+    // the inverted selection went out as the swapped form (the anchor's own shape: no
+    // native sm_61 SEL word carries the predicate inversion): !P0 ? Ra : temp is
+    // P0 ? temp : Ra.
+    same_but(
+        sel,
+        anchor,
+        &[("Rd", 8, 7), ("Ra", temp, 7), ("Rb", 4, 5), ("Pa", 0, 0)],
+    );
+
+    // mathk 0xd10: `SEL R6, RZ, 0x83000000, P0` - the constant wider than the Maxwell
+    // immediate: MOV32I + the register SEL.
+    let words = became(&result, "mathk", 0xd10);
+    assert_eq!(words.len(), 2, "MOV32I + SEL");
+    let (mov, sel) = (words[0].1, words[1].1);
+    assert_eq!(decode(mov).name, "MOV32I");
+    assert_eq!(field(mov, "uImm") as u32, 0x83000000, "the constant's own bits");
+    assert_eq!(decode(sel).name, "SEL");
+    assert_eq!(field(sel, "Rd"), 6);
+    assert_eq!(field(sel, "Ra"), 255, "the RZ source");
+    let temp = field(sel, "Rb");
+    assert_eq!(field(mov, "Rd"), temp);
+    assert_eq!(field(sel, "Pa"), 0, "P0");
+    assert_eq!(field(sel, "Pa@not"), 0, "no inversion");
+
+    // mathk 0x8f0: the slowpath call - the Maxwell CAL, the finish pass's own relocation
+    // writing the offset (the anchor `CAL `(...)`` = 0xe260000037800040: INC 1, no guard).
+    let out = became_one(&result, "mathk", 0x8f0);
+    assert_eq!(decode(out).name, "CAL", "0x{out:016x}");
+    const CAL_SIMM: u64 = 0x00ff_ffff_f000; // the offset field [20..43]; the INC bit below it
+    assert_eq!(
+        out & !CAL_SIMM,
+        0xe260000037800040 & !CAL_SIMM,
+        "every bit outside the relocated offset is the native anchor's (INC 1, no guard bits)"
+    );
+
+    // mathk 0xfd0: the return - the registerless RET, the native anchor word itself.
+    let out = became_one(&result, "mathk", 0xfd0);
+    assert_eq!(out, 0xe32000000007000f, "the k_basic.sm61 `RET` word");
+}
+
+/// The FTZ register multiply of mathk with an absolute first source (`FMUL.FTZ R5, |R2|,
+/// R9`): the FADD of the absolute value is the native pairing's own fabsf shape (mathk61
+/// 0x0698 `FADD R4, |R2|, -RZ` = 0x5c5860000ff70204), the multiply the FTZ register form
+/// (mathk61 0x0750 `FMUL.FTZ R7, R6, R4` = 0x5c68100000470607).
+#[test]
+fn the_ftz_absolute_fmul_takes_the_fadd_and_fmul() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "mathk").is_none());
+    let words = became(&result, "mathk", 0x920);
+    assert_eq!(words.len(), 2, "FADD (the absolute) + FMUL.FTZ");
+    let (fadd, fmul) = (words[0].1, words[1].1);
+    let fadd_anchor = 0x5c5860000ff70204;
+    assert_eq!(decode(fadd_anchor).name, "FADD", "the mathk61 absolute anchor");
+    assert_eq!(field(fadd_anchor, "Ra@absolute"), 1);
+    assert_eq!(field(fadd_anchor, "Rb@negate"), 1, "the -RZ addend");
+    let temp = field(fadd, "Rd");
+    same_but(fadd, fadd_anchor, &[("Rd", temp, 4), ("Ra", 2, 2), ("Rb", 255, 255)]);
+    let fmul_anchor = 0x5c68100000470607;
+    assert_eq!(decode(fmul_anchor).name, "FMUL", "the mathk61 FTZ anchor");
+    assert_eq!(field(fmul_anchor, "FMZ"), 1);
+    same_but(fmul, fmul_anchor, &[("Rd", 5, 7), ("Ra", temp, 6), ("Rb", 9, 4)]);
 }

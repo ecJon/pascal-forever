@@ -426,6 +426,494 @@ pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32
         | ((icomp as u64) << 49)
 }
 
+// ---- The immediate float and double arithmetic (the F32Imm/F64Imm sources) --------------
+//
+// The Turing float/double immediates are 32-bit fields; the Maxwell `Imm_` classes carry
+// only the top 20 of them (the low 12 lost: the same Bconst layout lower_fadd_imm documents,
+// nvdisasm-verified). The native sm_61 pairing picks by the value, and so do these lowerings:
+// an immediate the 20-bit form carries exactly takes `Imm_<OP>`, anything else takes the
+// 32-bit-immediate class where the family has one (FADD32I, FMUL32I, FFMA32I) or the
+// two-word MOV32I + register-form sequence where it has none (the doubles: no DFMA32I /
+// DMUL32I exists). The encodings are the native sm_61 words of `~/code/pascal-forever-anchors`:
+// `FMUL R0, R2, 0.5` = 0x3868003f00070200 and `FMUL.FTZ R6, R6, 0.5` = 0x3868103f00070606
+// (Imm_FMUL), `@!P0 FMUL R6, R2, 0.5` = 0x3868003f00080206 (the guard inversion),
+// `FMUL32I R6, R2, 0.63661974668502807617` = 0x1e03f22f98370206 (mul_imm61), the FFMA ones
+// `FFMA R6, R2, 0.5, R4` = 0x3280023f00070206, `@P0 FFMA R5, R5, -1, RZ` = 0x33807fbf80000505
+// and `FFMA R6, R5, 1.1920928955078125e-07, RZ` = 0x32807fb400070506 (Imm_FFMA; mathk61 and
+// float_imm61), the register RM form `FFMA.RM R10, R4, R7, R2` = 0x598801000077040a
+// (fma_rd361: __fmaf_rd), the doubles of dfma_probe61 (the sm_61 ptxas's own pairing of
+// f64-immediate PTX): `DFMA R4, R2, 1, R4` = 0x3670023ff0070204, `DMUL R6, R2,
+// 2.2250738585072013831e-308` = 0x3880000010070206, `DSETP.GT.AND P0, PT, R2, +INF , PT` =
+// 0x368403fff0070207. The modifiers: the Turing fmz numbers FTZ above FMZ (nofmz 0, FMZ 1,
+// FTZ 2) and the Maxwell the other way (nofmz 0, FTZ 1, FMZ 2) - the swap conv maps them,
+// anchored both ways by the FTZ words above and the plain ones. The Turing scale is a
+// member the native words never carry but noscale (4, which reads 0 = NONE on the Maxwell
+// side): anything else refuses.
+
+/// The Maxwell fmz value of the Turing one (the FTZ/FMZ encodings swap between the families).
+fn fmz61(fmz: u64) -> Option<u64> {
+    match fmz {
+        0 => Some(0),
+        1 => Some(2), // the Turing FMZ
+        2 => Some(1), // the Turing FTZ
+        _ => None,
+    }
+}
+
+/// The 19 low bits of an immediate's top 20, at [20..38], with bit 19 (the float's sign)
+/// alone at [56]: the Bconst layout of the `Imm_` float/double classes.
+fn imm20(imm: u32) -> u64 {
+    (((imm as u64) >> 12) & 0x7_ffff) << 20 | (((imm as u64) >> 31) & 1) << 56
+}
+
+/// Whether the Maxwell `Imm_` immediate carries `imm` exactly (its low 12 bits are zero).
+fn imm20_exact(imm: u32) -> bool {
+    imm & 0xfff == 0
+}
+
+/// The immediate float multiply (`FMUL Rd, Ra, F32Imm`, the Turing fmul__RIR_RI). Imm_FMUL
+/// for the floats it carries exactly (with Round1, Scale, SAT and the fmz swap), FMUL32I
+/// (the raw float at [20..51], FMZ [53..54], SAT [55] - no rounding, no scale, no source
+/// modifiers: the FORMAT names none) for the rest. `scale` is the Turing Scale member:
+/// noscale (4) is the only one the native words carry, and it reads NONE (0) on Maxwell.
+/// Returns the word, or the reason it refuses.
+#[allow(clippy::too_many_arguments)] // the multiply's own fields, each its own parameter
+pub fn lower_fmul_imm(
+    rd: u32,
+    ra: u32,
+    pg: u32,
+    pg_not: u64,
+    imm: u32,
+    fmz: u64,
+    rnd: u64,
+    sat: u64,
+    scale: u64,
+    neg: u64,
+) -> Result<u64, Refused> {
+    if scale != 4 {
+        return Err(Refused(format!(
+            "the exponent scale member {scale} has no native sm_61 word (the corpus carries noscale only)"
+        )));
+    }
+    let fmz = fmz61(fmz).ok_or_else(|| Refused("the fmz value 3 is no member of either enum".into()))?;
+    if imm20_exact(imm) {
+        // Imm_FMUL: base of `FMUL R0, R2, 0.5` = 0x3868003f00070200 with its fields cleared.
+        Ok(0x3868_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (pg_not << 19)
+            | imm20(imm)
+            | (rnd << 39)
+            | (fmz << 44)
+            | (sat << 50)
+            | (neg << 48))
+    } else {
+        if rnd != 0 {
+            return Err(Refused(
+                "the float multiplies with a rounding modifier the FMUL32I form has no field for".into(),
+            ));
+        }
+        if neg != 0 {
+            return Err(Refused(
+                "the negated source has no FMUL32I word (the FORMAT names no negate on Ra)".into(),
+            ));
+        }
+        // FMUL32I: base of `FMUL32I R6, R2, 0.63661977` = 0x1e03f22f98370206.
+        Ok(0x1e00_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (pg_not << 19)
+            | (imm as u64) << 20
+            | (fmz << 53)
+            | (sat << 55))
+    }
+}
+
+/// The immediate float multiply-add. The Maxwell Imm_FFMA is `FFMA Rd, Ra, uImm, Rc`: the
+/// immediate is the SECOND source, the register the third - the Turing ffma__RRI_RRI
+/// (Ra, Rb, imm third) maps Rb into Rc, the ffma__RIR_RIR (Ra, imm second, Rc) maps as it
+/// stands. `imm_first` says the source's immediate is `imm` either way. An immediate the
+/// 20-bit form carries exactly takes Imm_FFMA (with Round1, SAT, the fmz swap and the two
+/// negate bits: nAB [48] carries Ra's negate, Rc@negate [49] the third source's). Anything
+/// else takes the two-word MOV32I + register-FFMA sequence - the register form carries every
+/// modifier natively (`FFMA.RM R10, R4, R7, R2` = 0x598801000077040a, fma_rd361), so nothing
+/// refuses here beyond the immediate's own length (32 bits is all the source can name).
+/// The register form's negate folding is the nAB function: the XOR of the two source
+/// negates, the truth table PSignFFMA names.
+#[allow(clippy::too_many_arguments)] // the multiply-add's own fields, each its own parameter
+pub fn lower_ffma_imm(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    pg: u32,
+    pg_not: u64,
+    imm: u32,
+    fmz: u64,
+    rnd: u64,
+    sat: u64,
+    ra_neg: u64,
+    rc_neg: u64,
+    temp: u32,
+) -> Vec<u64> {
+    let fmz = fmz61(fmz).unwrap_or(0);
+    if imm20_exact(imm) {
+        // Imm_FFMA: base of `FFMA R6, R2, 0.5, R4` = 0x3280023f00070200.
+        let word = 0x3280_0000_0000_0000u64
+            | rd as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (pg_not << 19)
+            | imm20(imm)
+            | (rb as u64) << 39
+            | (ra_neg << 48)
+            | (rc_neg << 49)
+            | (sat << 50)
+            | (rnd << 51)
+            | (fmz << 53);
+        return vec![word];
+    }
+    // MOV32I (lower_mov32i) of the float's own bits, then the register FFMA: the sequence
+    // reads the exact value back, so every rounding, saturation and negate modifier the
+    // register form carries is the source's own.
+    let mov = lower_mov32i(temp, pg, imm);
+    let ffma = 0x5980_0000_0000_0000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | (temp as u64) << 20
+        | (rb as u64) << 39
+        | (ra_neg << 48)
+        | (rc_neg << 49)
+        | (sat << 50)
+        | (rnd << 51)
+        | (fmz << 53);
+    vec![mov, ffma]
+}
+
+/// The immediate double multiply-add (`DFMA Rd, Ra, Rb, F64Imm` and `DFMA Rd, F64Imm, Rc` in
+/// the Turing's two orders; the immediate rides `imm`, the register sources `ra` and `rc`).
+/// The Maxwell Imm_DFMA is `DFMA Rd, Ra, uImm, Rc` - the immediate the second source, the
+/// register the third (the anchor `DFMA R4, R2, 1, R4` = 0x3670023ff0070204 against the
+/// corpus word `DFMA R4, R2, R2, 1`: the register second source moves into Rc). The Turing
+/// F64Imm field carries the double's HIGH word - its low word is the encoding's own zero -
+/// and the Maxwell uImm the high word's top 20: an immediate whose high word's low 12 bits
+/// are not zero cannot be carried, and the family has no 32-bit-immediate class (no DFMA32I
+/// in the descriptions): it refuses. The rounding moves (Round1 [50..51]), the negates ride
+/// nAB [48] and Rc@negate [49].
+#[allow(clippy::too_many_arguments)]
+pub fn lower_dfma_imm(
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    pg: u32,
+    pg_not: u64,
+    imm: u32,
+    rnd: u64,
+    ra_neg: u64,
+    rc_neg: u64,
+) -> Result<u64, Refused> {
+    if !imm20_exact(imm) {
+        return Err(Refused(
+            "the double immediate's high word does not fit the 20-bit form (the low 12 bits are not zero, and the family has no wider immediate class)".into(),
+        ));
+    }
+    // Imm_DFMA: base of `DFMA R4, R2, 1, R4` = 0x3670023ff0070204.
+    Ok(0x3670_0000_0000_0000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | imm20(imm)
+        | (rc as u64) << 39
+        | (ra_neg << 48)
+        | (rc_neg << 49)
+        | (rnd << 50))
+}
+
+/// The immediate double multiply (`DMUL Rd, Ra, F64Imm`, the Turing dmul__RsIR_RI: the
+/// immediate is the second source on both sides - the anchor `DMUL R6, R2,
+/// 2.2250738585072013831e-308` = 0x3880000010070206). Imm_DMUL only, the same 20-bit
+/// immediate as Imm_DFMA: outside it the pair refuses (no wider class).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_dmul_imm(rd: u32, ra: u32, pg: u32, pg_not: u64, imm: u32, rnd: u64, neg: u64) -> Result<u64, Refused> {
+    if !imm20_exact(imm) {
+        return Err(Refused(
+            "the double immediate's high word does not fit the 20-bit form (the low 12 bits are not zero, and the family has no wider immediate class)".into(),
+        ));
+    }
+    // Imm_DMUL: base of `DMUL R6, R2, 2.2250738585072014e-308` = 0x3880000010070206.
+    Ok(0x3880_0000_0000_0000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | imm20(imm)
+        | (rnd << 39)
+        | (neg << 48))
+}
+
+/// The immediate double compare (`DSETP.GTU.AND P0, PT, |R4|, +INF , PT`, the Turing
+/// dsetp__RRsI_RI). The Maxwell Imm_DSETP carries the same frame the ISETP one does (Pd the
+/// write, nPd the inverse write the native words leave at PT, Pa the trailing predicate,
+/// bopopt the boolean op) with Test for the compare, the source modifiers (Ra@absolute
+/// [7], Ra@negate [43], the immediate's UnaryNeg [6] and UnaryAbs [44] - the source's
+/// immediate carries its sign in its own bits, so UnaryNeg/UnaryAbs take 0) and the same
+/// 20-bit immediate (the anchor `DSETP.GT.AND P0, PT, R2, +INF , PT` = 0x368403fff0070207).
+/// The compare moves raw: the Turing DSETP_FCMP and the Maxwell Test number the members
+/// alike (GT 4, GTU 12 - the FSETP rules' fcomp->Test move is the same family), the
+/// boolean op with them (AND 0 both).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_dsetp_imm(
+    pd: u32,
+    npd: u32,
+    pg: u32,
+    pg_not: u64,
+    ra: u32,
+    imm: u32,
+    test: u64,
+    bop: u64,
+    pa: u32,
+    pa_not: u64,
+    abs_: u64,
+    neg: u64,
+) -> Result<u64, Refused> {
+    if !imm20_exact(imm) {
+        return Err(Refused(
+            "the double immediate's high word does not fit the 20-bit form (the low 12 bits are not zero, and the family has no wider immediate class)".into(),
+        ));
+    }
+    if neg != 0 {
+        return Err(Refused(
+            "the negated immediate compare has no native sm_61 word (the corpus carries the sign in the immediate's own bits)".into(),
+        ));
+    }
+    // Imm_DSETP: base of `DSETP.GT.AND P0, PT, R2, +INF, PT` = 0x368403fff0070207.
+    Ok(0x3680_0000_0000_0000u64
+        | (npd as u64) & 7
+        | ((pd as u64) & 7) << 3
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | imm20(imm)
+        | ((pa as u64) & 7) << 39
+        | (pa_not << 42)
+        | (abs_ << 7)
+        | (bop << 45)
+        | (test << 48))
+}
+
+/// The float select with an immediate second source (`FSEL Rd, Ra, F32Imm, !Pp`, the Turing
+/// fsel__RIR_RIR). The Maxwell SEL has no immediate class that carries a float (Imm_SEL's
+/// immediate is a 20-bit SIGNED INTEGER) - the constant goes into a register first
+/// (MOV32I, the literal move), the source's negate becomes a register XOR with the sign
+/// bit (`LOP32I.XOR RZ.CC, R5, 0x20c49ba5` is the native LOP32I.XOR shape, k_basic.sm61
+/// 0x250; the truth table of the XOR is 0x96), and the select is the register form
+/// (`SEL R7, R7, R5, P0` = 0x5ca0000000570707, the native anchor). Ra's absolute modifier
+/// refuses: the SEL names none and no anchor word carries it.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_fsel_imm(
+    rd: u32,
+    ra: u32,
+    pg: u32,
+    pg_not: u64,
+    imm: u32,
+    pa: u32,
+    pa_not: u64,
+    neg: u64,
+    abs_: u64,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if abs_ != 0 {
+        return Err(Refused(
+            "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
+        ));
+    }
+    // the select, and what feeds it: the immediate's register, and - when the source's
+    // register negate is set - that register XORed with the sign bit (the IEEE negate:
+    // the Turing modifier flips the sign bit alone, the XOR with 0x80000000 does the same
+    // for every value including the NaN payloads).
+    let mut words = vec![lower_mov32i(temp, pg, imm)];
+    let mut ra = ra;
+    if neg != 0 {
+        let lop = lower_lop32i(temp, ra, 255, pg, 0x8000_0000, 0x96)?;
+        words.push(lop);
+        ra = temp;
+    }
+    let sel = assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not);
+    words.push(sel);
+    Ok(words)
+}
+
+/// The register-register float select (`FSEL Rd, Ra, -Rb, !Pp`, the Turing fsel__RRR_RRR):
+/// the same sequence without the constant's move (the negate of the second source becomes
+/// the sign-bit XOR; the anchor `SEL R7, R7, R5, P0` = 0x5ca0000000570707).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_fsel_reg(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    pg: u32,
+    pg_not: u64,
+    pa: u32,
+    pa_not: u64,
+    neg: u64,
+    rb_abs: u64,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if rb_abs != 0 {
+        return Err(Refused(
+            "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
+        ));
+    }
+    let mut words = Vec::new();
+    let mut rb = rb;
+    if neg != 0 {
+        let lop = lower_lop32i(temp, rb, 255, pg, 0x8000_0000, 0x96)?;
+        words.push(lop);
+        rb = temp;
+    }
+    let sel = assemble_sel(rd, ra, rb, pg, pg_not, pa, pa_not);
+    words.push(sel);
+    Ok(words)
+}
+
+/// The integer select with an immediate second source (`SEL R6, RZ, 0x83000000, P0`, the
+/// Turing sel__RuIR_RIR). Imm_SEL's immediate is a 20-bit signed integer - the corpus's own
+/// 0x83000000 is wider, and no native sm_61 word of the class exists in the anchors to pin
+/// its opcode by - so the constant goes through the register form: the MOV32I of the value,
+/// then the SEL register anchor shape.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_sel_imm(rd: u32, ra: u32, pg: u32, pg_not: u64, imm: u32, pa: u32, pa_not: u64, temp: u32) -> Vec<u64> {
+    let mut words = vec![lower_mov32i(temp, pg, imm)];
+    words.push(assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not));
+    words
+}
+
+/// The Maxwell SEL register form (`SEL R7, R7, R5, P0` = 0x5ca0000000570707), the guard and
+/// the selected predicate. The inverted selection (`!Pa`) is written by swapping the two
+/// sources instead - `!P ? X : Y` is `P ? Y : X` - so the word carries the anchor's own
+/// shape (no native sm_61 word with the SEL's predicate inversion exists in the anchors,
+/// and the GPU rejected the direct bit).
+#[allow(clippy::too_many_arguments)]
+fn assemble_sel(rd: u32, ra: u32, rb: u32, pg: u32, pg_not: u64, pa: u32, pa_not: u64) -> u64 {
+    let (ra, rb) = if pa_not != 0 { (rb, ra) } else { (ra, rb) };
+    0x5ca0_0000_0000_0000u64
+        | rd as u64
+        | (ra as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | (rb as u64) << 20
+        | ((pa as u64) & 7) << 39
+}
+
+/// The Maxwell CALL (`CAL `(...)`, the native k_basic.sm61 mathk word
+/// 0xe260000037800040: INC 1, the offset the finish pass relocates). The corpus's calls are
+/// unconditional (Pg PT): a guarded one refuses - the CAL's encoding of the guard is not in
+/// the descriptions' operand rows, and no anchor word carries one. The offset field is left
+/// as it comes: the finish pass recomputes it from the item's target.
+pub fn lower_cal(pg: u32, pg_not: u64) -> Result<u64, Refused> {
+    if pg != 7 || pg_not != 0 {
+        return Err(Refused(
+            "the guarded call has no native sm_61 word (the corpus's calls are unconditional)".into(),
+        ));
+    }
+    // `CAL `($__internal_1_$__cuda_sm20_sqrt_rn_f32_slowpath)` = 0xe260000037800040, INC 1.
+    Ok(0xe260_0000_0000_0040u64)
+}
+
+/// The Maxwell RET (`RET` = 0xe32000000007000f, `@!P0 RET` = 0xe32000000008000f, the native
+/// k_basic.sm61 words). The Turing ret__REL's return-address register and offset drop: the
+/// Maxwell RET reads the call stack the ABI's CALL laid down (the native pairing after the
+/// same CALL.REL + MOV protocol), the address is the fixup's own business. The corpus's
+/// return is the outermost one (depth 1, no decrement); anything else refuses - the
+/// multi-level return's encoding has no anchor here.
+pub fn lower_ret(pg: u32, pg_not: u64, depth: u64, addr: u64) -> Result<u64, Refused> {
+    if depth != 1 || addr != 0 {
+        return Err(Refused(format!(
+            "the return at call-stack depth {depth} (addr flag {addr}) has no native sm_61 word (the corpus returns are the outermost, NODEC)"
+        )));
+    }
+    // `RET` = 0xe32000000007000f; the low nibble 0xf is the always-form of the CCTest.
+    Ok(0xe320_0000_0000_000fu64 | (((pg as u64) & 7) << 16) | (pg_not << 19))
+}
+
+/// The register float multiply with the modifiers the pre-computed rule drops (`FMUL.FTZ
+/// R5, |R2|, R9`, the Turing fmul__RRR_RR word at mathk 0x920). The Maxwell FMUL names no
+/// absolute modifier on Ra, so the absolute value is taken by the FADD the native pairing
+/// itself uses for a `fabsf` operand (`FADD R4, |R2|, -RZ` = 0x5c5860000ff70204, mathk61
+/// 0x698: the absolute bit at [46], the negated RZ addend at [45]); the multiply then reads
+/// the copy. The FTZ rides the FMUL (`FMUL.FTZ R7, R6, R4` = 0x5c68100000470607, mathk61
+/// 0x750), the rounding and the saturation the FMUL's own fields carry (Round1 [39..40],
+/// SAT [50], the scale as in lower_fmul_imm). A negated source refuses: the Maxwell FMUL's
+/// negate is the nAB function of TWO sources and the rules pin it to absent - no anchor of
+/// a negated FMUL word exists here.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_fmul_mod(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    pg: u32,
+    pg_not: u64,
+    fmz: u64,
+    rnd: u64,
+    sat: u64,
+    scale: u64,
+    abs_: u64,
+    neg: u64,
+    temp: u32,
+) -> Result<Vec<u64>, Refused> {
+    if scale != 4 {
+        return Err(Refused(format!(
+            "the exponent scale member {scale} has no native sm_61 word (the corpus carries noscale only)"
+        )));
+    }
+    let fmz = fmz61(fmz).ok_or_else(|| Refused("the fmz value 3 is no member of either enum".into()))?;
+    if neg != 0 {
+        return Err(Refused(
+            "the negated register multiply has no anchor of its own (the rule pins the negates to absent)".into(),
+        ));
+    }
+    let fmul = 0x5c68_0000_0000_0000u64
+        | rd as u64
+        | (temp as u64) << 8
+        | (((pg as u64) & 7) << 16)
+        | (pg_not << 19)
+        | (rb as u64) << 20
+        | (rnd << 39)
+        | (fmz << 44)
+        | (sat << 50);
+    if abs_ != 0 {
+        // FADD Rt, |Ra|, -RZ: the absolute bit [46], RZ at [20..27], its negate at [45]
+        // (the anchor 0x5c5860000ff70204; the addend -0.0 leaves every value its own bits,
+        // +0 + -0 = +0 included, so the copy is the absolute value bit for bit).
+        let fadd = 0x5c58_0000_0000_0000u64
+            | temp as u64
+            | (ra as u64) << 8
+            | (((pg as u64) & 7) << 16)
+            | (pg_not << 19)
+            | (255u64) << 20
+            | (1 << 45)
+            | (1 << 46);
+        Ok(vec![fadd, fmul])
+    } else {
+        // no absolute: the multiply reads the source directly (the FMUL.FTZ anchor shape).
+        Ok(vec![
+            0x5c68_0000_0000_0000u64
+                | rd as u64
+                | (ra as u64) << 8
+                | (((pg as u64) & 7) << 16)
+                | (pg_not << 19)
+                | (rb as u64) << 20
+                | (rnd << 39)
+                | (fmz << 44)
+                | (sat << 50),
+        ])
+    }
+}
+
 // ---- The Turing predicate-carry chains ----
 //
 // Turing carries a carry in a predicate: a producer writes it (Pu: `IADD3 R4, P0, R0,

@@ -232,7 +232,14 @@ pub(super) fn translate_function(
             combined.extend(backs);
             new_items = combined;
         }
-        if let Some((rel_fid, scale)) = find_relative(d, 75) {
+        // The Pascal return (`ret__REL`, lowered to the registerless Maxwell RET): the
+        // source's Ra_offset names where the Turing return lands, but the Maxwell RET reads
+        // the call stack the ABI's CALL laid down - the return-address machinery fixes that
+        // address at the call - so the record is no branch of this target and takes no
+        // relocation (the sm_70 RET carries the offset field; the sm_61 one has none, and
+        // the branch pass would refuse the item for having nowhere to write it).
+        let is_pascal_ret = target_sm == 61 && d.name == "ret__REL";
+        if !is_pascal_ret && let Some((rel_fid, scale)) = find_relative(d, 75) {
             let v = field::signed(rel_fid, d.word);
             let target = 16 * i as i64 + 16 + v * scale as i64;
             if target % 16 != 0 || target < 0 || target > 16 * fd.src.len() as i64 {
