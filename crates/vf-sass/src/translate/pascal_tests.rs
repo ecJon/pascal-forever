@@ -1848,8 +1848,25 @@ fn the_scaled_shared_accesses_lower_to_the_shift_and_the_access() {
 fn the_mufu_words_carry_the_function_selection_the_native_has() {
     let result = pascal(&patched_mathk());
     assert!(refusal(&result, "mathk").is_none());
-    // EX2: the native anchor 0x5080000000270807 (Rd=7, Ra=8) with the corpus's registers.
-    let produced = became_one(&result, "mathk", 0x970);
+    // EX2: the native anchor 0x5080000000270807 (Rd=7, Ra=8) with the corpus's registers -
+    // and since the mathk4 round the RRO.EX2 partner rides in front of it (the lone
+    // MUFU.EX2 word converted garbage on the GP104; lower_mufu_ex2's comment has the
+    // twins' numbers), so the source word becomes two: the RRO self-form with the source
+    // in Rb and Rd (k_basic.sm61 mathk 0x6d0 = 0x5c90008000b7000b with R11), then the
+    // MUFU word the anchor names.
+    let all = became(&result, "mathk", 0x970);
+    assert_eq!(
+        all.len(),
+        2,
+        "the EX2 at 0x970 became {} words, not the RRO+MUFU pair: {:016x?}",
+        all.len(),
+        all.iter().map(|w| w.1).collect::<Vec<_>>()
+    );
+    let (rro, produced) = (all[0].1, all[1].1);
+    assert_eq!(decode(rro).name, "RRO", "0x{rro:016x}");
+    assert_eq!(field(rro, "RROOp"), 1, "the RRO's function selection is EX2");
+    assert_eq!(field(rro, "Rb"), 7, "the source register");
+    assert_eq!(field(rro, "Rd"), 7, "the RRO's own Rd holds the source (the self-form)");
     assert_eq!(decode(produced).name, "MUFU", "0x{produced:016x}");
     assert_eq!(field(produced, "Rd"), 7);
     assert_eq!(field(produced, "Ra"), 7, "the source register");

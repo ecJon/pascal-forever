@@ -124,6 +124,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     if ctx.target_sm == 61 {
         // the mufu splitting: the hint operand drops, the single-source MUFU stands
         if d.mnemonic == "MUFU" {
+            // the EX2 is the two-word native pairing (RRO.EX2 in front; a lone MUFU.EX2
+            // converts garbage on the GP104 - the whole expf came out as bare powers of
+            // two, lower_mufu_ex2's comment has the twins' numbers)
+            if d.op_or_name("mufuop", 0) == 2 {
+                let (rro, w) = super::pascal::lower_mufu_ex2(d)?;
+                return Ok(vec![
+                    Item::new(rro as u128, i, "mufu->RRO+EX2", true),
+                    Item::new(w as u128, i, "mufu->RRO+EX2", true),
+                ]);
+            }
             let base = vf_tables::pascal::SM61_ASM_TEMPLATES
                 .iter()
                 .find(|t| t.0 == "MUFU")
@@ -1251,13 +1261,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
-        // The float round-to-integral (the powf's FRND): the native roundf sequence -
-        // the sign/0.5 OR, the FADD.RZ, the truncation (lower_frnd's anchors). The
-        // modifiers the corpus words carry 0 of refuse.
+        // The float round-to-integral (the powf's FRND): the native powf's own
+        // F2F.F32.F32.ROUND word (lower_frnd's anchor). The modifiers the corpus words
+        // carry 0 of refuse.
         if name == "frnd__f32_R" {
             if d.op_or(OP_RB_AT_NEGATE, 0) != 0 || ((d.word >> 62) & 1) != 0 {
                 return Err(Refused(format!(
-                    "{} at 0x{:x} carries modifiers the sequence does not take",
+                    "{} at 0x{:x} carries modifiers the lowering does not take",
                     d.name,
                     16 * i
                 )));
@@ -1267,12 +1277,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             if src == 255 {
                 return Err(Refused(format!("{} at 0x{:x} rounds RZ", d.name, 16 * i)));
             }
-            let temp = ctx.pool(1)?;
-            let words = super::pascal::lower_frnd(rd, src, temp, d.op_or(OP_PG, 7));
-            return Ok(words
-                .into_iter()
-                .map(|word| Item::new(word as u128, i, "frnd->roundf seq", true))
-                .collect());
+            let word = super::pascal::lower_frnd(rd, src, d.op_or(OP_PG, 7));
+            return Ok(vec![Item::new(word as u128, i, "frnd->F2F.ROUND", true)]);
         }
         // The uniform-addressed memory ops (the `*_uniform__RaRZ` classes - the new
         // corpus's codegen addresses the constant window through a uniform register):

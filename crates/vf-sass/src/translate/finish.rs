@@ -301,7 +301,35 @@ fn control_u61(d: &Decoded) -> Option<u32> {
         "MEMBAR" => 21,
         "S2R" => 17,
         "SHFL" => 31,
-        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" => 17,
+        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" => 17,
+        // MUFU: 29, the code the native EX2 pairing and the RCP anchor carry in the
+        // layout the emitter produces (`t_expf` of the twin ladder: MUFU.EX2 u=29 with
+        // its FMUL consumer in the next slot; `mufu61` MUFU.RCP u=29). With the floor's
+        // 17 the expf through the layer came out as the bare 2^k scale times the
+        // consumer's stale register (exp(-1) = 0.25 = 2^-2 * 1.0 with 1.0 = x*x still
+        // in the destination; exp(-4) = 0.0625 = 2^-6 * 4): the same early read the
+        // sweep caught on the conversions.
+        "MUFU" => 29,
+        // RRO: 18, the code both native EX2 pairings carry (`k_basic.sm61` mathk 0x6d0,
+        // the t_expf twin's own native 0x108; the class is the EX2's range-reduction
+        // partner, see lower_mufu_ex2 in pascal.rs).
+        "RRO" => 18,
+        // The conversions: 29, not 17. The GTX 1070 said why (the mathk4 source-twin walk,
+        // a ladder of sm_61/sm_75 twin kernels approaching the mathk expression stepwise):
+        // the layer's same-block FMUL32I -> F2I -> I2F run with the floor's 17 on both
+        // conversions converted wrong - the I2F read the register while the F2I's write was
+        // still landing (the values came out as the float's bits seen as an integer, and
+        // INT_MIN for -0.0), deterministically over six runs, and the element counts of the
+        // translated sinf moved 1988/1996 between runs where the write raced farther. With
+        // the end code 29 the identical instruction words convert right (6/6 runs), and so
+        // do 2 and 22; 17 breaks the pair for every value of the consumer's own code but 0.
+        // The natives never place a consumer this tight behind a 17-ended conversion either:
+        // the F2I -> I2F pair of one function sits in different blocks there
+        // (`k_basic.sm61` mathk 0xb0 u=17, the I2F in the next block at 0xc8 u=29), and the
+        // same-block native conversions carry 29 (`t_q` of the twin ladder: F2I u=29, I2F
+        // u=29; `rnd61` F2F.F32.F32.TRUNC u=29; `mufu61` MUFU.RCP u=29). 29 is anchored for
+        // the family and the only code of the sweep the anchors carry in this layout.
+        "F2F" | "F2I" | "I2F" | "I2I" => 29,
         _ => return None,
     })
 }
@@ -649,9 +677,22 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         }
 
         // Time passes: what future readers still owe of each stall-floor writer
-        // shrinks by u; a new write supersedes the old value.
+        // shrinks by the item's stall; a new write supersedes the old value. The
+        // end-of-group codes (u >= 16) pay nothing: the code's number is not a cycle
+        // count (the t_q sweep of the source-twin round: the F2I group's code 17 broke
+        // the conversion where 29 fixed it, same words - the codes time differently,
+        // and by how much is unestablished), and counting them as cycles believed
+        // more time had passed than the hardware gives. The GP104 answered exactly
+        // that with mathk's powf-skip compare: the FADD of |x|+1 and the FSETP that
+        // reads it are separated by an SSY-ended run, the debt was gone by decay, the
+        // compare read the register the FADD had not written yet - and only the
+        // inputs whose stale value happened to compare equal to the immediate (the
+        // x = +-1 elements, whose stale r*z is exactly 1.0) showed it, as powf
+        // contributing its skipped-path 1.0.
         for entry in pending.iter_mut() {
-            entry.1 -= u as i32;
+            if u < 16 {
+                entry.1 -= u as i32;
+            }
         }
         pending.retain(|(regs, left, _, _)| *left > 0 && !regs.iter().any(|r| writes.contains(r)));
         if write_board.is_none() && !writes.is_empty() {
@@ -1415,7 +1456,7 @@ mod emit61_tests {
         let classified =
             |name: &str| reads_reg61(name) || reads_pred61(name) || writes_reg61(name) || writes_pred61(name);
         // names of these letters that are fields, not registers or predicates
-        let ignored: &[&str] = &["Predicate@PT", "PO", "PNWord", "Round1", "RedOp", "POP"];
+        let ignored: &[&str] = &["Predicate@PT", "PO", "PNWord", "Round1", "RedOp", "POP", "RROOp"];
         let mut seen: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
         for corpus in [CORPUS_135, CORPUS_129] {
             let result = translate61(corpus);
@@ -1466,6 +1507,101 @@ mod emit61_tests {
             "Ra@invert",
         ] {
             assert!(seen.contains_key(name), "the corpus never produced the operand {name}");
+        }
+    }
+
+    /// Every conversion of the translated mathk ends its group with 29, the code the
+    /// natives carry for the family in the layout the emitter produces (the comment at
+    /// control_u61 has the GTX 1070 sweep: the floor's 17 made the F2I -> I2F pairs
+    /// convert wrong - the consumer read the register while the write was still
+    /// landing, and the translated sinf's element counts moved 1988/1996 between
+    /// runs). With 29 the identical instruction words convert right.
+    #[test]
+    fn the_conversions_end_their_groups_with_the_native_code() {
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            // the 129 corpus's mathk refuses on the unanchored imad_wide register form
+            // (its own, older story): the tests below are about the translated stream
+            if result.map.as_ref().unwrap().iter().all(|(name, ..)| name != "mathk") {
+                continue;
+            }
+            let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+            let Some(si) = elf.section(".text.mathk") else {
+                panic!("mathk is not translated");
+            };
+            let data = &elf.sections[si].data;
+            let mut dec = Decoder::new(61);
+            let mut checks = 0;
+            for entry in result.map.as_ref().unwrap().iter().filter(|(name, ..)| name == "mathk") {
+                let off = entry.1 as usize;
+                let word = u64::from_le_bytes(data[off..off + 8].try_into().unwrap()) as u128;
+                let Some(d) = dec.decode(word) else { continue };
+                if !matches!(d.mnemonic, "F2I" | "I2F" | "F2F" | "I2I") {
+                    continue;
+                }
+                let block_at = (off / 32) * 32;
+                let ctrl = u64::from_le_bytes(data[block_at..block_at + 8].try_into().unwrap());
+                let (u, _, _, _) = group_of(ctrl, (off % 32) / 8 - 1);
+                assert_eq!(u, 29, "mathk {} at 0x{:x} ends its group with {u}, not 29", d.name, off);
+                checks += 1;
+            }
+            assert!(checks >= 3, "only {checks} conversion words found in mathk");
+        }
+    }
+
+    /// Every EX2 of the translated mathk carries its RRO.EX2 partner in the slot
+    /// right before it with the same source register (lower_mufu_ex2's comment: the
+    /// lone MUFU.EX2 word converted garbage on the GP104, the expf of every input a
+    /// bare power of two, exp(-1) = 2^-2 exactly, exp(0) = 0, exp(-inf) = +inf).
+    #[test]
+    fn the_ex2_carries_its_rro_partner() {
+        for corpus in [CORPUS_135, CORPUS_129] {
+            let result = translate61(corpus);
+            // the 129 corpus's mathk refuses on the unanchored imad_wide register form
+            // (its own, older story): the tests below are about the translated stream
+            if result.map.as_ref().unwrap().iter().all(|(name, ..)| name != "mathk") {
+                continue;
+            }
+            let elf = crate::elf::Elf::parse(&result.bytes).unwrap();
+            let Some(si) = elf.section(".text.mathk") else {
+                panic!("mathk is not translated");
+            };
+            let data = &elf.sections[si].data;
+            let mut dec = Decoder::new(61);
+            let mut ex2s = 0;
+            let offs: Vec<usize> = result
+                .map
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|(name, ..)| name == "mathk")
+                .map(|(_, off, _, _)| *off as usize)
+                .collect();
+            for k in 1..offs.len() {
+                let (prev, at) = (offs[k - 1], offs[k]);
+                if at != prev + 8 {
+                    continue;
+                }
+                let word = u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as u128;
+                let Some(d) = dec.decode(word) else { continue };
+                if d.mnemonic != "MUFU" || (word >> 20) & 0xf != 2 {
+                    // the MufuOp field sits at [20..23] (the sm_61 tables; the EX2 = 2)
+                    continue;
+                }
+                let pword = u64::from_le_bytes(data[prev..prev + 8].try_into().unwrap()) as u128;
+                let Some(pd) = dec.decode(pword) else { continue };
+                assert_eq!(
+                    pd.mnemonic, "RRO",
+                    "the MUFU.EX2 at 0x{at:x} has no RRO.EX2 in the slot before it"
+                );
+                assert_eq!(
+                    (pword >> 20) & 0xff, // the RRO's Rb [20..27]
+                    (word >> 8) & 0xff,   // the MUFU's Ra [8..15]
+                    "the RRO of the EX2 at 0x{at:x} reads another register than the MUFU"
+                );
+                ex2s += 1;
+            }
+            assert!(ex2s >= 1, "no EX2 found in the translated mathk");
         }
     }
 }
