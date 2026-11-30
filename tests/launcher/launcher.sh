@@ -888,9 +888,34 @@ out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 
 if [ "$(printf '%s\n' "$out" | grep -c 'compute capability: 1 6.1')" = 1 ] \
     && printf '%s\n' "$out" | grep -qF "ok    target: sm_61 (Pascal), of the GPU(s) the launcher measured" \
     && printf '%s\n' "$out" | grep -q "a Pascal GPU is there, which this branch targets" \
-    && printf '%s\n' "$out" | grep -q "built for Volta: the kernels of the variants are sm_70 only" \
-    && printf '%s\n' "$out" | grep -q "on a machine whose GPUs are not all Volta it declines and says so" \
+    && printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
+    && printf '%s\n' "$out" | grep -q "their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
+    && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves" \
+    && printf '%s\n' "$out" | grep -q "the hook compiles a kernel's products for sm_80 only on a machine whose GPUs are all Volta and declines elsewhere (it says so at the first kernel); a kernel it does compile rides the layer's translation to the target" \
     && ! printf '%s\n' "$out" | grep -q "^NOTICE no Volta GPU found$"; then
+    pass "$name"
+else
+    fail "$name" "got: $out"
+fi
+
+# On the sm_61 target named by hand (VF_DEVICE_SM=61, the launcher exports it on a Pascal
+# machine), the same two notices: the artifacts serve a V100, whatever the machine's own
+# GPUs would say.
+name="doctor-pascal-explicit"
+out=$(PATH="$smi:$PATH" VF_TRITON_TC=1 VF_DEVICE_SM=61 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+if printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
+    && printf '%s\n' "$out" | grep -q "VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
+    && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves"; then
+    pass "$name"
+else
+    fail "$name" "got: $out"
+fi
+
+# On the V100 target the two lines keep their ok verdicts: the artifacts are the ones it serves.
+name="doctor-volta-ok"
+out=$(env -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
+if printf '%s\n' "$out" | grep -qF "ok    bf16 cuBLAS variants in $arch_ok/forward/bf16tc (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)" \
+    && printf '%s\n' "$out" | grep -q "ok    VF_TRITON_TC=1: a Python started through the launcher has Triton compile its products of these types for sm_80"; then
     pass "$name"
 else
     fail "$name" "got: $out"

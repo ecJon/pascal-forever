@@ -216,13 +216,28 @@ fn adapt(input: &str, output: &str) -> Result<(), String> {
     std::fs::write(output, adapted.image.as_deref().unwrap_or(&bytes)).map_err(|e| format!("{output}: {e}"))
 }
 
-/// The sm_70 cubin for a supported cubin, with what was refused on standard output.
+/// The options the `translate` subcommand runs with: the translator's own environment
+/// (`VF_PAIRS`, `VF_ALIGNED_ROWS`, `VF_BORROW`) and, as the proxy's policy reads it
+/// (`Policy::with_environment`, the same `requested_device_sm`), `VF_DEVICE_SM` - the
+/// translation targets the device the layer runs the program on (61, Pascal) instead of
+/// staying at the stock sm_70 whatever the machine. A value the layer does not take is
+/// ignored here as it is there.
+fn translate_options() -> vf_sass::translate::Options {
+    let mut opts = vf_sass::translate::Options::from_environment();
+    if let Ok(Some(sm)) = vf_adapt::requested_device_sm() {
+        opts.target_sm = sm;
+    }
+    opts
+}
+
+/// The sm_70 cubin for a supported cubin (sm_61 with `VF_DEVICE_SM=61`), with what was
+/// refused on standard output.
 fn translate(input: &str, output: &str, map: Option<&str>, report: Option<&str>) -> Result<(), String> {
     let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
     if !vf_fatbin::is_elf(&bytes) {
         return Err(format!("{input}: not a cubin (ELF file)"));
     }
-    let opts = vf_sass::translate::Options::from_environment();
+    let opts = translate_options();
     let result = vf_sass::translate::translate_with_options(&bytes, map.is_some(), &opts)
         .map_err(|e| format!("{input}: {e}"))?;
     std::fs::write(output, &result.bytes).map_err(|e| format!("{output}: {e}"))?;
