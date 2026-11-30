@@ -33,6 +33,11 @@ pub struct Emitter<'a> {
     pub decls: String,
     temps: u32,
     copies: u32,
+    /// The kernel read a constant bank through a register (`ldc`): the PTX gets a `.global`
+    /// mirror of the bank's bytes, which generic loads reach.
+    pub needs_mirror: bool,
+    /// The mirror to emit is the bank-2 one (else the past-parameters part of bank 0).
+    pub mirror_is_c2: bool,
     /// The namespace of the range being emitted ("" for the kernel's own code).
     pub ns: String,
     /// The label a RET of the current range jumps to, when it is a call's copy.
@@ -59,6 +64,8 @@ impl<'a> Emitter<'a> {
             decls: String::new(),
             temps: 0,
             copies: 0,
+            needs_mirror: false,
+            mirror_is_c2: false,
             ns: String::new(),
             ret_label: None,
             labels: HashSet::new(),
@@ -110,6 +117,29 @@ impl<'a> Emitter<'a> {
     /// A predicate as a source, when it is a register (None for PT).
     pub fn pred(&self, p: u32) -> Option<String> {
         if p >= 7 { None } else { Some(format!("%p{p}")) }
+    }
+
+    /// A uniform predicate as a source (None for UPT).
+    pub fn upred(&self, p: u32) -> Option<String> {
+        if p >= 7 { None } else { Some(format!("%up{p}")) }
+    }
+
+    /// A dynamic read of the module's constant bank 2 (or of bank 0 past its parameters, which
+    /// `mirror_of` names): the `.global` mirror of the bytes at a byte offset, read through the
+    /// generic window. PTX has no dynamic index into `.const`; the mirror is the same bytes.
+    pub fn const_dynamic(&mut self, mirror: &str, ty: &str, index: &str, g: &str) -> Result<String, String> {
+        self.needs_mirror = true;
+        let base = self.temp(Ty::B64);
+        let addr = self.temp(Ty::B64);
+        self.line(&format!("{g}mov.u64 {base}, {mirror};"));
+        self.line(&format!("{g}add.s64 {addr}, {base}, {index};"));
+        let t = if ty == "b64" {
+            self.temp(Ty::B64)
+        } else {
+            self.temp(Ty::B32)
+        };
+        self.line(&format!("{g}ld.global.{ty} {t}, [{addr}];"));
+        Ok(t)
     }
 
     /// The guard of an instruction (`@!%p1 ` etc.), empty when unconditional.
@@ -300,39 +330,33 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Read a 32-bit value from constant bank `bank` at byte offset `off`.
+    /// Read a 32-bit value from constant bank `bank` at byte offset `off`. Bank 0 is the
+    /// system area, the parameters the driver writes (a read that lands inside one of them), and
+    /// everything else — the parameter gaps and the area past them — which the `.nv.constant0`
+    /// image holds: the driver writes only the parameters, so the image is the authority for the
+    /// rest. Bank 2 is the module's constants (`.nv.constant2`). Bank 4 is the device-launch
+    /// state (a device-side launch reads its grid and function pointers there), which the lift
+    /// refuses by function.
     pub fn bank32(&mut self, bank: u32, off: u32) -> Result<String, String> {
         let t = self.temp(Ty::B32);
         match bank {
             0 => {
-                if off >= self.kernel.params_base && off + 4 <= self.kernel.params_base + self.kernel.params_size {
-                    let rel = off - self.kernel.params_base;
-                    let i = self
-                        .kernel
-                        .params
-                        .iter()
-                        .position(|p| rel >= p.offset && rel + 4 <= p.offset + p.size)
-                        .ok_or_else(|| format!("a 4-byte read at c[0x0][0x{off:x}] crosses a parameter's end"))?;
-                    let at = rel - self.kernel.params[i].offset;
-                    self.line(&format!("ld.param.b32 {t}, [p{i}+{at}];"));
-                } else {
-                    let v = match off {
-                        0x0 => "%ntid.x",
-                        0x4 => "%ntid.y",
-                        0x8 => "%ntid.z",
-                        // The stack pointer and the local window base are meaningful only to
-                        // code with local memory, which this lift refuses.
-                        0x20 | 0x28 => {
-                            self.line(&format!("mov.u32 {t}, 0;"));
-                            return Ok(t);
-                        }
-                        _ => {
-                            return Err(format!(
-                                "a read of c[0x0][0x{off:x}], which is neither a parameter nor a system value this lift knows"
-                            ));
-                        }
-                    };
+                if let Some(v) = self.system_value(off) {
                     self.line(&format!("mov.u32 {t}, {v};"));
+                } else if let Some(i) = self.kernel.params.iter().position(|p| {
+                    off >= self.kernel.params_base + p.offset && off + 4 <= self.kernel.params_base + p.offset + p.size
+                }) {
+                    let at = off - self.kernel.params_base - self.kernel.params[i].offset;
+                    self.line(&format!("ld.param.b32 {t}, [p{i}+{at}];"));
+                } else if off >= self.kernel.params_base && off + 4 <= self.kernel.const0.len() as u32 {
+                    let rel = off - self.kernel.params_base;
+                    let name = self.const0_name();
+                    self.line(&format!("ld.const.b32 {t}, [{name} + {rel}];"));
+                } else {
+                    return Err(format!(
+                        "a read of c[0x0][0x{off:x}], which is neither a parameter, a system value this lift knows, nor within the {} bytes of .nv.constant0",
+                        self.kernel.const0.len()
+                    ));
                 }
             }
             2 => {
@@ -345,9 +369,40 @@ impl<'a> Emitter<'a> {
                 let name = self.const2_name();
                 self.line(&format!("ld.const.b32 {t}, [{name} + {off}];"));
             }
-            b => return Err(format!("a read of constant bank {b}, which this lift does not emit")),
+            b => {
+                return Err(format!(
+                    "a read of constant bank {b}, which is the device-launch state or holds nothing this lift emits"
+                ));
+            }
         }
         Ok(t)
+    }
+
+    /// A sub-word read of bank 0 or 2 (1 or 2 bytes at `off`): the containing word of the
+    /// mirror, shifted and masked (ptxas reads `ld.const.u8` the same way).
+    pub fn bank_sub(&mut self, bank: u32, off: u32, size: u32, signed: bool) -> Result<String, String> {
+        let word = self.bank32(bank, off & !3)?;
+        let t = self.temp(Ty::B32);
+        let shift = (off & 3) * 8;
+        let op = if signed { "bfe.s32" } else { "bfe.u32" };
+        self.line(&format!("{op} {t}, {word}, {shift}, {size};"));
+        Ok(t)
+    }
+
+    fn system_value(&self, off: u32) -> Option<&'static str> {
+        match off {
+            0x0 => Some("%ntid.x"),
+            0x4 => Some("%ntid.y"),
+            0x8 => Some("%ntid.z"),
+            // The stack pointer and the local window base are meaningful only to code with
+            // local memory, which this lift refuses elsewhere; here they read as zero.
+            0x20 | 0x28 => Some("0"),
+            _ => None,
+        }
+    }
+
+    pub fn const0_name(&self) -> String {
+        format!("c0_{}", self.kernel.name)
     }
 
     /// Read a 64-bit value from constant bank `bank` at byte offset `off`.
@@ -355,18 +410,31 @@ impl<'a> Emitter<'a> {
         let t = self.temp(Ty::B64);
         match bank {
             0 => {
-                if off >= self.kernel.params_base && off + 8 <= self.kernel.params_base + self.kernel.params_size {
-                    let rel = off - self.kernel.params_base;
-                    let i = self
-                        .kernel
-                        .params
-                        .iter()
-                        .position(|p| rel >= p.offset && rel + 8 <= p.offset + p.size)
-                        .ok_or_else(|| format!("an 8-byte read at c[0x0][0x{off:x}] crosses a parameter's end"))?;
-                    let at = rel - self.kernel.params[i].offset;
+                // As bank32: the system area, a read inside one parameter, and otherwise the
+                // `.nv.constant0` image (the parameter gaps and the area past the parameters).
+                if let Some(v) = self.system_value(off) {
+                    let q = self.temp(Ty::B64);
+                    self.line(&format!("mov.u64 {q}, {v};"));
+                    return Ok(q);
+                }
+                if off >= self.kernel.params_base
+                    && off + 8 <= self.kernel.params_base + self.kernel.params_size
+                    && let Some(i) = self.kernel.params.iter().position(|p| {
+                        off >= self.kernel.params_base + p.offset
+                            && off + 8 <= self.kernel.params_base + p.offset + p.size
+                    })
+                {
+                    let at = off - self.kernel.params_base - self.kernel.params[i].offset;
                     self.line(&format!("ld.param.b64 {t}, [p{i}+{at}];"));
+                } else if off >= self.kernel.params_base && off + 8 <= self.kernel.const0.len() as u32 {
+                    let rel = off - self.kernel.params_base;
+                    let name = self.const0_name();
+                    self.line(&format!("ld.const.b64 {t}, [{name} + {rel}];"));
                 } else {
-                    return Err(format!("a 64-bit read of c[0x0][0x{off:x}], which is not a parameter"));
+                    return Err(format!(
+                        "a 64-bit read of c[0x0][0x{off:x}], which is not a parameter and is not within the {} bytes of .nv.constant0",
+                        self.kernel.const0.len()
+                    ));
                 }
             }
             2 => {
@@ -379,7 +447,11 @@ impl<'a> Emitter<'a> {
                 let name = self.const2_name();
                 self.line(&format!("ld.const.b64 {t}, [{name} + {off}];"));
             }
-            b => return Err(format!("a read of constant bank {b}, which this lift does not emit")),
+            b => {
+                return Err(format!(
+                    "a 64-bit read of constant bank {b}, which is the device-launch state or holds nothing this lift emits"
+                ));
+            }
         }
         Ok(t)
     }
@@ -532,7 +604,93 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     writeln!(out, ".address_size 64").unwrap();
     writeln!(out).unwrap();
 
+    // The module's own variables (`__device__` objects, string literals).
+    for v in &module.globals.vars {
+        if v.init.is_empty() {
+            // Zero-initialized (a NOBITS section) or empty.
+            writeln!(out, ".global .align 1 .b8 {}[{}];", v.name, v.size).unwrap();
+        } else {
+            writeln!(out, ".global .align 1 .b8 {}[{}] = {{", v.name, v.init.len()).unwrap();
+            for (i, chunk) in v.init.chunks(16).enumerate() {
+                let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+                let comma = if (i + 1) * 16 < v.init.len() { "," } else { "" };
+                writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+            }
+            writeln!(out, "}};").unwrap();
+        }
+    }
+    writeln!(out).unwrap();
+
+    // The kernels first (into strings): what they need of the data sections is known only after
+    // they are lifted, and PTX wants the declarations before the code.
+    let mut functions = Vec::new();
+    let mut entries: Vec<String> = Vec::new();
+    let mut mirrors: Vec<(&Kernel, Vec<u8>, bool)> = Vec::new();
     for k in &module.kernels {
+        let end = k.own_end();
+        let mut e = Emitter::new(k);
+        e.active.push((0, end));
+        let lifted = e.emit_range(0, end, String::new(), None);
+        match lifted {
+            Ok(()) => {
+                functions.push(FunctionReport {
+                    name: k.name.clone(),
+                    entry: true,
+                    instructions: e.lifted,
+                    refused: None,
+                });
+                if e.needs_mirror {
+                    let params_end = k.params_base + k.params_size;
+                    let bytes = if e.mirror_is_c2 {
+                        k.const2.clone()
+                    } else if k.const0.len() > params_end as usize {
+                        k.const0[params_end as usize..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    mirrors.push((k, bytes, e.mirror_is_c2));
+                }
+                entries.push(entry_text(k, &e));
+            }
+            Err(why) => {
+                functions.push(FunctionReport {
+                    name: k.name.clone(),
+                    entry: true,
+                    instructions: e.lifted,
+                    refused: Some(why),
+                });
+            }
+        }
+    }
+
+    // The data the kernels asked for, then the static data sections, then the code.
+    for (k, bytes, is_c2) in &mirrors {
+        let name = if *is_c2 {
+            format!("c2g_{}", k.name)
+        } else {
+            format!("c0g_{}", k.name)
+        };
+        writeln!(out, ".global .align 4 .b8 {name}[{}] = {{", bytes.len()).unwrap();
+        for (i, chunk) in bytes.chunks(16).enumerate() {
+            let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+            let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };
+            writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+        }
+        writeln!(out, "}};").unwrap();
+    }
+    for k in &module.kernels {
+        let params_end = k.params_base + k.params_size;
+        if k.const0.len() > params_end as usize {
+            let bytes = &k.const0[params_end as usize..];
+            // The part of bank 0 the driver does not write: the kernel's own constants.
+            writeln!(out, ".const .align 4 .b8 c0_{}[{}] = {{", k.name, bytes.len()).unwrap();
+            for (i, chunk) in bytes.chunks(16).enumerate() {
+                let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+                let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };
+                writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+            }
+            writeln!(out, "}};").unwrap();
+        }
         if !k.const2.is_empty() {
             writeln!(out, ".const .align 4 .b8 c2_{}[{}] = {{", k.name, k.const2.len()).unwrap();
             for (i, chunk) in k.const2.chunks(16).enumerate() {
@@ -547,32 +705,8 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         }
     }
     writeln!(out).unwrap();
-
-    let mut functions = Vec::new();
-    for k in &module.kernels {
-        let end = k.own_end();
-        let mut e = Emitter::new(k);
-        e.active.push((0, end));
-        let lifted = e.emit_range(0, end, String::new(), None);
-        match lifted {
-            Ok(()) => {
-                functions.push(FunctionReport {
-                    name: k.name.clone(),
-                    entry: true,
-                    instructions: e.lifted,
-                    refused: None,
-                });
-                out.push_str(&entry_text(k, &e));
-            }
-            Err(why) => {
-                functions.push(FunctionReport {
-                    name: k.name.clone(),
-                    entry: true,
-                    instructions: e.lifted,
-                    refused: Some(why),
-                });
-            }
-        }
+    for text in entries {
+        out.push_str(&text);
     }
     Ok(LiftResult { ptx: out, functions })
 }

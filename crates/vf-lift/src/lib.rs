@@ -14,6 +14,9 @@ pub mod cubin;
 pub mod emit;
 pub mod insn;
 
+#[cfg(test)]
+mod tests;
+
 use cubin::Module;
 
 /// The PTX the lift writes: `.version` and `.target` as the driver's JIT of the 580 branch takes

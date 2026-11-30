@@ -78,11 +78,54 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("mov__") {
         return mov(e, d);
     }
+    if n.starts_with("umov") {
+        return umov(e, d);
+    }
+    if n.starts_with("yield") {
+        // The scheduler hint of a converged warp: nothing to do.
+        return Ok(());
+    }
     if n.starts_with("s2r_") {
         return s2r(e, d);
     }
     if n.starts_with("imad") {
         return imad(e, d);
+    }
+    if n.starts_with("uimad") {
+        return uimad(e, d);
+    }
+    if n.starts_with("uiadd3") {
+        return uiadd3(e, d);
+    }
+    if n.starts_with("ulea") {
+        return ulea(e, d);
+    }
+    if n.starts_with("usel") {
+        return usel(e, d);
+    }
+    if n.starts_with("imnmx") {
+        return imnmx(e, d);
+    }
+    if n.starts_with("cs2r") {
+        return cs2r(e, d);
+    }
+    if n.starts_with("iabs") {
+        return iabs(e, d);
+    }
+    if n.starts_with("s2ur") {
+        return s2ur(e, d);
+    }
+    if n.starts_with("prmt") {
+        return prmt(e, d);
+    }
+    if n.starts_with("hadd2") {
+        return hadd2(e, d);
+    }
+    if n.starts_with("vote") {
+        return vote(e, d);
+    }
+    if n.starts_with("ldc") {
+        return ldc(e, d);
     }
     if n.starts_with("iadd3") {
         return iadd3(e, d);
@@ -101,6 +144,21 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     }
     if n.starts_with("lop3") {
         return lop3(e, d);
+    }
+    if n.starts_with("ulop3") {
+        return ulop3(e, d);
+    }
+    if n.starts_with("uisetp") {
+        return uisetp(e, d);
+    }
+    if n.starts_with("fmnmx") {
+        return fmnmx(e, d);
+    }
+    if n.starts_with("p2r") {
+        return p2r(e, d);
+    }
+    if n.starts_with("fchk") {
+        return fchk(e, d);
     }
     if n.starts_with("sel") {
         return sel(e, d);
@@ -213,6 +271,41 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
 
 // ---- Data movement ----
 
+/// USEL: the uniform-register select by a uniform predicate.
+fn usel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let a = e.usrc(s(d, "URa", 63));
+    let b = e.usrc(s(d, "URb", 63));
+    let Some(p) = e.upred(s(d, "UPp", 7)) else {
+        let not = s(d, "UPp@not", 0) != 0;
+        let v = if not { b } else { a };
+        e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+        return Ok(());
+    };
+    if s(d, "UPp@not", 0) != 0 {
+        e.line(&format!("{g}selp.b32 %ur{urd}, {b}, {a}, {p};"));
+    } else {
+        e.line(&format!("{g}selp.b32 %ur{urd}, {a}, {b}, {p};"));
+    }
+    Ok(())
+}
+
+/// UMOV: an immediate into a uniform register.
+fn umov(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let v = hex(s(d, "Sb", 0));
+    e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+    Ok(())
+}
+
 /// MOV: `Rd = c[bank][addr]` (`mov__RC`, the address in 4-byte units), `Rd = imm` (`mov__RI`),
 /// `Rd = Rb` (`mov__RR`).
 fn mov(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
@@ -224,6 +317,15 @@ fn mov(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         hex(s(d, "Sb", 0))
     } else if d.name.starts_with("mov__RR") {
         e.src(s(d, "Rb", 255))
+    } else if d.name.starts_with("mov__RU") {
+        let ur = s(d, "URb", 63);
+        if ur >= 63 {
+            "0".to_string()
+        } else {
+            let t = e.temp(Ty::B32);
+            e.line(&format!("mov.b32 {t}, %ur{ur};"));
+            t
+        }
     } else {
         return Err(format!("the class {} is not lifted", d.name));
     };
@@ -269,6 +371,7 @@ fn s2r(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 
 enum Src2 {
     Reg(u32),
+    UReg(u32),
     Imm(u32),
     Bank(u32, u32),
 }
@@ -309,6 +412,8 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         "RRsI_RRI" => (Src2::Reg(s(d, "Rb", 255)), Src3::Imm(s(d, "Sc", 0))),
         "RRR_RRR" => (Src2::Reg(s(d, "Rb", 255)), Src3::Reg(s(d, "Rc", 255))),
         "RRU_RRU" => (Src2::Reg(s(d, "Rb", 255)), Src3::UReg(s(d, "URc", 63))),
+        // The mixed shapes: one register of each kind (imad__RUR_RUR).
+        "RUR_RUR" => (Src2::UReg(s(d, "URb", 63)), Src3::Reg(s(d, "Rc", 255))),
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     let cin = if xf {
@@ -326,20 +431,22 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         let a = e.val32(ra, ra_neg, false, &g);
         let b = match f2 {
             Src2::Reg(r) => e.src(r),
+            Src2::UReg(u) => {
+                if u >= 63 {
+                    "0".to_string()
+                } else {
+                    format!("%ur{u}")
+                }
+            }
             Src2::Imm(v) => hex(v),
-            Src2::Bank(..) => return Err(format!("the class {} multiplies by a bank value", d.name)),
+            Src2::Bank(bank, off) => e.bank32(bank, off)?,
         };
         let prod = e.temp(Ty::B64);
         let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
         e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
         let rc = match add {
             Src3::Reg(r) => r,
-            Src3::UReg(u) => {
-                let q = e.temp(Ty::B64);
-                e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
-                // No register-pair read of a uniform pair: refused by the caller's rule below.
-                return Err("an IMAD.HI with a uniform addend pair".into());
-            }
+            Src3::UReg(_) => return Err("an IMAD.HI with a uniform addend pair".into()),
             Src3::Imm(_) | Src3::Bank(..) => {
                 return Err("an IMAD.HI whose addend is not a register pair".into());
             }
@@ -360,9 +467,14 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
         match f2 {
             Src2::Reg(r) => e.line(&format!("{g}{mop} {prod}, {a}, {};", e.src(r))),
+            Src2::UReg(u) => {
+                let b = if u >= 63 { "0".to_string() } else { format!("%ur{u}") };
+                e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
+            }
             Src2::Imm(v) => e.line(&format!("{g}{mop} {prod}, {a}, {v};")),
-            Src2::Bank(..) => {
-                return Err(format!("the class {} multiplies by a bank value", d.name));
+            Src2::Bank(bank, off) => {
+                let b = e.bank32(bank, off)?;
+                e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
             }
         }
         let sum = e.temp(Ty::B64);
@@ -415,6 +527,13 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let a = e.val32(ra, ra_neg, false, &g);
     let b = match f2 {
         Src2::Reg(r) => e.src(r),
+        Src2::UReg(u) => {
+            if u >= 63 {
+                "0".to_string()
+            } else {
+                format!("%ur{u}")
+            }
+        }
         Src2::Imm(v) => hex(v),
         Src2::Bank(bank, off) => e.bank32(bank, off)?,
     };
@@ -478,6 +597,16 @@ fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             e.src(s(d, "Rc", 255)),
             s(d, "Rb@negate", 0) != 0,
             s(d, "Rb@invert", 0) != 0,
+        ),
+        // The mixed shape: the middle operand is a uniform register (iadd3__RUR_RUR).
+        "RUR_RUR" => (
+            {
+                let u = s(d, "URb", 63);
+                if u >= 63 { "0".to_string() } else { format!("%ur{u}") }
+            },
+            e.src(s(d, "Rc", 255)),
+            false,
+            false,
         ),
         "RCR_RCR" => (
             e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
@@ -571,9 +700,23 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let ra_neg = s(d, "Ra@negate", 0) != 0 || s(d, "Ra@invert", 0) != 0;
     let rb = s(d, "Rb", 255);
     let rb_neg = s(d, "Rb@negate", 0) != 0 || s(d, "Rb@invert", 0) != 0;
-    let (bank, rc) = match shape {
-        "RRR_RRR" => (None, s(d, "Rc", 255)),
-        "RCR_RCR" => (Some((s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)), s(d, "Rc", 255)),
+    let (bank, rc, imm) = match shape {
+        "RRR_RRR" => (None, s(d, "Rc", 255), None),
+        "RCR_RCR" => (
+            Some((s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)),
+            s(d, "Rc", 255),
+            None,
+        ),
+        // The immediate forms: the second operand is the immediate (lea_lo has no third
+        // operand; lea_hi takes Rc as the carry-in register of its .X pair).
+        "RuIR_RIR" => {
+            let rc = if has(d, "Rc") && s(d, "Rc", 255) != 255 {
+                s(d, "Rc", 255)
+            } else {
+                255
+            };
+            (None, rc, Some(s(d, "Sb", 0)))
+        }
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     if scale == 0 || scale >= 32 {
@@ -594,9 +737,10 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         let a = e.val32(ra, ra_neg, false, &g);
         e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
     }
-    let b = match bank {
-        Some((bank, off)) => e.bank32(bank, off)?,
-        None => e.val32(rb, rb_neg, false, &g),
+    let b = match (bank, imm) {
+        (Some((bank, off)), _) => e.bank32(bank, off)?,
+        (None, Some(v)) => hex(v),
+        (None, None) => e.val32(rb, rb_neg, false, &g),
     };
     let t = e.temp(Ty::B32);
     let mut sum = e.temp(Ty::B32);
@@ -1090,6 +1234,14 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let c = rc(e, d)?;
             format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
         }
+        (64, "RRsI_RI") if name.starts_with("dadd") => {
+            let c = imm64(d, "Sc");
+            format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
+        }
+        (64, "RRC_RC") if name.starts_with("dadd") => {
+            let b = bank_f(e, d)?;
+            format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {b};")
+        }
         // DMUL.
         (64, "RsIR_RI") => {
             let b = imm64(d, "Sb");
@@ -1277,6 +1429,17 @@ fn uldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let bank = s(d, "Sa_bank", 0);
     let off = s(d, "Sa_addr", 0);
     match s(d, "sz", 4) {
+        0..=3 => {
+            let size = match s(d, "sz", 4) {
+                0 => 1,
+                1 => 1,
+                2 => 2,
+                _ => 2,
+            };
+            let signed = matches!(s(d, "sz", 4), 1 | 3);
+            let v = e.bank_sub(bank, off, size, signed)?;
+            e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+        }
         4 => {
             let v = e.bank32(bank, off)?;
             e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
@@ -1491,14 +1654,16 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.put_float(s(d, "Rd", 255), &r, 64, &g);
         return Ok(());
     }
-    if wide_src {
-        return Err(format!("a 64-bit integer source into f32 ({})", d.name));
-    }
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
     let r = e.temp(Ty::F32);
-    e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {};", e.src(s(d, "Rb", 255))));
+    if wide_src {
+        let q = e.pair(s(d, "Rb", 255));
+        e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {q};"));
+    } else {
+        e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {};", e.src(s(d, "Rb", 255))));
+    }
     e.line(&format!("{g}mov.b32 {dst}, {r};"));
     Ok(())
 }
@@ -1567,6 +1732,17 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             let r = e.temp(Ty::F32);
             e.line(&format!("{g}cvt{rnd}{f}.f32.f64 {r}, {q};"));
             e.line(&format!("{g}mov.b32 {dst}, {r};"));
+            Ok(())
+        }
+        17 => {
+            // F16.F32: the half result in the low half of the destination.
+            let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+                return Ok(());
+            };
+            let h = e.temp(Ty::B16);
+            e.line(&format!("{g}cvt{rnd}{f}.f16.f32 {h}, {};", e.src(s(d, "Rb", 255))));
+            e.line(&format!("{g}mov.b32 {dst}, 0;"));
+            e.line(&format!("{g}cvt.u32.u16 {dst}, {h};"));
             Ok(())
         }
         v => Err(format!("the float conversion form {v}")),
@@ -1640,6 +1816,705 @@ fn fsel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         }
     }
     e.line(&format!("{g}mov.b32 {dst}, {t};"));
+    Ok(())
+}
+
+/// IMNMX: the integer minimum or maximum. The predicate operand chooses: PT takes the minimum,
+/// a set predicate the maximum (with the record's inversion through `@not` handled as the
+/// predicate's own value). Verified against the source twin `t_imnmx` on the 1070.
+fn imnmx(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
+    let a = e.val32(
+        s(d, "Ra", 255),
+        s(d, "Ra@negate", 0) != 0,
+        s(d, "Ra@invert", 0) != 0,
+        &g,
+    );
+    let b = if has(d, "Sb") && !has(d, "Rb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        e.src(s(d, "Rb", 255))
+    };
+    let signed = s(d, "fmt", 0) == 1;
+    let ty = if signed { ".s32" } else { ".u32" };
+    let (mn, mx) = (e.temp(Ty::B32), e.temp(Ty::B32));
+    e.line(&format!("{g}min{ty} {mn}, {a}, {b};"));
+    e.line(&format!("{g}max{ty} {mx}, {a}, {b};"));
+    let Some(dst) = e.dst(rd) else {
+        return Ok(());
+    };
+    let pp = s(d, "Pp", 7);
+    match e.pred(pp) {
+        None => {
+            // PT: the minimum, or the maximum when the record's predicate reads inverted.
+            let v = if s(d, "Pp@not", 0) != 0 { mx } else { mn };
+            e.line(&format!("{g}mov.b32 {dst}, {v};"));
+        }
+        Some(p) => {
+            let p = if s(d, "Pp@not", 0) != 0 {
+                let t = e.temp(Ty::Pred);
+                e.line(&format!("not.pred {t}, {p};"));
+                t
+            } else {
+                p
+            };
+            e.line(&format!("{g}selp.b32 {dst}, {mx}, {mn}, {p};"));
+        }
+    }
+    Ok(())
+}
+
+/// CS2R: the special-register copy. `CS2R Rd, SRZ` (the form the corpus uses) writes a zero, to
+/// one register or the pair; any other special register reads as `s2r` does, 32 bits.
+fn cs2r(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
+    let sz = s(d, "sz", 0);
+    let sr = s(d, "SRa", 0);
+    if sr >= 255 {
+        // SRZ: zeros, to the register or the pair.
+        if sz == 0 {
+            if let Some(dst) = e.dst(rd) {
+                e.line(&format!("{g}mov.b32 {dst}, 0;"));
+            }
+        } else if sz == 1 {
+            if rd < 254 {
+                e.line(&format!("{g}mov.b64 {{%r{rd}, %r{}}}, 0;", rd + 1));
+            }
+        } else {
+            return Err(format!("a CS2R of size {sz}"));
+        }
+        return Ok(());
+    }
+    if sz != 0 {
+        return Err(format!("a CS2R reading a special register at size {sz}"));
+    }
+    let Some(dst) = e.dst(rd) else {
+        return Ok(());
+    };
+    let v = sr_value(sr)?;
+    e.line(&format!("{g}mov.u32 {dst}, {v};"));
+    Ok(())
+}
+
+/// IABS: the absolute value of a 32-bit signed integer (the corpus reads it from a bank).
+fn iabs(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let v = if has(d, "Sb_bank") {
+        e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else {
+        e.src(s(d, "Rb", 255))
+    };
+    let t = e.temp(Ty::B32);
+    e.line(&format!("{g}abs.s32 {t}, {v};"));
+    e.line(&format!("{g}mov.b32 {dst}, {t};"));
+    Ok(())
+}
+
+fn sr_value(sr: u32) -> Result<&'static str, String> {
+    Ok(match sr {
+        0x00 => "%laneid",
+        0x01 | 0x50 => "%clock",
+        0x20 | 0x21 => "%tid.x",
+        0x22 => "%tid.y",
+        0x23 => "%tid.z",
+        0x25 => "%ctaid.x",
+        0x26 => "%ctaid.y",
+        0x27 => "%ctaid.z",
+        0x28 => "%ntid.x",
+        v => return Err(format!("the special register 0x{v:x}")),
+    })
+}
+
+/// S2UR: a special register into a uniform register.
+fn s2ur(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let sr = s(d, "SRa", 0);
+    if sr == 0x51 {
+        // SR_CLOCKHI: the high word of the 64-bit clock.
+        let q = e.temp(Ty::B64);
+        let t = e.temp(Ty::B64);
+        e.line(&format!("mov.u64 {q}, %clock64;"));
+        e.line(&format!("shr.u64 {t}, {q}, 32;"));
+        e.line(&format!("{g}cvt.u32.u64 %ur{urd}, {t};"));
+        return Ok(());
+    }
+    let v = sr_value(sr)?;
+    e.line(&format!("{g}mov.u32 %ur{urd}, {v};"));
+    Ok(())
+}
+
+/// UIMAD: the uniform-register multiply-add (32 bits, no carry forms in the corpus).
+fn uimad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let shape = d.name.rsplit("__").next().unwrap_or("").to_string();
+    if shape == "URsIUR_URIUR" {
+        // The wide uniform form: URd:URd+1 = URa * imm + URc:URc+1 (the carry out to UPu, as the
+        // ordinary wide form computes it).
+        let signed = s(d, "fmt", 0) == 1;
+        let urd = s(d, "URd", 63);
+        if urd >= 62 {
+            return Ok(());
+        }
+        let a = e.usrc(s(d, "URa", 63));
+        let v = hex(s(d, "Sb", 0));
+        let prod = e.temp(Ty::B64);
+        let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
+        e.line(&format!("{g}{mop} {prod}, {a}, {v};"));
+        let u = s(d, "URc", 63);
+        let pair = e.temp(Ty::B64);
+        if u >= 62 {
+            // The pair at the uniform zero registers: the addend is zero.
+            e.line(&format!("{g}mov.u64 {pair}, 0;"));
+        } else {
+            e.line(&format!("{g}mov.b64 {pair}, {{%ur{u}, %ur{}}};", u + 1));
+        }
+        let sum = e.temp(Ty::B64);
+        e.line(&format!("{g}add.u64 {sum}, {prod}, {pair};"));
+        if let Some(pd) = e.upred(s(d, "UPu", 7)) {
+            let c1 = e.temp(Ty::Pred);
+            e.line(&format!("{g}setp.lt.u64 {c1}, {sum}, {prod};"));
+            e.line(&format!("{g}mov.pred {pd}, {c1};"));
+        }
+        e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {sum};", urd + 1));
+        return Ok(());
+    }
+    if shape != "URURUR_URURUR" {
+        return Err(format!("the operand shape {shape} of {}", d.name));
+    }
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let a = e.usrc(s(d, "URa", 63));
+    let b = e.usrc(s(d, "URb", 63));
+    let c = e.usrc(s(d, "URc", 63));
+    let signed = s(d, "fmt", 0) == 1;
+    let prod = e.temp(Ty::B32);
+    let mop = if signed { "mul.lo.s32" } else { "mul.lo.u32" };
+    e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
+    let addop = if signed { "add.s32" } else { "add.u32" };
+    e.line(&format!("{g}{addop} %ur{urd}, {prod}, {c};"));
+    Ok(())
+}
+
+/// UIADD3: the uniform-register three-input add with an immediate (no carry forms in the corpus).
+fn uiadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let a = e.usrc(s(d, "URa", 63));
+    let imm = hex(s(d, "Sb", 0));
+    let c = e.usrc(s(d, "URc", 63));
+    let t = e.temp(Ty::B32);
+    e.line(&format!("{g}add.u32 {t}, {a}, {imm};"));
+    e.line(&format!("{g}add.u32 %ur{urd}, {t}, {c};"));
+    Ok(())
+}
+
+/// ULEA (low): the uniform-register `(URa << scale) + URb`, with the carry out to `UPu`.
+fn ulea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let shape = d.name.rsplit("__").next().unwrap_or("").to_string();
+    if shape == "RuIR_URIUR" && s(d, "sx32", 0) == 1 {
+        // The high word of the sign-extended shift, plus an immediate: (i32)URa >> (32-scale),
+        // + Sb — the `.SX32` reading of the pascal branch's LEA.HI.X.SX32 (the record's own
+        // note: the high word of (sx(Ra) << scale) is Ra shifted right by 32 - scale).
+        let urd = s(d, "URd", 63);
+        if urd >= 63 {
+            return Ok(());
+        }
+        let scale = s(d, "scaleU5", 0);
+        if scale == 0 || scale >= 32 {
+            return Err(format!("a uniform LEA with scale {scale}"));
+        }
+        let a = e.usrc(s(d, "URa", 63));
+        let v = hex(s(d, "Sb", 0));
+        let sh = e.temp(Ty::B32);
+        e.line(&format!("{g}shr.s32 {sh}, {a}, {};", 32 - scale));
+        e.line(&format!("{g}add.u32 %ur{urd}, {sh}, {v};"));
+        return Ok(());
+    }
+    if shape != "URURUR_URURUR" {
+        return Err(format!("the operand shape {shape} of {}", d.name));
+    }
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let scale = s(d, "scaleU5", 0);
+    if scale == 0 || scale >= 32 {
+        return Err(format!("a uniform LEA with scale {scale}"));
+    }
+    let a = e.usrc(s(d, "URa", 63));
+    let b = e.usrc(s(d, "URb", 63));
+    let sh = e.temp(Ty::B32);
+    e.line(&format!("{g}shl.b32 {sh}, {a}, {scale};"));
+    e.line(&format!("{g}add.u32 %ur{urd}, {sh}, {b};"));
+    let pu = s(d, "UPu", 7);
+    if pu != 7 {
+        let Some(pd) = e.upred(pu) else {
+            return Err("a uniform carry-out to UPT".into());
+        };
+        let qa = e.temp(Ty::B64);
+        let qb = e.temp(Ty::B64);
+        let q = e.temp(Ty::B64);
+        let h = e.temp(Ty::B64);
+        e.line(&format!("{g}cvt.u64.u32 {qa}, {sh};"));
+        e.line(&format!("{g}cvt.u64.u32 {qb}, {b};"));
+        e.line(&format!("{g}add.u64 {q}, {qa}, {qb};"));
+        e.line(&format!("{g}shr.u64 {h}, {q}, 32;"));
+        e.line(&format!("{g}setp.ne.u64 {pd}, {h}, 0;"));
+    }
+    Ok(())
+}
+
+/// PRMT: the byte permutation. The generic form (pmode IDX, the mode and selectors in the
+/// immediate) passes through: PTX's `prmt.b32 d, a, b, c` takes the same encoding in its last
+/// operand. The named modes (f4e, rc8, ...) map to PTX's own names.
+fn prmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let a = e.src(s(d, "Ra", 255));
+    let c = e.src(s(d, "Rc", 255));
+    let mode = s(d, "pmode", 0);
+    let suffix = match mode {
+        0 => String::new(),
+        1 => ".f4e".to_string(),
+        2 => ".b4e".to_string(),
+        3 => ".rc8".to_string(),
+        4 => ".ecl".to_string(),
+        5 => ".ecr".to_string(),
+        6 => ".rc16".to_string(),
+        v => return Err(format!("a permutation mode {v}")),
+    };
+    let sel = if mode == 0 { hex(s(d, "Sb", 0)) } else { "0".to_string() };
+    e.line(&format!("{g}prmt.b32{suffix} {dst}, {a}, {c}, {sel};"));
+    Ok(())
+}
+
+/// HADD2: the half2 add, in the F16_V2 output and the F32-widened forms, as HMUL2.
+fn hadd2(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let ofmt = s(d, "ofmt", 0);
+    let ra = s(d, "Ra", 255);
+    let rc = s(d, "Rc", 255);
+    if ofmt == 0 {
+        if s(d, "ftz", 0) != 0 {
+            return Err("a half2 add with flush-to-zero".into());
+        }
+        let sat = if s(d, "sat", 0) != 0 { ".sat" } else { "" };
+        e.line(&format!("{g}add.rn.f16x2{sat} {dst}, {}, {};", e.src(ra), e.src(rc)));
+        return Ok(());
+    }
+    // F32: the selected halves, widened, added in f32 (the corpus uses H0_H0 on both sides).
+    let lane_a = s(d, "iswzA", 0);
+    let lane_b = s(d, "iswzB_as_C", s(d, "iswzB", 0));
+    let widen = |e: &mut Emitter, r: u32, lane: u32| -> Result<String, String> {
+        let f = e.temp(Ty::F32);
+        match lane {
+            0 => {
+                let half = e.temp(Ty::B16);
+                e.line(&format!("{g}cvt.u16.u32 {half}, {};", e.src(r)));
+                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
+            }
+            2 => {
+                // H0_H0: the low half.
+                let half = e.temp(Ty::B16);
+                e.line(&format!("{g}cvt.u16.u32 {half}, {};", e.src(r)));
+                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
+            }
+            3 => {
+                // H1_H1: the high half.
+                let hi = e.temp(Ty::B32);
+                let half = e.temp(Ty::B16);
+                e.line(&format!("{g}shr.b32 {hi}, {}, 16;", e.src(r)));
+                e.line(&format!("{g}cvt.u16.u32 {half}, {hi};"));
+                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
+            }
+            _ => return Err(format!("an HADD2.F32 with the lane {lane}")),
+        }
+        Ok(f)
+    };
+    let fa = widen(e, ra, lane_a)?;
+    let fb = widen(e, rc, lane_b)?;
+    let f = e.temp(Ty::F32);
+    e.line(&format!("{g}add.rn.f32 {f}, {fa}, {fb};"));
+    e.line(&format!("{g}mov.b32 {dst}, {f};"));
+    Ok(())
+}
+
+/// VOTE: the warp-wide reductions. ALL and ANY write the 32-bit result and, when the record
+/// names one, the predicate with the same answer; EQ is the ballot (its predicate is whether
+/// every lane answered the same). The SASS form is the converged-warp vote, which PTX's plain
+/// (pre-sync) vote says.
+fn vote(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let op = s(d, "voteop", 0);
+    let rd = s(d, "Rd", 255);
+    let pp = s(d, "Pp", 7);
+    let input = match e.pred(pp) {
+        None => {
+            let v = s(d, "Pp@not", 0) != 0;
+            let t = e.temp(Ty::Pred);
+            let v = if v { 0 } else { 1 };
+            e.line(&format!("{g}setp.eq.u32 {t}, {v}, 1;"));
+            t
+        }
+        Some(p) => {
+            let p = if s(d, "Pp@not", 0) != 0 {
+                let t = e.temp(Ty::Pred);
+                e.line(&format!("not.pred {t}, {p};"));
+                t
+            } else {
+                p
+            };
+            e.line(&format!("{g}{p};"));
+            p
+        }
+    };
+    match op {
+        0 | 1 => {
+            let kind = if op == 0 { "all" } else { "any" };
+            let r = e.temp(Ty::Pred);
+            e.line(&format!("{g}vote.{kind}.pred {r}, {input};"));
+            if let Some(dst) = e.dst(rd) {
+                e.line(&format!("{g}selp.b32 {dst}, 1, 0, {r};"));
+            }
+            let pu = s(d, "Pu", 7);
+            if pu != 7 {
+                let Some(pd) = e.pred(pu) else {
+                    return Err("a vote predicate write to PT".into());
+                };
+                e.line(&format!("{g}mov.pred {pd}, {r};"));
+            }
+            Ok(())
+        }
+        2 => {
+            let Some(dst) = e.dst(rd) else {
+                return Ok(());
+            };
+            e.line(&format!("{g}vote.ballot.b32 {dst}, {input};"));
+            let pu = s(d, "Pu", 7);
+            if pu != 7 {
+                let Some(pd) = e.pred(pu) else {
+                    return Err("a vote predicate write to PT".into());
+                };
+                let zero = e.temp(Ty::Pred);
+                let all = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.eq.u32 {zero}, {dst}, 0;"));
+                e.line(&format!("{g}setp.eq.u32 {all}, {dst}, 0xffffffff;"));
+                e.line(&format!("{g}or.pred {pd}, {zero}, {all};"));
+            }
+            Ok(())
+        }
+        v => Err(format!("a vote operation {v}")),
+    }
+}
+
+/// LDC: a constant-bank read through a register or at a static offset beyond what the MOV and
+/// IMAD forms carry. Static sub-word and word reads of banks 0 and 2 go through the mirrors;
+/// reads of bank 4 are the device-launch state and refuse (a device-side launch cannot be
+/// reproduced); a dynamic read of bank 0 has no meaning (the parameters are fixed).
+fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
+    let (ty, size) = mem_type(s(d, "sz", 4))?;
+    let signed = matches!(s(d, "sz", 4), 1 | 3);
+    let bank = s(d, "Sa_bank", 0);
+    let off = s(d, "Ra_offset", 0) as i64;
+    let dyn_reg = s(d, "Ra", 255);
+    let Some(dst) = e.dst(rd) else {
+        return Ok(());
+    };
+    if bank == 4 {
+        return Err(
+            "a read of the device-launch state in constant bank 4 (a device-side launch), which the lift does not reproduce"
+                .into(),
+        );
+    }
+    let (value, is64) = if dyn_reg >= 255 {
+        // Static: the mirrors carry it.
+        match size {
+            1 | 2 => {
+                let v = e.bank_sub(bank, off as u32, size, signed)?;
+                (v, false)
+            }
+            4 => (e.bank32(bank, off as u32)?, false),
+            8 => (e.bank64(bank, off as u32)?, true),
+            _ => return Err(format!("a constant load of size {size}")),
+        }
+    } else if bank == 2 {
+        // Dynamic: the global mirror of bank 2, through the generic window.
+        let idx = e.temp(Ty::B64);
+        e.mirror_is_c2 = true;
+        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
+        if off != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
+        }
+        let v = e.const_dynamic("c2g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
+        (v, size == 8)
+    } else if bank == 0 {
+        // Dynamic: the global mirror of the kernel's own constants, past the parameters. The
+        // index reaches the same bytes the LDC reads: the register is the index into the whole
+        // bank 0, so the mirror base is the parameters' end and the address is register + off −
+        // params_end.
+        let params_end = e.kernel.params_base + e.kernel.params_size;
+        let idx = e.temp(Ty::B64);
+        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
+        let shift = off - params_end as i64;
+        if shift != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
+        }
+        e.mirror_is_c2 = false;
+        let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
+        (v, size == 8)
+    } else {
+        return Err(format!(
+            "a register-indexed read of constant bank {bank}, which this lift does not reproduce"
+        ));
+    };
+    if is64 {
+        let q = e.temp(Ty::B64);
+        e.line(&format!("{g}mov.b64 {q}, {value};"));
+        e.put_pair(rd, &q, &g);
+    } else {
+        e.line(&format!("{g}mov.b32 {dst}, {value};"));
+    }
+    Ok(())
+}
+
+/// ULOP3: the uniform-register LOP3, with the predicate destination and input of the same
+/// kind. The truth table passes through, as the ordinary LOP3's does.
+fn ulop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    let upu = s(d, "UPu", 7);
+    let upp = s(d, "UPp", 7);
+    let upp_not = s(d, "UPp@not", 0) != 0;
+    let pop = s(d, "pop", 0);
+    let lut = s(d, "imm8", 0);
+    let a = e.usrc(s(d, "URa", 63));
+    let b = if has(d, "Sb") {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("mov.b32 {t}, {};", hex(s(d, "Sb", 0))));
+        t
+    } else {
+        e.usrc(s(d, "URb", 63))
+    };
+    let c = e.usrc(s(d, "URc", 63));
+    if upu != 7 {
+        let Some(pd) = e.upred(upu) else {
+            return Err("a uniform predicate write to UPT".into());
+        };
+        let res = e.temp(Ty::B32);
+        e.line(&format!("{g}lop3.b32 {res}, {a}, {b}, {c}, {};", hex(lut)));
+        let nz = e.temp(Ty::Pred);
+        e.line(&format!("{g}setp.ne.s32 {nz}, {res}, 0;"));
+        let input = e.upred(upp);
+        match (input, upp_not, pop) {
+            (None, _, 0) => e.line(&format!("{g}mov.pred {pd}, {nz};")),
+            (None, false, 1) => e.line(&format!("{g}mov.pred {pd}, {nz};")),
+            (None, true, 1) => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+            (Some(p), _, 0) => {
+                let p = if upp_not {
+                    let t = e.temp(Ty::Pred);
+                    e.line(&format!("not.pred {t}, {p};"));
+                    t
+                } else {
+                    p
+                };
+                e.line(&format!("{g}or.pred {pd}, {nz}, {p};"));
+            }
+            (Some(p), _, 1) => {
+                let p = if upp_not {
+                    let t = e.temp(Ty::Pred);
+                    e.line(&format!("not.pred {t}, {p};"));
+                    t
+                } else {
+                    p
+                };
+                e.line(&format!("{g}and.pred {pd}, {nz}, {p};"));
+            }
+            (_, _, p) => return Err(format!("a predicate combine mode {p}")),
+        }
+        return Ok(());
+    }
+    if urd >= 63 {
+        return Ok(());
+    }
+    e.line(&format!("{g}lop3.b32 %ur{urd}, {a}, {b}, {c}, {};", hex(lut)));
+    Ok(())
+}
+
+/// UISETP: the uniform-register integer comparison, writing a uniform predicate.
+fn uisetp(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let Some(pd) = e.upred(s(d, "UPu", 7)) else {
+        return Ok(());
+    };
+    let unsigned = s(d, "fmt", 0) == 0;
+    let cmp = icmp_suffix(s(d, "icmp", 0), unsigned)?;
+    let ty = if unsigned { ".u32" } else { ".s32" };
+    let a = e.usrc(s(d, "URa", 63));
+    let b = e.usrc(s(d, "URb", 63));
+    let t = e.temp(Ty::Pred);
+    e.line(&format!("{g}setp{cmp}{ty} {t}, {a}, {b};"));
+    // The boolean combination with the input uniform predicate UPp.
+    let bop = s(d, "bop", 0);
+    let p = s(d, "UPp", 7);
+    let not = s(d, "UPp@not", 0) != 0;
+    let input = e.upred(p);
+    match (input, not) {
+        (None, false) => match bop {
+            0 => e.line(&format!("{g}mov.pred {pd}, {t};")),
+            1 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 1;")),
+            2 => e.line(&format!("{g}not.pred {pd}, {t};")),
+            b => return Err(format!("a boolean operation {b}")),
+        },
+        (None, true) => match bop {
+            0 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+            1 | 2 => e.line(&format!("{g}mov.pred {pd}, {t};")),
+            b => return Err(format!("a boolean operation {b}")),
+        },
+        (Some(pr), _) => {
+            let pr = if not {
+                let t2 = e.temp(Ty::Pred);
+                e.line(&format!("not.pred {t2}, {pr};"));
+                t2
+            } else {
+                pr
+            };
+            match bop {
+                0 => e.line(&format!("{g}and.pred {pd}, {t}, {pr};")),
+                1 => e.line(&format!("{g}or.pred {pd}, {t}, {pr};")),
+                2 => e.line(&format!("{g}xor.pred {pd}, {t}, {pr};")),
+                b => return Err(format!("a boolean operation {b}")),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// FMNMX: the float minimum or maximum with an immediate second operand; the predicate chooses
+/// the maximum, as IMNMX's does.
+fn fmnmx(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
+    let f = ftz(d)?;
+    let a = e.fsrc(
+        s(d, "Ra", 255),
+        s(d, "Ra@absolute", 0) != 0,
+        s(d, "Ra@negate", 0) != 0,
+        32,
+        &g,
+    )?;
+    let b = if has(d, "Sb") {
+        let bits = s(d, "Sb", 0);
+        let bits = if s(d, "Sb@negate", 0) != 0 {
+            bits ^ 0x8000_0000
+        } else {
+            bits
+        };
+        hexf32(bits)
+    } else {
+        e.fsrc(s(d, "Rb", 255), false, s(d, "Rb@negate", 0) != 0, 32, &g)?
+    };
+    let (mn, mx) = (e.temp(Ty::F32), e.temp(Ty::F32));
+    e.line(&format!("{g}min.f32{f} {mn}, {a}, {b};"));
+    e.line(&format!("{g}max.f32{f} {mx}, {a}, {b};"));
+    let Some(dst) = e.dst(rd) else {
+        return Ok(());
+    };
+    let pp = s(d, "Pp", 7);
+    match e.pred(pp) {
+        None => {
+            let v = if s(d, "Pp@not", 0) != 0 { mx } else { mn };
+            e.line(&format!("{g}mov.b32 {dst}, {v};"));
+        }
+        Some(p) => {
+            let p = if s(d, "Pp@not", 0) != 0 {
+                let t = e.temp(Ty::Pred);
+                e.line(&format!("not.pred {t}, {p};"));
+                t
+            } else {
+                p
+            };
+            e.line(&format!("{g}selp.b32 {dst}, {mx}, {mn}, {p};"));
+        }
+    }
+    Ok(())
+}
+
+/// P2R: the predicates packed into a register. `Rd = (Ra & ~mask) | (bits of Pr at the mask's
+/// positions)`, the mask in the immediate (one bit per predicate, PT's bit reads 1).
+fn p2r(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let mask = s(d, "Sb", 0) & 0xff;
+    let src = e.src(s(d, "Ra", 255));
+    // Start from Ra with the mask's bits cleared.
+    let cleared = e.temp(Ty::B32);
+    e.line(&format!(
+        "{g}lop3.b32 {cleared}, {src}, {}, 0, 0x2a;",
+        hex(!mask & 0xff)
+    ));
+    // Each selected predicate's bit.
+    let mut acc = cleared;
+    for bit in 0..7 {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let Some(p) = e.pred(bit as u32) else {
+            continue;
+        };
+        let one = e.temp(Ty::B32);
+        e.line(&format!("{g}selp.b32 {one}, 1, 0, {p};"));
+        let shifted = e.temp(Ty::B32);
+        e.line(&format!("{g}shl.b32 {shifted}, {one}, {bit};"));
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}or.b32 {t}, {acc}, {shifted};"));
+        acc = t;
+    }
+    if mask & 0x80 != 0 {
+        // PT reads 1.
+        let one = e.temp(Ty::B32);
+        e.line(&format!("{g}mov.b32 {one}, {};", hex(1 << 7)));
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}or.b32 {t}, {acc}, {one};"));
+        acc = t;
+    }
+    e.line(&format!("{g}mov.b32 {dst}, {acc};"));
+    Ok(())
+}
+
+/// FCHK: the division range check of the compiler's fast path. The lift forces the predicate to
+/// "out of range", so the division always takes the accurate slow path — the same choice safe
+/// mode makes where an approximation cannot be reproduced, and a correct one (the slow path is
+/// the IEEE-correct sequence the code carries).
+fn fchk(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(pd) = e.pred(s(d, "Pu", 7)) else {
+        return Ok(());
+    };
+    e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;"));
     Ok(())
 }
 

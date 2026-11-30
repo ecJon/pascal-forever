@@ -773,9 +773,7 @@ fn made_of(what: &str, outcome: &Outcome) -> Option<String> {
             Some(format!("{source} retargeted by the layer{tensor}"))
         }
         Outcome::Translated { from_sm, .. } => Some(format!("machine code for sm_{from_sm} translated by the layer")),
-        Outcome::Lifted { from_sm, .. } => {
-            Some(format!("machine code for sm_{from_sm} lifted to PTX by the layer"))
-        }
+        Outcome::Lifted { from_sm, .. } => Some(format!("machine code for sm_{from_sm} lifted to PTX by the layer")),
         _ => None,
     }
 }
@@ -1178,9 +1176,7 @@ fn finish(
     let over_budget = matches!(adapted.outcome, Outcome::Translated { over_budget: true, .. });
     let origin = match &adapted.outcome {
         Outcome::Retargeted { .. } => Some(kernels::Origin::PtxRewritten),
-        Outcome::Translated { .. } | Outcome::Lifted { .. } => {
-            Some(kernels::Origin::MachineCodeTranslated)
-        }
+        Outcome::Translated { .. } | Outcome::Lifted { .. } => Some(kernels::Origin::MachineCodeTranslated),
         _ => None,
     };
     let how = made_of(what, &adapted.outcome);

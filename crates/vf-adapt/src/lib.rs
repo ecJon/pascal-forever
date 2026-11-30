@@ -581,10 +581,7 @@ impl Policy {
             Translate::Sass => turned_off.push("VF_TRANSLATE=sass"),
             Translate::Never | Translate::WithoutPtx => {}
         }
-        if matches!(
-            self.translate,
-            Translate::First | Translate::Force | Translate::Sass
-        ) {
+        if matches!(self.translate, Translate::First | Translate::Force | Translate::Sass) {
             self.translate = Translate::WithoutPtx;
         }
         if self.pairs {
@@ -766,9 +763,7 @@ impl Policy {
     /// itself; a kernel it cannot lift is refused (`218`), not translated by the other route,
     /// whose result is not validated to run right (`docs/pascal-plan.md`, G1).
     fn lifts(&self, sm: u32) -> bool {
-        self.device_sm == 61
-            && sm == 75
-            && matches!(self.translate, Translate::WithoutPtx | Translate::First)
+        self.device_sm == 61 && sm == 75 && matches!(self.translate, Translate::WithoutPtx | Translate::First)
     }
 
     /// Lift a cubin's machine code to PTX for the device's compiler. `None` when the route does
@@ -930,30 +925,30 @@ impl Policy {
                     return adapted;
                 }
                 match self.translate_cubin(cubin, sm) {
-                Ok(translation)
-                    if sm == 75
-                        && self.translate == Translate::WithoutPtx
-                        && translation.all_entries_refused(cubin)
-                        && let Some(recovered) = embedded_ptx(cubin, sm)
-                            .map(|(text, _)| self.adapt_ptx(&text))
-                            .filter(Adapted::complete_ptx) =>
-                {
-                    recovered
-                }
-                Ok(translation) => Adapted {
-                    outcome: Outcome::Translated {
-                        entries: 1,
-                        from_sm: sm,
-                        functions: translation.functions,
-                        refused: translation.refused,
-                        emulated: translation.emulated,
-                        over_budget: translation.over_budget,
-                        stubs: translation.stubs,
-                        paired: translation.paired,
+                    Ok(translation)
+                        if sm == 75
+                            && self.translate == Translate::WithoutPtx
+                            && translation.all_entries_refused(cubin)
+                            && let Some(recovered) = embedded_ptx(cubin, sm)
+                                .map(|(text, _)| self.adapt_ptx(&text))
+                                .filter(Adapted::complete_ptx) =>
+                    {
+                        recovered
+                    }
+                    Ok(translation) => Adapted {
+                        outcome: Outcome::Translated {
+                            entries: 1,
+                            from_sm: sm,
+                            functions: translation.functions,
+                            refused: translation.refused,
+                            emulated: translation.emulated,
+                            over_budget: translation.over_budget,
+                            stubs: translation.stubs,
+                            paired: translation.paired,
+                        },
+                        image: Some(translation.cubin),
                     },
-                    image: Some(translation.cubin),
-                },
-                Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
+                    Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
                 }
             }
             Some(sm) if self.retargetable(sm) => embedded_ptx(cubin, sm)
