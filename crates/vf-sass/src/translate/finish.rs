@@ -373,10 +373,12 @@ fn stall_floor61(d: &Decoded) -> u32 {
         // group of 0xb0 carrying u 11), SHL->STG u=2 - the family maximum 11. The
         // shared-memory strides the translation inserts (`lower_shared_scaled`: the
         // temp SHL, then the access on it) produce exactly this pair in every
-        // __shared__ kernel; at the earlier everything-else floor of 6 the store
-        // read its address register before the shift's write landed and addressed
-        // the shared window with garbage (the G1 round's block_sum: sync 700/716,
-        // nondeterministic with the garbage's low bits).
+        // __shared__ kernel. The floor was raised from 6 for block_sum's sync 700/716,
+        // which was the IMAD word's doing and not the shift's (the blk54 round): on
+        // the native stream, only the stall changed, the pair came out right in 100
+        // launches of 100 at 1 (and an ISCADD three slots before the LDS that reads
+        // it needs the stalls between to sum to 4: 0 of 100 at 3). 11 stays what the
+        // native carries; it costs waiting and nothing else.
         11
     } else if m.starts_with("XMAD") {
         // The XMAD family's merge forms (`XMAD.MRG`, `XMAD.PSL.CBCC`: the wide
@@ -388,9 +390,11 @@ fn stall_floor61(d: &Decoded) -> u32 {
         // u15 experiment, DECISIONS-413), and mathk's identical prologue chain made
         // the element count jitter 1994/1996/1996 across runs (the mathk3 round's
         // three runs of the same cubin) once its value faults were fixed - the stale
-        // read the floor allows is a race, not a constant. 15 is the largest stall
-        // the encoding stores; a floor only ever adds waiting, so the anchored
-        // XMAD->XMAD 6 is covered.
+        // read the floor allows is a race, not a constant. (block_sum's share of that
+        // evidence is void since the blk54 round: its fault was the IMAD word's, and
+        // every bisection that moved its stalls raced that word; mathk's jitter stands
+        // on its own.) 15 is the largest stall the encoding stores; a floor only ever
+        // adds waiting, so the anchored XMAD->XMAD 6 is covered.
         15
     } else {
         6
