@@ -659,3 +659,28 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 **最强理论(未证实)**:原生 nvcc 乘链每条 XMAD 带**组边界端码**(u=17 WAIT1_BOOST、MRG u=19 WAIT3_BOOST,wide_imm61 锚实测),翻译链用普通 stall;XMAD.PSL.CBCC(carry-blind)与相邻共享装载的 MIO 排队时序在翻译调度下违反 GP104 发射模型 → 乘链低位结果被后续改写(LDG 处 R2=随进程变化 garbage,非 x.lo+4i)。
 
 **与 emitsc 的 u≥16 下溢汇聚**:blk 的修复尝试(设端码 u=17/19/20/22)全部失败——而 emitsc 发现 finish 的 `15 - prepared[j].u` 对 u≥16 家族码**下溢**:设了端码但 pending 计算坏掉,探针注定无效。**组边界端码的正确支持(数学卡 2 的 ③)+ 原生全控制词装配(lower_imad_wide 链按 wide_imm61 锚)**是收敛的修复路径,由 mathk2 轮接力。
+
+### block_sum 重定位轮(wt/blksum2):站点 A 已灭,站点 B 原位幸存;~50 个 GPU 实验把词级/控制级/ELF 级修复全部证伪——诊断入档,无盲修(拒绝对)
+
+**新流确认(mathk2 之后)**:常量宽乘已是原生强度削减对(SHL i,2 = 0x3848000000280202 @!P0 / SHR i,30 signed,0x0090),blk 的站点 A(XMAD.PSL.CBCC 链)不再发射;block_sum 经层仍 700(129/135 语料,1x32 每次,确定性;135 适配图 .text 在 0x2c80,129 在 0x2800)。difftab 对 native 只剩 REG 行 + EXPECTED_RESIDUALS 已记录的未锚词(IMAD[5a]、Const_IADD、LEA_LO_REG、Imm_SHL)。
+
+**单词 NOP 扫描(135,51 词 × 6;129 全 69 槽 × 6)**:唯二 clean = 循环头 ISETP P1=(t>=w)(135@0x130)与伙伴装载 LDS R5,[R2] @!P1(135@0x168)——**blk 的站点 B 原位幸存,坐标平移**。129 另有一行 clean:nop@0x120 = **块 0x120 的控制字整词清零**(扫描脚本把控制字也当槽清了)——由此揭开本轮真正的新事实(下)。
+
+**词级审计**:LDS2 词 = 原生锚词逐字节同形(仅 Ra/Rd 号不同,difftab REG 行);ISETP 同;控制组字段同形。LDS2 的装载地址经寄存器捕获(MOV R19,R2 替换 LDS2 后经 STG 读回)实测 = 4(t=0 最后一轮,w=1)——**地址值正确且在界内(1024 字节窗)**。
+
+**证伪矩阵(每行 ≥4-12 次重复,clean/fault 计数;探针在 /tmp/blk2-work/)**:
+1. **控制词字段**(LDS1 组 0x140g1 / LDS2 组 0x160g0 / FADD 组):u(17→0/20/22)、wsb(5→0/1/7)、wait(0x20→0/1)、reuse(0→1/2/3/7)单改与全改,含**完整 native 拟态**(u=20/22、wsb=7/0、wait=1)→ 全 fault。
+2. **强制值试验**(0x128→MOV32I 定值,0x138→MOV R2,R3):[0] 恒 clean;[1]/[4]/[8]/[16] 经 Ra=R2 → 716(4/8/16 是对齐的!716=错位地址,说明 HW 读到的不是这些值)。
+3. **寄存器号扫描**(同值 4、同 MOV 写者、只改 Ra):Ra∈{1,2,3,4,5,6,9,10..13,16..21} → 全 fault;**Ra=7 → 12/12 clean(值 4/8/16 三组)**;Ra=8 的 clean 行被值 0 混淆(SHL 在 LDS2 前重写 R8)。
+4. **写者类别**:**MOV 类(0x5c98)写后 LDS 读到新值;LEA(0x5bd7)/SHL(0x3848)/ISCADD(0x5c18)写后读到旧值**——旧值 = x 链的全局指针(→700)或强制小值(→716)。M-a(MOV R2,R0→0)clean、W1(MOV R2,R3=4)716、M-d(R3=IMAD 输出)716/700 混合、T1(SHL 写 R2)700、F2(ISCADD 原生配形写 R0+LDS[R0])700。
+5. **原生形态移植**:F2 = native block_sum61 自己的循环配形(ISCADD R0,(R4<<2)+R5;LDS [R0])按译流寄存器重植 → 仍 fault。
+6. **位置**:LDS1↔LDS2 交换、SHR↔LDS2 交换、三版重排(含按词原组重配的控制字)→ 全 fault。
+7. **记分牌水暖**(LEA wsb=1 + LDS2 wait=0x02,及双装载全水暖)→ fault。**u=0 扫描**:块 0x120 三组的 u=0 全 clean 但**值错**(good=0/8)——u=0 只是让 LDS2 早 ~20 拍发出、读到陈旧但小的值,不是修复;任何非零 stall(1..15)与全部家族码(17..31)在**任何**组都 fault。
+8. **模块级**:ELF 节表与 .nv.info 属性对 native 等价(attr 0x1c 值差 40,record 在案);cuFuncGetAttribute 经层 = 21 regs / 1024 shared(与 native 一致);插入 32 字节块(S2R R2,SR_CTAID.X 影子写,分支 sImm +32 修正,Elf 重排)→ fault。
+9. **提交律**(MOV R9,R2 于 LDS1 槽 + LDS2 [R9])→ fault:连 MOV 类写也未让 LDS2 读到。
+
+**唯一经验律(不完整)**:LDS2 clean ⇔ 地址寄存器 = **R7**(源核缩放形 [R7.X4] 的基址寄存器;值 4/8/16 ×12 全 clean)或值 = 0,或立即数形式。LDS1(经缩放降低的临时 R8)在全部配置下从不 fault。**所有 clean 配置的值全错(good=0)——该核经层从未产出正确和,与 blk 的"偶发 sync 0 错值"吻合:伙伴装载读到的是其地址寄存器的一路陈旧值。**
+
+**推论(未证实)**:GP104 对译流中这条 LDS 的地址操作数读取,既不是寄存器文件现状,也不受记分牌水暖控制;MOV 类(0x5c98)写可见、0x5b/0x38/0x5c18 类 ALU 写不可见、LDG 的地址捕获与数据到达播种它、S2R 结果是否播种未定(n=7 clean 与 S2R 播种假说吻合但与 MOV 刷新矛盾)——**没有任何单一机制同时解释 n=7 clean、M-a clean、FULL 700、W1 716、重排-v3 fault**。词级修复(改词/改控制/改位)对它无效。
+
+**下一轮入口(按性价比排序)**:(a) 拿真实 fault 地址:sudo dmesg 的 Xid 报告(本机无免密 sudo)或 cuda-gdb(toolkits 无);(b) **最小独立探针核**(AGENTS.md 的"小测试"):用 12.9 nvcc 原生构建"多写者类 + 变距离 LDS"的核,在 1070 上画 HW 的地址可见性规则表——原生若不 fault,则逐字 diff 原生控制词与译流控制词在**同形词**上的差异(此前只对过词、控制只对过单块);(c) 若证实"早采值",修法 = LDS 地址寄存器的早采值播种(什么词能播种 = (b) 的表),fail-first 测试钉该词形。
