@@ -1463,11 +1463,10 @@ fn the_uniform_move_lowers_to_the_zero_mov32i() {
 /// sibling rule carries the word and the address slot (field 2, bits [8-15] - the anchor
 /// `LDG.E R3, [R2]` = 0xeed4200000070203 names Ra there) is overwritten with the uniform
 /// register's home. Native anchor of the same source load: ldgc61 0x0048 `LDG.E.CI R2, [R2]`
-/// = 0xeed4a00000070202 (`__ldg`, LoadCacheOp 2 = .CI). The produced word carries
-/// LoadCacheOp 3 (.CV) where the native says .CI - the rule rides the Turing sco (3, the SYS
-/// scope) raw into the Maxwell LoadCacheOp, and CV=3 happens to be a legal member. The
-/// values read are the same (a modifier of caching, not of addressing); the difference is
-/// named here so the pairing is on record.
+/// = 0xeed4a00000070202 (`__ldg`, LoadCacheOp 2 = .CI) - and the produced word now carries
+/// it (the interceptor names the .CI for the read-only-cache loads; the plain loads take
+/// the no-cache-op default the plain pairings show, the SCO scope having no Maxwell
+/// counterpart at all - the raw ride used to land the scope on .CV, a collision).
 #[test]
 fn the_uniform_load_takes_the_sibling_rule_and_the_home_register() {
     let result = pascal(&patched_mathk());
@@ -1481,20 +1480,16 @@ fn the_uniform_load_takes_the_sibling_rule_and_the_home_register() {
     let home = field(produced, "Ra");
     assert_ne!(home, 0, "the address fell to R0");
     assert_ne!(home, 255);
-    // against the native anchor: everything but the registers and the cache op equal.
+    // against the native anchor: everything but the registers equal, the .CI included.
     same_but_masked(
         produced,
         0xeed4a00000070202,
-        &[
-            ("Rd", field(produced, "Rd"), 2),
-            ("Ra", home, 2),
-            ("LoadCacheOp", field(produced, "LoadCacheOp"), 2),
-        ],
+        &[("Rd", field(produced, "Rd"), 2), ("Ra", home, 2), ("LoadCacheOp", 2, 2)],
     );
     assert_eq!(
         field(produced, "LoadCacheOp"),
-        3,
-        "the Turing sco rides raw (.CV where the native __ldg says .CI)"
+        2,
+        "the native __ldg pairing's .CI (the raw SCO ride used to read .CV)"
     );
 }
 
@@ -2044,4 +2039,120 @@ fn the_ftz_absolute_fmul_takes_the_fadd_and_fmul() {
     assert_eq!(decode(fmul_anchor).name, "FMUL", "the mathk61 FTZ anchor");
     assert_eq!(field(fmul_anchor, "FMZ"), 1);
     same_but(fmul, fmul_anchor, &[("Rd", 5, 7), ("Ra", temp, 6), ("Rb", 9, 4)]);
+}
+
+/// The constant index multiply lowers the way the native pairing does. The corpus's
+/// `MOV R5, 0x4` (saxpy 0x60, an unconditional immediate move) feeds two
+/// `IMAD.WIDE R?, R4, R5, c[0x0][0x1??]` words (0x70/0x80): with the multiplier's value a
+/// known power of two, the native sm_61 builds of the same indexing run two shift words -
+/// the low word `SHL i, k` and the high word `SHR i, 32-k`, arithmetic for the signed fmt
+/// (widx461, built from `(long)i * 4` and `(long long)i * 4`: widx4s 0x68/0x70
+/// `SHL R2, R0, 0x2` = 0x3848000000270002 and `SHR R3, R0, 0x1e` = 0x3829000001e70003,
+/// widx4 0x0090 `SHR R0, R4, 0x1e` = 0x3829000001e70400; unsigned `SHR.U32 R3, R0, 0x1e`
+/// = 0x3828000001e70003, the IsSigned bit clear; a non-power-of-two constant keeps the
+/// full chain - widx3). The lowering used to run the whole 32x32 chain here, whose sign
+/// word shifts by 31 - the difftab's SUSPICIOUS 31/30 against the native's high word in
+/// saxpy, block_sum and warp_sum alike. The high word of (i*4) is i >> 30 for every i,
+/// which the GPU runs below 2^30 cannot see.
+#[test]
+fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
+    let result = pascal(CORPUS_135);
+    assert!(refusal(&result, "saxpy").is_none());
+    for (at, dest, hi_dest, fold_lo, fold_hi) in [
+        (0x70usize, 2u64, 3u64, 82u64, 83u64), // x: c[0x148], c[0x14c]
+        (0x80, 4, 5, 84, 85),                  // y: c[0x150], c[0x154]
+    ] {
+        let got = became(&result, "saxpy", at);
+        assert_eq!(
+            got.len(),
+            4,
+            "SHL + SHR + the two pointer fold words at 0x{at:x}: {got:#018x?}"
+        );
+        // widx4s 0x68 `SHL R2, R0, 0x2` = 0x3848000000270002 with this word's registers.
+        assert_eq!(
+            got[0].1,
+            0x3848000000000000 | dest | (4 << 8) | (7 << 16) | (2 << 20),
+            "the low word is SHL dest, Ra, 0x2: 0x{:016x}",
+            got[0].1
+        );
+        // widx4s 0x70 `SHR R3, R0, 0x1e` = 0x3829000001e70003 - 30, the arithmetic bit set.
+        assert_eq!(
+            got[1].1,
+            0x3829000001e70000 | hi_dest | (4 << 8) | (7 << 16),
+            "the high word is SHR dest+1, Ra, 0x1e (arithmetic): 0x{:016x}",
+            got[1].1
+        );
+        // the pointer folds, the same words the chain path emitted (u64add61 shapes)
+        assert_eq!((got[2].1 >> 20) & 0x7ffff, fold_lo, "the fold's bank word");
+        assert_eq!((got[3].1 >> 20) & 0x7ffff, fold_hi, "the second fold's bank word");
+    }
+    // block_sum's move and wide run under the very guard `@!P0` (0x60/0x70): the fold
+    // takes the guarded move (the same guard as its consumer - wherever the wide runs the
+    // move has run, and nothing sits between them), the words carry the guard.
+    assert!(refusal(&result, "block_sum").is_none());
+    let got = became(&result, "block_sum", 0x70);
+    assert_eq!(got.len(), 4, "the guarded wide's shift pair and folds: {got:#018x?}");
+    assert_eq!(
+        got[0].1, 0x3848000000280202,
+        "SHL R2, R2, 0x2 under @!P0 (Pg 0, the inversion kept)"
+    );
+    assert_eq!(
+        got[1].1, 0x3829000001e80203,
+        "SHR R3, R2, 0x1e under @!P0, the high word arithmetic"
+    );
+    // warp_sum and histo lower the same shape (each one wide through a MOV R?, 0x4).
+    for kernel in ["warp_sum", "histo"] {
+        assert!(refusal(&result, kernel).is_none(), "{kernel} refuses");
+    }
+    let got = became(&result, "histo", 0x70);
+    assert_eq!(
+        got.len(),
+        4,
+        "histo's wide is the shift pair and folds too: {got:#018x?}"
+    );
+    assert_eq!(got[1].1, 0x3829000001e70203, "SHR R3, R2, 0x1e (the high word)");
+    // The pair's own semantics at and beyond 2^30, where the GPU runs' small n says
+    // nothing: hi32(i * 4) = i >>a 30 for every i, the words above compute exactly that.
+    for i in [
+        0x3fffffffu32,
+        0x40000000,
+        0x40000001,
+        0x7ffffffe,
+        0x7fffffff,
+        0x80000000,
+        0xfffffffe,
+        0xffffffff,
+    ] {
+        let lo = i.wrapping_shl(2);
+        let hi = ((i as i32) >> 30) as u32;
+        let prod = (i as i32 as i64).wrapping_mul(4) as u64;
+        assert_eq!(
+            (u64::from(hi) << 32) | u64::from(lo),
+            prod,
+            "the shift pair's 64-bit value at i = 0x{i:08x}"
+        );
+    }
+    // The tracker itself: saxpy's value from both wides, and the refusals - the wide's
+    // own destination pair is no constant, and warp_sum's wide reads its move directly.
+    let src = sources(CORPUS_135, "saxpy");
+    assert_eq!(src[6].name, "mov__RI");
+    assert_eq!(super::pascal::const_value_of(&src, 7, 5, 7, 0), Some(4));
+    assert_eq!(super::pascal::const_value_of(&src, 8, 5, 7, 0), Some(4));
+    assert_eq!(
+        super::pascal::const_value_of(&src, 7, 2, 7, 0),
+        None,
+        "R2 is the wide's own dest"
+    );
+    let bs = sources(CORPUS_135, "block_sum");
+    assert_eq!(bs[6].name, "mov__RI");
+    assert_eq!(
+        super::pascal::const_value_of(&bs, 7, 3, 0, 1),
+        Some(4),
+        "the guarded move passes under the identical guard"
+    );
+    assert_eq!(
+        super::pascal::const_value_of(&bs, 7, 3, 7, 0),
+        None,
+        "a consumer under another guard reads no constant of a guarded move"
+    );
 }

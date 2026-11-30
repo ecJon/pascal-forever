@@ -291,9 +291,11 @@ fn the_wide_fold_writes_and_reads_the_flag_only_as_the_turing_word_does() {
 }
 
 /// The const-bank wide multiply-add (`IMAD.WIDE R2, R2, R3, c[0x0][0x160]`, the address
-/// arithmetic of every kernel of the corpus) lowers to the XMAD chain plus the const-bank
-/// fold: the earlier sm_61 rule produced ONE 32-bit Maxwell IMAD (nvdisasm:
-/// `IMAD.U32.U32`, one destination) - the high word of the product was never computed and
+/// arithmetic of every kernel of the corpus) computes both words of the address: the
+/// constant power-of-two multiplier lowers to the native shift pair (the widx461 anchors,
+/// `the_constant_wide_multiply_lowers_to_the_native_shift_pair`) plus the const-bank
+/// fold - the earlier sm_61 rule produced ONE 32-bit Maxwell IMAD (nvdisasm:
+/// `IMAD.U32.U32`, one destination), the high word of the product was never computed and
 /// the address was wrong in its upper half.
 #[test]
 fn the_const_bank_wide_multiply_add_computes_both_words() {
@@ -313,14 +315,23 @@ fn the_const_bank_wide_multiply_add_computes_both_words() {
         .filter(|(fun, _, o, _)| fun == "histo" && *o == 0x70)
         .collect();
     rows.sort_by_key(|r| r.1);
-    // the signed chain of 13 words (histo's wide multiply-add carries the signed fmt;
-    // the unsigned chain is 8 words) plus the two const-bank fold words
-    assert_eq!(rows.len(), 15, "the XMAD chain plus the const-bank fold");
+    // the shift pair (histo's multiplier is the constant 4 in R3, written by the MOV
+    // before) plus the two const-bank fold words
+    assert_eq!(rows.len(), 4, "the shift pair plus the const-bank fold");
     let word =
         |r: &(String, u64, u64, String)| u64::from_le_bytes(data[r.1 as usize..r.1 as usize + 8].try_into().unwrap());
+    let shl = word(rows[0]);
+    let shr = word(rows[1]);
     let cc = word(rows[rows.len() - 2]);
     let x = word(rows[rows.len() - 1]);
     let mut d61 = Decoder::new(61);
+    assert_eq!(d61.decode(shl as u128).unwrap().name, "Imm_SHL");
+    assert_eq!(d61.decode(shr as u128).unwrap().name, "Imm_SHR");
+    // the widx4s anchor pair with histo's own registers (dest R2, index R2, guard PT):
+    // `SHL R2, R0, 0x2` = 0x3848000000270002, `SHR R3, R0, 0x1e` = 0x3829000001e70003 -
+    // the high word shifts by 30, where the old chain's sign word shifted by 31
+    assert_eq!(shl, 0x3848000000270202, "the low word SHL i, 2");
+    assert_eq!(shr, 0x3829000001e70203, "the high word SHR i, 30, arithmetic");
     assert_eq!(d61.decode(cc as u128).unwrap().name, "Const_IADD");
     assert_eq!(d61.decode(x as u128).unwrap().name, "Const_IADD");
     assert_eq!((cc >> 47) & 1, 1, "the low fold writes the carry");
@@ -794,4 +805,115 @@ fn the_sm61_const_words_read_the_maxwell_parameter_area() {
         u128::from_le_bytes(data[row.1 as usize..row.1 as usize + 16].try_into().unwrap())
     };
     assert_eq!(out, src, "the sm_70 word rides as it was");
+}
+
+/// The saxpy FFMA keeps the const bank in the multiply. The corpus word
+/// `FFMA R7, R2, c[0x0][0x160], R7` (ffma__RCR_RCR: the class name's C says the bank is the
+/// B source) must produce the Maxwell Const_FFMA form - `Ra * c[bank] + Rc`, the native
+/// launch-verify anchor `FFMA R0, R4, c[0x0][0x140], R6` = 0x4980030005070400 (k_basic.sm61
+/// saxpy 0xb8; this word is it with the corpus's own registers) - the bank in
+/// ConstBankAddress2, the register addend at [39..46]. The rule table paired the class with
+/// Const1_FFMA, whose opcode 163 nvdisasm reads as `Ra * Rb[39..46] + c[bank]` (mufu61 0x108
+/// `FFMA R4, R0, R5, c[0x2][0x4]` = 0x5180028800170004): the bank in the ADDEND, so saxpy
+/// computed x[i] * y[i] + a - the arithmetic residual the GPU runs showed (1994 of 2000
+/// wrong) with the difftab's FORM row naming the form choice.
+#[test]
+fn the_ffma_bank_rule_keeps_the_bank_in_the_multiply() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let idx = find_rule_61("ffma__RCR_RCR", "Const_FFMA")
+        .expect("the ffma bank-multiply rule targets the bank-in-multiply form");
+    let record = {
+        let bytes = CORPUS_135;
+        let image = crate::elf::Elf::parse(bytes).unwrap();
+        let base = image
+            .sections
+            .iter()
+            .find(|s| s.name == ".text.saxpy")
+            .expect("saxpy's section")
+            .offset;
+        u128::from_le_bytes(
+            bytes[(base + 0xb0) as usize..(base + 0xb0) as usize + 16]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let reg = |u: u32| Some(u);
+    let produced = match apply_61(idx, record, &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the ffma word did not apply: {other:?}"),
+    };
+    // The native anchor 0x4980030005070400 with the corpus word's registers: Rd 7, Ra 2,
+    // the bank shifted to the Maxwell parameter area (0x160 -> 0x140, 80 words), Rc 7.
+    assert_eq!(
+        produced, 0x4980038005070207,
+        "the FFMA is not the native Const_FFMA shape with the corpus's operands"
+    );
+    let d = Decoder::new(61)
+        .decode(u128::from(produced))
+        .expect("the produced word decodes");
+    assert_eq!(d.name, "Const_FFMA", "the form the native pairs with ffma__RCR_RCR");
+}
+
+/// The plain loads and stores carry no cache-op hint. The corpus's global memory words
+/// (`LDG.E.SYS R2, [R2]`, saxpy 0x90: sco 3, the Turing SCO enum's SYS scope) must produce
+/// the native pairing's plain words - every native sm_61 build of the same source carries
+/// LDG.E/STG.E with LoadCacheOp/StoreCacheOp 0 (saxpy61 0x00b0 0xeed4200000070404, widx461
+/// 0x0088 0xeed4200000070202, `STG.E [R6], R0` = 0xeedc200000070600) - because the SCO
+/// values are a memory scope, which the Maxwell LDG/STG have no field for: the raw move
+/// landed the SYS scope on the cop value 3, and Maxwell's 3 is CV/WT (`LDG.E.CV`,
+/// `STG.E.WT`). The rule pins the anchored scope (SYS) and refuses any other at the
+/// application - no native pairing names one (the RED family, whose words carry the GPU
+/// scope, drops sco through its own rule).
+#[test]
+fn the_plain_loads_and_stores_carry_no_cache_op_hint() {
+    use crate::rule::{Applied, apply_61, find_rule_61};
+    let record = |section: &str, at: u64| {
+        let bytes = CORPUS_135;
+        let image = crate::elf::Elf::parse(bytes).unwrap();
+        let base = image
+            .sections
+            .iter()
+            .find(|s| s.name == section)
+            .expect("the section")
+            .offset;
+        u128::from_le_bytes(
+            bytes[(base + at) as usize..(base + at) as usize + 16]
+                .try_into()
+                .unwrap(),
+        )
+    };
+    let reg = |u: u32| Some(u);
+    let idx = find_rule_61("ldg__sImmOffset", "LDG").expect("the ldg rule is pre-computed");
+    let load = match apply_61(idx, record(".text.saxpy", 0x90), &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the load did not apply: {other:?}"),
+    };
+    // The native anchor word 0xeed4200000070202 (LDG.E R2, [R2], widx461 0x0088): this
+    // corpus load reads the same registers.
+    assert_eq!(load, 0xeed4200000070202, "the load is not the plain native LDG.E");
+    let idx = find_rule_61("stg__sImmOffset", "STG").expect("the stg rule is pre-computed");
+    let store = match apply_61(idx, record(".text.saxpy", 0xc0), &reg, &Some) {
+        Applied::Word(w) => w as u64,
+        other => panic!("the store did not apply: {other:?}"),
+    };
+    assert_eq!(
+        (store >> 46) & 3,
+        0,
+        "the store carries a cache-op hint: 0x{store:016x}"
+    );
+    assert_eq!((store >> 45) & 1, 1, "the store lost its .E");
+    assert_eq!((store >> 48) & 7, 4, "the store lost its 32-bit size");
+    // a scope the corpus does not carry refuses rather than guessing its Maxwell meaning
+    let other = {
+        let nid = crate::generated::fields::OP_NAMES
+            .iter()
+            .position(|&n| n == "sco")
+            .expect("the sm_75 field named sco") as u16;
+        let d = Decoder::new(75).decode(record(".text.saxpy", 0x90)).unwrap();
+        super::util::put_operand(&d, nid, 2, 75).expect("the patched word")
+    };
+    assert!(
+        !matches!(apply_61(idx, other, &reg, &Some), Applied::Word(_)),
+        "the GPU-scope load translated with no native pairing"
+    );
 }

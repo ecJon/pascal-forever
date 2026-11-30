@@ -307,6 +307,82 @@ pub fn lower_imad_wide(
     Ok(w)
 }
 
+/// The power-of-two multiplier of a wide multiply, as the shift `k` of the native
+/// strength reduction (`c == 1 << k`): the native pairing runs a constant power-of-two
+/// wide multiply as two shift words - the low word `SHL i, k`, the high word
+/// `SHR i, 32-k` - where a general constant keeps the full XMAD chain (the widx461
+/// anchors: signed `(long)i * 4` runs `SHL R2, R0, 0x2` = 0x3848000000270002 and
+/// `SHR R3, R0, 0x1e` = 0x3829000001e70003, `SHR R0, R4, 0x1c` for x16; unsigned
+/// `SHR.U32 R3, R0, 0x1e` = 0x3828000001e70003; `(long)i * 3` keeps the chain). A
+/// multiplier of 1 (k = 0) has no shift-pair anchor, so it stays on the chain; a
+/// signed form takes only a positive constant (below, the 32-bit value is the sign-
+/// extended multiplier), an unsigned one any power of two up to 2^31.
+pub fn wide_shift_amount(c: u32, signed: bool) -> Option<u32> {
+    if c == 0 || c & (c - 1) != 0 {
+        return None;
+    }
+    let k = c.trailing_zeros();
+    let top = if signed { 30 } else { 31 };
+    (1..=top).contains(&k).then_some(k)
+}
+
+/// The native strength reduction of a constant power-of-two wide multiply: the two shift
+/// words, `SHL dest, ra, k` for the low word and `SHR dest+1, ra, 32-k` for the high one,
+/// the high shift arithmetic (`IsSigned[48]`) exactly when the source fmt is signed -
+/// the widx461 anchor words with the registers patched. `hi32(i << k) == i >> (32-k)`
+/// for every 32-bit i, which the word-level check below asserts past 2^30 where the
+/// GPU's small-n runs see nothing.
+pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Result<Vec<u64>, Refused> {
+    let lo = lower_shift_imm(dest, ra, pg, 0, false, k)?;
+    let hi = lower_shift_imm(dest.wrapping_add(1), ra, pg, 1, signed, 32 - k)?;
+    Ok(vec![lo, hi])
+}
+
+/// The compile-time value of `reg` at the instruction `i`, when it was written by the
+/// Turing compiler's own constant materialization (`mov__RI`): saxpy's `MOV R5, 0x4`
+/// feeding both its `IMAD.WIDE` words through R5, histo's and warp_sum's the same,
+/// block_sum's under the very guard its wide runs (`@!P0 MOV R3, 0x4`).
+///
+/// Two shapes, nothing between the move and its consumer:
+/// - the move at `i-1`, or
+/// - the move at `i-2` with the sibling wide between (the first of two `imad_wide__RRC_RRC`
+///   through the same constant; it writes no predicate - its Pu is PT - and no register of
+///   the pair).
+///
+/// The move passes when it is unconditional or runs under exactly the consumer's guard
+/// (the same Pg and inversion: wherever the consumer executes the move has executed, and
+/// nothing between them can redefine the predicate). Everything else - a redefinition of
+/// `reg`, a guarded move under another guard, any other writer of the pair half - returns
+/// None: the general chain stays, which is correct for every multiplier.
+pub fn const_value_of(src: &[Decoded], i: usize, reg: u32, pg: u32, pg_not: u32) -> Option<u32> {
+    use crate::generated::fields::{OP_PG, OP_PU, OP_RD, OP_SB};
+    if i == 0 {
+        return None;
+    }
+    let defines = |d: &Decoded| {
+        let rd = d.op_or(OP_RD, 255);
+        rd == reg || rd.wrapping_add(1) == reg
+    };
+    let guard_ok = |d: &Decoded| {
+        let (mpg, mnot) = (d.op_or(OP_PG, 7), d.op_or_name("Pg@not", 0));
+        (mpg == 7 && mnot == 0) || (mpg == pg && mnot == pg_not)
+    };
+    let at = |back: usize| -> Option<&Decoded> { (i >= back).then(|| &src[i - back]) };
+    let sibling_ok = |d: &Decoded| d.name == "imad_wide__RRC_RRC" && d.op_or(OP_PU, 7) == 7 && !defines(d);
+    for (back, sibling) in [(1usize, false), (2, true)] {
+        let d = at(back)?;
+        if !defines(d) {
+            continue;
+        }
+        let straight = !sibling || sibling_ok(at(back - 1)?);
+        if d.name == "mov__RI" && straight && guard_ok(d) {
+            return Some(d.op_or(OP_SB, 0));
+        }
+        return None;
+    }
+    None
+}
+
 /// The float round-to-integral (the Turing frnd__f32_R): Maxwell has no FRND - the
 /// native roundf pairing (the rnd61 build) is the four-word sequence: the sign OR the
 /// 0.5 exponent added to the value, the FADD rounded toward zero, the truncation.
@@ -1205,6 +1281,40 @@ mod asm_tests {
     #[test]
     fn the_isetp_imm_word_reproduces_the_native_anchor() {
         assert_eq!(lower_isetp_imm(0, 7, 7, 2, 4, 5, 0, true), 0x366b038000470207);
+    }
+
+    /// The constant wide multiply's shift pair is the native strength reduction, word for
+    /// word at the anchors' own registers: the widx4s build (`(long long)i * 4`),
+    /// `SHL R2, R0, 0x2` = 0x3848000000270002 and `SHR R3, R0, 0x1e` =
+    /// 0x3829000001e70003 - the high shift 30, the arithmetic bit set; the unsigned build
+    /// `SHR.U32 R3, R0, 0x1e` = 0x3828000001e70003, the bit clear; the x16 pair's high
+    /// word `SHR R0, R4, 0x1c` = 0x3829000001c70400 (the widx4 anchor, byte scale 16).
+    /// A multiplier of 1 has no shift-pair anchor (the chain stays), the 2^31 unsigned
+    /// one does, the negative constant none.
+    #[test]
+    fn the_wide_shift_pair_is_the_native_strength_reduction() {
+        use super::{lower_wide_shift, wide_shift_amount};
+        assert_eq!(
+            lower_wide_shift(2, 0, 7, 2, true).unwrap(),
+            [0x3848000000270002, 0x3829000001e70003]
+        );
+        assert_eq!(
+            lower_wide_shift(2, 0, 7, 2, false).unwrap(),
+            [0x3848000000270002, 0x3828000001e70003]
+        );
+        // the x16 pair's high word is the widx4 anchor `SHR R0, R4, 0x1c` with its Rd at
+        // the pair's own dest+1 (the anchor's low half ran in the ISCADD, not an SHL)
+        assert_eq!(lower_wide_shift(3, 4, 7, 4, true).unwrap()[1], 0x3829000001c70404);
+        assert_eq!(wide_shift_amount(1, true), None);
+        assert_eq!(wide_shift_amount(4, true), Some(2));
+        assert_eq!(wide_shift_amount(4, false), Some(2));
+        assert_eq!(
+            wide_shift_amount(0x8000_0000, true),
+            None,
+            "the bit pattern is a negative multiplier for the signed form"
+        );
+        assert_eq!(wide_shift_amount(0x8000_0000, false), Some(31));
+        assert_eq!(wide_shift_amount(12, false), None, "no power of two, no pair");
     }
 
     /// The FRND sequence reproduces the native roundf words (the rnd61 build: `LOP32I.AND

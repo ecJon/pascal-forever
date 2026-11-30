@@ -648,22 +648,19 @@ def fail(msg):
 # corpus at hand grows, and an unanchored form becoming anchored is good news, not a change
 # of the two images. A signature is (verdict, translated class, first catch field or None).
 EXPECTED_RESIDUALS = {
-    # the address high word: the lowering of the wide index multiply shifts by 31 where the
-    # native compiler shifts by 30 ((i*4) >> 32); invisible while n << 2^30
-    'saxpy':    [('SUSPICIOUS', 'Imm_SHR', 'uImm'),
-                 ('STRUCT', 'LDG', 'LoadCacheOp'),       # LDG.E.CV where native LDG.E
-                 ('STRUCT', 'STG', 'StoreCacheOp'),      # STG.E.WT where native STG.E
-                 ('FORM', 'Const1_FFMA', None),          # a*x+y produced as x*y+a (the residual)
-                 ('SEQ3', 'LDG', None)],                 # the second LDG.E.CV: no native form at hand
-    'histo':    [('SUSPICIOUS', 'MOV32I', 'uImm'),         # 4 vs 1: a pairing artifact, noted
-                 ('SEQ3', 'LDG', None)],                   # LDG.E.CV: no native form at hand
-    'warp_sum': [('SUSPICIOUS', 'Imm_SHR', 'uImm'),
-                 ('STRUCT', 'LDG', 'LoadCacheOp')],
-    'block_sum': [('SUSPICIOUS', 'Imm_SHR', 'uImm'),
-                  ('STRUCT', 'LDG', 'LoadCacheOp'),
-                  ('SEQ3', 'IMAD', None), ('SEQ3', 'XMAD', None), ('SEQ3', 'IADD3', None),
-                  ('SEQ3', 'IADD', None), ('SEQ3', 'Const_IADD', None), ('SEQ3', 'LEA_LO_REG', None),
-                  ('SEQ3', 'Imm_SHL', None), ('SEQ3', 'STG', None)],   # the predicated loop chain
+    # The catches the 2026-11-29 repair round fixed are gone from every kernel: saxpy's FFMA
+    # is the native Const_FFMA form (the bank back in the multiply, a*x+y), the wide index
+    # multiply of a constant power-of-two lowers to the native shift pair (SHL i, k; SHR
+    # i, 32-k - the high word i >> 30 where the chain's sign word shifted by 31), and the
+    # plain loads and stores carry no cache-op hint (the SCO scope and the SEM ordering have
+    # no Maxwell counterpart; the uniform __ldg sibling names the .CI the ldgc61 anchor
+    # pairs). saxpy's translated stream is 24 words against the native 24, histo's MOV32I
+    # pairing artifact resolved with the stream's shape (the increment pairs REG now).
+    # What remains: block_sum's predicated loop chain - words whose forms no native anchor
+    # cubin here has (the guard-annotated Imm_SHL of the guarded index multiply included:
+    # no native word at hand runs a shift under @!P0).
+    'block_sum': [('SEQ3', 'IMAD', None), ('SEQ3', 'Const_IADD', None),
+                  ('SEQ3', 'LEA_LO_REG', None), ('SEQ3', 'Imm_SHL', None)],
 }
 
 

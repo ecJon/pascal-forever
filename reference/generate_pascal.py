@@ -602,6 +602,43 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                             r['allowed'].append((sz_fid, [12]))
                         elif not any(f == sz_fid for f, _ in r['allowed']):
                             r['allowed'].append((sz_fid, [2, 4, 5]))
+                    # The memory families' scope, policy and ordering: the Maxwell LDG/STG
+                    # have one cache-policy field where the Turing words carry three meta
+                    # fields the Maxwell has no counterpart for - the SCO memory scope
+                    # (CTA=0, SM=1, VC/GPU=2, SYS=3), the COP L1 evict policy, the SEM
+                    # ordering (CONSTANT=0, WEAK=1, STRONG=2) - and the greedy pairing
+                    # landed the SCO of the alias AND the SEM (a 2-bit field like the
+                    # cache op) both on it, the last move winning (the difftab's
+                    # `LDG.E.CV`/`STG.E.WT`: the SYS scope read as the CV policy). The
+                    # native pairing anchors the plain forms: every native sm_61 build of
+                    # the same source carries LDG.E/STG.E, the field 0 - the Maxwell
+                    # default (saxpy61 0x00b0 LDG.E R4, [R4] = 0xeed4200000070404, widx461
+                    # 0x0088 0xeed4200000070202, `STG.E [R6], R0` = 0xeedc200000070600) -
+                    # so the moves drop (the produced word takes the default 0, not the
+                    # plan default CG=1 the STG field carries) and each field pins the
+                    # corpus values the anchors cover: the scope SYS (3), the orderings
+                    # WEAK and the uniform loads' CONSTANT (0, 1). The COP is dropped by
+                    # the rules' own strategies (a dropped field's pin is skipped at the
+                    # application), the STRONG ordering is the RED family's own rule,
+                    # which drops its fields through its strategy; any other value
+                    # refuses at the application - no native pairing names one.
+                    if 'LoadCacheOp' in sb_keys or 'StoreCacheOp' in sb_keys:
+                        for key, vals in (('sco', [3]), ('sem', [0, 1])):
+                            if key not in sa:
+                                continue
+                            fid = fc.add(sa[key][0][0])
+                            kept = []
+                            for mv in r['moves']:
+                                if mv[0] == [fid]:
+                                    for dst_fid in mv[1]:
+                                        for b in fc.fields[dst_fid][0]:
+                                            if b < 64:
+                                                r['fixed'] &= ~(1 << b)
+                                else:
+                                    kept.append(mv)
+                            r['moves'] = kept
+                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fid]
+                            r['allowed'].append((fid, vals))
                     # The barrier sync: the plan steps' defaults gave a fixed the hardware
                     # does not take - nvdisasm refused the produced word
                     # (`Unrecognized operation for functional unit 'uC'`) where the native

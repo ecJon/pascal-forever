@@ -151,7 +151,7 @@ fchk__RCR_RC	Const_FCHK	0
 fchk__RUR_RU	FCHK	0
 fchk__RCxR_RCx	Const_FCHK	0
 ffma__RIR_RIR	Imm_FFMA	corpus 0/3
-ffma__RCR_RCR	Const1_FFMA	corpus 0/3
+ffma__RCR_RCR	Const_FFMA	corpus 0/3
 ffma__RUR_RUR	FFMA	corpus 3/3
 ffma__RCxR_RCxR	Const1_FFMA	corpus 0/3
 ffma__RRR_RRR	FFMA	corpus 3/3

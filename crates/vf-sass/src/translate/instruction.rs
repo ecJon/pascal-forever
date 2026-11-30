@@ -169,6 +169,34 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let rd = d.op_or(OP_RD, 255);
             let pg = d.op_or(OP_PG, 7);
             let pgb = ((pg as u64) & 7) << 16;
+            // The constant power-of-two multiplier: the native pairing runs the wide
+            // multiply as the shift pair (the widx461 anchors, `lower_wide_shift`), not
+            // the general chain - whose sign word shifts by 31 where the native's high
+            // word shifts by 30 ((i*4) >> 32 for every i). The multiplier's value is the
+            // one its register was written with (`const_value_of`: saxpy's `MOV R5, 0x4`).
+            if let (Some(c), Some(ra)) = (
+                super::pascal::const_value_of(ctx.src, i, rb, pg, d.op_or(OP_PG_AT_NOT, 0)),
+                (d.op_or(OP_RA, 255) != 255).then_some(d.op_or(OP_RA, 255)),
+            ) && let Some(k) = super::pascal::wide_shift_amount(c, fmt == 1)
+            {
+                let mut words = super::pascal::lower_wide_shift(rd, ra, pg, k, fmt == 1)?;
+                super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
+                let addr = super::pascal::cbank_addr61(d.op_or(OP_SC_BANK, 0), u64::from(d.op_or(OP_SC_ADDR, 0)));
+                let pgi = pgb | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
+                words.push(0x4c10_0000_0000_0000u64 | rd as u64 | (rd as u64) << 8 | pgi | (addr << 20) | (1 << 47));
+                words.push(
+                    0x4c10_0000_0000_0000u64
+                        | (rd as u64 + 1)
+                        | ((rd as u64 + 1) << 8)
+                        | pgi
+                        | ((addr + 1) << 20)
+                        | (1 << 43),
+                );
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "imad.wide.rrc->shift pair+fold", true))
+                    .collect());
+            }
             let temps_base = ctx.pool(super::pascal::WIDE_CHAIN_TEMPS)?;
             let temps9 = [
                 temps_base,
@@ -990,6 +1018,25 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let signed = fmt == 1;
+            // The constant power-of-two multiplier: the native pairing runs the wide
+            // multiply as the shift pair (the widx461 anchors, `lower_wide_shift`) - the
+            // immediate is the multiplier itself, no MOV32I and no chain. A general
+            // constant keeps the register load and the chain (widx3's own shape, and the
+            // wide_uns61/wide_imm61 anchors).
+            if let Some(k) = super::pascal::wide_shift_amount(d.op_or(OP_SB, 0), signed) {
+                let mut words = super::pascal::lower_wide_shift(rd, ra, pg, k, signed)?;
+                super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
+                let addend = d.op_or(crate::generated::fields::OP_RC, 255);
+                let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7);
+                if wide_x || addend != 255 || write_cc {
+                    let guard = ((pg as u64) & 7) << 16 | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
+                    words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc, guard));
+                }
+                return Ok(words
+                    .into_iter()
+                    .map(|word| Item::new(word as u128, i, "imad.wide->shift pair", true))
+                    .collect());
+            }
             // the pool's registers in one call: the nine temporaries of the chain, and,
             // above them, the register that holds B - the multiplier, which must be
             // outside the temporaries the chain writes (the multiplier is read back by
@@ -1159,6 +1206,18 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 rule::Applied::NoPredicate(q) => return Err(super::context::no_predicate(q)),
             };
             let out = crate::field::put61(2, out, r as u64) as u128;
+            // The read-only/constant-cache load the uniform classes carry
+            // (`LDG.E.CONSTANT.SYS R4, [UR6]`): the native pairing is the .CI of the
+            // __ldg anchor (ldgc61 0x0048 `LDG.E.CI R2, [R2]` = 0xeed4a00000070202) - not
+            // the plain default the rule now fills, which serves the plain loads whose
+            // native pairing is LDG.E with no cache op (the SCO scope the rule pins has
+            // no Maxwell counterpart either way). The store and local siblings keep the
+            // plain default: no native anchor names a cache op for them.
+            let out = if matches!(name, "ldg_uniform__RaRZ" | "ldg_zd_uniform__RaRZ") {
+                (out & !(0b11u128 << 46)) | (0b10u128 << 46)
+            } else {
+                out
+            };
             return Ok(vec![Item::new(out, i, "uniform->plain+home", true)]);
         }
         // The uniform three-input add with an immediate (`UIADD3 UR6, UR6, 0x4, URZ` -
