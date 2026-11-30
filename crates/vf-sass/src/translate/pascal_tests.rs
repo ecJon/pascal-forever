@@ -2344,7 +2344,6 @@ fn the_fsetp_predicate_frame_matches_the_native_anchors() {
     assert_eq!(field(w, "bopopt"), 1, "the boolean op OR");
 }
 
-<<<<<<< HEAD
 /// The source modifiers of the register FFMA - the fields the pre-computed rule moves
 /// nowhere: the two product negates fold into the one Maxwell PSignFFMA bit by XOR (the
 /// ffma_sign261 twins: `(-x)*y + z` sets it 0x5981048000670004, `(-x)*(-y) + z` leaves the
@@ -2643,7 +2642,8 @@ fn the_negated_shifted_lea_source_subtracts() {
     assert_eq!(field(w, "Ra"), 9, "the unshifted addend");
     assert_eq!(field(w, "Rb"), temp, "the negated copy, shifted");
     assert_eq!(field(w, "uImm5"), 23, "the shift");
-=======
+}
+
 // ---- the const-value window (pascal.rs's const_value_of, the third shape) ------------------------
 
 /// half_dot's store-address wide `IMAD.WIDE R2, R0, R11, c[0x0][0x170]` (0x130) has its
@@ -2752,5 +2752,4 @@ fn the_flo_and_popc_results_are_announced_the_native_way() {
         "the popc I2F waits the POPC's board w{wsb_popc}"
     );
     let _ = (wait_flo, wait_popc);
->>>>>>> wt/dblhal
 }
