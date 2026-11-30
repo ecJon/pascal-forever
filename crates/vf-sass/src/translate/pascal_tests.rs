@@ -389,6 +389,401 @@ fn the_imad_register_move_is_the_mov_the_native_uses() {
     );
 }
 
+/// The IMAD products with register sources (k_pascal_imad.129.sm75.cubin, the CUDA 12.9 sm_75
+/// build of k_pascal_imad.cu): the forms whose sm_61 rule word is the IMAD class, opcode 0x5a.
+const IMAD_129: &[u8] = include_bytes!("../../../../tests/kernels/k_pascal_imad.129.sm75.cubin");
+
+/// What the instruction at source offset `at` became, in stream order (the map's rows come in
+/// no order of their own).
+fn sequence(result: &TranslateResult, kernel: &str, at: usize) -> Vec<(usize, u64, String)> {
+    let mut all = became(result, kernel, at);
+    all.sort_by_key(|p| p.0);
+    all
+}
+
+/// The native chain for `a * b + c` on sm_61, the words of blk54_mul61 (the ANCHORS build of
+/// the same source: `a * b + c` of three loaded registers), each with nvdisasm's text:
+const XMAD_MRG: u64 = 0x5b007fa800070600; // `XMAD.MRG R0, R6.H1, R0.H1, RZ`       (0xb0)
+const XMAD_CORE: u64 = 0x5b0001800007060b; // `XMAD R11, R6, R0, R3`                 (0xa8)
+const XMAD_PSL: u64 = 0x5b30059800070600; // `XMAD.PSL.CBCC R0, R6.H1, R0.H1, R11`  (0xd8)
+
+/// The three words a product `Rd = Ra * Rb + Rc` became are the native XMAD chain: the merge
+/// of the two high halves in a register of the pool, the low product with the addend, and the
+/// combine that re-reads the low product (`lower_imad_xmad`'s register form). Each word is the
+/// native word of its role in every bit but the registers, which the caller states by role.
+fn is_the_xmad_chain(produced: &[(usize, u64, String)], rd: u64, ra: u64, rb: u64, rc: u64) {
+    let words: Vec<u64> = produced.iter().map(|p| p.1).collect();
+    assert_eq!(
+        words.len(),
+        3,
+        "the product became {words:016x?}, not the three words of the chain"
+    );
+    for (k, w) in words.iter().enumerate() {
+        assert_eq!(decode(*w).name, "XMAD", "word {k} is not an XMAD: {}", describe(*w));
+    }
+    let rt = field(words[0], "Rd");
+    assert_ne!(rt, 255, "the merge has no register of its pool");
+    // the merge: the two high halves into the pool's register, no addend
+    same_but(
+        words[0],
+        XMAD_MRG,
+        &[("Rd", rt, 0), ("Ra", ra, 6), ("Rb", rb, 0), ("Rc", 255, 255)],
+    );
+    // the low product with the addend, into the destination
+    same_but(
+        words[1],
+        XMAD_CORE,
+        &[("Rd", rd, 11), ("Ra", ra, 6), ("Rb", rb, 0), ("Rc", rc, 3)],
+    );
+    // the combine: the high halves' product shifted in, the low product re-read as the addend
+    same_but(
+        words[2],
+        XMAD_PSL,
+        &[("Rd", rd, 0), ("Ra", ra, 6), ("Rb", rt, 0), ("Rc", rd, 11)],
+    );
+    assert_ne!(rt, rd, "the merge overwrote the destination before the combine read it");
+}
+
+/// The uniform copy `IMAD.U32 Rd, RZ, RZ, URc` (`imad__RRU_RRU`: block_sum's `w`) is the MOV
+/// of its register sibling, the uniform register in the ordinary one that holds it (UR4 is
+/// R18 there): `MOV R3, R18` = 0x5c98078001270003, the native mathk61 shape of `MOV R8, R21`
+/// = 0x5c98078001570008 (0x188). Until the blk54 round it went out as the IMAD word - the one
+/// raw 0x5a word of either corpus, and the whole of block_sum's fault: the word is a race on
+/// the GP104 (a native nvcc stream with one IADD3 flipped to it read the destination back as
+/// Ra*Rb + Rc in 12 of 24 launches and as another value in the other 12, on no stall that was
+/// tried), and `w` came out 0x7f82 for 0x80 in every launch, the shared loads addressing past
+/// their window (sync 700). One word replaced by this MOV, the stream otherwise untouched,
+/// was IDENTICAL to the native run 8 of 8 on either corpus.
+#[test]
+fn the_uniform_copy_through_the_multiply_is_the_mov_the_native_uses() {
+    for corpus in [CORPUS_135, CORPUS_129] {
+        let result = pascal(corpus);
+        // block_sum 0x110: `IMAD.U32 R3, RZ, RZ, UR4`
+        let w = became_one(&result, "block_sum", 0x110);
+        assert_eq!(w, 0x5c98078001270003, "MOV R3, R18: {}", describe(w));
+        let anchor = 0x5c98078001570008u64; // native mathk61 0x188, `MOV R8, R21`
+        same_but(w, anchor, &[("Rd", 3, 8), ("Rb", 18, 21)]);
+    }
+}
+
+/// No word of either corpus's translated stream is of the IMAD class: no native anchor carries
+/// a 0x5a-opcode word (nvcc emits XMAD and MOV for sm_61), and the GP104 delivers its result
+/// to a fixed-latency reader in only half the launches (the blk54 round's probe).
+#[test]
+fn no_translated_word_is_an_imad() {
+    for corpus in [CORPUS_129, CORPUS_135] {
+        let result = pascal(corpus);
+        let elf = Elf::parse(&result.bytes).unwrap();
+        for section in &elf.sections {
+            let Some(kernel) = section.name.strip_prefix(".text.") else {
+                continue;
+            };
+            for w in words(&result, kernel) {
+                assert!(
+                    !decode(w).name.contains("IMAD"),
+                    "{kernel} carries {}, an IMAD word: {}",
+                    describe(w),
+                    "the GP104 delivers its result to a fixed-latency reader in only half the launches"
+                );
+            }
+        }
+    }
+}
+
+/// The products with register sources - `imad__RRR_RRR`, `imad__RUR_RUR` (its second factor in
+/// a uniform register), `imad__RRU_RRU` (its addend in one) - are the XMAD chain, the uniform
+/// registers in the ordinary ones that hold them (the same register the USHF that wrote UR4
+/// wrote). Until the blk54 round each was the IMAD word: the layer's output of the three
+/// kernels of the cubin differed from the native sm_61 run in 20 of 20 launches each.
+#[test]
+fn the_register_products_are_the_native_xmad_chain() {
+    let result = pascal(IMAD_129);
+    for kernel in ["imad_regs", "imad_acc", "imad_guarded"] {
+        assert!(
+            refusal(&result, kernel).is_none(),
+            "{kernel} refuses: {:?}",
+            refusal(&result, kernel)
+        );
+    }
+    // imad_regs 0xa0: `IMAD R11, R0, R7, R9` - three registers
+    is_the_xmad_chain(&sequence(&result, "imad_regs", 0xa0), 11, 0, 7, 9);
+    // 0xb0: `IMAD R9, R0, UR4, R9` - the second factor is the uniform register
+    let rur = sequence(&result, "imad_regs", 0xb0);
+    let home = field(rur[0].1, "Rb");
+    is_the_xmad_chain(&rur, 9, 0, home, 9);
+    // 0xc0: `IMAD R7, R0, R7, UR4` - the addend is, in the same register
+    let rru = sequence(&result, "imad_regs", 0xc0);
+    is_the_xmad_chain(&rru, 7, 0, 7, field(rru[1].1, "Rc"));
+    assert_eq!(field(rru[1].1, "Rc"), home, "UR4 has one register");
+    // and that register is the one `USHF.R.U32.HI UR4, URZ, 0x1, UR4` (0x90) wrote: the
+    // native block_sum61 form of the shift, into the home of UR4
+    let sh = became_one(&result, "imad_regs", 0x90);
+    assert_eq!(decode(sh).name, "Imm_SHR", "the uniform shift: {}", describe(sh));
+    assert_eq!(
+        (field(sh, "Rd"), field(sh, "Ra")),
+        (home, home),
+        "the shift reads and writes UR4's register"
+    );
+}
+
+/// A product into its first factor's register (the accumulator `a = a * b + c`: imad_acc 0x90
+/// `IMAD R0, R0, R5, R4`) runs the chain in two registers of the pool and moves the result
+/// home: the chain's last word reads that factor, and its first has written the destination by
+/// then. The move is the native register MOV (mathk61 0x188 `MOV R8, R21` = 0x5c98078001570008).
+#[test]
+fn the_accumulator_product_moves_home_after_the_chain() {
+    let result = pascal(IMAD_129);
+    let produced = sequence(&result, "imad_acc", 0x90);
+    assert_eq!(
+        produced.len(),
+        4,
+        "the accumulator product became {} words: {:016x?}",
+        produced.len(),
+        produced.iter().map(|p| p.1).collect::<Vec<_>>()
+    );
+    let into = field(produced[1].1, "Rd");
+    assert!(
+        !matches!(into, 0 | 5 | 4),
+        "the chain's register {into} is one of the product's own"
+    );
+    is_the_xmad_chain(&produced[..3], into, 0, 5, 4);
+    let m = produced[3].1;
+    assert_eq!(decode(m).name, "MOV", "the last word is no MOV: {}", describe(m));
+    assert_eq!(
+        (field(m, "Rd"), field(m, "Rb")),
+        (0, into),
+        "MOV R0, the chain's register"
+    );
+    same_but(m, 0x5c98078001570008, &[("Rd", 0, 8), ("Rb", into, 21)]);
+    // the second product, `IMAD R7, R0, R7, R6` (0xb0), names a destination of its own and
+    // takes the plain chain
+    is_the_xmad_chain(&sequence(&result, "imad_acc", 0xb0), 7, 0, 7, 6);
+}
+
+/// A guarded product carries its guard, the inversion included, on every word of its sequence:
+/// imad_guarded 0xa0 `@!P0 IMAD R7, R7, R0, R5` against the native pascal_imad61 words
+/// `@!P0 XMAD R7, R6, R0, R7` = 0x5b00038000080607 (0x88), `@!P0 XMAD.MRG R0, R6, R0.H1,
+/// RZ` = 0x5b007fa800080600 (0x90) and `@!P0 XMAD.PSL.CBCC R6, R6.H1, R0.H1, R7` =
+/// 0x5b30039800080606 (0x98). The chain lowerings carried the predicate but not its
+/// inversion (`carry_the_guard`'s own finding for the wide chain).
+#[test]
+fn the_guarded_product_carries_the_inversion_on_every_word() {
+    let result = pascal(IMAD_129);
+    let produced = sequence(&result, "imad_guarded", 0xa0);
+    assert_eq!(
+        produced.len(),
+        4,
+        "the guarded accumulator became {} words",
+        produced.len()
+    );
+    let words: Vec<u64> = produced.iter().map(|p| p.1).collect();
+    let (merge, into) = (field(words[0], "Rd"), field(words[1], "Rd"));
+    for &w in &words {
+        assert_eq!(
+            (field(w, "Pg"), field(w, "Pg@not")),
+            (0, 1),
+            "the guard !P0 on {}",
+            describe(w)
+        );
+    }
+    same_but(
+        words[0],
+        0x5b007fa800080600,
+        &[("Rd", merge, 0), ("Ra", 7, 6), ("Rb", 0, 0), ("Rc", 255, 255)],
+    );
+    same_but(
+        words[1],
+        0x5b00038000080607,
+        &[("Rd", into, 7), ("Ra", 7, 6), ("Rb", 0, 0), ("Rc", 5, 7)],
+    );
+    same_but(
+        words[2],
+        0x5b30039800080606,
+        &[("Rd", into, 6), ("Ra", 7, 6), ("Rb", merge, 0), ("Rc", into, 7)],
+    );
+    // the move home is the native register MOV under the same guard (the anchor is unguarded)
+    same_but(
+        words[3],
+        0x5c98078001570008,
+        &[("Rd", 7, 8), ("Rb", into, 21), ("Pg", 0, 7), ("Pg@not", 1, 0)],
+    );
+}
+
+/// The const-bank multiplies took the chain without the inversion (their corpus words are
+/// unguarded): block_sum 135 0x40 `IMAD R2, R6, c[0x0][0x0], R7` under `!P0` - the record
+/// with bit 15 set and Pg 0 - makes its three words guarded by !P0, like the native pairing's
+/// own guarded chain (pascal_imad61 imad_guarded 0x88..0x98); and mathk's `IMAD R12, R6, R13,
+/// c[0x2][0x0]` (0x240, under !P6 there), its addend's const move included, its four.
+#[test]
+fn the_const_bank_chain_carries_the_inversion_too() {
+    let record = records(CORPUS_135, "block_sum")[0x40 / 16];
+    let guarded = (record & !(7u128 << 12)) | (1u128 << 15);
+    let result = pascal(&patched(CORPUS_135, "block_sum", &[(0x40, guarded)]));
+    let words = sequence(&result, "block_sum", 0x40);
+    assert_eq!(words.len(), 3, "the chain's three words");
+    for (_, w, _) in &words {
+        assert_eq!(
+            (field(*w, "Pg"), field(*w, "Pg@not")),
+            (0, 1),
+            "the guard !P0 on {}",
+            describe(*w)
+        );
+    }
+    // (under !P6: P0 of mathk is the carry predicate of an IMAD.X pair, which the carry
+    // scan guards - a word reading it as its guard refuses before it comes here)
+    let record = records(CORPUS_135, "mathk")[0x240 / 16];
+    let guarded = (record & !(7u128 << 12)) | (6u128 << 12) | (1u128 << 15);
+    let result = pascal(&patched(CORPUS_135, "mathk", &[(0x240, guarded)]));
+    let words = sequence(&result, "mathk", 0x240);
+    assert_eq!(words.len(), 4, "the addend's const move and the chain's three words");
+    assert_eq!(
+        decode(words[0].1).name,
+        "Const_MOV",
+        "the addend's move: {}",
+        describe(words[0].1)
+    );
+    for (_, w, _) in &words {
+        assert_eq!(
+            (field(*w, "Pg"), field(*w, "Pg@not")),
+            (6, 1),
+            "the guard !P6 on {}",
+            describe(*w)
+        );
+    }
+}
+
+/// The integer compare with an immediate keeps its immediate. `lower_isetp_imm`'s base word
+/// carried its anchor's 4 until the blk54 round, so the compare was against `imm | 4`: mathk's
+/// `ISETP.EQ.AND P0, PT, R12.reuse, 0x8` (135 0x2c0) came out as 0xc and its 0x10 (0x2f0) as
+/// 0x14 - two different cases of the libdevice dispatch on one value. The native words carry
+/// each immediate as it is (mathk61 `ISETP.EQ.AND P2, PT, R10.reuse, 0x8, PT` =
+/// 0x3665038000870a17).
+#[test]
+fn the_immediate_compare_keeps_its_immediate() {
+    // (the 129 corpus's ISETP immediates are mathk's too, and its mathk refuses: a wide
+    // IMAD no lowering takes yet)
+    let ats = [
+        (0x270u64, 4u64),
+        (0x2c0, 8),
+        (0x2d0, 0xc),
+        (0x2f0, 0x10),
+        (0x370, 0x14),
+        (0x3b0, 0x18),
+        (0x400, 0x1c),
+        (0x490, 0x20),
+    ];
+    let result = pascal(CORPUS_135);
+    for &(at, imm) in &ats {
+        let w = became_one(&result, "mathk", at as usize);
+        assert_eq!(decode(w).name, "Imm_ISETP", "mathk 0x{at:x} is {}", describe(w));
+        assert_eq!(
+            field(w, "uImm"),
+            imm,
+            "mathk 0x{at:x} compares with {} for 0x{imm:x}: {}",
+            field(w, "uImm"),
+            describe(w)
+        );
+    }
+    // the fixture's compares are the native words with their own registers and immediates:
+    // imad_cmp 0x80 `ISETP.GE.U32.AND P1, PT, R0, 0x28, PT` and 0x90 `... P3, PT, R0, 0x1b`
+    // against pascal_imad61's `ISETP.NE.U32.AND P0, PT, R0, 0x1, PT` = 0x366a038000170007
+    // (imad_guarded 0x30), and 0xa0 `ISETP.NE.AND P0, PT, R4, 0x1, PT` and 0xb0
+    // `ISETP.NE.AND P2, PT, R4, 0x20, PT` against mathk61's `ISETP.NE.AND P0, PT, R23,
+    // 0x6, PT` = 0x366b038000671707 (0x1e8)
+    let result = pascal(IMAD_129);
+    for (at, imm, pd, ra, anchor) in [
+        (0x80, 0x28, 1, 0, 0x366a038000170007u64),
+        (0x90, 0x1b, 3, 0, 0x366a038000170007),
+        (0xa0, 1, 0, 4, 0x366b038000671707),
+        (0xb0, 0x20, 2, 4, 0x366b038000671707),
+    ] {
+        let w = became_one(&result, "imad_cmp", at);
+        assert_eq!(decode(w).name, "Imm_ISETP", "imad_cmp 0x{at:x} is {}", describe(w));
+        assert_eq!(field(w, "uImm"), imm, "imad_cmp 0x{at:x}: {}", describe(w));
+        same_but(
+            w,
+            anchor,
+            &[
+                ("Pd", pd, 0),
+                ("Ra", ra, if anchor == 0x366a038000170007 { 0 } else { 23 }),
+                ("uImm", imm, if anchor == 0x366a038000170007 { 1 } else { 6 }),
+                ("ICmpAll", field(w, "ICmpAll"), field(anchor, "ICmpAll")),
+            ],
+        );
+    }
+}
+
+/// A negative immediate takes the register form: no native ISETP carries one (the native ISET
+/// words carry its sign at bit 56, `ISET.EQ.AND R9, R0, -0x1, PT` = 0x375503fffff70009), and
+/// the single word built from it was no sm_61 instruction at all - `imm << 20` ran through
+/// the Pa, bop and compare fields (imad_cmp 0xc0 `ISETP.NE.AND P4, PT, R4, -0x1, PT`: the
+/// layer declined the kernel, lookup 218). The value moves into a register of the pool with
+/// the MOV32I and the compare reads it: the native `ISETP.GE.AND P1, PT, R7, R4, PT` =
+/// 0x5b6d03800047070f (isetp61 0x48), the same form the wide immediates take.
+#[test]
+fn the_negative_immediate_compare_takes_the_register_form() {
+    let result = pascal(IMAD_129);
+    let produced = sequence(&result, "imad_cmp", 0xc0);
+    assert_eq!(
+        produced.len(),
+        2,
+        "imad_cmp 0xc0 became {}: {:016x?}",
+        produced.len(),
+        produced.iter().map(|p| p.1).collect::<Vec<_>>()
+    );
+    let (mov, cmp) = (produced[0].1, produced[1].1);
+    assert_eq!(decode(mov).name, "MOV32I", "{}", describe(mov));
+    let temp = field(mov, "Rd");
+    assert_eq!(field(mov, "uImm"), 0xffff_ffff, "the value as it is: {}", describe(mov));
+    assert_eq!(decode(cmp).name, "ISETP", "{}", describe(cmp));
+    same_but(
+        cmp,
+        0x5b6d03800047070f,
+        &[
+            ("Pd", 4, 1),
+            ("Ra", 4, 7),
+            ("Rb", temp, 4),
+            ("Integer32", field(cmp, "Integer32"), 1),
+            ("ICmpAll", field(cmp, "ICmpAll"), field(0x5b6d03800047070f, "ICmpAll")),
+        ],
+    );
+}
+
+/// What has no lowering refuses rather than coming out as the IMAD word: a factor or the
+/// destination at RZ (ptxas writes that as the move; no anchor carries the XMAD with an RZ
+/// operand) and a negated addend (the corpus's negate move `IMAD.MOV R10, RZ, RZ, -R9` is the
+/// 129 corpus's own, its test above). Before the blk54 round all of these passed as the word.
+#[test]
+fn the_imad_forms_without_a_lowering_refuse() {
+    // block_sum 0x110 `IMAD.U32 R3, RZ, RZ, UR4` with its Rb a register: a product by zero
+    let zero = with_operand(CORPUS_135, "block_sum", 0x110, "Rb", 7);
+    let result = pascal(&patched(CORPUS_135, "block_sum", &[(0x110, zero)]));
+    let message = refusal(&result, "block_sum").unwrap_or_else(|| panic!("a product by RZ must refuse"));
+    assert!(
+        message.contains("multiplies or writes RZ"),
+        "the refusal names the zero factor: {message}"
+    );
+    // the destination at RZ, on a real product: `IMAD.U32 RZ, R0, R7, UR4`-like (Rb a
+    // register here too, or it would be the copy)
+    let bytes = patched(CORPUS_135, "block_sum", &[(0x110, zero)]);
+    let nowhere = with_operand(&bytes, "block_sum", 0x110, "Rd", 255);
+    let result = pascal(&patched(&bytes, "block_sum", &[(0x110, nowhere)]));
+    let message = refusal(&result, "block_sum").unwrap_or_else(|| panic!("a product into RZ must refuse"));
+    assert!(
+        message.contains("multiplies or writes RZ"),
+        "the refusal names RZ: {message}"
+    );
+    // a real product with its uniform addend negated (URc@negate, record bit 63):
+    // imad_regs 0xc0 `IMAD R7, R0, R7, UR4`
+    let negated = records(IMAD_129, "imad_regs")[0xc0 / 16] | (1u128 << 63);
+    let result = pascal(&patched(IMAD_129, "imad_regs", &[(0xc0, negated)]));
+    let message = refusal(&result, "imad_regs").unwrap_or_else(|| panic!("a negated addend must refuse"));
+    assert!(
+        message.contains("negates its source"),
+        "the refusal names the negate: {message}"
+    );
+}
+
 /// The register count the ELF declares covers every register the translated words name. The
 /// GTX 1070 faults a kernel at its first sync (715) whose words touch a register above the
 /// count declared in the global `.nv.info` attribute 0x2f (the function named by the index

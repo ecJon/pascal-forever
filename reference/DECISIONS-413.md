@@ -684,3 +684,33 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
 **推论(未证实)**:GP104 对译流中这条 LDS 的地址操作数读取,既不是寄存器文件现状,也不受记分牌水暖控制;MOV 类(0x5c98)写可见、0x5b/0x38/0x5c18 类 ALU 写不可见、LDG 的地址捕获与数据到达播种它、S2R 结果是否播种未定(n=7 clean 与 S2R 播种假说吻合但与 MOV 刷新矛盾)——**没有任何单一机制同时解释 n=7 clean、M-a clean、FULL 700、W1 716、重排-v3 fault**。词级修复(改词/改控制/改位)对它无效。
 
 **下一轮入口(按性价比排序)**:(a) 拿真实 fault 地址:sudo dmesg 的 Xid 报告(本机无免密 sudo)或 cuda-gdb(toolkits 无);(b) **最小独立探针核**(AGENTS.md 的"小测试"):用 12.9 nvcc 原生构建"多写者类 + 变距离 LDS"的核,在 1070 上画 HW 的地址可见性规则表——原生若不 fault,则逐字 diff 原生控制词与译流控制词在**同形词**上的差异(此前只对过词、控制只对过单块);(c) 若证实"早采值",修法 = LDS 地址寄存器的早采值播种(什么词能播种 = (b) 的表),fail-first 测试钉该词形。
+
+### block_sum 收口轮(wt/blk54):执行级之谜是 `0x5a` IMAD 词的变延迟竞态——调度假设整体作废,两处带锚修复落地(5661de4、a03da12)
+
+**单词翻转定案**:两份语料的译流里,伙伴装载 LDS2 的地址 `R2 = 4w + 4t` 中的 `w` 来自循环外一条 `IMAD.U32.U32 R3, RZ, RZ, R18`(源 `imad__RRU_RRU`:`IMAD.U32 R3, RZ, RZ, UR4`,uniform 寄存器常驻 R18)——两份语料里**唯一**的裸 `0x5a` 词(`imad__RRR_RRR` 的复制形自 xmad 轮起已是 MOV,uniform 姐妹形漏在规则路径上)。只把 0x128 这一个词换成 `MOV R3, R18`(控制字一字不动)block_sum 即 IDENTICAL 8/8(135)、6/6(129);换成 `MOV32I R3, 128` 同样 8/8。故障指令 LDS2、它的控制组、它的位置、写地址的 LEA 全部无辜。
+
+**GP104 硬件定律(不经层的原生探针)**:nvcc 12.9 原生 sm_61 探针核,nvcc 的控制字全保留,只把一条原生 IADD3 翻成 `0x5a` 词(八寄存器探针 `a*b+c`,每格 24 次启动):
+- `0x5a` **是** IMAD:`RZ*RZ+Rk` 读回 Rk 的值(八种寄存器逐一核对,含 R1 = 0xfffde0 共享窗基址),`R6*R7+R9` 读回 174850 = 3×48077+30619,`R10*R11+R13` 读回 0x30099af3;
+- 但结果**只在一半的启动里送达定延迟读者**:nvcc 自己的停顿(对发 u=16 + 6 条 STG u=17)12/24 对;组改 u=15 12/24;其后 6 槽全换 u=15 的 NOP(约 90 拍)仍 12/24;错的一半里目的寄存器读回 `0x??a00000` 形的值(逐 Rc 不同);
+- 给该词 **write_sb 且读者 wait** → 24/24 对(板号 0 或 5、加不加停顿皆然):它是变延迟指令,而没有任何原生流为它建立记分板纪律(nvcc 从不为 sm_61 发 IMAD:锚目录全部原生 cubin 的操作码集里没有 `0x5a`);
+- 同一探针的原生 IADD3 对照 20/20。这种"抛硬币"是这个词独有的:下文本板矩阵里其它一切对错都是 0/100 或 100/100 的确定行为。
+
+**前轮 ~50 次实验的读数更正**(同法捕获复核,非重走):
+1. "强制值 1/4/8/16 经 `MOV R2,R3` → 716(对齐值也错位)":该组实验让 MOV 把 R3 复制进地址寄存器,循环最后一次迭代 w=1,**任何非零 c 的末次地址都是 1**——716 是这个 1;c=0 干净同理。不是装载读错。
+2. "MOV 写可见、ALU 写(LEA/SHL/ISCADD)不可见/陈旧捕获":是 `0x5a` 词的结果晚到或不到。基线捕获 `w` = 0x7F82(应 0x80),逐线程(0x7F0A..0x7FEC)、逐次启动不同;R18 本身 = 0x80 正确。
+3. "700/716 交替、偶发 sync 0 错值":垃圾 `w ≥ 256` 时循环把它逐轮折半,落到 [128,255] 的那一轮 `t < w` 的线程以 `4(w+t) ≥ 1024` 越界 → 700(每次必发);垃圾小于 256 则不越界但和错;716 出自补丁变体的 MOV 复制(见 1)。本机 grid 8 × block 256 下双语料均 700、6/6 确定。
+4. 全部控制字段/记分板/重命名/位置/重排/原生移植实验改的都是 LDS2 及其邻居,从未动过 R3 的这个写者——没有一个能修好是必然的。
+
+**修复(两个提交,均 fail-first)**:
+- **5661de4**:uniform 复制形 → `MOV Rd, URc 的常驻寄存器`(原生 mathk61 `MOV R8, R21` = 0x5c9807800157008 同形);真乘法(`imad__RRR_RRR`/`RRU_RRU`/`RUR_RUR`)→ XMAD 寄存器链(RRsI/RsIR 已在用的有锚形,blk54_mul61 原生词逐词对);`rd == ra` 的累加形 → 链落 pool 两寄存器再 MOV 回家(链末词要读 Ra);全部 IMAD 链连同 const MOV 一律 `carry_the_guard`(RCR/RRC、RsIR、RRsI 旧链都丢守卫反位);其余 IMAD 形在规则路径拒绝;发射器 `prepare61` 对任何 IMAD 类词拒绝(以上述硬件定律为据)。测试 8 个,修复前全败。夹具 `tests/kernels/k_pascal_imad.{cu,129.sm75.cubin}`。
+- **a03da12**(夹具在 GPU 上暴露的第二缺陷):`lower_isetp_imm` 的 BASE 烧进了锚词的立即数 4(`0x3660000000400000`),每个 `ISETP Ra, imm` 实际比较的是 `imm | 4`——mathk 译流 `0x8→0xc`、`0x10→0x14`、`0x20→0x24`(libdevice 分派里两个不同分支撞成同值),单测只测过锚自己的 4;负立即数溢进 Pa/bop/比较字段,产出非 sm_61 词,整核被拒 218。修:BASE 清零,立即数 19 位落 [20..38](六个原生锚),≥2^19 含负数一律走有锚的寄存器形(MOV32I + 寄存器 ISETP)。测试 3 个,修复前全败。mathk 在测试向量上的差异元素与值于两提交构建下完全相同(1995-1996/2000)——该修复对现有残差中性。
+
+**原生流停顿地板矩阵**(nvcc 的 block_sum61,词不动只改停顿,每格 100 次):`ISCADD R0 → LDS [R0]`(隔 3 槽)三停顿之和 =3 → 0/100(每次 700),=4 的任一种分配 → 100/100;`SHL R5 → STS [R5]`(相邻)停顿 1..15 → 全 100/100(block 256 与 32);`ISETP.GE P1 → @!P1 字` 停顿 ≤12 → 0/100,13 → 100/100;原生对照 100/100。发射器现行地板(SETP 13、SHL 11、其余 6)均在硬件最小值之上;SHL 的 11 当初为 block_sum 的 700 而抬,实为 IMAD 词的账(finish.rs 注释已更正,值未动——多等而已)。任务书设想的"写者类别 × 距离 × 寻址形 → 可见性"定律:ALU 写的地址对 LDS 在停顿和 ≥4 拍后确定可见,没有 MOV/ALU 之分;译流自身的 LEA(u=1)→SHL(11)→LDS1(17)→SHR(6)→LDS2 远在其上。
+
+**验收(GTX 1070 经层,最终构建)**:block_sum **IDENTICAL 15/15 × k_basic.135、15/15 × k_basic.129**(sync 0,host check 0/8 块差);block 32/64/128/256 各次全对(512/1024 原生同样 700:源核 `__shared__ s[256]` 自身越界);saxpy/histo/warp_sum 各 5/5 IDENTICAL(双语料);mathk 1995-1996/2000 差、half_dot 1723-1966、dbl 1999——与修复前逐次相同;夹具 imad_regs/imad_acc/imad_guarded/imad_cmp 经层各 20/20 与原生一致(修复前:前两核 0/20、guarded 0/20、cmp 被拒 218)。译出的 block_sum 与修复前恰差 1 个 8 字节词,其余节逐字节同;两份语料的译流再无任何原生锚不带的操作码。全绿:build、fmt、clippy -D warnings、689 测试、compare.sh 20/20、difftab selftest PASS。官方闸门 `tests/gpu/pascal_g1.sh` 全程无 STOP,block_sum 在 cubin-135/cubin-129/ptx-135/ptx-129 四条路线均 IDENTICAL(总判仍 FAIL:mathk/half_dot/dbl 的已知残留与 cubin-129 mathk 的 218 未动)。
+
+**合并态(`41a5648` = pascal `a84a727` + 本轮)**:协调者在本轮期间合入了 periph/dblhal2/mathk4,分支已把新 pascal 合进来(唯一冲突:finish.rs 末尾双方各追加了测试,都保留)。合并树 704 测试、clippy、compare.sh 20/20、difftab PASS;经层 block_sum IDENTICAL 15/15 × 135、15/15 × 129(四种 block 形状全对),夹具四核 20/20,**mathk 保持 mathk4 的 IDENTICAL 5/5**,saxpy/histo/warp_sum 5/5。
+
+**合并时发现(非本轮所致、未修,交协调者):pascal HEAD 的 dbl 每次启动都非法访存,并毒化下一个进程**。主仓库自己的 dist(pascal HEAD 的构建)即复现:`VF_FAULT_TRACE=1` 时 dbl 的 launch 返回 700;不加时约半数启动自身报 sync 0(差 1080/2000),故障落在 GPU 上**下一个进程的首个启动**——dbl 之后启动 block_sum/saxpy/histo/warp_sum(经层)各 3-4 次全 700,共享或各自全新缓存皆然;dbl 连续启动则 0/700 严格交替。官方闸门在合并树上恰如此停下:cubin-135 的 block_sum IDENTICAL,随后 dbl sync=0(920/2000 对),**下一个 mathk sync=700 → STOP**(mathk 单跑 IDENTICAL 5/5)。**共用 1070 的任何代理,只要前面有人跑过 dbl,下一个 kernel 就会吃 700**——会把虚假的"非确定故障"塞进别人的实验。杂交定位:dbl 译流与合并前差 26 字,其中指令词 4 条;新指令词+旧控制字 → 700 ×7,旧指令词+新控制字 → 干净 6/6——回归在 dblhal2 改的这 4 条指令词里(`01f0 DFMA` 的 Const1→Const 形、`0468 IADD.X R6.CC`、`0518 XMAD.PSL.CBCC` 目的 R4→R15、`0530 IADD R4.CC, R15, R4`),与控制字无关。单点 NOP:换 LDG(0x0b0)→ 无 700,换 STG 或 CAL → 仍故障;4 条词都不是访存,是数据相关地走到了坏地址,具体哪条访存、哪个地址未定位。双精度除法/宽乘链是 dblhal 轮的坐标。
+
+**没验证到的**:XMAD 合并形地板 15(mathk 的 1994/1996/1996 抖动观察仍独自成立,本轮未量;block_sum 那部分证据已作废);`imad_hi`、其余 `imad_wide` 形与 const-X 形现为一律拒绝,未做降低;uniform 数据通路的 UIMAD(`uimad__URURsI_URURI`)仍无翻译;cuda-gdb / dmesg Xid 未做(根因已无需)。探针核 blk54_imad/blk54_mul/blk54_rur/blk54_isetp 的源与 sm_61 构建在锚目录(仓库外),探针脚本与矩阵日志在 /tmp/blk54-work,总报告 /tmp/blk54-report.md。

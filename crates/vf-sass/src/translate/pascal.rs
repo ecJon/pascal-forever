@@ -570,21 +570,29 @@ pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, s
 }
 
 /// The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, the Turing isetp__RsIR_RIR):
-/// the Maxwell ISETP32I carries the 32-bit immediate directly (the uImm field at [20-51]).
-/// The base word is the native sm_61 anchor `ISETP.NE.AND P0, PT, R2, 0x4, PT` =
-/// 0x366b038000470207 with its operand fields cleared (the patch formula reproduces the
-/// anchor exactly - the word-level test checks it). `pd` takes the source's write
-/// predicate, `npd` stays PT (the inverse write the native words leave disabled), the
-/// compare, the boolean op and the signedness move raw (the enums the pre-computed isetp
-/// rules already transfer; the fmt bit's S32 = 1 is the signed compare).
+/// the Maxwell Imm_ISETP carries a 19-bit immediate at [20..38]. The base word is the native
+/// sm_61 anchor `ISETP.NE.AND P0, PT, R2, 0x4, PT` = 0x366b038000470207 with its operand
+/// fields AND its immediate cleared; the word-level test reproduces that anchor and the
+/// other native immediates with the formula. `pd` takes the source's write predicate, `npd`
+/// stays PT (the inverse write the native words leave disabled), the compare, the boolean
+/// op and the signedness move raw (the enums the pre-computed isetp rules already transfer;
+/// the fmt bit's S32 = 1 is the signed compare). `imm` is below 2^19: the caller routes
+/// everything else to the register form (a negative immediate has its sign at bit 56 in the
+/// native ISET words, a form no native ISETP carries).
+///
+/// Until the blk54 round the base was 0x3660000000400000 - the anchor with its immediate 4
+/// left in - so every compare was against `imm | 4`: mathk's `ISETP.EQ P0, R12, 0x8` came
+/// out as 0xc and its 0x10 as 0x14, and the layer's output of the blk54 fixture's guarded
+/// product differed from the native run in 20 of 20 launches (its `t & 1` compared with 5).
+/// The word-level test had the anchor's own 4 as its only immediate.
 #[allow(clippy::too_many_arguments)] // the compare's own fields, each its own parameter
 pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32, bop: u32, signed: bool) -> u64 {
-    const BASE: u64 = 0x3660_0000_0040_0000;
+    const BASE: u64 = 0x3660_0000_0000_0000;
     BASE | npd as u64
         | (pd as u64) << 3
         | (ra as u64) << 8
         | (((pg as u64) & 7) << 16)
-        | ((imm as u64) << 20)
+        | (((imm as u64) & 0x7_ffff) << 20)
         | (7u64 << 39) // Pa = PT (the second source's predicate, unused)
         | ((bop as u64) << 45)
         | ((signed as u64) << 48)
@@ -1533,13 +1541,44 @@ mod asm_tests {
         assert_eq!(words, expect, "the WIDE chain's words are not the anchor forms");
     }
 
-    /// The immediate compare reproduces the native anchor word exactly: the isetp61 build's
+    /// The immediate compare reproduces the native anchor words exactly: the isetp61 build's
     /// `ISETP.NE.AND P0, PT, R2, 0x4, PT` = 0x366b038000470207 with the anchor's own
     /// operands (nPd = PT - the inverse write the native leaves disabled, the signed
-    /// compare, NE, AND).
+    /// compare, NE, AND); pascal_imad61's `ISETP.NE.U32.AND P0, PT, R0, 0x1, PT` =
+    /// 0x366a038000170007 (imad_guarded 0x30); mathk61's `ISETP.EQ.AND P2, PT, R10.reuse,
+    /// 0x8, PT` = 0x3665038000870a17 (0x2f0), `ISETP.NE.AND P0, PT, R23, 0x6, PT` =
+    /// 0x366b038000671707 (0x1e8), `ISETP.EQ.AND P0, PT, R10, 0x10, PT` = 0x3665038001070a07
+    /// (0x310) and `ISETP.EQ.AND P2, PT, R10.reuse, 0x18, PT` = 0x3665038001870a17 (0x368).
+    /// Until the blk54 round the base word carried the first anchor's 4 - every other
+    /// immediate came out as `imm | 4` - and this test had that 4 as its only immediate.
     #[test]
     fn the_isetp_imm_word_reproduces_the_native_anchor() {
         assert_eq!(lower_isetp_imm(0, 7, 7, 2, 4, 5, 0, true), 0x366b038000470207);
+        assert_eq!(
+            lower_isetp_imm(0, 7, 7, 0, 1, 5, 0, false),
+            0x366a038000170007,
+            "the immediate 1"
+        );
+        assert_eq!(
+            lower_isetp_imm(2, 7, 7, 10, 8, 2, 0, true),
+            0x3665038000870a17,
+            "the immediate 8"
+        );
+        assert_eq!(
+            lower_isetp_imm(0, 7, 7, 23, 6, 5, 0, true),
+            0x366b038000671707,
+            "the immediate 6"
+        );
+        assert_eq!(
+            lower_isetp_imm(0, 7, 7, 10, 0x10, 2, 0, true),
+            0x3665038001070a07,
+            "the immediate 0x10"
+        );
+        assert_eq!(
+            lower_isetp_imm(2, 7, 7, 10, 0x18, 2, 0, true),
+            0x3665038001870a17,
+            "the immediate 0x18"
+        );
     }
 
     /// The constant wide multiply's shift pair is the native strength reduction, word for
