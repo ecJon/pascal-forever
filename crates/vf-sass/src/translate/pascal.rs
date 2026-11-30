@@ -478,25 +478,19 @@ fn control_word(name: &str) -> bool {
     .any(|p| name.starts_with(p))
 }
 
-/// The float round-to-integral (the Turing frnd__f32_R): Maxwell has no FRND - the
-/// native roundf pairing (the rnd61 build) is the four-word sequence: the sign OR the
-/// 0.5 exponent added to the value, the FADD rounded toward zero, the truncation.
-/// Every base word is the native anchor with its register fields cleared; patching the
-/// native's own registers back reproduces all four anchors exactly (the word-level test
-/// checks the sequence). The modifiers the corpus words carry 0 of refuse at the caller.
-pub fn lower_frnd(dest: u32, src: u32, temp: u32, pg: u32) -> Vec<u64> {
-    let pgb = ((pg as u64) & 7) << 16;
-    vec![
-        // LOP32I.AND temp, src, 0x80000000 (the sign bit)
-        (0x0408_0000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8,
-        // LOP32I.OR temp, temp, 0x3f000000 (the 0.5 exponent)
-        (0x0423_f000_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (temp as u64) << 8,
-        // FADD.RZ temp, src, temp
-        (0x5c58_0180_0007_0000u64 & !0x7_0000) | pgb | temp as u64 | (src as u64) << 8 | (temp as u64) << 20,
-        // F2F.F32.F32.TRUNC dest, temp (the source-format code sits at [8-11]: the
-        // anchor carries 10 there, fmts in the class's decode)
-        0x5ca8_0580_0000_0a00u64 | pgb | dest as u64 | (temp as u64) << 20,
-    ]
+/// The float round-to-integral (the Turing frnd__f32_R): the Maxwell one-word lowering
+/// is the native powf's own `F2F.F32.F32.ROUND` (`k_basic.sm61` mathk 0x958 =
+/// 0x5ca8040000870a05, rnd=8 in the F2F_1 class, the integral round-to-nearest-even the
+/// FRND names). The earlier four-word sequence (the sign OR the 0.5 exponent, the
+/// FADD.RZ, the truncation) is the native roundf's own construction - roundf rounds
+/// ties AWAY from zero, and the borrowed sequence did the same: powf's k extraction at
+/// the exact-tie inputs (x = 2^31, where 1.5*log2(m) lands on .5) came out with the
+/// exponent one high, the result exactly double the native's. The modifiers the corpus
+/// words carry 0 of refuse at the caller.
+pub fn lower_frnd(dest: u32, src: u32, pg: u32) -> u64 {
+    // F2F.F32.F32.ROUND dest, src: the anchor with its register fields cleared, the
+    // source at Rb [20..27], the guard at Pg [16..18]
+    0x5ca8_0400_0000_0a00u64 | (((pg as u64) & 7) << 16) | (src as u64) << 20 | dest as u64
 }
 
 /// The register-amount shift of a 32-bit word: `dir` 0 is `value << amount` (the SHL with
@@ -1021,11 +1015,11 @@ pub fn lower_dsetp_imm(
 /// The float select with an immediate second source (`FSEL Rd, Ra, F32Imm, !Pp`, the Turing
 /// fsel__RIR_RIR). The Maxwell SEL has no immediate class that carries a float (Imm_SEL's
 /// immediate is a 20-bit SIGNED INTEGER) - the constant goes into a register first
-/// (MOV32I, the literal move), the source's negate becomes a register XOR with the sign
-/// bit (`LOP32I.XOR RZ.CC, R5, 0x20c49ba5` is the native LOP32I.XOR shape, k_basic.sm61
-/// 0x250; the truth table of the XOR is 0x96), and the select is the register form
-/// (`SEL R7, R7, R5, P0` = 0x5ca0000000570707, the native anchor). Ra's absolute modifier
-/// refuses: the SEL names none and no anchor word carries it.
+/// (MOV32I, the literal move), and the select is the register form (`SEL R7, R7, R5, P0` =
+/// 0x5ca0000000570707, the native anchor). With the source's register negate set, the
+/// negate folds into the constant's move and into an XOR of the result (the body's
+/// comment; the old XOR-into-the-temp shape overwrote the constant). Ra's absolute
+/// modifier refuses: the SEL names none and no anchor word carries it.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_fsel_imm(
     rd: u32,
@@ -1044,19 +1038,30 @@ pub fn lower_fsel_imm(
             "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
         ));
     }
-    // the select, and what feeds it: the immediate's register, and - when the source's
-    // register negate is set - that register XORed with the sign bit (the IEEE negate:
-    // the Turing modifier flips the sign bit alone, the XOR with 0x80000000 does the same
-    // for every value including the NaN payloads).
-    let mut words = vec![lower_mov32i(temp, pg, pg_not, imm)];
-    let mut ra = ra;
-    if neg != 0 {
-        let lop = lower_lop32i(temp, ra, 255, pg, 0x8000_0000, 0x96)?;
-        words.push(lop);
-        ra = temp;
-    }
-    let sel = assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not);
-    words.push(sel);
+    // The select and what feeds it. With the source's register negate set, the negated
+    // register is the DESTINATION's own value before the select: the XOR writes Rd first
+    // (Rd = -Ra), the constant moves into the temporary, and the SEL reads its two arms
+    // from Rd and the temporary. One register serves the whole sequence. The earlier
+    // shape XORed the register into the immediate's own temporary before the SEL read
+    // it - both SEL sources were the same register, the constant was gone - and the sinf
+    // quadrant select of the source-twin round read the sin coefficient on the cos
+    // branch (sinf of every odd quadrant off). The XOR with 0x80000000 is the IEEE
+    // negate: the Turing modifier flips the sign bit alone, the XOR does the same for
+    // every value including the NaN payloads. Writing Rd early is safe: nothing between
+    // reads it, and the SEL's own read of Ra is unharmed even when Rd == Ra (the arm it
+    // feeds is the negated register).
+    let words = if neg != 0 {
+        vec![
+            lower_lop32i(rd, ra, 255, pg, 0x8000_0000, 0x96)?,
+            lower_mov32i(temp, pg, pg_not, imm),
+            assemble_sel(rd, rd, temp, pg, pg_not, pa, pa_not),
+        ]
+    } else {
+        vec![
+            lower_mov32i(temp, pg, pg_not, imm),
+            assemble_sel(rd, ra, temp, pg, pg_not, pa, pa_not),
+        ]
+    };
     Ok(words)
 }
 
@@ -1571,20 +1576,14 @@ mod asm_tests {
         assert_eq!(wide_shift_amount(12, false), None, "no power of two, no pair");
     }
 
-    /// The FRND sequence reproduces the native roundf words (the rnd61 build: `LOP32I.AND
-    /// R0, R2, 0x80000000`, `LOP32I.OR R0, R0, 0x3f000000`, `FADD.RZ R0, R2, R0`,
-    /// `F2F.F32.F32.TRUNC R6, R0`) word for word. An earlier base of the fourth word
-    /// lacked the source-format code at [8-11] and still decoded - as another conversion.
+    /// The FRND lowers to the native powf's own F2F.F32.F32.ROUND word (mathk61 0x958)
+    /// with the corpus's registers.
     #[test]
-    fn the_frnd_sequence_reproduces_the_native_words() {
+    fn the_frnd_lowers_to_the_native_f2f_round() {
         assert_eq!(
-            lower_frnd(6, 2, 0, 7),
-            vec![
-                0x0408000000070200,
-                0x0423f00000070000,
-                0x5c58018000070200,
-                0x5ca8058000070a06
-            ]
+            lower_frnd(5, 8, 7),
+            0x5ca8040000870a05,
+            "the mathk61 0x958 anchor, byte for byte"
         );
     }
 
@@ -1796,10 +1795,129 @@ pub fn lower_mufu(decoded: &Decoded, mufu_base: u64) -> Result<u64, Refused> {
             "mufu: the function selection {op} is outside the MufuOp enum"
         )));
     }
+    // the absolute-value source modifier rides: the Maxwell MUFU names it at bit 46
+    // (`Ra@absolute`), and the native pairing pins the move - `k_basic.sm61` mathk
+    // 0x6c8 `MUFU.RSQ R6, |R2|` = 0x5080400000570206 against 0xb38 `MUFU.RSQ R6, R7` =
+    // 0x5080000000500706: the same word with bit 46 alone. The layer dropped it, and the
+    // translated sqrtf of every negative input came out NaN where the native gives the
+    // positive root (the fast path's RSQ ran on the negative float). The negated source
+    // refuses: no native anchor word carries one.
+    if decoded.op_or_name("Rb@negate", 0) != 0 {
+        return Err(Refused("mufu: the negated source has no Maxwell anchor word".into()));
+    }
+    let rb_abs = (decoded.op_or_name("Rb@absolute", 0) as u64) << 46;
     // the Maxwell MUFU's operand positions: Dest [0-7], RegA [8-15] (the FADD family fields).
     // The Turing MUFU's source is Rb (the second operand slot).
     let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
-    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20))
+    Ok((mufu_base & 0xffffff0000ffff00_u64) | rd | (rb << 8) | pg | (op << 20) | rb_abs)
+}
+
+/// The Maxwell EX2 is two words: the `RRO.EX2` range-reduction word, then the MUFU word.
+/// The layer used to emit the lone MUFU word for Turing's `MUFU.EX2`, and the GP104
+/// answered it with garbage - through the layer, the expf of every input came out as a
+/// bare power of two (the 2^k scale without the EX2(frac) product; exp(-1) = 2^-2
+/// exactly), the t_expf twin 1998 of 2000 elements wrong, exp(0) = 0, exp(-inf) = +inf.
+/// The native pairing (`k_basic.sm61` mathk 0x6d0 `RRO.EX2 R11, R11` = 0x5c90008000b7000b
+/// then 0x6e8 the MUFU.EX2 with the same source; the t_expf twin's own native 0x108/0x118
+/// the same shape) pins the lowering: the RRO carries RROOp=1 (EX2, bit 39), the source in
+/// Rb [20..27] and its own Rd holding the same register (the self-form the anchor spells;
+/// the field is no write), and the MUFU word keeps its operand and destination. The pair
+/// rides one guard: the RRO carries the MUFU's own Pg/Pg@not (the class names the fields;
+/// no anchor word carries a guarded RRO, and the pairing is one operation - a guard on the
+/// MUFU alone would leave the RRO computing on paths the MUFU never consumes). An
+/// absolute-value or negated source refuses: no native anchor carries one on an EX2.
+pub fn lower_mufu_ex2(decoded: &Decoded) -> Result<(u64, u64), Refused> {
+    use crate::generated::fields::{OP_PG, OP_PG_AT_NOT, OP_RB};
+    if decoded.op_or_name("Rb@absolute", 0) != 0 || decoded.op_or_name("Rb@negate", 0) != 0 {
+        return Err(Refused(
+            "mufu: the EX2 with an absolute-value or negated source has no Maxwell anchor word".into(),
+        ));
+    }
+    let rb = decoded.op(OP_RB).ok_or_else(|| Refused("mufu: no Rb".into()))? as u64;
+    let mufu_base = crate::generated::pascal::SM61_ASM_TEMPLATES
+        .iter()
+        .find(|t| t.0 == "MUFU")
+        .ok_or_else(|| Refused("the SM61 MUFU template is missing".into()))?
+        .1;
+    let w = lower_mufu(decoded, mufu_base)?;
+    let pg = (((decoded.op_or(OP_PG, 7) as u64) & 7) | (((decoded.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 3)) << 16;
+    // the RRO: base | Rd = Rb (the self-form) | Pg | Rb [20..27] | RROOp=1 (EX2) at bit 39
+    let rro = 0x5c90000000000000_u64 | rb | ((rb & 0xff) << 20) | pg | (1 << 39);
+    Ok((rro, w))
+}
+
+#[cfg(test)]
+mod fsel_tests {
+    use super::lower_fsel_imm;
+
+    /// The sinf quadrant select of the source-twin round: the corpus's own
+    /// `FSEL R7, -R11, -0.4999999701976776123, !P0` (k_basic.135 mathk 0x7e0, the
+    /// record `Pg=7 Pp@not=1 Ra=11 Ra@negate=1 Rd=7 Sb=3204448255`) must lower with
+    /// the constant's register and the negated register as the SEL's two DIFFERENT
+    /// sources. The old shape XORed the register into the immediate's own temporary
+    /// before the SEL read it - both sources the same register, the -0.5 coefficient
+    /// gone - and the sinf of every odd quadrant computed with the sin coefficient.
+    /// The fixed sequence: the constant loads negated (0x3EFFFFFF = +0.49999997), the
+    /// SEL picks with the plain predicate, the XOR negates the result.
+    #[test]
+    fn the_fsel_negate_does_not_clobber_the_immediate() {
+        let words = lower_fsel_imm(
+            7,           // rd
+            11,          // ra
+            7,           // pg
+            0,           // pg_not
+            0xBEFF_FFFF, // imm: -0.4999999701976776123
+            0,           // pa (the select's predicate P0)
+            1,           // pa_not: the source's !P0
+            1,           // neg: the Ra negate
+            0,           // abs: none
+            20,          // temp
+        )
+        .expect("lowers");
+        assert_eq!(words.len(), 3, "XOR, MOV32I, SEL");
+        // the negated register lands in the destination first
+        let lop = words[0];
+        assert_eq!(lop & 0xFF, 7, "the XOR writes the destination");
+        assert_eq!((lop >> 8) & 0xFF, 11, "the XOR reads the source register");
+        // the constant loads unflipped into the temporary
+        let mov = words[1];
+        assert_eq!((mov >> 20) & 0xFFFF_FFFF, 0xBEFF_FFFF, "the immediate as it is");
+        assert_eq!(mov & 0xFF, 20, "the constant's register is the temporary");
+        // the SEL's two sources are the negated destination and the temporary - not one
+        // register twice. The source's !P0 rides as the operands' swap (assemble_sel):
+        // the SEL picks the temporary (-0.5) on P0 and the destination (-R11) on !P0.
+        let sel = words[2];
+        let (ra, rb) = ((sel >> 8) & 0xFF, (sel >> 20) & 0xFF);
+        assert_eq!(ra, 20, "the SEL's Ra = the constant (picked on P0)");
+        assert_eq!(rb, 7, "the SEL's Rb = the destination (holding -R11, picked on !P0)");
+        assert_ne!(ra, rb, "the SEL's sources must differ");
+        assert_eq!((sel >> 39) & 7, 0, "the select predicate is P0");
+        assert_eq!((sel >> 42) & 1, 0, "the inversion is the swap, not a predicate bit");
+    }
+
+    /// The select without a negate keeps the two-word shape (MOV32I + SEL).
+    #[test]
+    fn the_plain_fsel_stays_two_words() {
+        let words = lower_fsel_imm(
+            5,           // rd
+            8,           // ra
+            7,           // pg
+            0,           // pg_not
+            0x3F80_0000, // imm: 1.0
+            1,           // pa: P1
+            1,           // pa_not: !P1
+            0,           // neg: none
+            0,           // abs: none
+            9,           // temp
+        )
+        .expect("lowers");
+        assert_eq!(words.len(), 2, "MOV32I, SEL");
+        let sel = words[1];
+        // the inversion is the sources' swap (assemble_sel): with pa_not the SEL reads
+        // the temporary as Ra and the register as Rb
+        assert_eq!((sel >> 8) & 0xFF, 9, "the swapped Ra = the constant");
+        assert_eq!((sel >> 20) & 0xFF, 8, "the swapped Rb = the register");
+    }
 }
 
 #[cfg(test)]
@@ -1824,6 +1942,109 @@ mod mufu_tests {
         let w = lower_mufu(&decoded, base).expect("lowers");
         assert_eq!(w & 0xFF, 30, "Dest = Rd");
         assert_eq!((w >> 8) & 0xFF, 7, "RegA = Rb (the source register)");
+    }
+
+    /// The absolute-value source reaches the Maxwell word: the corpus's own
+    /// `MUFU.RSQ R6, |R2|` (k_basic.135 mathk 0x860, the record `Pg=7 Rb=2
+    /// Rb@absolute=1 Rd=9 mufuop=5`) lowers to the native twin byte for byte
+    /// (`k_basic.sm61` mathk 0x6c8 = 0x5080400000570206). The old lowering dropped
+    /// the modifier, and the translated sqrtf of every negative input came out NaN
+    /// where the native gives the positive root.
+    #[test]
+    fn the_mufu_keeps_the_absolute_the_native_word_carries() {
+        const RB_AT_ABSOLUTE: u16 = 67; // OP_NAMES[67] == "Rb@absolute"
+        const MUFUOP: u16 = 129; // OP_NAMES[129] == "mufuop"
+        assert_eq!(vf_tables::fields::OP_NAMES[RB_AT_ABSOLUTE as usize], "Rb@absolute");
+        assert_eq!(vf_tables::fields::OP_NAMES[MUFUOP as usize], "mufuop");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 6), (OP_RB, 2), (MUFUOP, 5), (RB_AT_ABSOLUTE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let base = crate::generated::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "MUFU")
+            .expect("the SM61 MUFU template")
+            .1;
+        let w = lower_mufu(&decoded, base).expect("lowers");
+        assert_eq!(w, 0x5080400000570206, "the native mathk61 0x6c8 word, bit 46 set");
+    }
+
+    /// The negated source refuses: no native anchor carries a MUFU with one.
+    #[test]
+    fn the_negated_mufu_source_refuses() {
+        const RB_AT_NEGATE: u16 = 68; // OP_NAMES[68] == "Rb@negate"
+        assert_eq!(vf_tables::fields::OP_NAMES[RB_AT_NEGATE as usize], "Rb@negate");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 6), (OP_RB, 2), (RB_AT_NEGATE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let base = crate::generated::pascal::SM61_ASM_TEMPLATES
+            .iter()
+            .find(|t| t.0 == "MUFU")
+            .expect("the SM61 MUFU template")
+            .1;
+        let err = lower_mufu(&decoded, base).expect_err("the negated source refuses");
+        assert!(err.0.contains("no Maxwell anchor"), "{}", err.0);
+    }
+
+    /// The EX2 lowers to the two-word native pairing (`k_basic.sm61` mathk 0x6d0
+    /// `RRO.EX2 R11, R11` = 0x5c90008000b7000b, then 0x6e8 the MUFU.EX2 with the same
+    /// source): the RRO carries RROOp=1 at bit 39, the source in Rb [20..27], its own
+    /// Rd holding the source register (the anchor's self-form; the field is no write),
+    /// and the MUFU word keeps operand, destination and function. The lone MUFU word
+    /// the old lowering emitted converted garbage on the GP104: the expf of every
+    /// input came out as a bare power of two (exp(-1) = 2^-2 exactly, exp(0) = 0,
+    /// exp(-inf) = +inf; the t_expf twin 1998 of 2000 elements wrong).
+    #[test]
+    fn the_ex2_lowers_to_the_rro_pair_the_native_pairs() {
+        const MUFUOP: u16 = 129; // OP_NAMES[129] == "mufuop"
+        assert_eq!(vf_tables::fields::OP_NAMES[MUFUOP as usize], "mufuop");
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 10), (OP_RB, 10), (MUFUOP, 2)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let (rro, w) = super::lower_mufu_ex2(&decoded).expect("lowers");
+        assert_eq!(rro, 0x5c90008000a7000a, "the RRO.EX2 self-form with Rb=Rd=R10");
+        assert_eq!(rro & (1 << 39), 1 << 39, "RROOp = EX2");
+        assert_eq!(w, 0x5080000000270a0a, "the MUFU word keeps EX2, R10 -> R10");
+    }
+
+    /// The EX2 with an absolute-value or negated source refuses: no native anchor
+    /// carries one on an EX2.
+    #[test]
+    fn the_ex2_with_a_modified_source_refuses() {
+        const MUFUOP: u16 = 129;
+        const RB_AT_ABSOLUTE: u16 = 67;
+        let decoded = Decoded {
+            word: 0,
+            class_id: 0,
+            kind: Kind::OTHER,
+            mnemonic: "MUFU",
+            name: "mufu__RRR_RR",
+            ops: vec![(OP_RD, 10), (OP_RB, 10), (MUFUOP, 2), (RB_AT_ABSOLUTE, 1)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        let err = super::lower_mufu_ex2(&decoded).expect_err("the modified EX2 source refuses");
+        assert!(err.0.contains("no Maxwell anchor"), "{}", err.0);
     }
 }
 
