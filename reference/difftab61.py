@@ -667,27 +667,27 @@ EXPECTED_RESIDUALS = {
     # top bit of the product's high word - the same value, the constant being odd), so the
     # class-aligner pairs positionally and the differences below are that pairing's, each read
     # against nvdisasm on both images:
-    'dbl':      [('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),  # sign(i) word beside the native
-                                                           # top-bit SHR.U32 (the second shift, its
-                                                           # own positional pairing)
-                 ('SUSPICIOUS', 'CAL', 'sImm'),            # each side calls its own slowpath place
-                 ('STRUCT', 'IADD', 'PSign(PO,Ra@negate,Rb@negate)'),  # 1 translated IADD beside 5
-                                                           # (the const-window round removed it, the
-                                                           # mathk3 swap fix brought the word back)
-                 ('FORM', 'Imm_DFMA', None),               # the two compilers' different DFMA forms
-                                                           # pairing positionally (7 words: the bank
-                                                           # constants each side materializes its own
-                                                           # way):
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None), ('FORM', 'Imm_DFMA', None),
-                 ('FORM', 'Imm_DFMA', None),               # (9 across the two corpora)
-                 ('FORM', 'ISETP', None),                  # MOV32I + register ISETP (both compares)
-                 ('FORM', 'ISETP', None),
-                 ('SEQ3', 'LEA_HI_REG', None),             # translated-only forms, no native anchor
-                 ('SEQ3', 'IADD3', None),                  # cubin carries them: the LEA.HI.CC
-                 ('SEQ3', 'I2F_F64', None),                # producer, the IADD3.RS sums, the F64
-                 ('SEQ3', 'ISETP', None)],                 # remainder convert, the register ISETP
+        'dbl':      [  # ground-truthed 2026-11-30 after the const-window round landed in the
+                  # build: the DFMA forms pair positionally (each side materializes its own
+                  # constants), each compiler calls its own slowpath, the +1-if-negative
+                  # correction rides different words, and the translated-only forms (the
+                  # LEA.HI.CC producer, the IADD3.RS sums, the register ISETPs) have no
+                  # native anchor cubin at hand
+('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+('SEQ3', 'FSETP', None),
+('FORM', 'DFMA', None),
+('SUSPICIOUS', 'CAL', 'sImm'),
+('SEQ3', 'ISETP', None),
+('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),
+('FORM', 'Const_IADD', None),
+('SUSPICIOUS', 'MOV32I', 'uImm'),
+('FORM', 'IADD', 'xmode'),
+('SEQ3', 'LEA_HI_REG', None),
+('SEQ3', 'IADD3', None),
+('FORM', 'ISETP', None), ('FORM', 'ISETP', None),
+('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+('FORM', 'DFMA', None), ('FORM', 'DFMA', None),
+('FORM', 'DFMA', None)],                 # remainder convert, the register ISETP
     # The mathk residual after the mathk3 round (the ffma source modifiers and the
     # inexact FSETP immediate both fixed - the STRUCT PSignFFMA row and the 105600.0
     # compare are gone). What the table still catches, read against nvdisasm on both
@@ -711,37 +711,7 @@ EXPECTED_RESIDUALS = {
     #   clears, the SHF_L_reg, the LEA_LO_REG, the I2F_F64 of the double path, the
     #   register ISETP the fold kept, the register FSETP of the inexact-immediate
     #   lowering above) - no native anchor cubin at hand carries the forms.
-        'mathk':    [  # ground-truthed 2026-11-30 on the merged tree (post mathk3/dblhal): the
-                  # transcendental region's positional pairings, the imm-form compares, the
-                  # modifier words the source-twin walk will re-anchor, and the translated-
-                  # only forms no native cubin carries
-('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('FORM', 'FFMA', None),
-('SUSPICIOUS', 'Imm_SHR', 'uImm'),
-('SEQ3', 'IADD3', None),
-('SUSPICIOUS', 'Imm_ISETP', 'uImm'), ('SUSPICIOUS', 'Imm_ISETP', 'uImm'),
-('SUSPICIOUS', 'Imm_ISETP', 'uImm'),
-('SEQ3', 'IADD3', None),
-('SEQ3', 'SHF_L_reg', None), ('SEQ3', 'SHF_L_reg', None),
-('FORM', 'SHF_R_imm', 'uImm'),
-('SEQ3', 'IADD3', None),
-('SEQ3', 'LOP3_LUT', None), ('SEQ3', 'LOP3_LUT', None),
-('SEQ3', 'I2F_F64', None),
-('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'),
-('SUSPICIOUS', 'Imm_FFMA', 'PSignFFMA(Ra@negate,UnaryNeg)'),
-('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'),
-('FORM', 'FFMA', None),
-('FORM', 'FFMA', 'Rc@negate'),
-('FORM', 'SEL', 'Pa@not'), ('FORM', 'SEL', 'Pa@not'),
-('SEQ3', 'ISETP', None),
-('SUSPICIOUS', 'CAL', 'sImm'),
-('STRUCT', 'FFMA', 'PSignFFMA(Ra@negate,Rb@negate)'),
-('SUSPICIOUS', 'MOV32I', 'uImm'),
-('SEQ3', 'IADD3', None),
-('SUSPICIOUS', 'MOV32I', 'uImm'),
-('SUSPICIOUS', 'Imm_FFMA', 'uImm'), ('SUSPICIOUS', 'Imm_FFMA', 'uImm'),
-('FORM', 'FFMA', None), ('FORM', 'FFMA', None),
-('SEQ3', 'FSETP', None),
-('SEQ3', 'LEA_LO_REG', None)],
+            'mathk':    [('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('SUSPICIOUS', 'Imm_SHR', 'uImm'), ('SEQ3', 'IADD3', None), ('SUSPICIOUS', 'Imm_ISETP', 'uImm'), ('SUSPICIOUS', 'Imm_ISETP', 'uImm'), ('SUSPICIOUS', 'Imm_ISETP', 'uImm'), ('SEQ3', 'IADD3', None), ('SEQ3', 'SHF_L_reg', None), ('SEQ3', 'SHF_L_reg', None), ('FORM', 'SHF_R_imm', 'uImm'), ('SEQ3', 'IADD3', None), ('SEQ3', 'LOP3_LUT', None), ('SEQ3', 'LOP3_LUT', None), ('SEQ3', 'I2F_F64', None), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('FORM', 'FFMA', None), ('FORM', 'FFMA', 'Rc@negate'), ('FORM', 'SEL', 'Pa@not'), ('FORM', 'SEL', 'Pa@not'), ('SEQ3', 'ISETP', None), ('SUSPICIOUS', 'CAL', 'sImm'), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('SEQ3', 'IADD3', None), ('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('SUSPICIOUS', 'MOV32I', 'uImm'), ('SUSPICIOUS', 'Imm_FFMA', 'uImm'), ('SUSPICIOUS', 'Imm_FFMA', 'uImm'), ('FORM', 'FFMA', None), ('FORM', 'FFMA', None), ('SEQ3', 'FSETP', None), ('SEQ3', 'IADD3', None), ('SEQ3', 'LEA_LO_REG', None)],
 }
 
 
