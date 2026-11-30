@@ -322,3 +322,36 @@ G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISION
 - **波次二(五个代理并行,共用 1070,flock 互斥)**:`dblmod`(dbl 的 mod 项)、`halfdot`(half_dot 的值)、`ph129`(129 语料 mathk 的 imad_wide 寄存器形 218 + sinf 的 Payne-Hanek 路径)、`g3census`(torch 2.14.1+cu130 的 23,693 个 sm_75 kernel 过 sm_61 翻译的覆盖率普查,纯主机侧)、`g3site`(torch 站点 + 1070 上的首次实跑)。
 - **G3 的裁决性前提**(轮子盘点):torch 轮子里没有一行 PTX,G3 只能走 SASS 路线;覆盖率数字决定后续修复轮的排序。
 
+
+### 2026-11-30:提升路线落地(`lift` 分支,crates/vf-lift)
+
+**路线**:sm_75 机器码 → 提升 PTX → 驱动 JIT 编 sm_61。轮子盘点(DECISIONS-413 与
+pascal-g3-wheel-notes)裁定 torch 全部只有 sm_75 SASS,层的自动提升是它到 1070 的路。
+词级逐词翻译路线保留,`VF_TRANSLATE=sass` 时使用(其验证战役照旧)。
+
+**已通(1070 实测)**:
+- k_basic 的 CUDA 13 sm_75 cubin 经层自动提升,7/7 kernel 与原生 sm_61 构建逐位一致
+  (dbl 的 CALL 慢路径按调用点复制、mathk 的 sqrt 慢路径在内)。
+- 源孪生阶梯 17 kernel(IMAD.HI 积和、RCP64H/RSQ64H 高字对、LEA.HI、除法/取余魔数、
+  双精度倒数与 sqrt 的 Newton 链、F2I/F2F/FRND、SHF 各形)17/17 逐位一致。
+- 提升出的 saxpy SASS 与原生逐字相同(ptxas 12.9 离线验证;其它 kernel 是同语义异调度)。
+- torch 2.14.1+cu130 `libtorch_cuda.so`:8829 kernel 中 1346 个可提升(15.2%),全部 475
+  cubin 的提升共 8 秒(离线)。
+
+**逐词证据的语义(写进发射器注释,测试钉住)**:IMAD.HI 是积和的上半,加数是 Rc 处的
+64 位寄存器对(t_imad_wide_add 的 256 输入全对);MUFU.RCP64H/RSQ64H 的源与结果是按
+高字打印的 64 位对(读错一个字 Newton 链就不收敛);LEA.HI 是 `(Ra >> (32-scale)) + b + c`
+(除法魔数只有这个读法成立);ISETP 的混合形第二操作数是 URb(`isetp__RUR_RUR`);
+LDC 静态小字读经包含字移位,动态读走 bank 的 `.global` 镜像(PTX 无 .const 动态索引;
+ptxas 也不收符号地址初始化器,bank4 因此按函数拒绝);bank0 = 参数(ld.param,驱动写)+
+间隙与其后(`.nv.constant0` 镜像为权威,驱动不写这些字节)。
+
+**剩余(按 kernel 数)**:bank4 设备端启动状态(1957——LEPC+函数表+R0=0 的
+cudaLaunchDevice 内联形,PTX 无对应物,按函数诚实拒绝;若证实可绕开是下一轮的事)、
+RZ 绝对地址装载(298)、PLOP3 双输出(362)、128 位装载/存储(~300)、constant0 之外的
+读(~480,需采样)。模块级:cub 排序库的 .nv.info 变体(3)、无参 kernel(已修)。
+
+**工具与接线**:`vf-lift` 离线工具(-o/--report);层内 `Outcome::Lifted`(proxy、
+nvJitLink 适配器、vf-translate 各自如实报"lifted to PTX");refused 走普通 218 路径;
+8 个主机测试钉词;`cargo test --workspace` 全绿。提升结果未缓存(每次装载重新提升,
+单 cubin 毫秒级;torch 整库如需缓存再接)。
