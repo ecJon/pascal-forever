@@ -37,6 +37,9 @@ pub struct Kernel {
     pub params: Vec<Param>,
     /// The initial content of constant bank 2 for this kernel (`.nv.constant2.<name>`).
     pub const2: Vec<u8>,
+    /// The kernel's local-memory frame (EIATTR_FRAME_SIZE of its entry symbol): the size its
+    /// `stl`/`ldl` accesses stay within.
+    pub local_size: u32,
     /// The initial content of constant bank 0 for this kernel (`.nv.constant0.<name>`): the
     /// system area, the parameters (which the driver writes over at launch) and the kernel's own
     /// static constants beyond the parameters, which `LDC c[0x0][off]` reads.
@@ -277,6 +280,28 @@ impl Module {
             }
         }
 
+        // The frame sizes of the module's functions, from .nv.info's EIATTR_FRAME_SIZE records
+        // (attr 0x11: the function's symbol index, then the size in bytes).
+        let mut frame_sizes: Vec<(usize, u32)> = Vec::new();
+        for s in e.sections.iter() {
+            if s.name != ".nv.info" || s.stype != 1879048192 {
+                continue;
+            }
+            let mut pos = 0;
+            while pos + 4 <= s.data.len() {
+                let fmt = s.data[pos];
+                let attr = s.data[pos + 1];
+                let len = u16_at(&s.data, pos + 2).unwrap_or(0) as usize;
+                if fmt == 4 && attr == 0x11 && len == 8 {
+                    let body = &s.data[pos + 4..pos + 12];
+                    let symidx = u32_at(body, 0).unwrap_or(0) as usize;
+                    let size = u32_at(body, 4).unwrap_or(0);
+                    frame_sizes.push((symidx, size));
+                }
+                pos += 4 + len;
+            }
+        }
+
         let mut kernels = Vec::new();
         for (si, section) in e.sections.iter().enumerate() {
             if !section.name.starts_with(".text.") || section.stype != 1 {
@@ -306,6 +331,20 @@ impl Module {
                 .section(&format!(".nv.constant0.{name}"))
                 .map(|i| e.sections[i].data.clone())
                 .unwrap_or_default();
+            // The frame sizes of the section's functions, from .nv.info's EIATTR_FRAME_SIZE
+            // records (attr 0x11: the function's symbol index, then the size in bytes). The
+            // kernel's own is its entry symbol's record; its call-copied functions keep
+            // whatever the record names for them.
+            let local_size = frame_sizes
+                .iter()
+                .filter(|(sym, _)| {
+                    symbols
+                        .get(*sym)
+                        .is_some_and(|sym| sym.shndx as usize == si && sym.value == 0)
+                })
+                .map(|(_, size)| *size)
+                .max()
+                .unwrap_or(0);
             let shared_size = e
                 .section(&format!(".nv.shared.{name}"))
                 .map(|i| e.sections[i].size as u32)
@@ -319,6 +358,7 @@ impl Module {
                 params,
                 const0,
                 const2,
+                local_size,
                 shared_size,
             });
         }

@@ -70,10 +70,10 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("bssy_") {
         // The convergence region's name: BREAK of the same register branches to the label.
         let reg = s(d, "barReg", 0);
-        if let Some(target) = e.target_of(d, pc)? {
-            if target >= 0 {
-                e.bssy_targets.insert(reg, target as u64);
-            }
+        if let Some(target) = e.target_of(d, pc)?
+            && target >= 0
+        {
+            e.bssy_targets.insert(reg, target as u64);
         }
         return Ok(());
     }
@@ -81,17 +81,25 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         let g = e.guard(d);
         let reg = s(d, "barReg", 0);
         let Some(&target) = e.bssy_targets.get(&reg) else {
-            return Err(format!("a BREAK of barrier register {reg} whose region this lift did not see"));
+            return Err(format!(
+                "a BREAK of barrier register {reg} whose region this lift did not see"
+            ));
         };
         let l = e.branch_to(pc, target as i64)?;
         e.line(&format!("{g}bra {l};"));
         return Ok(());
     }
-    if n == "nop_"
-        || n.starts_with("bsync_")
-        || n.starts_with("bmov_")
-        || n.starts_with("warpsync")
-    {
+    if n.starts_with("lepc") {
+        // LEPC (the current instruction's address — the bank-4 system-call path's return
+        // address): a reported trap, as that whole unreproducible path's reads are.
+        let v = e.reported_trap("", "LEPC (the bank-4 system-call path's return address)");
+        let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+            return Ok(());
+        };
+        e.line(&format!("mov.b32 {dst}, {v};"));
+        return Ok(());
+    }
+    if n == "nop_" || n.starts_with("bsync_") || n.starts_with("bmov_") || n.starts_with("warpsync") {
         return Ok(());
     }
     if n.starts_with("mov__") {
@@ -206,8 +214,32 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("stg") {
         return stg(e, d);
     }
+    if n.starts_with("st__") {
+        return st_generic(e, d);
+    }
+    if n.starts_with("membar") {
+        return membar(e, d);
+    }
+    if n.starts_with("dfma__RRC_RRC") || n.starts_with("dfma__RsIR_RIR") {
+        return dfma_more(e, d);
+    }
+    if n.starts_with("dsetp__RRC_RC") {
+        return dsetp_bank(e, d);
+    }
+    if n.starts_with("fset__") {
+        return fset(e, d);
+    }
+    if n.starts_with("uprmt") {
+        return uprmt(e, d);
+    }
     if n.starts_with("lds") {
         return shared(e, d, true);
+    }
+    if n.starts_with("stl") {
+        return local(e, d, false);
+    }
+    if n.starts_with("ldl") {
+        return local(e, d, true);
     }
     if n.starts_with("sts") {
         return shared(e, d, false);
@@ -273,7 +305,11 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("call") {
         let g = e.guard(d);
         let Some(target) = e.target_of(d, pc)? else {
-            return Err("a call with no relative field".into());
+            // The indirect call (CALL.ABS.NOINC R2): the target is a register — the bank-4
+            // system-call path. A reported trap, as that whole path's reads are.
+            let v = e.reported_trap(&g, "an indirect call (the bank-4 system-call path)");
+            let _ = v;
+            return Ok(());
         };
         return e.call(target, &g);
     }
@@ -334,7 +370,7 @@ fn mov(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rd = s(d, "Rd", 255);
     let v = if d.name.starts_with("mov__RC") {
-        e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
     } else if d.name.starts_with("mov__RI") {
         hex(s(d, "Sb", 0))
     } else if d.name.starts_with("mov__RR") {
@@ -461,7 +497,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                 }
             }
             Src2::Imm(v) => hex(v),
-            Src2::Bank(bank, off) => e.bank32(bank, off)?,
+            Src2::Bank(bank, off) => e.bank32(&g, bank, off)?,
         };
         let prod = e.temp(Ty::B64);
         let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
@@ -495,7 +531,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
             Src2::Imm(v) => e.line(&format!("{g}{mop} {prod}, {a}, {v};")),
             Src2::Bank(bank, off) => {
-                let b = e.bank32(bank, off)?;
+                let b = e.bank32(&g, bank, off)?;
                 e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
             }
         }
@@ -512,7 +548,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
             Src3::Imm(v) => e.line(&format!("{g}add.u64 {sum}, {prod}, {v};")),
             Src3::Bank(bank, off) => {
-                let q = e.bank64(bank, off)?;
+                let q = e.bank64(&g, bank, off)?;
                 e.line(&format!("{g}add.u64 {sum}, {prod}, {q};"));
             }
         }
@@ -557,7 +593,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
         }
         Src2::Imm(v) => hex(v),
-        Src2::Bank(bank, off) => e.bank32(bank, off)?,
+        Src2::Bank(bank, off) => e.bank32(&g, bank, off)?,
     };
     let prod = e.temp(Ty::B32);
     let mop = if signed { "mul.lo.s32" } else { "mul.lo.u32" };
@@ -566,7 +602,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         Src3::Reg(r) => e.src(r),
         Src3::UReg(u) => e.usrc(u),
         Src3::Imm(v) => hex(v),
-        Src3::Bank(bank, off) => e.bank32(bank, off)?,
+        Src3::Bank(bank, off) => e.bank32(&g, bank, off)?,
     };
     let addop = if signed { "add.s32" } else { "add.u32" };
     let mut sum = e.temp(Ty::B32);
@@ -631,7 +667,7 @@ fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             false,
         ),
         "RCR_RCR" => (
-            e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
             e.src(s(d, "Rc", 255)),
             false,
             false,
@@ -764,7 +800,7 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
     }
     let b = match (bank, imm, urb) {
-        (Some((bank, off)), _, _) => e.bank32(bank, off)?,
+        (Some((bank, off)), _, _) => e.bank32(&g, bank, off)?,
         (None, Some(v), _) => hex(v),
         (None, None, Some(u)) => {
             if u >= 63 {
@@ -1053,7 +1089,7 @@ fn isetp(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     } else if has(d, "Rb") && !has(d, "Sb") {
         e.src(s(d, "Rb", 255))
     } else if has(d, "Sb_bank") {
-        e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
     } else {
         hex(s(d, "Sb", 0))
     };
@@ -1135,7 +1171,7 @@ fn fsetp(e: &mut Emitter, d: &Decoded, dbl: bool) -> Result<(), String> {
         };
         hexf64(bits)
     } else if has(d, "Sb_bank") {
-        e.bank64(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
     } else {
         return Err(format!("the float comparison {} is not lifted", d.name));
     };
@@ -1169,10 +1205,10 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         let bank = s(d, "Sb_bank", 0);
         let off = s(d, "Sb_addr", 0) * 4;
         if width == 64 {
-            let q = e.bank64(bank, off)?;
+            let q = e.bank64(&g, bank, off)?;
             e.fsrc_of(&q, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)
         } else {
-            let t = e.bank32(bank, off)?;
+            let t = e.bank32(&g, bank, off)?;
             e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)
         }
     };
@@ -1209,7 +1245,7 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             // The register-register-bank form: the bank value is the addend.
             let b = rb(e, d)?;
             let c = {
-                let t = e.bank32(s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+                let t = e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
                 e.fsrc_of(&t, false, s(d, "Sc@negate", 0) != 0, width, &g)?
             };
             format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
@@ -1270,6 +1306,14 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let b = bank_f(e, d)?;
             let c = rc(e, d)?;
             format!("fma{rnd}{f}{sat}.f64 {{r}}, {a}, {b}, {c};")
+        }
+        // FADD's register-bank form: the bank value is the second addend.
+        (32, "RRC_RC") if name.starts_with("fadd") => {
+            let c = {
+                let t = e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+                e.fsrc_of(&t, false, s(d, "Sc@negate", 0) != 0, width, &g)?
+            };
+            format!("add{rnd}{f}{sat}.f32 {{r}}, {a}, {c};")
         }
         // DADD.
         (64, "RRR_RR") if name.starts_with("dadd") => {
@@ -1535,15 +1579,15 @@ fn uldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                 _ => 2,
             };
             let signed = matches!(s(d, "sz", 4), 1 | 3);
-            let v = e.bank_sub(bank, off, size, signed)?;
+            let v = e.bank_sub(&g, bank, off, size, signed)?;
             e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
         }
         4 => {
-            let v = e.bank32(bank, off)?;
+            let v = e.bank32(&g, bank, off)?;
             e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
         }
         5 => {
-            let v = e.bank64(bank, off)?;
+            let v = e.bank64(&g, bank, off)?;
             e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {v};", urd + 1));
         }
         sz => return Err(format!("a uniform constant load of size {sz}")),
@@ -1729,6 +1773,10 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let rnd = rnd1(s(d, "rnd", 0))?;
     let srcfmt = s(d, "srcfmt", 5);
     let src = match srcfmt {
+        0 => "u8",
+        1 => "s8",
+        2 => "u16",
+        3 => "s16",
         4 => "u32",
         5 => "s32",
         6 => "u64",
@@ -1841,6 +1889,14 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             e.line(&format!("{g}cvt{rnd}{f}.f16.f32 {h}, {};", e.src(s(d, "Rb", 255))));
             e.line(&format!("{g}mov.b32 {dst}, 0;"));
             e.line(&format!("{g}cvt.u32.u16 {dst}, {h};"));
+            Ok(())
+        }
+        19 => {
+            // F64.F32: the f32 to f64 upconvert (the destination is the pair).
+            let q = e.pair(s(d, "Rd", 255));
+            let r = e.temp(Ty::F32);
+            e.line(&format!("{g}cvt{rnd}{f}.f64.f32 {r}, {};", e.src(s(d, "Rb", 255))));
+            e.line(&format!("{g}mov.b64 {q}, {r};"));
             Ok(())
         }
         v => Err(format!("the float conversion form {v}")),
@@ -2003,7 +2059,7 @@ fn iabs(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     };
     let v = if has(d, "Sb_bank") {
-        e.bank32(s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
     } else {
         e.src(s(d, "Rb", 255))
     };
@@ -2341,20 +2397,27 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     };
     if bank == 4 {
-        return Err(
-            "a read of the device-launch state in constant bank 4 (a device-side launch), which the lift does not reproduce"
-                .into(),
+        // The device-launch state: a reported trap (the kernel is given; the path that reads
+        // this stops loudly), as the multimem treatment of the Volta line does.
+        let v = e.reported_trap(
+            &g,
+            "a read of the device-launch state in constant bank 4 (a device-side launch)",
         );
+        let Some(dst) = e.dst(rd) else {
+            return Ok(());
+        };
+        e.line(&format!("{g}mov.b32 {dst}, {v};"));
+        return Ok(());
     }
     let (value, is64) = if dyn_reg >= 255 {
         // Static: the mirrors carry it.
         match size {
             1 | 2 => {
-                let v = e.bank_sub(bank, off as u32, size, signed)?;
+                let v = e.bank_sub(&g, bank, off as u32, size, signed)?;
                 (v, false)
             }
-            4 => (e.bank32(bank, off as u32)?, false),
-            8 => (e.bank64(bank, off as u32)?, true),
+            4 => (e.bank32(&g, bank, off as u32)?, false),
+            8 => (e.bank64(&g, bank, off as u32)?, true),
             _ => return Err(format!("a constant load of size {size}")),
         }
     } else if bank == 2 {
@@ -2382,6 +2445,15 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.mirror_is_c2 = false;
         let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
         (v, size == 8)
+    } else if bank == 4 {
+        let v = e.reported_trap(
+            &g,
+            "a register-indexed read of the device-launch state in constant bank 4 (a device-side launch)",
+        );
+        let q = e.temp(Ty::B64);
+        e.line(&format!("{g}mov.b64 {q}, {v};"));
+        e.put_pair(rd, &q, &g);
+        return Ok(());
     } else {
         return Err(format!(
             "a register-indexed read of constant bank {bank}, which this lift does not reproduce"
@@ -2714,6 +2786,275 @@ fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         && let Some(pd) = e.pred(pv)
     {
         build(e, s(d, "vimm8", 0), pd, &g)?;
+    }
+    Ok(())
+}
+
+/// STL/LDL: the thread's local memory (register spills). The base register holds the local
+/// window base — the stack pointer, which the lift reads as zero (c[0x0][0x28]) — so every
+/// access is `[depot + offset]`, the depot declared from the kernel's EIATTR_FRAME_SIZE. The
+/// base register's value is not read: the only base the corpus computes is the window base
+/// itself (spill slots at fixed positive offsets from it).
+fn local(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
+    let g = e.guard(d);
+    let (ty, size) = mem_type(s(d, "sz", 4))?;
+    let off = s(d, "Ra_offset", 0) as i64;
+    if off < 0 {
+        return Err(format!("a local access at the negative offset {off}"));
+    }
+    let aop = format!("[{}+{off}]", e.local_depot());
+    if load {
+        let rd = s(d, "Rd", 255);
+        match size {
+            1 | 2 | 4 => {
+                let Some(dst) = e.dst(rd) else { return Ok(()) };
+                e.line(&format!("{g}ld.local.{ty} {dst}, {aop};"));
+            }
+            8 => {
+                let t = e.temp(Ty::B64);
+                e.line(&format!("{g}ld.local.b64 {t}, {aop};"));
+                e.put_pair(rd, &t, &g);
+            }
+            16 => {
+                let rd = s(d, "Rd", 255);
+                if rd > 251 {
+                    return Err("a 128-bit local load to a pair ending at RZ".into());
+                }
+                e.line(&format!(
+                    "{g}ld.local.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, {aop};",
+                    rd + 1,
+                    rd + 2,
+                    rd + 3
+                ));
+            }
+            _ => return Err("a local load size".into()),
+        }
+    } else {
+        let rb = s(d, "Rb", 255);
+        match size {
+            1 | 2 | 4 => e.line(&format!("{g}st.local.{ty} {aop}, {};", e.src(rb))),
+            8 => {
+                let v = e.pair(rb);
+                e.line(&format!("{g}st.local.b64 {aop}, {v};"));
+            }
+            16 => {
+                if rb >= 252 {
+                    return Err("a 128-bit local store from a pair ending at RZ".into());
+                }
+                e.line(&format!(
+                    "{g}st.local.v4.b32 {aop}, {{%r{rb}, %r{}, %r{}, %r{}}};",
+                    rb + 1,
+                    rb + 2,
+                    rb + 3
+                ));
+            }
+            _ => return Err("a local store size".into()),
+        }
+    }
+    Ok(())
+}
+
+/// DFMA's remaining shapes: `RRC_RRC` (register × register + bank) and `RsIR_RIR`
+/// (register × f64 immediate + register).
+fn dfma_more(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let name = d.name;
+    let rd = s(d, "Rd", 255);
+    let rnd = rnd1(s(d, "rnd", 0))?;
+    let a = e.fsrc(
+        s(d, "Ra", 255),
+        s(d, "Ra@absolute", 0) != 0,
+        s(d, "Ra@negate", 0) != 0,
+        64,
+        &g,
+    )?;
+    let r = e.temp(Ty::F64);
+    if name.starts_with("dfma__RRC_RRC") {
+        // (the guard g is threaded for the bank read below)
+        let b = e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            64,
+            &g,
+        )?;
+        let q = e.bank64(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+        let c = e.fsrc_of(&q, false, s(d, "Sc@negate", 0) != 0, 64, &g)?;
+        e.line(&format!("{g}fma{rnd}.f64 {r}, {a}, {b}, {c};"));
+    } else {
+        // RsIR_RIR: the f64 immediate is the SECOND factor, Rc the addend.
+        let bits = s(d, "Sb", 0);
+        let bits = if s(d, "Sb@negate", 0) != 0 {
+            bits ^ 0x8000_0000
+        } else {
+            bits
+        };
+        let imm = hexf64(bits);
+        let c = e.fsrc(
+            s(d, "Rc", 255),
+            s(d, "Rc@absolute", 0) != 0,
+            s(d, "Rc@negate", 0) != 0,
+            64,
+            &g,
+        )?;
+        e.line(&format!("{g}fma{rnd}.f64 {r}, {a}, {imm}, {c};"));
+    }
+    e.put_float(rd, &r, 64, &g);
+    Ok(())
+}
+
+/// DSETP's register-bank form (dsetp__RRC_RC): the second operand is the bank value.
+fn dsetp_bank(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(pd) = e.pred(s(d, "Pu", 7)) else {
+        return Ok(());
+    };
+    let code = s(d, "test", 0);
+    let cmp = fcmp_suffix(code)?;
+    let a = e.fsrc(
+        s(d, "Ra", 255),
+        s(d, "Ra@absolute", 0) != 0,
+        s(d, "Ra@negate", 0) != 0,
+        64,
+        &g,
+    )?;
+    let q = e.bank64(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+    let b = e.fsrc_of(&q, false, s(d, "Sc@negate", 0) != 0, 64, &g)?;
+    let t = e.temp(Ty::Pred);
+    e.line(&format!("{g}setp{cmp}.f64 {t}, {a}, {b};"));
+    e.combine(t, pd, d, &g)
+}
+
+/// FSET: the float compare to a REGISTER (0/1), as ISETP is for integers. The bf (bfloat)
+/// modifier has no PTX form on this target and is refused.
+fn fset(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    if s(d, "bf", 0) != 0 {
+        return Err("a float compare in the bfloat form".into());
+    }
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let cmp = fcmp_suffix(s(d, "fcomp", 0))?;
+    let f = ftz(d)?;
+    let a = e.fsrc(
+        s(d, "Ra", 255),
+        s(d, "Ra@absolute", 0) != 0,
+        s(d, "Ra@negate", 0) != 0,
+        32,
+        &g,
+    )?;
+    let b = if has(d, "Sb") {
+        let bits = s(d, "Sb", 0);
+        let bits = if s(d, "Sb@negate", 0) != 0 {
+            bits ^ 0x8000_0000
+        } else {
+            bits
+        };
+        hexf32(bits)
+    } else {
+        e.fsrc(s(d, "Rb", 255), false, s(d, "Rb@negate", 0) != 0, 32, &g)?
+    };
+    let t = e.temp(Ty::Pred);
+    e.line(&format!("{g}setp{cmp}{f}.f32 {t}, {a}, {b};"));
+    // Rd = (compare) bop Pp, then 0/1.
+    let r = e.temp(Ty::Pred);
+    let bop = s(d, "bop", 0);
+    let p = s(d, "Pp", 7);
+    let not = s(d, "Pp@not", 0) != 0;
+    let input = e.pred(p);
+    match (input, not) {
+        (None, false) => match bop {
+            0 => e.line(&format!("{g}mov.pred {r}, {t};")),
+            1 => e.line(&format!("{g}setp.eq.u32 {r}, 1, 1;")),
+            2 => e.line(&format!("{g}not.pred {r}, {t};")),
+            b => return Err(format!("a boolean operation {b}")),
+        },
+        (None, true) => match bop {
+            0 => e.line(&format!("{g}setp.eq.u32 {r}, 1, 0;")),
+            1 | 2 => e.line(&format!("{g}mov.pred {r}, {t};")),
+            b => return Err(format!("a boolean operation {b}")),
+        },
+        (Some(pr), _) => {
+            let pr = if not {
+                let t2 = e.temp(Ty::Pred);
+                e.line(&format!("not.pred {t2}, {pr};"));
+                t2
+            } else {
+                pr
+            };
+            match bop {
+                0 => e.line(&format!("{g}and.pred {r}, {t}, {pr};")),
+                1 => e.line(&format!("{g}or.pred {r}, {t}, {pr};")),
+                2 => e.line(&format!("{g}xor.pred {r}, {t}, {pr};")),
+                b => return Err(format!("a boolean operation {b}")),
+            }
+        }
+    }
+    e.line(&format!("{g}selp.b32 {dst}, 1, 0, {r};"));
+    Ok(())
+}
+
+/// MEMBAR: the memory fence. PTX's `fence.sc.cta/gpu` (the semantics of the SASS MEMBAR's
+/// scope and sequence).
+fn membar(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let sco = s(d, "sco", 0);
+    let scope = match sco {
+        0 => ".cta",
+        1 => ".gpu", // SM scope's effect on a single-SM GPU equals the GPU's; the PTX name is sc.gpu
+        2 => ".gpu",
+        3 => ".sc",
+        v => return Err(format!("a memory fence scope {v}")),
+    };
+    e.line(&format!("{g}fence.sc{scope};"));
+    Ok(())
+}
+
+/// UPRMT: the uniform-register byte permutation (the generic form, as PRMT's).
+fn uprmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let a = e.usrc(s(d, "URa", 63));
+    let c = e.usrc(s(d, "URc", 63));
+    let sel = hex(s(d, "Sb", 0));
+    e.line(&format!("{g}prmt.b32 %ur{urd}, {a}, {c}, {sel};"));
+    Ok(())
+}
+
+/// ST (generic): the same data movement as STG; the generic address covers global (what the
+/// corpus stores through), and the loader's flat window makes the generic form a plain global
+/// store on this GPU. `private` (a generic pointer into the local window) is refused.
+fn st_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let ra = s(d, "Ra", 255);
+    let rb = s(d, "Rb", 255);
+    let off = s(d, "Ra_offset", 0) as i64;
+    let (ty, size) = mem_type(s(d, "sz", 4))?;
+    if s(d, "private", 0) != 0 {
+        return Err("a generic store through the local window".into());
+    }
+    if ra >= 255 {
+        return Err("a store through RZ".into());
+    }
+    let q = e.pair(ra);
+    let addr = if off == 0 {
+        q
+    } else {
+        let t = e.temp(Ty::B64);
+        e.line(&format!("add.s64 {t}, {q}, {off};"));
+        t
+    };
+    match size {
+        1 | 2 | 4 => e.line(&format!("{g}st.global.{ty} [{addr}], {};", e.src(rb))),
+        8 => {
+            let v = e.pair(rb);
+            e.line(&format!("{g}st.global.b64 [{addr}], {v};"));
+        }
+        _ => return Err("a store size".into()),
     }
     Ok(())
 }

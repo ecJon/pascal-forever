@@ -39,6 +39,11 @@ pub struct Emitter<'a> {
     /// The convergence regions the source names (BSSY's barrier register → the address its Sa
     /// field gives): a BREAK of that register branches to the label.
     pub bssy_targets: HashMap<u32, u64>,
+    /// Reported-trap labels, one per site: the branch lands on `trap;`, appended at the entry's
+    /// end. The established reported-trap semantics (the multimem treatment of the Volta line):
+    /// the kernel is given, and runs right on every path that does not reach the trap.
+    pub traps: Vec<String>,
+    pub trap_count: u32,
     /// The mirror to emit is the bank-2 one (else the past-parameters part of bank 0).
     pub mirror_is_c2: bool,
     /// The namespace of the range being emitted ("" for the kernel's own code).
@@ -56,6 +61,10 @@ struct CallCopy {
     callee: FuncSym,
     body: String,
     ret: String,
+    /// The copy's id: two calls of the same callee from one kernel each get a copy of their
+    /// own, and the labels inside must not collide (the lazy compiler refuses a duplicated
+    /// label: "Duplicate definition of label 'L6400_1e40'").
+    id: u32,
 }
 
 impl<'a> Emitter<'a> {
@@ -69,6 +78,8 @@ impl<'a> Emitter<'a> {
             copies: 0,
             needs_mirror: false,
             mirror_is_c2: false,
+            traps: Vec::new(),
+            trap_count: 0,
             bssy_targets: HashMap::new(),
             ns: String::new(),
             ret_label: None,
@@ -341,7 +352,7 @@ impl<'a> Emitter<'a> {
     /// rest. Bank 2 is the module's constants (`.nv.constant2`). Bank 4 is the device-launch
     /// state (a device-side launch reads its grid and function pointers there), which the lift
     /// refuses by function.
-    pub fn bank32(&mut self, bank: u32, off: u32) -> Result<String, String> {
+    pub fn bank32(&mut self, guard: &str, bank: u32, off: u32) -> Result<String, String> {
         let t = self.temp(Ty::B32);
         match bank {
             0 => {
@@ -355,7 +366,7 @@ impl<'a> Emitter<'a> {
                 } else if off >= self.kernel.params_base && off + 4 <= self.kernel.const0.len() as u32 {
                     let rel = off - self.kernel.params_base;
                     let name = self.const0_name();
-                    self.line(&format!("ld.const.b32 {t}, [{name} + {rel}];"));
+                    self.line(&format!("ld.global.b32 {t}, [{name} + {rel}];"));
                 } else {
                     return Err(format!(
                         "a read of c[0x0][0x{off:x}], which is neither a parameter, a system value this lift knows, nor within the {} bytes of .nv.constant0",
@@ -371,39 +382,95 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let name = self.const2_name();
-                self.line(&format!("ld.const.b32 {t}, [{name} + {off}];"));
+                self.line(&format!("ld.global.b32 {t}, [{name} + {off}];"));
+            }
+            4 => {
+                // The device-launch state (a device-side launch reads its grid and function
+                // pointers here): a reported trap — the kernel is given, and stops loudly on
+                // the path that reads this, per the multimem treatment of the Volta line.
+                return Ok(self.reported_trap(guard, "a read of the device-launch state in constant bank 4"));
             }
             b => {
                 return Err(format!(
-                    "a read of constant bank {b}, which is the device-launch state or holds nothing this lift emits"
+                    "a read of constant bank {b}, which holds nothing this lift emits"
                 ));
             }
         }
         Ok(t)
     }
 
-    /// A sub-word read of bank 0 or 2 (1 or 2 bytes at `off`): the containing word of the
-    /// mirror, shifted and masked (ptxas reads `ld.const.u8` the same way).
-    pub fn bank_sub(&mut self, bank: u32, off: u32, size: u32, signed: bool) -> Result<String, String> {
-        let word = self.bank32(bank, off & !3)?;
+    /// A sub-word read of bank 0 or 2 (1 or 2 bytes at `off`): `ld.const.u8/.s8/.u16/.s16`
+    /// directly at the mirror's offset (ptxas accepts each; the containing-word read of an
+    /// earlier round overran the mirror's end on byte-packed tails).
+    pub fn bank_sub(&mut self, guard: &str, bank: u32, off: u32, size: u32, signed: bool) -> Result<String, String> {
         let t = self.temp(Ty::B32);
-        let shift = (off & 3) * 8;
-        let op = if signed { "bfe.s32" } else { "bfe.u32" };
-        self.line(&format!("{op} {t}, {word}, {shift}, {size};"));
+        match (bank, size) {
+            (0, 1) | (0, 2) => {
+                if off + size > self.kernel.const0.len() as u32 {
+                    return Err(format!(
+                        "a sub-word read at c[0x0][0x{off:x}] past the {} bytes of .nv.constant0",
+                        self.kernel.const0.len()
+                    ));
+                }
+                let rel = off - self.kernel.params_base;
+                let name = self.const0_name();
+                let k = match (size, signed) {
+                    (1, false) => "u8",
+                    (1, true) => "s8",
+                    _ => {
+                        if signed {
+                            "s16"
+                        } else {
+                            "u16"
+                        }
+                    }
+                };
+                self.line(&format!("ld.global.{k} {t}, [{name} + {rel}];"));
+            }
+            (2, 1) | (2, 2) => {
+                let len = self.kernel.const2.len() as u32;
+                if off + size > len {
+                    return Err(format!(
+                        "a sub-word read at c[0x2][0x{off:x}] past the {len} bytes of .nv.constant2"
+                    ));
+                }
+                let name = self.const2_name();
+                let k = match (size, signed) {
+                    (1, false) => "u8",
+                    (1, true) => "s8",
+                    _ => {
+                        if signed {
+                            "s16"
+                        } else {
+                            "u16"
+                        }
+                    }
+                };
+                self.line(&format!("ld.global.{k} {t}, [{name} + {off}];"));
+            }
+            _ => {
+                let word = self.bank32(guard, bank, off & !3)?;
+                let shift = (off & 3) * 8;
+                let op = if signed { "bfe.s32" } else { "bfe.u32" };
+                self.line(&format!("{op} {t}, {word}, {shift}, {size};"));
+            }
+        }
         Ok(t)
     }
 
     fn system_value(&self, off: u32) -> Option<&'static str> {
         match off {
-            // The sm_75 system area: the block's dimensions, then the grid's (gridDim has no
-            // S2R; the kernels read it here), then the stack pointer and the local window base,
-            // which are meaningful only to code with local memory and read as zero.
+            // The sm_75 system area, anchored: blockDim.x/y/z at 0x0/0x4/0x8 (the G1 corpus:
+            // saxpy's `IMAD R4, R4(=CTAID.X), c[0x0][0x0], R3(=TID.X)`), then gridDim.x/y/z at
+            // 0xc/0x10/0x14 (the torch bf16-to-float kernel's grid-stride loop:
+            // `R2 = blockDim.x; R2 = R2 * c[0x0][0xc] + idx`), then the stack pointer and the
+            // local window base, meaningful only to code with local memory and read as zero.
             0x0 => Some("%ntid.x"),
             0x4 => Some("%ntid.y"),
             0x8 => Some("%ntid.z"),
-            0x10 => Some("%nctaid.x"),
-            0x14 => Some("%nctaid.y"),
-            0x18 => Some("%nctaid.z"),
+            0xc => Some("%nctaid.x"),
+            0x10 => Some("%nctaid.y"),
+            0x14 => Some("%nctaid.z"),
             0x20 | 0x28 => Some("0"),
             _ => None,
         }
@@ -413,8 +480,32 @@ impl<'a> Emitter<'a> {
         format!("c0_{}", self.kernel.name)
     }
 
+    /// A reported trap for `why`, under the instruction's guard: the site branches to a label
+    /// whose body is `trap;` (the driver stops the context with CUDA_ERROR_ASSERT and a line
+    /// naming the function). Returns an undefined value for the consumer's register (which the
+    /// trap path never produces at runtime).
+    pub fn reported_trap(&mut self, guard: &str, why: &str) -> String {
+        let t = self.temp(Ty::B32);
+        let label = format!("trap_{}", self.traps.len());
+        let shown = label.clone();
+        self.traps.push(label);
+        self.trap_count += 1;
+        let g = if guard.is_empty() {
+            String::new()
+        } else {
+            format!("{guard} ")
+        };
+        self.line(&format!("{g}bra {shown}; // reported trap: {why}"));
+        t
+    }
+
+    /// The name of the kernel's local-memory depot (`stl`/`ldl` addresses it by offset).
+    pub fn local_depot(&self) -> String {
+        format!("lwin_{}", self.kernel.name)
+    }
+
     /// Read a 64-bit value from constant bank `bank` at byte offset `off`.
-    pub fn bank64(&mut self, bank: u32, off: u32) -> Result<String, String> {
+    pub fn bank64(&mut self, guard: &str, bank: u32, off: u32) -> Result<String, String> {
         let t = self.temp(Ty::B64);
         match bank {
             0 => {
@@ -437,7 +528,7 @@ impl<'a> Emitter<'a> {
                 } else if off >= self.kernel.params_base && off + 8 <= self.kernel.const0.len() as u32 {
                     let rel = off - self.kernel.params_base;
                     let name = self.const0_name();
-                    self.line(&format!("ld.const.b64 {t}, [{name} + {rel}];"));
+                    self.line(&format!("ld.global.b64 {t}, [{name} + {rel}];"));
                 } else {
                     return Err(format!(
                         "a 64-bit read of c[0x0][0x{off:x}], which is not a parameter and is not within the {} bytes of .nv.constant0",
@@ -453,11 +544,14 @@ impl<'a> Emitter<'a> {
                     ));
                 }
                 let name = self.const2_name();
-                self.line(&format!("ld.const.b64 {t}, [{name} + {off}];"));
+                self.line(&format!("ld.global.b64 {t}, [{name} + {off}];"));
+            }
+            4 => {
+                return Ok(self.reported_trap(guard, "a 64-bit read of the device-launch state in constant bank 4"));
             }
             b => {
                 return Err(format!(
-                    "a 64-bit read of constant bank {b}, which is the device-launch state or holds nothing this lift emits"
+                    "a 64-bit read of constant bank {b}, which holds nothing this lift emits"
                 ));
             }
         }
@@ -526,7 +620,7 @@ impl<'a> Emitter<'a> {
         let ret = format!("Lret_{id}");
         self.line(&format!("{g}bra {body};"));
         self.line(&format!("{ret}:"));
-        self.calls.push(CallCopy { callee, body, ret });
+        self.calls.push(CallCopy { callee, body, ret, id });
         Ok(())
     }
 
@@ -595,7 +689,7 @@ impl<'a> Emitter<'a> {
         for c in calls {
             self.line(&format!("{}:", c.body));
             self.active.push((c.callee.addr, c.callee.addr + c.callee.size));
-            let ns = format!("{}{}_", self.ns, c.callee.addr);
+            let ns = format!("{}{}_{}", self.ns, c.callee.addr, c.id);
             self.emit_range(c.callee.addr, c.callee.addr + c.callee.size, ns, Some(c.ret))?;
             self.active.pop();
             let here = self.ns.clone();
@@ -699,7 +793,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         if k.const0.len() > params_end as usize {
             let bytes = &k.const0[params_end as usize..];
             // The part of bank 0 the driver does not write: the kernel's own constants.
-            writeln!(out, ".const .align 4 .b8 c0_{}[{}] = {{", k.name, bytes.len()).unwrap();
+            writeln!(out, ".global .align 4 .b8 c0_{}[{}] = {{", k.name, bytes.len()).unwrap();
             for (i, chunk) in bytes.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };
@@ -708,16 +802,13 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
             writeln!(out, "}};").unwrap();
         }
         if !k.const2.is_empty() {
-            writeln!(out, ".const .align 4 .b8 c2_{}[{}] = {{", k.name, k.const2.len()).unwrap();
+            writeln!(out, ".global .align 4 .b8 c2_{}[{}] = {{", k.name, k.const2.len()).unwrap();
             for (i, chunk) in k.const2.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < k.const2.len() { "," } else { "" };
                 writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
             }
             writeln!(out, "}};").unwrap();
-        }
-        if k.shared_size > 0 {
-            writeln!(out, ".shared .align 4 .b8 sh_{}[{}];", k.name, k.shared_size).unwrap();
         }
     }
     writeln!(out).unwrap();
@@ -746,8 +837,22 @@ fn entry_text(k: &Kernel, e: &Emitter) -> String {
     writeln!(out, "\t.reg .pred %p<7>;").unwrap();
     writeln!(out, "\t.reg .b32 %ur<64>;").unwrap();
     writeln!(out, "\t.reg .pred %up<7>;").unwrap();
+    if k.local_size > 0 {
+        // The kernel's local window (register spills): the frame size the ELF declares.
+        let size = k.local_size + 8;
+        writeln!(out, "\t.local .align 8 .b8 {}[{}];", e.local_depot(), size).unwrap();
+    }
+    if k.shared_size > 0 {
+        // The kernel's static shared memory, declared in the entry body: a sub-module of the
+        // lazy path then carries it with the code that reads it.
+        writeln!(out, "\t.shared .align 4 .b8 {}[{}];", e.shared_name(), k.shared_size).unwrap();
+    }
     out.push_str(&e.decls);
     out.push_str(&e.body);
+    for (i, label) in e.traps.iter().enumerate() {
+        writeln!(out, "{label}:").unwrap();
+        writeln!(out, "\ttrap; // reported trap {}", i + 1).unwrap();
+    }
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
     out
