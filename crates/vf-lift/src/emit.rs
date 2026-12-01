@@ -920,7 +920,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                             if k.const0.len() > params_end as usize {
                                 k.const0[params_end as usize..].to_vec()
                             } else {
-                                Vec::new()
+                                vec![0u8; (k.params_size as usize).max(4)]
                             }
                         }
                     };
@@ -946,7 +946,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
             3 => format!("c3g_k{ki}"),
             _ => format!("c0g_k{ki}"),
         };
-        let align = if *bank == 3 { 8 } else { 4 };
+        let align = 16;
         writeln!(out, ".global .align {align} .b8 {name}[{}] = {{", bytes.len()).unwrap();
         for (i, chunk) in bytes.chunks(16).enumerate() {
             let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
