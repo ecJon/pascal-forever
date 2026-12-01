@@ -1,8 +1,9 @@
 # pascal-forever
 
-**Your GTX 1070 is not dead.**\
+**Pascal is not dead.**\
 CUDA 13 dropped Pascal.\
-pascal-forever brings it back.
+pascal-forever brings it back — the goal is all of Pascal, and the runs so
+far are on a GTX 1070.
 
 Run CUDA 13 programs on a GTX 1070 (Pascal, sm_61) with a two-letter command
 prefix: `vf`. Torch 2.14.1+cu130 imports, sees the GPU, and computes through
@@ -15,6 +16,36 @@ it today.
 > [the known limits](#status-what-holds-the-rest) name what holds them).
 > Nothing of NVIDIA's is in the repository; the route works by giving the
 > driver what it compiles itself.
+
+## Which Pascal cards
+
+**Designed for: every sm_61 Pascal card.** The layer keys on the compute
+capability (6.1), never on the chip: it lifts the program's sm_75 machine
+code to PTX, and the driver's own compiler builds each card's machine code
+from it; the forwarding libraries serve CUDA 12.9.2 builds whose sm_61
+machine code runs on every 6.1 card as it is. In that scope: GTX 1050 through
+1080 Ti, TITAN X and Xp, the Quadro P series, Tesla P40. Everything needs the
+R580 driver branch (the last with Pascal support) and Linux x86-64.
+
+**Tested: this project's GTX 1070** (GP104, 8 GB, driver 580.196.11) — every
+number quoted here is that board's run. No other card has run the gates yet,
+and until one does this project claims nothing for it: the cards share the
+sm_61 architecture, so the results should carry, but "should" is not this
+project's word for a result ([AGENTS.md](AGENTS.md): refuse rather than
+guess). Bringing a card up is one command:
+
+```sh
+tests/gpu/pascal_g1.sh          # the gate: native vs lifted, bit for bit
+```
+
+Post the summary it prints — with the card's name and driver, and the
+`[volta-forever]` lines of any failure — as an issue.
+
+**Not covered: Tesla P100 (sm_60).** The one Pascal card at compute
+capability 6.0: the launcher refuses it today, and the lift targets sm_61,
+which a 6.0 device's JIT does not compile. Supporting it is future work —
+likely small, untested, and not claimed until it runs. Smaller cards (1050
+Ti, 1060 3 GB) run out of VRAM sooner; that is capacity, not the route.
 
 ## The route: sm_75 SASS lifted to PTX
 
@@ -32,7 +63,7 @@ the driver, whose own compiler builds sm_61 code from it:
    |     forwarding libraries to their CUDA 12.9.2 builds, which carry sm_61
    |     machine code natively
    v
- GTX 1070 (sm_61, GP104)
+ a Pascal GPU (sm_61 — the tested board is a GTX 1070)
 ```
 
 Why this shape: the word-level machine-code translator (the route the base
@@ -162,6 +193,22 @@ in [docs/pascal-plan.md](docs/pascal-plan.md).
 [AGENTS.md](AGENTS.md) is the agent guide for both routes: refuse rather than
 guess; every fix with a test that can fail; nothing of NVIDIA's in the
 repository.
+
+## Joining
+
+**Testers wanted.** The gate above runs on any Pascal card, and a run on a
+1060, a 1080 Ti, a Quadro P2000 or a P40 is the difference between
+"designed for Pascal" and "verified on Pascal": the [table of
+results](#what-is-verified) then says so, and anything that does not carry
+becomes a bug with a second GPU to name it. One command, one issue with the
+summary — that is the whole job, and it is the most useful help there is
+right now.
+
+**Sponsors welcome.** The work so far runs on one card and one person's
+time. Cards this project has not seen (a P40, a P100 for the sm_60 question),
+driver-accessible machines to test on, and support for the time the long
+tail (cuDNN's hang, the TMA-shaped remainder) takes — all of it goes further
+with help. Open an issue to reach the project.
 
 ## Licence
 
