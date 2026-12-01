@@ -383,3 +383,29 @@ cufile 取自本地 CUDA 13.5/12.9.2 树,nccl/cusparselt/nvshmem/cupti 轮下载
 **下一轮坐标(按 G3 摘要)**:① c[0x0][0xc] 系统值(softmax 系的第一个拒绝,一处补法
 解多个 case);② fadd/fmul 的 RRC_RC 形;③ stl(本地存储)族;④ 0x1a0/0x1bc 越过
 constant0 镜像的读(需采样决定语义);⑤ cudnn 卡死单独定位。
+
+### 2026-11-30(续二):已知问题轮——覆盖率 82.6%
+
+已知问题清单逐项落地(每项带锚定证据):
+- **系统区 0xc/0x10/0x14 = gridDim.x/y/z**:此前猜的 0x10/0x14/0x18 错位一字——torch 的
+  bf16-to-float kernel 的 grid-stride 循环(`R2=blockDim.x; R2 = R2*c[0x0][0xc] + idx`)是
+  锚。0x18 不再映射。
+- **子字常量读直读**:`ld.const.u8/.s8/.u16/.s16` 直接落在镜像偏移上(包含字读在
+  字节打包尾部越过镜像:AveragePool 的 ULDC.S8 c[0x0][0x1bc])。
+- **STL/LDL 本地存储**:每 kernel 的 `.local` 仓库按 EIATTR_FRAME_SIZE(0x11 记录:符号
+  序号+字节数,按 entry 符号解析)声明,访问落 `[仓库+偏移]`(基寄存器=栈指针=提升后 0)。
+- **bank4/LEPC/间接调用 → reported trap**:走 Volta 线 multimem 的既定语义——kernel 照给,
+  到达该路径时 loudly 停(CUDA_ERROR_ASSERT)。元素级家族不再整 kernel 拒绝。
+- 其余:FADD 寄存器-bank 形、DFMA RRC_RRC/RsIR_RIR、DSETP bank 形、FSET(比较到寄存器)、
+  MEMBAR→fence.sc、UPRMT、ST/LD generic、I2F 全源格式、F2F 的 F64.F32 上转、
+  副本命名空间带副本 id(同 callee 两处调用的标签冲突:Duplicate definition of L6400_1e40)、
+  常量镜像改 .global+ld.global(lazy 子模块经 copied_tables 携带;漏引用落整模块兜底)。
+
+**结果**:轮子覆盖率 **18015/21818(82.6%)**(此前 4/1632);G3 复跑(matmul 组,同构建)
+10 ok/1 refused 不变;GPU 回归(k_basic 7/7、阶梯 17/17)全程无退化。已跑一轮完整 G3
+(修复中段构建):layout 走到"整模块兜底"后其 copy 系用例仍 refused(该构建未含 dfma/
+ld_generic 末批),conv 的 cudnn 卡死与 philox 系 randn 的 PTX JIT 失败仍记录在案。
+
+**仍开放(下一轮)**:cudnn 9.24 图 API 在层下卡死(黑盒证据到头,需调试器会话)、
+philox/randn 系 kernel 的 ptxas 失败(有具体 ptxas 错误行可循)、brx_(间接分支,需跳转
+表)、剩余 ~3800 个拒绝 kernel 的长尾。

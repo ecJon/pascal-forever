@@ -205,11 +205,17 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("ffma") || n.starts_with("fadd") || n.starts_with("fmul") {
         return f_arith(e, d, 32);
     }
+    if n.starts_with("dfma__RRC_RRC") || n.starts_with("dfma__RsIR_RIR") {
+        return dfma_more(e, d);
+    }
     if n.starts_with("dfma") || n.starts_with("dadd") || n.starts_with("dmul") {
         return f_arith(e, d, 64);
     }
     if n.starts_with("ldg") {
         return ldg(e, d);
+    }
+    if n.starts_with("ld__") {
+        return ld_generic(e, d);
     }
     if n.starts_with("stg") {
         return stg(e, d);
@@ -3055,6 +3061,54 @@ fn st_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             e.line(&format!("{g}st.global.b64 [{addr}], {v};"));
         }
         _ => return Err("a store size".into()),
+    }
+    Ok(())
+}
+
+/// LD (generic): the load counterpart of ST generic. `private` (the local window through a
+/// generic pointer) is refused.
+fn ld_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
+    let ra = s(d, "Ra", 255);
+    let off = s(d, "Ra_offset", 0) as i64;
+    let (ty, size) = mem_type(s(d, "sz", 4))?;
+    if s(d, "private", 0) != 0 {
+        return Err("a generic load through the local window".into());
+    }
+    if ra >= 255 {
+        return Err("a load through RZ".into());
+    }
+    let q = e.pair(ra);
+    let addr = if off == 0 {
+        q
+    } else {
+        let t = e.temp(Ty::B64);
+        e.line(&format!("add.s64 {t}, {q}, {off};"));
+        t
+    };
+    match size {
+        1 | 2 | 4 => {
+            let Some(dst) = e.dst(rd) else { return Ok(()) };
+            e.line(&format!("{g}ld.global.{ty} {dst}, [{addr}];"));
+        }
+        8 => {
+            let t = e.temp(Ty::B64);
+            e.line(&format!("{g}ld.global.b64 {t}, [{addr}];"));
+            e.put_pair(rd, &t, &g);
+        }
+        16 => {
+            if rd > 251 {
+                return Err("a 128-bit load to a pair ending at RZ".into());
+            }
+            e.line(&format!(
+                "{g}ld.global.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, [{addr}];",
+                rd + 1,
+                rd + 2,
+                rd + 3
+            ));
+        }
+        _ => return Err("a load size".into()),
     }
     Ok(())
 }
