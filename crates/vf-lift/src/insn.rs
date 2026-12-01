@@ -755,7 +755,6 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
         }
         (None, None, None) => e.val32(rb, rb_neg, false, &g),
-        _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     let t = e.temp(Ty::B32);
     let mut sum = e.temp(Ty::B32);
