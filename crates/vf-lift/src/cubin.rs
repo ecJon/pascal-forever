@@ -199,44 +199,23 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
             ));
         }
     }
-    // The parameter records tile the parameter area in offset order. A record's
-    // slot reaches to the next record's offset (the last one to the area's end):
-    // a sub-word scalar is recorded smaller than its ABI slot (a bf16 value
-    // records one byte in a four-byte slot), and reads inside the slot belong
-    // to the parameter.
-    let mut params: Vec<Param> = entries
-        .iter()
-        .enumerate()
-        .map(|(idx, &(_, offset, _))| {
-            let next = entries
-                .get(idx + 1)
-                .map(|e| e.1)
-                .unwrap_or(total);
-            Param {
-                offset,
-                size: next.saturating_sub(offset),
-            }
-        })
-        .collect();
-    // The records do not always cover the area: a scalar the ABI passes in an
-    // unrecorded gap (torch wheel kernels read such bytes) still has to reach the
-    // kernel through a declared parameter, so every uncovered range becomes a
-    // synthetic parameter of its own. The entry signature's byte positions — the
-    // program's argument buffer sliced in declaration order — stay unchanged.
-    {
-        let mut tiled: Vec<Param> = Vec::with_capacity(params.len() + 2);
-        let mut cur = 0u32;
-        for p in &params {
-            if p.offset > cur {
-                tiled.push(Param { offset: cur, size: p.offset - cur });
-            }
-            tiled.push(*p);
-            cur = p.offset + p.size;
-        }
-        if cur < total {
-            tiled.push(Param { offset: cur, size: total - cur });
-        }
-        params = tiled;
+    // The record's ordinal is the kernel-argument index: the records of one
+    // argument describe the bytes of one parameter. A kernel may take a large
+    // structure — torch's TensorIterator — as a single argument spanning many
+    // records, and the driver maps one program argument per declared parameter.
+    // A group's slot starts at its first record's offset and reaches to the next
+    // group's start (the last one to the area's end), so a read inside the slot
+    // belongs to that argument.
+    let mut group_starts: Vec<u32> = entries.iter().map(|&(_, offset, _)| offset).collect();
+    group_starts.sort_unstable();
+    group_starts.dedup();
+    let mut params: Vec<Param> = Vec::with_capacity(group_starts.len());
+    for (idx, &start) in group_starts.iter().enumerate() {
+        let end = group_starts.get(idx + 1).map_or(total, |&next| next);
+        params.push(Param {
+            offset: start,
+            size: end.saturating_sub(start),
+        });
     }
     // The layout check: the parameters are in ascending order, no two overlap, and the area the
     // attribute names holds them (a gap between two is the alignment of the second; the total may

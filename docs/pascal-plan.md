@@ -526,3 +526,9 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 - **randn 的 philox kernel 提升产出全零**(实证:randn 样本方差 0)——LOP3/IMAD 位混合路径的提升正确性问题,影响噪声采样,下一轮须对照验证。
 - **当前边界**:sanitizer 实证 EncodingStage 的 `BUnaryFunctor<float,float,float,MulFunctor>` elementwise **写入地址 0x0**(输出指针参数为空)——参数序/间隙合成与该 kernel 的 .nv.info 记录形态对不上,或 comfy_kitchen 在 sm_61 的空张量路径;sanitizer + bisect 插桩 + kernel dump 的定位链已铺好,下一轮从该 kernel 的 .nv.info 记录形态开查。
 - 能力伪装的教训:capability 门(torch 报 7.5)对 sglang 的 current_platform(报真 6.1)有效、对 torch API 无效——site 级绕行须无条件。
+
+### 2026-12-01(续五):KPARAM ordinal = 参数序号(根因修复)——二参数签名正确,写入仍 0x0
+
+**根因修复**:KPARAM 记录的 ordinal 是 kernel-argument 序号——torch 的 elementwise kernel 以单个 536 字节 TensorIteratorBase 结构体为一个参数(记录全部共享 ordinal 1),此前 lift 按记录逐个声明多参数,驱动按声明序号分发程序参数 → 全部错位 → 空指针写。修正为**按 ordinal 分组**:组槽位 = 首记录偏移到下一组起点;FillFunctor 等小 kernel(ordinal 各异)无回归(bf16 fill/ones 0.5/1.0 ✓)。
+
+**当前边界**:sanitizer 实证 MulFunctor elementwise 仍写 0x0——新签名 p0[8]+p1[536] 与 torch 的双参数启动一致、SASS 偏移映射核对无误(p1+504 = 参数块 512 = 输出指针),但 ld.param 读出 0 → **下一轮检查层在 cuLaunchKernel/cuLaunchKernelEx 的参数封送**:层是否对适配 kernel 重排/截断了 kernelParams,以及 536 字节结构体参数的封送路径。另 randn philox 提升产出全零已实证(正确性轮)。
