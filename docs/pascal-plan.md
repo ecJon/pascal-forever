@@ -490,3 +490,13 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 **到达的位置**:五组件全部经层加载(text_encoder 253 个 convrot int8 线性层经 comfy_kitchen、9.41GB;VAE 0.63GB;GGUF DiT 4.17GB);生成请求进入 encoder 前向(位置编码 CPU 化后过),倒在 decoder 层 0 的 `direct_copy_kernel_cuda` elementwise kernel——**vf-ptx 重定向产出的 PTX 对 sm_61 编译失败**, FillFunctor 的 ptxas 错误是首个具体案例(参数 incomplete array 不在末位 + ld 操作数非法)。另见 9 个"仅 sm_100+ 机器码"的库原样载入(sgl-kernel/flashinfer 系,其 kernel 若被调用会同样失败)。
 
 **下一轮(精确可执行)**:逐 kernel 修 vf-ptx 重定向产出:① 取 torch cu130 fatbin 中 FillFunctor/copy kernel 的 PTX → 离线复现两条 ptxas 错误 → 修 lowering(预期是小 bug:参数声明与 ld 的寻址形);② 每修一个 kernel,重跑 generate 推进到下一个;③ 编码器对照验证(int8 vs 官方 bf16);④ 性能基线。
+
+### 2026-12-01(续):torch kernel 修复四连——sglang 生成推进到 encoder 层前向
+
+对 torch cu130 fatbin 的 lift 修复(各带实证:FillFunctor/直接拷贝 kernel 的 ptxas 现场):
+1. **KPARAM 记录平铺尺寸**:子字标量记录的 nibble 不表达真实 ABI 槽位(bf16 值记 1 字节、槽位 4 字节)——参数槽位改为"本记录偏移到下一记录偏移"平铺,子字参数读落到 ld.param。
+2. **零长参数跳过**:PTX 要求不完整数组参数在末位;FillFunctor 的 p1[0] 卡死子模块编译。
+3. **bank_sub 子字读走寄存器地址形**:`ld.global.u8 [var+off]` 是 ld.const 才有的形(bank_sub 从 .const 时代漏改);并补**参数路由**(bank32 有参数检查、bank_sub 没有——子字参数读从未路由到 ld.param)。
+4. **浮点 cvt 的源寄存器类型**:ptxas 严格匹配操作数类型且 b32/f32 不能寄存器直转——经无类型 local 槽位重解释(bits_to_f32)。
+
+**结果**:torch.ones/填充/拷贝基础 kernel 经层运行 ✓;sglang 生成推进到 RMSNorm.forward_native 的 `x.to(torch.float32)`——bf16→f32 cast kernel 走库加载路径(非 lazy),其重定向 PTX 在驱动内编译失败。**下一轮**:给 cuLibraryLoadData 的适配产物加 dump,离线复现 cast kernel 的 ptxas 错误,修 vf-ptx lowering;循环到出图。RMSNorm 等已可走原生 torch 路径(sgl_kernel 的 fatbin 仅 sm_100+,已按 capability 门回原生)。

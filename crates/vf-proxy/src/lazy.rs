@@ -1220,6 +1220,15 @@ unsafe fn materialize_load(mut libs: Libs, library: usize, id: u64) -> Result<us
 
     log::info(format_args!("lazy: materializing full module ({entry_count} entries)"));
 
+    // TEMP DIAG: dump the full adapted module PTX.
+    {
+        let dir = std::path::Path::new("/tmp/vf-lazy-dumps");
+        let _ = std::fs::create_dir_all(dir);
+        if let Some(ptx) = extract_ptx_from_adapted(&adapted_data) {
+            let _ = std::fs::write(dir.join("FULL_MODULE.ptx"), &ptx);
+        }
+    }
+
     // Load the full adapted image outside the lock (the compilation may take seconds).
     // SAFETY: `adapted_data` is the adapted image; the options are those saved from the program's call.
     let loaded = if let Some(image) = linked {
@@ -1639,6 +1648,13 @@ pub unsafe fn get_kernel(library: usize, name: *const c_char, kernel: *mut *mut 
         "lazy: compiling sub-module for kernel {name_str} ({} bytes)",
         sub_ptx_z.len() - 1
     ));
+    // TEMP DIAG: dump the sub-module PTX for offline ptxas analysis.
+    {
+        let dir = std::path::Path::new("/tmp/vf-lazy-dumps");
+        let _ = std::fs::create_dir_all(dir);
+        let safe = name_str.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+        let _ = std::fs::write(dir.join(format!("{}.ptx", safe)), &sub_ptx_z);
+    }
 
     // SAFETY: sub_ptx_z is a valid null-terminated PTX string; option vectors are our own copies.
     let t_driver_start = std::time::Instant::now();

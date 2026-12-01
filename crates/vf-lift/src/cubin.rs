@@ -199,9 +199,24 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
             ));
         }
     }
+    // The parameter records tile the parameter area in offset order. A record's
+    // slot reaches to the next record's offset (the last one to the area's end):
+    // a sub-word scalar is recorded smaller than its ABI slot (a bf16 value
+    // records one byte in a four-byte slot), and reads inside the slot belong
+    // to the parameter.
     let params: Vec<Param> = entries
         .iter()
-        .map(|&(_, offset, size)| Param { offset, size })
+        .enumerate()
+        .map(|(idx, &(_, offset, _))| {
+            let next = entries
+                .get(idx + 1)
+                .map(|e| e.1)
+                .unwrap_or(total);
+            Param {
+                offset,
+                size: next.saturating_sub(offset),
+            }
+        })
         .collect();
     // The layout check: the parameters are in ascending order, no two overlap, and the area the
     // attribute names holds them (a gap between two is the alignment of the second; the total may

@@ -1855,6 +1855,9 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     if wide_src {
         let q = e.pair(s(d, "Rb", 255));
         e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {q};"));
+    } else if src == "f32" {
+        let fsrc = e.bits_to_f32(&e.src(s(d, "Rb", 255)), &g);
+        e.line(&format!("{g}cvt{rnd}.f32.f32 {r}, {fsrc};"));
     } else {
         e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {};", e.src(s(d, "Rb", 255))));
     }
@@ -1943,7 +1946,9 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             // F64.F32: the f32 to f64 upconvert (the destination is the pair).
             let q = e.pair(s(d, "Rd", 255));
             let r = e.temp(Ty::F32);
-            e.line(&format!("{g}cvt{rnd}{f}.f64.f32 {r}, {};", e.src(s(d, "Rb", 255))));
+            // The source register is a general .b32; the float cvt reads an .f32.
+            let fsrc = e.bits_to_f32(&e.src(s(d, "Rb", 255)), &g);
+            e.line(&format!("{g}cvt{rnd}{f}.f64.f32 {r}, {fsrc};"));
             e.line(&format!("{g}mov.b64 {q}, {r};"));
             Ok(())
         }

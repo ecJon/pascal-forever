@@ -39,6 +39,8 @@ pub struct Emitter<'a> {
     copies: u32,
     /// The brx.idx target lists emitted so far (their labels are counted, one per site).
     brx_lists: u32,
+    /// The reinterpretation slot is declared once per entry.
+    bits_slot_declared: bool,
     /// The kernel read a constant bank through a register (`ldc`): the PTX gets a `.global`
     /// mirror of the bank's bytes, which generic loads reach.
     pub needs_mirror: bool,
@@ -85,6 +87,7 @@ impl<'a> Emitter<'a> {
             temps: 0,
             copies: 0,
             brx_lists: 0,
+            bits_slot_declared: false,
             needs_mirror: false,
             mirror_bank: 0,
             traps: Vec::new(),
@@ -222,6 +225,26 @@ impl<'a> Emitter<'a> {
             targets.push(t as u64);
         }
         Ok(targets)
+    }
+
+    /// The 8-byte reinterpretation slot: a float value's bits cross between the general .b32
+    /// registers and the float-typed registers through this untyped local (ptxas matches
+    /// instruction operand types strictly, and no register-to-register bit cast exists).
+    fn bits_slot(&mut self) -> &'static str {
+        if !self.bits_slot_declared {
+            writeln!(self.decls, "\t.local .align 8 .b8 vf_bits[8];").unwrap();
+            self.bits_slot_declared = true;
+        }
+        "vf_bits"
+    }
+
+    /// The .f32 register holding the bits of a general .b32 register.
+    pub fn bits_to_f32(&mut self, src: &str, g: &str) -> String {
+        let slot = self.bits_slot();
+        self.line(&format!("{g}st.local.b32 {slot}, {src};"));
+        let f = self.temp(Ty::F32);
+        self.line(&format!("{g}ld.local.f32 {f}, {slot};"));
+        f
     }
 
     /// A 32-bit guest value with its negation/inversion applied (a temp for RZ too when negated).
@@ -491,13 +514,33 @@ impl<'a> Emitter<'a> {
         let t = self.temp(Ty::B32);
         match (bank, size) {
             (0, 1) | (0, 2) => {
+                // A sub-word read inside a parsed parameter is a parameter read.
+                if let Some(i) = self.kernel.params.iter().position(|p| {
+                    off >= self.kernel.params_base + p.offset
+                        && off + size <= self.kernel.params_base + p.offset + p.size
+                }) {
+                    let at = off - self.kernel.params_base - self.kernel.params[i].offset;
+                    let k = match (size, signed) {
+                        (1, false) => "u8",
+                        (1, true) => "s8",
+                        _ => {
+                            if signed {
+                                "s16"
+                            } else {
+                                "u16"
+                            }
+                        }
+                    };
+                    self.line(&format!("ld.param.{k} {t}, [p{i}+{at}];"));
+                    return Ok(t);
+                }
                 if off + size > self.kernel.const0.len() as u32 {
                     return Err(format!(
                         "a sub-word read at c[0x0][0x{off:x}] past the {} bytes of .nv.constant0",
                         self.kernel.const0.len()
                     ));
                 }
-                let rel = off - self.kernel.params_base;
+                let rel = (off - self.kernel.params_base) as i64;
                 let name = self.const0_name();
                 let k = match (size, signed) {
                     (1, false) => "u8",
@@ -510,7 +553,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 };
-                self.line(&format!("ld.global.{k} {t}, [{name} + {rel}];"));
+                return self.global_static_read(&name, k, rel, false, guard);
             }
             (2, 1) | (2, 2) | (3, 1) | (3, 2) => {
                 let len = if bank == 2 {
@@ -539,7 +582,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 };
-                self.line(&format!("ld.global.{k} {t}, [{name} + {off}];"));
+                return self.global_static_read(&name, k, off as i64, false, guard);
             }
             _ => {
                 let word = self.bank32(guard, bank, off & !3)?;
@@ -955,6 +998,11 @@ fn entry_text(k: &Kernel, e: &Emitter) -> String {
     let mut out = String::new();
     let mut params = Vec::new();
     for (i, p) in k.params.iter().enumerate() {
+        if p.size == 0 {
+            // A zero-byte parameter carries nothing to read; PTX allows an
+            // incomplete array only as the last parameter, so it is left out.
+            continue;
+        }
         let align = if p.size.is_multiple_of(8) {
             8
         } else if p.size.is_multiple_of(4) {
