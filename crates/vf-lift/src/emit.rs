@@ -28,6 +28,10 @@ pub enum Ty {
 
 pub struct Emitter<'a> {
     pub kernel: &'a Kernel,
+    /// The kernel's index in the module: the depot and mirror names use it (short and unique),
+    /// not the kernel's name — PTX identifiers end at 255 characters and torch's mangled kernel
+    /// names pass that long before a prefix fits.
+    pub index: usize,
     pub dec: Decoder,
     pub body: String,
     pub decls: String,
@@ -68,9 +72,10 @@ struct CallCopy {
 }
 
 impl<'a> Emitter<'a> {
-    pub fn new(kernel: &'a Kernel) -> Self {
+    pub fn new(kernel: &'a Kernel, index: usize) -> Self {
         Self {
             kernel,
+            index,
             dec: Decoder::new(75),
             body: String::new(),
             decls: String::new(),
@@ -146,7 +151,8 @@ impl<'a> Emitter<'a> {
         self.needs_mirror = true;
         let base = self.temp(Ty::B64);
         let addr = self.temp(Ty::B64);
-        self.line(&format!("{g}mov.u64 {base}, {mirror};"));
+        let full = format!("{mirror}k{}", self.index);
+        self.line(&format!("{g}mov.u64 {base}, {full};"));
         self.line(&format!("{g}add.s64 {addr}, {base}, {index};"));
         let t = if ty == "b64" {
             self.temp(Ty::B64)
@@ -364,9 +370,9 @@ impl<'a> Emitter<'a> {
                     let at = off - self.kernel.params_base - self.kernel.params[i].offset;
                     self.line(&format!("ld.param.b32 {t}, [p{i}+{at}];"));
                 } else if off >= self.kernel.params_base && off + 4 <= self.kernel.const0.len() as u32 {
-                    let rel = off - self.kernel.params_base;
+                    let rel = (off - self.kernel.params_base) as i64;
                     let name = self.const0_name();
-                    self.line(&format!("ld.global.b32 {t}, [{name} + {rel}];"));
+                    return self.global_static_read(&name, "b32", rel, false, guard);
                 } else {
                     return Err(format!(
                         "a read of c[0x0][0x{off:x}], which is neither a parameter, a system value this lift knows, nor within the {} bytes of .nv.constant0",
@@ -381,8 +387,7 @@ impl<'a> Emitter<'a> {
                         "a read of c[0x2][0x{off:x}] past the {len} bytes of .nv.constant2"
                     ));
                 }
-                let name = self.const2_name();
-                self.line(&format!("ld.global.b32 {t}, [{name} + {off}];"));
+                return self.global_static_read(&self.const2_name(), "b32", off as i64, false, guard);
             }
             4 => {
                 // The device-launch state (a device-side launch reads its grid and function
@@ -396,6 +401,38 @@ impl<'a> Emitter<'a> {
                 ));
             }
         }
+        Ok(t)
+    }
+
+    /// A read of a module-level `.global` mirror (the constant images) at a byte offset:
+    /// `ld.global` takes a register address, so the base goes through `mov.u64` of the
+    /// variable's generic address.
+    pub fn global_static_read(
+        &mut self,
+        name: &str,
+        ty: &str,
+        rel: i64,
+        wide: bool,
+        g: &str,
+    ) -> Result<String, String> {
+        let base = self.temp(Ty::B64);
+        self.line(&format!("mov.u64 {base}, {name};"));
+        let addr = if rel == 0 {
+            base
+        } else {
+            let a = self.temp(Ty::B64);
+            self.line(&format!("add.s64 {a}, {base}, {rel};"));
+            a
+        };
+        let t = if wide { self.temp(Ty::B64) } else { self.temp(Ty::B32) };
+        let k = if wide {
+            "b64"
+        } else if matches!(ty, "u8" | "s8" | "u16" | "s16") {
+            ty
+        } else {
+            "b32"
+        };
+        self.line(&format!("{g}ld.global.{k} {t}, [{addr}];"));
         Ok(t)
     }
 
@@ -477,7 +514,7 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn const0_name(&self) -> String {
-        format!("c0_{}", self.kernel.name)
+        format!("c0_k{}", self.index)
     }
 
     /// A reported trap for `why`, under the instruction's guard: the site branches to a label
@@ -501,7 +538,7 @@ impl<'a> Emitter<'a> {
 
     /// The name of the kernel's local-memory depot (`stl`/`ldl` addresses it by offset).
     pub fn local_depot(&self) -> String {
-        format!("lwin_{}", self.kernel.name)
+        format!("lwin_k{}", self.index)
     }
 
     /// Read a 64-bit value from constant bank `bank` at byte offset `off`.
@@ -526,9 +563,9 @@ impl<'a> Emitter<'a> {
                     let at = off - self.kernel.params_base - self.kernel.params[i].offset;
                     self.line(&format!("ld.param.b64 {t}, [p{i}+{at}];"));
                 } else if off >= self.kernel.params_base && off + 8 <= self.kernel.const0.len() as u32 {
-                    let rel = off - self.kernel.params_base;
+                    let rel = (off - self.kernel.params_base) as i64;
                     let name = self.const0_name();
-                    self.line(&format!("ld.global.b64 {t}, [{name} + {rel}];"));
+                    return self.global_static_read(&name, "b64", rel, true, guard);
                 } else {
                     return Err(format!(
                         "a 64-bit read of c[0x0][0x{off:x}], which is not a parameter and is not within the {} bytes of .nv.constant0",
@@ -543,8 +580,7 @@ impl<'a> Emitter<'a> {
                         "a 64-bit read of c[0x2][0x{off:x}] past the {len} bytes of .nv.constant2"
                     ));
                 }
-                let name = self.const2_name();
-                self.line(&format!("ld.global.b64 {t}, [{name} + {off}];"));
+                return self.global_static_read(&self.const2_name(), "b64", off as i64, true, guard);
             }
             4 => {
                 return Ok(self.reported_trap(guard, "a 64-bit read of the device-launch state in constant bank 4"));
@@ -559,11 +595,11 @@ impl<'a> Emitter<'a> {
     }
 
     pub fn const2_name(&self) -> String {
-        format!("c2_{}", self.kernel.name)
+        format!("c2_k{}", self.index)
     }
 
     pub fn shared_name(&self) -> String {
-        format!("sh_{}", self.kernel.name)
+        format!("sh_k{}", self.index)
     }
 
     /// The shared-space address of the kernel's static shared memory.
@@ -735,10 +771,10 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     // they are lifted, and PTX wants the declarations before the code.
     let mut functions = Vec::new();
     let mut entries: Vec<String> = Vec::new();
-    let mut mirrors: Vec<(&Kernel, Vec<u8>, bool)> = Vec::new();
-    for k in &module.kernels {
+    let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, bool)> = Vec::new();
+    for (ki, k) in module.kernels.iter().enumerate() {
         let end = k.own_end();
-        let mut e = Emitter::new(k);
+        let mut e = Emitter::new(k, ki);
         e.active.push((0, end));
         let lifted = e.emit_range(0, end, String::new(), None);
         match lifted {
@@ -758,7 +794,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                     } else {
                         Vec::new()
                     };
-                    mirrors.push((k, bytes, e.mirror_is_c2));
+                    mirrors.push((ki, k, bytes, e.mirror_is_c2));
                 }
                 entries.push(entry_text(k, &e));
             }
@@ -774,11 +810,11 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     }
 
     // The data the kernels asked for, then the static data sections, then the code.
-    for (k, bytes, is_c2) in &mirrors {
+    for (ki, _k, bytes, is_c2) in &mirrors {
         let name = if *is_c2 {
-            format!("c2g_{}", k.name)
+            format!("c2g_k{ki}")
         } else {
-            format!("c0g_{}", k.name)
+            format!("c0g_k{ki}")
         };
         writeln!(out, ".global .align 4 .b8 {name}[{}] = {{", bytes.len()).unwrap();
         for (i, chunk) in bytes.chunks(16).enumerate() {
@@ -788,12 +824,12 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         }
         writeln!(out, "}};").unwrap();
     }
-    for k in &module.kernels {
+    for (ki, k) in module.kernels.iter().enumerate() {
         let params_end = k.params_base + k.params_size;
         if k.const0.len() > params_end as usize {
             let bytes = &k.const0[params_end as usize..];
             // The part of bank 0 the driver does not write: the kernel's own constants.
-            writeln!(out, ".global .align 4 .b8 c0_{}[{}] = {{", k.name, bytes.len()).unwrap();
+            writeln!(out, ".global .align 4 .b8 c0_k{ki}[{}] = {{", bytes.len()).unwrap();
             for (i, chunk) in bytes.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };
@@ -802,7 +838,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
             writeln!(out, "}};").unwrap();
         }
         if !k.const2.is_empty() {
-            writeln!(out, ".global .align 4 .b8 c2_{}[{}] = {{", k.name, k.const2.len()).unwrap();
+            writeln!(out, ".global .align 4 .b8 c2_k{ki}[{}] = {{", k.const2.len()).unwrap();
             for (i, chunk) in k.const2.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < k.const2.len() { "," } else { "" };
