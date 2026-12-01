@@ -204,7 +204,7 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
     // a sub-word scalar is recorded smaller than its ABI slot (a bf16 value
     // records one byte in a four-byte slot), and reads inside the slot belong
     // to the parameter.
-    let params: Vec<Param> = entries
+    let mut params: Vec<Param> = entries
         .iter()
         .enumerate()
         .map(|(idx, &(_, offset, _))| {
@@ -218,6 +218,26 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
             }
         })
         .collect();
+    // The records do not always cover the area: a scalar the ABI passes in an
+    // unrecorded gap (torch wheel kernels read such bytes) still has to reach the
+    // kernel through a declared parameter, so every uncovered range becomes a
+    // synthetic parameter of its own. The entry signature's byte positions — the
+    // program's argument buffer sliced in declaration order — stay unchanged.
+    {
+        let mut tiled: Vec<Param> = Vec::with_capacity(params.len() + 2);
+        let mut cur = 0u32;
+        for p in &params {
+            if p.offset > cur {
+                tiled.push(Param { offset: cur, size: p.offset - cur });
+            }
+            tiled.push(*p);
+            cur = p.offset + p.size;
+        }
+        if cur < total {
+            tiled.push(Param { offset: cur, size: total - cur });
+        }
+        params = tiled;
+    }
     // The layout check: the parameters are in ascending order, no two overlap, and the area the
     // attribute names holds them (a gap between two is the alignment of the second; the total may
     // round the end up). A read the layout does not explain is refused where it is made.

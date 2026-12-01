@@ -519,3 +519,10 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 - **compute-sanitizer 与层兼容**(绝对路径直跑),每轮 sanitizer 精确点名下一个坏 kernel。
 - **当前边界**:memcheck 全程 0 非法访问后的真实运行,在 **EncodingStage** 倒下:`BUnaryFunctor` elementwise 写入地址 **0x0**(输出指针为空——疑参数序/ comfy_kitchen 在 sm_61 的空张量路径),by thread (0,0,0) block (0,0,0)。
 - **下一轮第一步**:在 EncodingStage 的 encode_prompt 前向(sub_attention/convrot linear/embed)逐点插 sync 打印定位空张量的产生点;philox randn 提升产出全零也已实证(randn 样本方差 0),其整数位混合路径的 LOP3/IMAD 提升需对照验证——影响噪声采样正确性。
+
+### 2026-12-01(续四):参数间隙合成——bf16 填充通了,推进到 EncodingStage 的 MulFunctor 空指针写
+
+- **参数间隙合成(合成参数)**:KPARAM 记录不覆盖的区间(torch 标量参数常无记录)合成自有参数,入口签名的字节位置不变——bf16 fill/ones 从"JIT 编译失败"变为**数值正确**(0.5/1.0 ✓)。
+- **randn 的 philox kernel 提升产出全零**(实证:randn 样本方差 0)——LOP3/IMAD 位混合路径的提升正确性问题,影响噪声采样,下一轮须对照验证。
+- **当前边界**:sanitizer 实证 EncodingStage 的 `BUnaryFunctor<float,float,float,MulFunctor>` elementwise **写入地址 0x0**(输出指针参数为空)——参数序/间隙合成与该 kernel 的 .nv.info 记录形态对不上,或 comfy_kitchen 在 sm_61 的空张量路径;sanitizer + bisect 插桩 + kernel dump 的定位链已铺好,下一轮从该 kernel 的 .nv.info 记录形态开查。
+- 能力伪装的教训:capability 门(torch 报 7.5)对 sglang 的 current_platform(报真 6.1)有效、对 torch API 无效——site 级绕行须无条件。
