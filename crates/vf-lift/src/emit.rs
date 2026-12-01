@@ -188,6 +188,56 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Effective guard for a control-flow instruction that carries both an execution guard
+    /// (`Pg`, `Pg@not`) and a secondary condition predicate (`Pp`, `Pp@not`): `EXIT`, `BRA`,
+    /// `BRX`, `CALL`, `RET`, `BREAK`. The instruction takes effect iff both `Pg` and `Pp` hold.
+    ///
+    /// Returns `None` when the combined condition is statically false (`@!PT`, `!PT`, or
+    /// `P && !P`), `Some("")` when statically true, or a single PTX guard string otherwise.
+    pub fn cf_guard(&mut self, d: &Decoded) -> Option<String> {
+        let pg = d.op_or_name("Pg", 7);
+        let pg_not = d.op_or_name("Pg@not", 0) != 0;
+        let pp = d.op_or_name("Pp", 7);
+        let pp_not = d.op_or_name("Pp@not", 0) != 0;
+
+        if (pg >= 7 && pg_not) || (pp >= 7 && pp_not) {
+            return None;
+        }
+        let g = self.pred(pg);
+        let p = self.pred(pp);
+        match (g, p) {
+            (None, None) => Some(String::new()),
+            (Some(a), None) => Some(if pg_not { format!("@!{a} ") } else { format!("@{a} ") }),
+            (None, Some(b)) => Some(if pp_not { format!("@!{b} ") } else { format!("@{b} ") }),
+            (Some(a), Some(b)) => {
+                if pg == pp {
+                    return if pg_not == pp_not {
+                        Some(if pg_not { format!("@!{a} ") } else { format!("@{a} ") })
+                    } else {
+                        None
+                    };
+                }
+                let lhs = if pg_not {
+                    let t = self.temp(Ty::Pred);
+                    self.line(&format!("not.pred {t}, {a};"));
+                    t
+                } else {
+                    a
+                };
+                let rhs = if pp_not {
+                    let t = self.temp(Ty::Pred);
+                    self.line(&format!("not.pred {t}, {b};"));
+                    t
+                } else {
+                    b
+                };
+                let c = self.temp(Ty::Pred);
+                self.line(&format!("and.pred {c}, {lhs}, {rhs};"));
+                Some(format!("@{c} "))
+            }
+        }
+    }
+
     /// The label of an address in the current namespace.
     pub fn label(&self, addr: u64) -> String {
         format!("L{}{:x}", self.ns, addr)

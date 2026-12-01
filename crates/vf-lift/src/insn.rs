@@ -131,7 +131,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         return Ok(());
     }
     if n.starts_with("break") {
-        let g = e.guard(d);
+        let Some(g) = e.cf_guard(d) else {
+            return Ok(());
+        };
         let reg = s(d, "barReg", 0);
         let Some(&target) = e.bssy_targets.get(&reg) else {
             return Err(format!(
@@ -358,7 +360,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         return hmul2(e, d);
     }
     if n.starts_with("exit") {
-        let g = e.guard(d);
+        let Some(g) = e.cf_guard(d) else {
+            return Ok(());
+        };
         e.line(&format!("{g}exit;"));
         return Ok(());
     }
@@ -370,17 +374,16 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         return Ok(());
     }
     if n.starts_with("errbar") {
-        // ERRBAR raises the grid's error barrier: the abort path of the reduction
-        // kernels (there is no sm_61 form). The path is exactly the one that wants
-        // the kernel to stop loudly: a reported trap says it, per the multimem
-        // treatment, and every other path of the kernel runs as written.
-        let g = e.guard(d);
-        let v = e.reported_trap(&g, "the error barrier (ERRBAR, the abort path of a reduction)");
-        let _ = v;
+        // ERRBAR is emitted by ptxas for sm_75 immediately after MEMBAR.SC.GPU as
+        // part of membar.gl / __threadfence() (waits for asynchronous memory error
+        // reporting; it does not trap). Pascal (sm_61) has no separate ERRBAR and
+        // MEMBAR.SC.GPU already lifts to membar.gl (MEMBAR.GL.IVALLD on sm_61).
         return Ok(());
     }
     if n.starts_with("bra_") {
-        let g = e.guard(d);
+        let Some(g) = e.cf_guard(d) else {
+            return Ok(());
+        };
         let Some(target) = e.target_of(d, pc)? else {
             return Err("a branch with no relative field".into());
         };
@@ -392,7 +395,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         return brx_(e, d, pc);
     }
     if n.starts_with("call") {
-        let g = e.guard(d);
+        let Some(g) = e.cf_guard(d) else {
+            return Ok(());
+        };
         let Some(target) = e.target_of(d, pc)? else {
             // The indirect call (CALL.ABS.NOINC R2): the target is a register — the bank-4
             // system-call path. A reported trap, as that whole path's reads are.
@@ -403,7 +408,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         return e.call(target, &g);
     }
     if n.starts_with("ret") {
-        let g = e.guard(d);
+        let Some(g) = e.cf_guard(d) else {
+            return Ok(());
+        };
         match e.ret_label.clone() {
             Some(l) => {
                 e.line(&format!("{g}bra {l};"));
@@ -427,7 +434,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
 /// the table. Under a guard the ladder is skipped whole: the inverse branch of the guard jumps
 /// past it, so the compares never run where the source's branch does not.
 fn brx_(e: &mut Emitter, d: &Decoded, pc: u64) -> Result<(), String> {
-    let g = e.guard(d);
+    let Some(g) = e.cf_guard(d) else {
+        return Ok(());
+    };
     let ra = s(d, "Ra", 255);
     if ra >= 255 {
         return Err("a branch through RZ".into());
@@ -443,7 +452,7 @@ fn brx_(e: &mut Emitter, d: &Decoded, pc: u64) -> Result<(), String> {
             None => (g, true),
         };
         let l = e.fresh_label();
-        e.line(&format!("@{}{p} bra {l};", if neg { "" } else { "!" }));
+        e.line(&format!("@{}{p} bra {l};", if neg { "!" } else { "" }));
         Some(l)
     };
     for t in &targets {
@@ -2175,14 +2184,34 @@ fn shfl(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
+/// Read the single b-position 32-bit operand of unary bit ops (POPC, BREV, FLO), handling
+/// general register, uniform register, constant bank, and immediate forms with optional inversion.
+fn unary_b(e: &mut Emitter, d: &Decoded, g: &str) -> Result<String, String> {
+    if has(d, "Sb_offset") {
+        return Err(format!("the class {} is not lifted", d.name));
+    }
+    let (raw, inv) = if has(d, "Sb_bank") {
+        (
+            e.bank32(g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
+            s(d, "Sb@invert", 0) != 0,
+        )
+    } else if has(d, "URb") {
+        (e.usrc(s(d, "URb", 63)), s(d, "URb@invert", 0) != 0)
+    } else if has(d, "Sb") {
+        (hex(s(d, "Sb", 0)), false)
+    } else {
+        (e.src(s(d, "Rb", 255)), s(d, "Rb@invert", 0) != 0)
+    };
+    Ok(e.val32_of(&raw, false, inv, g))
+}
+
 /// POPC: the population count (with the source inversion when the field has it).
 fn popc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
-    let inv = s(d, "Rb@invert", 0) != 0;
-    let v = e.val32(s(d, "Rb", 255), false, inv, &g);
+    let v = unary_b(e, d, &g)?;
     e.line(&format!("{g}popc.b32 {dst}, {v};"));
     Ok(())
 }
@@ -2193,17 +2222,7 @@ fn brev(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
-    let v = if has(d, "Sb_bank") {
-        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
-    } else if has(d, "Sb_offset") {
-        return Err(format!("the class {} is not lifted", d.name));
-    } else if has(d, "URb") {
-        e.usrc(s(d, "URb", 63))
-    } else if has(d, "Sb") {
-        hex(s(d, "Sb", 0))
-    } else {
-        e.src(s(d, "Rb", 255))
-    };
+    let v = unary_b(e, d, &g)?;
     e.line(&format!("{g}brev.b32 {dst}, {v};"));
     Ok(())
 }
@@ -2220,8 +2239,7 @@ fn flo(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
-    let inv = s(d, "Rb@invert", 0) != 0;
-    let v = e.val32(s(d, "Rb", 255), false, inv, &g);
+    let v = unary_b(e, d, &g)?;
     let op = if s(d, "fmt", 0) == 1 { "bfind.s32" } else { "bfind.u32" };
     e.line(&format!("{g}{op} {dst}, {v};"));
     Ok(())

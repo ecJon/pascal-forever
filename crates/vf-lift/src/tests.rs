@@ -1093,6 +1093,169 @@ fn shfl_reads_register_b_and_c_operands() {
 }
 
 #[test]
+fn control_flow_combines_pg_and_pp_predicates() {
+    // @P0 EXIT P1 -> exits iff P0 && P1 (must NOT drop P1).
+    let exit_both = emit_one("exit_", &[("Pg", 0), ("Pp", 1)]);
+    assert!(
+        exit_both.contains("and.pred") && exit_both.contains("%p0") && exit_both.contains("%p1"),
+        "EXIT must combine Pg and Pp: {exit_both}"
+    );
+    assert!(exit_both.contains("exit;"), "{exit_both}");
+
+    // EXIT !P2 (Pg=PT, Pp=!P2) -> @!%p2 exit;
+    let exit_pp_only = emit_one("exit_", &[("Pg", 7), ("Pp", 2), ("Pp@not", 1)]);
+    assert!(exit_pp_only.contains("@!%p2 exit;"), "{exit_pp_only}");
+
+    // @P0 EXIT !PT -> statically false, must not emit exit;
+    let exit_false = emit_one("exit_", &[("Pg", 0), ("Pp", 7), ("Pp@not", 1)]);
+    assert!(!exit_false.contains("exit;"), "EXIT !PT must not exit: {exit_false}");
+
+    // @!P0 BRA P2, +0x10 followed by @P0 EXIT P1 (real assembled sm_75 words).
+    use vf_sass::assemble::{OpVal::Int, assemble};
+    let bra_word = assemble(
+        "bra_",
+        &[("Pg", Int(0)), ("Pg_not", Int(1)), ("Pp", Int(2)), ("sImm", Int(0))],
+    )
+    .expect("bra_ assembles");
+    let exit_word = assemble("exit_", &[("Pg", Int(0)), ("Pp", Int(1))]).expect("exit_ assembles");
+    let mut code = Vec::with_capacity(32);
+    code.extend_from_slice(&bra_word.to_le_bytes());
+    code.extend_from_slice(&exit_word.to_le_bytes());
+    let module = Module {
+        kernels: vec![crate::cubin::Kernel {
+            name: "k".into(),
+            code,
+            funcs: Vec::new(),
+            params_base: 0x160,
+            params_size: 0,
+            params: Vec::new(),
+            const0: Vec::new(),
+            const2: Vec::new(),
+            const3: Vec::new(),
+            local_size: 0,
+            shared_size: 0,
+            tables: Vec::new(),
+        }],
+        globals: crate::cubin::Globals { vars: Vec::new() },
+    };
+    let res = crate::emit::emit(&module, &Options::default()).expect("module emits");
+    assert!(
+        res.ptx.contains("not.pred") && res.ptx.contains("and.pred") && res.ptx.contains("%p2"),
+        "BRA must combine Pg and Pp: {}",
+        res.ptx
+    );
+    assert!(res.ptx.contains("bra L10;"), "{}", res.ptx);
+    assert!(res.ptx.contains("and.pred") && res.ptx.contains("exit;"), "{}", res.ptx);
+}
+
+#[test]
+fn brx_guarded_skips_when_guard_false() {
+    let kernel = crate::cubin::Kernel {
+        name: "k".into(),
+        code: vec![0u8; 64],
+        funcs: Vec::new(),
+        params_base: 0x160,
+        params_size: 0,
+        params: Vec::new(),
+        const0: Vec::new(),
+        const2: Vec::new(),
+        const3: Vec::new(),
+        local_size: 0,
+        shared_size: 0,
+        tables: vec![(0, vec![16, 32])],
+    };
+    let mut e = crate::emit::Emitter::new(&kernel, 0);
+    // @P0 BRX R4, -0x10 -> must skip the switch ladder when !P0 (@!%p0 bra Lbrx0;)
+    let d = vf_sass::decode::Decoded {
+        word: 0,
+        class_id: 0,
+        kind: vf_sass::decode::Kind::OTHER,
+        name: "brx_",
+        mnemonic: "BRX",
+        ops: [("Pg", 0), ("Pp", 7), ("Ra", 4), ("Ra_offset", (-16i32) as u32)]
+            .iter()
+            .map(|&(k, v)| {
+                (
+                    vf_sass::generated::fields::OP_NAMES
+                        .iter()
+                        .position(|&n| n == k)
+                        .unwrap() as u16,
+                    v,
+                )
+            })
+            .collect(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+    crate::insn::emit(&mut e, 0, &d).expect("brx_ emits");
+    assert!(
+        e.body.contains("@!%p0 bra Lbrx0;"),
+        "guarded @P0 BRX must skip on @!%p0, not @%p0: {}",
+        e.body
+    );
+}
+
+#[test]
+fn errbar_lifts_as_noop_not_trap() {
+    let ptx = emit_one("errbar_", &[("Pg", 7)]);
+    assert!(
+        !ptx.contains("trap"),
+        "ERRBAR is the sm_75 companion to MEMBAR.SC.GPU (membar.gl), not a trap: {ptx}"
+    );
+}
+
+#[test]
+fn flo_and_popc_support_uniform_bank_and_immediate_sources() {
+    // FLO.U32 R10, UR4 (PyTorch multi-block reduction warp-aggregated atomic)
+    let flo_ur = emit_one(
+        "flo__RUR_RUR",
+        &[("Pg", 7), ("fmt", 0), ("Rd", 10), ("Pu", 7), ("URb", 4)],
+    );
+    assert!(
+        flo_ur.contains("bfind.u32 %r10, %ur4;"),
+        "FLO URb must read %ur4, not 0: {flo_ur}"
+    );
+
+    // FLO.U32 R10, ~UR4
+    let flo_ur_inv = emit_one(
+        "flo__RUR_RUR",
+        &[
+            ("Pg", 7),
+            ("fmt", 0),
+            ("Rd", 10),
+            ("Pu", 7),
+            ("URb", 4),
+            ("URb@invert", 1),
+        ],
+    );
+    assert!(
+        flo_ur_inv.contains("not.b32") && flo_ur_inv.contains("%ur4") && flo_ur_inv.contains("bfind.u32 %r10,"),
+        "{flo_ur_inv}"
+    );
+
+    // POPC R11, UR4
+    let popc_ur = emit_one("popc__RUR_RUR", &[("Pg", 7), ("Rd", 11), ("URb", 4)]);
+    assert!(
+        popc_ur.contains("popc.b32 %r11, %ur4;"),
+        "POPC URb must read %ur4, not 0: {popc_ur}"
+    );
+
+    // POPC R11, 0xff
+    let popc_imm = emit_one("popc__RuIR_RIR", &[("Pg", 7), ("Rd", 11), ("Sb", 0xff)]);
+    assert!(popc_imm.contains("popc.b32 %r11, 0xff;"), "{popc_imm}");
+
+    // POPC R11, c[0][0x160]
+    let popc_bank = emit_one(
+        "popc__RCR_RCR",
+        &[("Pg", 7), ("Rd", 11), ("Sb_bank", 0), ("Sb_addr", 0x160 / 4)],
+    );
+    assert!(
+        popc_bank.contains("ld.param.b32") && popc_bank.contains("popc.b32 %r11,"),
+        "{popc_bank}"
+    );
+}
+
+#[test]
 fn ra_offset_sign_extends_24bit_and_32bit_negative_immediates() {
     // LDG.E.U8.SYS R14, [R2+-0x200] -> Ra_offset is 24-bit signed 0x00fffe00 (-512).
     let ldg_neg = emit_one(
