@@ -167,13 +167,14 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
                     // bank 0 (dbl's three records hold (2, 16), (1, 8) and (0, 0)).
                     let ordinal = ord_off & 0xffff;
                     let offset = ord_off >> 16;
-                    // The observed records carry 0xf000 in bits 12-15 and the parameter's size in
-                    // 4-byte words in bits 20-23; another shape is refused, not guessed at.
-                    if size_word & 0xffff != 0xf000 {
+                    // In EIATTR_KPARAM_INFO, bits 0-7 hold logAlign, bits 8-11 the address space
+                    // (0 for values, 4 for global pointers), bits 12-16 the cbank (0x1f),
+                    // bit 17 is_cbank (0), and bits 18-31 the 14-bit parameter size in bytes.
+                    if size_word & 0x3f000 != 0x1f000 {
                         return Err(format!("a KPARAM record with an unread size word 0x{size_word:08x}"));
                     }
-                    let words = (size_word >> 20) & 0xf;
-                    entries.push((ordinal, offset, words * 4));
+                    let size = (size_word >> 18) & 0x3fff;
+                    entries.push((ordinal, offset, size));
                 }
                 _ => {}
             }
@@ -199,24 +200,13 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
             ));
         }
     }
-    // The record's ordinal is the kernel-argument index: the records of one
-    // argument describe the bytes of one parameter. A kernel may take a large
-    // structure — torch's TensorIterator — as a single argument spanning many
-    // records, and the driver maps one program argument per declared parameter.
-    // A group's slot starts at its first record's offset and reaches to the next
-    // group's start (the last one to the area's end), so a read inside the slot
-    // belongs to that argument.
-    let mut group_starts: Vec<u32> = entries.iter().map(|&(_, offset, _)| offset).collect();
-    group_starts.sort_unstable();
-    group_starts.dedup();
-    let mut params: Vec<Param> = Vec::with_capacity(group_starts.len());
-    for (idx, &start) in group_starts.iter().enumerate() {
-        let end = group_starts.get(idx + 1).map_or(total, |&next| next);
-        params.push(Param {
-            offset: start,
-            size: end.saturating_sub(start),
-        });
-    }
+    // Each KPARAM record describes one kernel argument with its byte offset in bank 0 and its
+    // exact byte size (14-bit field in size_word bits 18-31). Keeping the true size prevents the
+    // driver from over-reading host arguments across alignment padding between parameters.
+    let params: Vec<Param> = entries
+        .into_iter()
+        .map(|(_, offset, size)| Param { offset, size })
+        .collect();
     // The layout check: the parameters are in ascending order, no two overlap, and the area the
     // attribute names holds them (a gap between two is the alignment of the second; the total may
     // round the end up). A read the layout does not explain is refused where it is made.

@@ -676,3 +676,154 @@ fn f2f_f64_f32_writes_destination_register_pair() {
     assert!(ptx.contains("cvt.f64.f32"), "{ptx}");
     assert!(ptx.contains("mov.b64 {%r4, %r5},"), "must write Rd:Rd+1 pair: {ptx}");
 }
+
+#[test]
+fn shf_reads_constant_bank_uniform_and_high_operands_and_clamps_32bit() {
+    // SHF.R.U32.HI R5, RZ, c[0x0][0x168], R4 (IntDivider::div right shift by cbank param)
+    let bank_amt = emit_one(
+        "shf__RCR_RCR",
+        &[
+            ("Pg", 7),
+            ("dir", 1),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 1),
+            ("Rd", 5),
+            ("Ra", 255),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x168 / 4),
+            ("Rc", 4),
+        ],
+    );
+    assert!(
+        bank_amt.contains("ld.param.b32") && bank_amt.contains("[p1+0]"),
+        "must read shift amount from constant bank: {bank_amt}"
+    );
+    assert!(
+        bank_amt.contains("min.u32") && bank_amt.contains(", 32;"),
+        "must clamp 32-bit dynamic shift amount to 32: {bank_amt}"
+    );
+    assert!(
+        bank_amt.lines().any(|l| l.contains("shr.u64") && l.contains(", %t")),
+        "must shift by clamped bank amount register, not literal 0: {bank_amt}"
+    );
+
+    // SHF.R.U32.HI R5, RZ, UR4, R4 (uniform register shift amount on non-uniform SHF)
+    let urb_amt = emit_one(
+        "shf__RUR_RUR",
+        &[
+            ("Pg", 7),
+            ("dir", 1),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 1),
+            ("Rd", 5),
+            ("Ra", 255),
+            ("URb", 4),
+            ("Rc", 4),
+        ],
+    );
+    assert!(
+        urb_amt.contains("min.u32") && urb_amt.contains(", %ur4, 32;"),
+        "must read shift amount from URb: {urb_amt}"
+    );
+
+    // SHF.R.U32 R5, R2, R3, c[0x0][0x168] (constant bank high word)
+    let bank_hi = emit_one(
+        "shf__RRC_RRC",
+        &[
+            ("Pg", 7),
+            ("dir", 1),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 0),
+            ("Rd", 5),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("Sc_bank", 0),
+            ("Sc_addr", 0x168 / 4),
+        ],
+    );
+    assert!(
+        bank_hi.contains("ld.param.b32") && bank_hi.contains("[p1+0]"),
+        "must read high word from Sc_bank: {bank_hi}"
+    );
+
+    // SHF.L.U32 R5, R2, R3, UR4 (uniform register high word)
+    let urc_hi = emit_one(
+        "shf__RRU_RRU",
+        &[
+            ("Pg", 7),
+            ("dir", 0),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 0),
+            ("Rd", 5),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("URc", 4),
+        ],
+    );
+    assert!(
+        urc_hi.contains("cvt.u64.u32") && urc_hi.contains(", %ur4;"),
+        "must read high word from URc: {urc_hi}"
+    );
+
+    // SHF.R.U32 R5, R2, R3, 0x1234 (immediate high word)
+    let imm_hi = emit_one(
+        "shf__RRuI_RRI",
+        &[
+            ("Pg", 7),
+            ("dir", 1),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 0),
+            ("Rd", 5),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("Sc", 0x1234),
+        ],
+    );
+    assert!(imm_hi.contains("0x1234"), "must read immediate high word Sc: {imm_hi}");
+
+    // USHF.R.U32 UR5, UR2, UR3, 0x5678 (uniform funnel shift with immediate high word)
+    let ushf_imm_hi = emit_one(
+        "ushf__URURuI_URRI",
+        &[
+            ("UPg", 7),
+            ("dir", 1),
+            ("cw", 0),
+            ("fmt", 3),
+            ("hilo", 0),
+            ("URd", 5),
+            ("URa", 2),
+            ("URb", 3),
+            ("Sc", 0x5678),
+        ],
+    );
+    assert!(
+        ushf_imm_hi.contains("0x5678"),
+        "must read immediate high word Sc in USHF: {ushf_imm_hi}"
+    );
+}
+
+#[test]
+fn kparam_parses_exact_14bit_size_and_alignment() {
+    // triton_add.sm_75.cubin carries space=4 (0x0021f400) on pointer parameters and a 4-byte
+    // int at offset 24 followed by an 8-byte pointer at offset 32 (4 bytes of alignment padding).
+    let cubin = include_bytes!("../../../tests/kernels/translate/triton_add.sm_75.cubin");
+    let module = Module::parse(cubin).expect("triton_add parses");
+    let k = module
+        .kernels
+        .iter()
+        .find(|k| k.name == "add_kernel")
+        .expect("add_kernel present");
+    assert_eq!(k.params.len(), 6);
+    assert_eq!(k.params[3], crate::cubin::Param { offset: 24, size: 4 });
+    assert_eq!(k.params[4], crate::cubin::Param { offset: 32, size: 8 });
+    let ptx = lifted_kernel(cubin, "add_kernel");
+    assert!(
+        ptx.contains(".param .align 4 .b8 p3[4], .param .align 8 .b8 p4[8]"),
+        "must emit exact 4-byte size for p3 followed by 8-byte-aligned p4: {ptx}"
+    );
+}

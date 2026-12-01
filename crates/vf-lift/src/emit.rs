@@ -997,20 +997,35 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
 fn entry_text(k: &Kernel, e: &Emitter) -> String {
     let mut out = String::new();
     let mut params = Vec::new();
+    let mut prev_end = 0u32;
     for (i, p) in k.params.iter().enumerate() {
         if p.size == 0 {
             // A zero-byte parameter carries nothing to read; PTX allows an
             // incomplete array only as the last parameter, so it is left out.
             continue;
         }
-        let align = if p.size.is_multiple_of(8) {
+        // Choose a power-of-2 alignment compatible with p.offset and large enough to reproduce
+        // any alignment padding between the previous parameter and this one.
+        let mut align = if p.size.is_multiple_of(8) && p.offset.is_multiple_of(8) {
             8
-        } else if p.size.is_multiple_of(4) {
+        } else if p.size.is_multiple_of(4) && p.offset.is_multiple_of(4) {
             4
+        } else if p.size.is_multiple_of(2) && p.offset.is_multiple_of(2) {
+            2
         } else {
             1
         };
+        if p.offset > prev_end && prev_end > 0 {
+            let mut needed = 1u32;
+            while needed < 64 && prev_end.div_ceil(needed) * needed < p.offset {
+                needed *= 2;
+            }
+            if prev_end.div_ceil(needed) * needed == p.offset && needed > align {
+                align = needed;
+            }
+        }
         params.push(format!(".param .align {align} .b8 p{i}[{}]", p.size));
+        prev_end = p.offset + p.size;
     }
     writeln!(out, ".visible .entry {}({})", k.name, params.join(", ")).unwrap();
     writeln!(out, "{{").unwrap();

@@ -1064,8 +1064,8 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 /// word of the 64-bit value and `Rc` the high one. block_sum's `SHF.R.U32.HI R13, RZ, R5, R14`
 /// with `R5 = 32 - R10` is `R14 >> R5`, the high word of `(R13:R14) << R10` completed at the next
 /// instruction; mathk's `SHF.R.S32.HI R3, RZ, 0x1f, R0` is `R0 >> 31` arithmetic, so the sign
-/// comes from bit 63, R0's own sign. A 32-bit form (S32/U32) clamps an amount reaching 32 to a
-/// full fill; a 64-bit form shifts the whole value. `.HI` takes bits 63:32 of the shifted value.
+/// comes from bit 63, R0's own sign. A 32-bit form (S32/U32) clamps the shift amount to 32; a
+/// 64-bit form (S64/U64) clamps to 64. `.HI` takes bits 63:32 of the shifted value.
 fn shf(e: &mut Emitter, d: &Decoded, uniform: bool) -> Result<(), String> {
     let g = if uniform {
         e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0))
@@ -1075,24 +1075,64 @@ fn shf(e: &mut Emitter, d: &Decoded, uniform: bool) -> Result<(), String> {
     if s(d, "cw", 0) != 0 {
         return Err("a wrapping funnel shift".into());
     }
+    if has(d, "Sb_offset") || has(d, "Sc_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
     let rd = s(d, if uniform { "URd" } else { "Rd" }, if uniform { 63 } else { 255 });
-    let lo_r = s(d, if uniform { "URa" } else { "Ra" }, if uniform { 63 } else { 255 });
-    let hi_r = s(d, if uniform { "URc" } else { "Rc" }, if uniform { 63 } else { 255 });
-    let amount_reg = if has(d, if uniform { "URb" } else { "Rb" }) {
-        Some(s(d, if uniform { "URb" } else { "Rb" }, 0))
+    let dst = if uniform {
+        if rd >= 63 { None } else { Some(format!("%ur{rd}")) }
     } else {
-        None
+        e.dst(rd)
     };
+    let Some(dst) = dst else { return Ok(()) };
+
+    let lo_r = s(d, if uniform { "URa" } else { "Ra" }, if uniform { 63 } else { 255 });
+    let lo = if uniform { e.usrc(lo_r) } else { e.src(lo_r) };
+    let hi = if has(d, "Sc_bank") {
+        e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?
+    } else if has(d, "Sc") {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}mov.b32 {t}, {};", hex(s(d, "Sc", 0))));
+        t
+    } else if has(d, "URc") {
+        e.usrc(s(d, "URc", 63))
+    } else if has(d, "Rc") {
+        e.src(s(d, "Rc", 255))
+    } else {
+        return Err(format!("the high operand of {}", d.name));
+    };
+
+    enum ShiftAmt {
+        Dyn(String),
+        Imm(u32),
+    }
+    let amount = if has(d, "Sb_bank") {
+        ShiftAmt::Dyn(e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?)
+    } else if has(d, "URb") {
+        let r = s(d, "URb", 63);
+        if r >= 63 {
+            ShiftAmt::Imm(0)
+        } else {
+            ShiftAmt::Dyn(e.usrc(r))
+        }
+    } else if has(d, "Rb") {
+        let r = s(d, "Rb", 255);
+        if r >= 255 {
+            ShiftAmt::Imm(0)
+        } else {
+            ShiftAmt::Dyn(e.src(r))
+        }
+    } else if has(d, "Sb") {
+        ShiftAmt::Imm(s(d, "Sb", 0))
+    } else {
+        return Err(format!("the shift amount of {}", d.name));
+    };
+
     let dir_r = s(d, "dir", 1) == 1;
     let fmt = s(d, "fmt", 3);
     let signed = fmt == 0 || fmt == 2;
     let width: u32 = if fmt < 2 { 64 } else { 32 };
     let hi_out = s(d, "hilo", 0) == 1;
-    let src = |e: &Emitter, r: u32| {
-        if uniform { e.usrc(r) } else { e.src(r) }
-    };
-    let lo = src(e, lo_r);
-    let hi = src(e, hi_r);
     let value = e.temp(Ty::B64);
     {
         let qlo = e.temp(Ty::B64);
@@ -1102,72 +1142,81 @@ fn shf(e: &mut Emitter, d: &Decoded, uniform: bool) -> Result<(), String> {
         e.line(&format!("{g}shl.b64 {qhi}, {qhi}, 32;"));
         e.line(&format!("{g}or.b64 {value}, {qhi}, {qlo};"));
     }
-    let dst = if uniform {
-        if rd >= 63 { None } else { Some(format!("%ur{rd}")) }
-    } else {
-        e.dst(rd)
-    };
-    let Some(dst) = dst else { return Ok(()) };
-    let lim = width; // 32 or 64
-    if let Some(r) = amount_reg {
-        let amt = src(e, r);
-        let full = e.temp(Ty::Pred);
-        let masked = e.temp(Ty::B32);
-        e.line(&format!("{g}setp.ge.u32 {full}, {amt}, {lim};"));
-        e.line(&format!("{g}and.b32 {masked}, {amt}, {};", lim - 1));
-        let t = e.temp(Ty::B64);
-        if dir_r {
-            let op = if signed { "shr.s64" } else { "shr.u64" };
-            e.line(&format!("{g}{op} {t}, {value}, {masked};"));
-        } else {
-            e.line(&format!("{g}shl.b64 {t}, {value}, {masked};"));
+
+    match amount {
+        ShiftAmt::Dyn(amt) if width == 32 => {
+            // 32-bit clamp mode (S32/U32): clamp the amount to 32. Because `value` is 64-bit,
+            // shifting by 0..=32 is well-defined and produces the exact clamped result for all
+            // four combinations of direction (L/R) and output half (LO/HI), signed or unsigned.
+            let clamped = e.temp(Ty::B32);
+            e.line(&format!("{g}min.u32 {clamped}, {amt}, 32;"));
+            let t = e.temp(Ty::B64);
+            if dir_r {
+                let op = if signed { "shr.s64" } else { "shr.u64" };
+                e.line(&format!("{g}{op} {t}, {value}, {clamped};"));
+            } else {
+                e.line(&format!("{g}shl.b64 {t}, {value}, {clamped};"));
+            }
+            if hi_out {
+                let h = e.temp(Ty::B64);
+                e.line(&format!("{g}shr.u64 {h}, {t}, 32;"));
+                e.line(&format!("{g}cvt.u32.u64 {dst}, {h};"));
+            } else {
+                e.line(&format!("{g}cvt.u32.u64 {dst}, {t};"));
+            }
         }
-        let out = e.temp(Ty::B32);
-        if hi_out {
-            let h = e.temp(Ty::B64);
-            e.line(&format!("{g}shr.u64 {h}, {t}, 32;"));
-            e.line(&format!("{g}cvt.u32.u64 {out}, {h};"));
-        } else {
-            e.line(&format!("{g}cvt.u32.u64 {out}, {t};"));
+        ShiftAmt::Dyn(amt) => {
+            // 64-bit clamp mode (S64/U64): clamp the amount to 64.
+            let full = e.temp(Ty::Pred);
+            let masked = e.temp(Ty::B32);
+            e.line(&format!("{g}setp.ge.u32 {full}, {amt}, 64;"));
+            e.line(&format!("{g}and.b32 {masked}, {amt}, 63;"));
+            let t = e.temp(Ty::B64);
+            if dir_r {
+                let op = if signed { "shr.s64" } else { "shr.u64" };
+                e.line(&format!("{g}{op} {t}, {value}, {masked};"));
+            } else {
+                e.line(&format!("{g}shl.b64 {t}, {value}, {masked};"));
+            }
+            let out = e.temp(Ty::B32);
+            if hi_out {
+                let h = e.temp(Ty::B64);
+                e.line(&format!("{g}shr.u64 {h}, {t}, 32;"));
+                e.line(&format!("{g}cvt.u32.u64 {out}, {h};"));
+            } else {
+                e.line(&format!("{g}cvt.u32.u64 {out}, {t};"));
+            }
+            let fill = e.temp(Ty::B32);
+            if dir_r && signed && hi != "0" {
+                e.line(&format!("{g}shr.s32 {fill}, {hi}, 31;"));
+            } else {
+                e.line(&format!("{g}mov.u32 {fill}, 0;"));
+            }
+            e.line(&format!("{g}selp.b32 {dst}, {fill}, {out}, {full};"));
         }
-        let fill = e.temp(Ty::B32);
-        if dir_r && signed {
-            e.line(&format!("{g}shr.s32 {fill}, {hi}, 31;"));
-        } else {
-            e.line(&format!("{g}mov.u32 {fill}, 0;"));
+        ShiftAmt::Imm(a) => {
+            if a >= 64 {
+                return Err(format!("a funnel shift by {a}"));
+            }
+            let eff = if width == 32 { a.min(32) } else { a };
+            let out = e.temp(Ty::B32);
+            let t = e.temp(Ty::B64);
+            if dir_r {
+                let op = if signed { "shr.s64" } else { "shr.u64" };
+                e.line(&format!("{g}{op} {t}, {value}, {eff};"));
+            } else {
+                e.line(&format!("{g}shl.b64 {t}, {value}, {eff};"));
+            }
+            if hi_out {
+                let h = e.temp(Ty::B64);
+                e.line(&format!("{g}shr.u64 {h}, {t}, 32;"));
+                e.line(&format!("{g}cvt.u32.u64 {out}, {h};"));
+            } else {
+                e.line(&format!("{g}cvt.u32.u64 {out}, {t};"));
+            }
+            e.line(&format!("{g}mov.b32 {dst}, {out};"));
         }
-        e.line(&format!("{g}selp.b32 {dst}, {fill}, {out}, {full};"));
-        return Ok(());
     }
-    let a = s(d, "Sb", 0);
-    if a >= 64 {
-        return Err(format!("a funnel shift by {a}"));
-    }
-    let clamped = a >= lim;
-    let out = e.temp(Ty::B32);
-    if clamped {
-        if dir_r && signed {
-            e.line(&format!("{g}shr.s32 {out}, {hi}, 31;"));
-        } else {
-            e.line(&format!("{g}mov.u32 {out}, 0;"));
-        }
-    } else {
-        let t = e.temp(Ty::B64);
-        if dir_r {
-            let op = if signed { "shr.s64" } else { "shr.u64" };
-            e.line(&format!("{g}{op} {t}, {value}, {a};"));
-        } else {
-            e.line(&format!("{g}shl.b64 {t}, {value}, {a};"));
-        }
-        if hi_out {
-            let h = e.temp(Ty::B64);
-            e.line(&format!("{g}shr.u64 {h}, {t}, 32;"));
-            e.line(&format!("{g}cvt.u32.u64 {out}, {h};"));
-        } else {
-            e.line(&format!("{g}cvt.u32.u64 {out}, {t};"));
-        }
-    }
-    e.line(&format!("{g}mov.b32 {dst}, {out};"));
     Ok(())
 }
 
