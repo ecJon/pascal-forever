@@ -469,3 +469,24 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 **仍开放**:cudnn 9.24 图 API 卡死(需调试器会话);剩余 ~3208 拒绝 kernel 的长尾(首个
 拒绝原因按模块计,大头是 cutlass/flash 的 TMA 系 Blackwell 模板、errbar_、CS2R 特殊寄存器
 读);性能未测。
+
+### 2026-12-01:sglang-diffusion 上 1070 带动(Qwen-Image-2.1 去监管包)——五个组件经层加载,生成进入 encoder 前向
+
+目标:用户指定 sglang-diffusion 跑 `~/models/Qwen-Image-2.1-Uncensored`(GGUF DiT Q4_K_M 4.2G + 第三方 int8-convrot text_encoder 8.8G + Wan 风命名 VAE 676M)。
+
+**环境**(全部在 `~/sgsite`,无 root):uv(standalone)+ 阿里云/清华源按包精装 sglang 0.5.23(+diffusion extra)≈70 包、sglang-kernel 0.4.10(356MB)、flashinfer、comfy-kitchen、cuda-python 13.5;torch 复用 2.14.1+cu130(与 sglang 钦定版本一致)。`python -m sglang.cli.main` 静默退出的根因是 main.py 无 `__main__` 守卫,入口用 `site/bin/sglang`。
+
+**模型目录桥接**(增量、不动原文件):官方 model_index.json/scheduler/transformer/vae/text_encoder 的 config + processor 全套小文件(ModelScope 源,快一个量级);权重软链;GGUF DiT 经 `--transformer-weights-path` 显式给出。
+
+**对 sglang site 的本地补丁**(各一处、全部可上游):
+1. `hf_diffusers_utils._WEIGHT_FILE_PATTERNS` 补 `*.gguf`(完备性检查不认 GGUF,加载器却支持——上游疏漏)。
+2. `convrot_int8_config.get_min_capability` 75→61(Pascal 有 dp4a;comfy_kitchen 后端是否真能跑由首执行决定,不带偏见)。
+3. `text_encoder_loader._get_encoder_quant_config`:组件目录直含权重时解析出唯一 safetensors 再做标记检查(目录不以 .safetensors 结尾导致三段检测全被跳过——这是 int8 encoder 不被识别的根因)。
+4. `qwen3vl.py`:`param_names_mapping`(扁平 `model.layers.*` → `model.language_model.layers.*`;官方命名不受影响)、`lm_head` 按标记量化构造、`load_weights` 应用映射、视觉塔拍平权重还原(param 查找后再 reshape——第一版放在查找前引用了上一轮的 param,教训)。
+5. 嵌入离线反量化:该包的 embed 是 convrot int8(带 rot 语义、sglang 无对应嵌入方法),按行 int8×scale 转 bf16 写新 safetensors,去掉其 scale/marker;**待官方 bf16 编码器(17.5G,分片已下 1/4)到货后对照验证此假设**。
+6. VAE:用户的文件是 Wan 风命名(ComfyUI 改装),不重映射(238 键手工映射有静默错载风险),改下官方 diffusers 版 1.26GB(ModelScope 10MB/s,比 hf-mirror 快一个量级——国内源优先的经验);原文件 .bak 保留。
+7. rope 索引元数据计算移 CPU(qwen_vl._get_text_rope_index):torch cu130 的部分 scan/fill kernel 无 sm_61 可执行形态。
+
+**到达的位置**:五组件全部经层加载(text_encoder 253 个 convrot int8 线性层经 comfy_kitchen、9.41GB;VAE 0.63GB;GGUF DiT 4.17GB);生成请求进入 encoder 前向(位置编码 CPU 化后过),倒在 decoder 层 0 的 `direct_copy_kernel_cuda` elementwise kernel——**vf-ptx 重定向产出的 PTX 对 sm_61 编译失败**, FillFunctor 的 ptxas 错误是首个具体案例(参数 incomplete array 不在末位 + ld 操作数非法)。另见 9 个"仅 sm_100+ 机器码"的库原样载入(sgl-kernel/flashinfer 系,其 kernel 若被调用会同样失败)。
+
+**下一轮(精确可执行)**:逐 kernel 修 vf-ptx 重定向产出:① 取 torch cu130 fatbin 中 FillFunctor/copy kernel 的 PTX → 离线复现两条 ptxas 错误 → 修 lowering(预期是小 bug:参数声明与 ld 的寻址形);② 每修一个 kernel,重跑 generate 推进到下一个;③ 编码器对照验证(int8 vs 官方 bf16);④ 性能基线。
