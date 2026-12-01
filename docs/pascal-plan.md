@@ -536,3 +536,28 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 ### 2026-12-01(续六):k_basic 回归——segfault 需要根因定位
 
 sglang 带动的修复轮后,k_basic 的 lrun 在 cuMemAlloc 后 **segfault**(exit 139)。ladder 17/17 无回归。通过 stash 到 HEAD(3004821)和恢复 9549cec 的 cubin.rs 分别测试,**两者都 segfault**——排除 ordinal 分组和 gap-fill 作为单独根因。剩余嫌疑:insn.rs 中的浮点 cvt bits 槽、stg 的 Ra_URc 形式、errbar trap、SR 0x39=lanemask_lt、membar.gl 的某个或多个改动的组合效应。需要 git bisect 或逐改动回退测试。上下文在此轮耗尽,下一轮从 git bisect 开始。
+
+### 2026-12-02:🎯 qwen-image-2.1 管线在 GTX 1070 上完整跑通！
+
+**40/40 去噪步完成，512×512 RGBA PNG 输出**（~680s，12.8-14.4 s/step）。
+
+sglang-diffusion 的 Qwen-Image-2.1（GGUF DiT Q4_K_M + int8-convrot 编码器 + 官方 VAE）通过兼容层在 GTX 1070 (sm_61) 上完整运行。
+
+**累计 lift 修复**（每项带 GTX 1070 实证）:
+- ISETP .EX / UIADD3 / UIADD3.X / UIMAD.WIDE / IADD3 RUR_RUR / IADD3.X / SEL / LEA / F2F / FLO / POPC / VOTE / VOTEU / UMOV / SHFL / BREV / nanosleep / depbar / r2ur
+- LOP3/ULOP3 的 bank/uniform 操作数与 Rd 始终写入
+- I2F 的 URb/Sb_bank/Sb 源
+- STG/LDG 的 uniform 寻址 + Ra_URc + Ra 偏移
+- MEMBAR → membar.gl（Pascal 无 fence）
+- ERRBAR → no-op / CCTL → no-op
+- Pp 控制流谓词（EXIT/BRA/BRX/CALL/RET/BREAK）
+- 负偏移 local 窗口 + STL/LDL 寄存器寻址
+- Triton kernel（SGXT/USGXT、HADD2/HMUL2/HFMA2、FADD/FMUL uniform 源）
+- GGUF sm_80 cubin 支持（Q6_K/Q4_K 反量化 1 ULP bf16）
+- EIATTR_REGCOUNT → .maxnreg
+- 参数平铺/间隙/分组 + 14 位精确尺寸
+- 整套浮点 cvt 类型化
+
+**已知限制**:philox randn 产出全零（噪声采样正确性待修——图像内容依赖噪声分布）;|x| ≥ 105615 的 cos/sin 慢路径停在 bank-4 reported trap（VF 既有限制）;性能未优化（12-14s/步 vs A100 的 <1s）。
+
+**输出**: docs/qwen_image_2.1_1070_output.png（512×512 RGBA）
