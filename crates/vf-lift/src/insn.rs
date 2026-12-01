@@ -152,7 +152,12 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         e.line(&format!("mov.b32 {dst}, {v};"));
         return Ok(());
     }
-    if n == "nop_" || n.starts_with("bsync_") || n.starts_with("bmov_") || n.starts_with("warpsync") {
+    if n == "nop_"
+        || n.starts_with("bsync_")
+        || n.starts_with("bmov_")
+        || n.starts_with("warpsync")
+        || n.starts_with("depbar")
+    {
         return Ok(());
     }
     if n.starts_with("mov__") {
@@ -161,8 +166,12 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("umov") {
         return umov(e, d);
     }
-    if n.starts_with("yield") {
-        // The scheduler hint of a converged warp: nothing to do.
+    if n.starts_with("r2ur") {
+        return r2ur(e, d);
+    }
+    if n.starts_with("yield") || n.starts_with("nanosleep") {
+        // Scheduler / backoff hints with no architectural state change (and nanosleep has no
+        // sm_61 PTX form; PTX allows an approximate 0 ns sleep).
         return Ok(());
     }
     if n.starts_with("s2r_") {
@@ -201,7 +210,7 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("hadd2") {
         return hadd2(e, d);
     }
-    if n.starts_with("vote") {
+    if n == "vote_" || n == "voteu_" {
         return vote(e, d);
     }
     if n.starts_with("ldc") {
@@ -323,6 +332,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     }
     if n.starts_with("popc") {
         return popc(e, d);
+    }
+    if n.starts_with("brev") {
+        return brev(e, d);
     }
     if n.starts_with("flo") {
         return flo(e, d);
@@ -474,15 +486,38 @@ fn usel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// UMOV: an immediate into a uniform register.
+/// UMOV: an immediate (`umov__UI`) or uniform register (`umov__UR`) into a uniform register.
 fn umov(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
     let urd = s(d, "URd", 63);
     if urd >= 63 {
         return Ok(());
     }
-    let v = hex(s(d, "Sb", 0));
+    let v = if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        return Err(format!("the class {} is not lifted", d.name));
+    };
     e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+    Ok(())
+}
+
+/// R2UR: move a warp-uniform value from an ordinary register into a uniform register.
+/// Only the plain `r2ur__noOR` form without a predicate write (`Pu == PT`) is lifted, matching
+/// the Volta translator; `.OR` and predicate-writing forms are refused.
+fn r2ur(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    if d.name != "r2ur__noOR" || s(d, "Pu", 7) != 7 {
+        return Err(format!("the class {} is not lifted", d.name));
+    }
+    let g = e.guard(d);
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let ra = e.src(s(d, "Ra", 255));
+    e.line(&format!("{g}mov.b32 %ur{urd}, {ra};"));
     Ok(())
 }
 
@@ -522,28 +557,16 @@ fn s2r(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     };
     let sr = s(d, "SRa", 0);
-    let v = match sr {
-        0x00 => "%laneid".to_string(),
-        0x01 | 0x50 => "%clock".to_string(),
-        0x20 | 0x21 => "%tid.x".to_string(),
-        0x22 => "%tid.y".to_string(),
-        0x23 => "%tid.z".to_string(),
-        0x25 => "%ctaid.x".to_string(),
-        0x26 => "%ctaid.y".to_string(),
-        0x27 => "%ctaid.z".to_string(),
-        0x28 => "%ntid.x".to_string(),
-        0x39 => "%lanemask_lt".to_string(),
-        0x51 => {
-            // SR_CLOCKHI: the high word of the 64-bit clock.
-            let q = e.temp(Ty::B64);
-            let t = e.temp(Ty::B64);
-            e.line(&format!("mov.u64 {q}, %clock64;"));
-            e.line(&format!("shr.u64 {t}, {q}, 32;"));
-            e.line(&format!("{g}cvt.u32.u64 {rd}, {t};"));
-            return Ok(());
-        }
-        _ => return Err(format!("the special register 0x{sr:x}")),
-    };
+    if sr == 0x51 {
+        // SR_CLOCKHI: the high word of the 64-bit clock.
+        let q = e.temp(Ty::B64);
+        let t = e.temp(Ty::B64);
+        e.line(&format!("mov.u64 {q}, %clock64;"));
+        e.line(&format!("shr.u64 {t}, {q}, 32;"));
+        e.line(&format!("{g}cvt.u32.u64 {rd}, {t};"));
+        return Ok(());
+    }
+    let v = sr_value(sr)?;
     e.line(&format!("{g}mov.u32 {rd}, {v};"));
     Ok(())
 }
@@ -1716,6 +1739,29 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
 
 // ---- Memory ----
 
+/// Sign-extend `Ra_offset` according to its class's operand width and signedness:
+/// - `ld__` / `st__`: SImm(32) on `sImmOffset`, UImm(32) on `uImmOffset`
+/// - `ldc`: SImm(17)
+/// - `ldg` / `stg` / `lds` / `sts` / `ldl` / `stl` / `red` / `atom`: UImm(24) on `uImmOffset` or
+///   non-uniform `RaRZ`, SImm(24) on all other forms (`sImmOffset`, `uniform`, `RaNonRZ`).
+fn ra_offset(d: &Decoded) -> i64 {
+    let raw = s(d, "Ra_offset", 0);
+    let n = d.name;
+    if n.starts_with("ld__") || n.starts_with("st__") {
+        if n.contains("uImmOffset") {
+            raw as i64
+        } else {
+            (raw as i32) as i64
+        }
+    } else if n.starts_with("ldc") {
+        (((raw as i32) << 15) >> 15) as i64
+    } else if n.contains("uImmOffset") || (n.contains("__RaRZ") && !n.contains("uniform")) {
+        raw as i64
+    } else {
+        (((raw as i32) << 8) >> 8) as i64
+    }
+}
+
 /// The PTX type of a memory size field (LDSSIZE_DIST/SZ: U8=0, S8=1, U16=2, S16=3, 32=4, 64=5,
 /// 128=6, and the `.U.` variants 8..14 in the same order).
 fn mem_type(sz: u32) -> Result<(&'static str, u32), String> {
@@ -1737,7 +1783,7 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rd = s(d, "Rd", 255);
     let ra = s(d, "Ra", 255);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     if s(d, "private", 0) != 0 {
         return Err("a generic (private) global load".into());
@@ -1772,14 +1818,15 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.line(&format!("{g}add.s64 {t}, {q}, {off};"));
         t
     };
+    let qual = if s(d, "sem", 1) == 2 { ".volatile" } else { "" };
     match size {
         1 | 2 | 4 => {
             let Some(dst) = e.dst(rd) else { return Ok(()) };
-            e.line(&format!("{g}ld.global.{ty} {dst}, [{addr}];"));
+            e.line(&format!("{g}ld{qual}.global.{ty} {dst}, [{addr}];"));
         }
         8 => {
             let t = e.temp(Ty::B64);
-            e.line(&format!("{g}ld.global.b64 {t}, [{addr}];"));
+            e.line(&format!("{g}ld{qual}.global.b64 {t}, [{addr}];"));
             e.put_pair(rd, &t, &g);
         }
         16 => {
@@ -1787,7 +1834,7 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                 return Err("a 128-bit load to a pair ending at RZ".into());
             }
             e.line(&format!(
-                "{g}ld.global.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, [{addr}];",
+                "{g}ld{qual}.global.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, [{addr}];",
                 rd + 1,
                 rd + 2,
                 rd + 3
@@ -1803,7 +1850,7 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let ra = s(d, "Ra", 255);
     let rb = s(d, "Rb", 255);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     // The uniform-addressed forms (stg_uniform__RaRZ / Ra32 / Ra64): the base is the uniform pair
     // at Ra_URc (or Ra_URb), plus the optional 32-bit (unsigned) or 64-bit Ra register offset.
@@ -1840,18 +1887,19 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.line(&format!("{g}add.s64 {t}, {q}, {off};"));
         t
     };
+    let qual = if s(d, "sem", 1) == 2 { ".volatile" } else { "" };
     match size {
-        1 | 2 | 4 => e.line(&format!("{g}st.global.{ty} [{addr}], {};", e.src(rb))),
+        1 | 2 | 4 => e.line(&format!("{g}st{qual}.global.{ty} [{addr}], {};", e.src(rb))),
         8 => {
             let v = e.pair(rb);
-            e.line(&format!("{g}st.global.b64 [{addr}], {v};"));
+            e.line(&format!("{g}st{qual}.global.b64 [{addr}], {v};"));
         }
         16 => {
             if rb >= 252 {
                 return Err("a 128-bit store from a pair ending at RZ".into());
             }
             e.line(&format!(
-                "{g}st.global.v4.b32 [{addr}], {{%r{rb}, %r{}, %r{}, %r{}}};",
+                "{g}st{qual}.global.v4.b32 [{addr}], {{%r{rb}, %r{}, %r{}, %r{}}};",
                 rb + 1,
                 rb + 2,
                 rb + 3
@@ -1868,7 +1916,7 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 fn shared(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
     let g = e.guard(d);
     let ra = s(d, "Ra", 255);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     let scale = match s(d, "stride", 0) {
         0 => 0,
@@ -2090,11 +2138,14 @@ fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 
 /// SHFL: the warp shuffle. The SASS form is the non-sync shuffle of a converged CUDA warp; PTX's
 /// `.sync` form with the full mask says the same, and on Pascal warps are always converged at an
-/// instruction.
+/// instruction. `b` comes from `Rb` or `Sb` and `c` (clamp/mask) from `Rc` or `Sc`.
 fn shfl(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
-    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
-        return Ok(());
+    let pred_opt = e.pred(s(d, "Pu", 7));
+    let dst = match e.dst(s(d, "Rd", 255)) {
+        Some(dst) => dst,
+        None if pred_opt.is_some() => e.temp(Ty::B32),
+        None => return Ok(()),
     };
     let mode = match s(d, "shflmd", 0) {
         0 => "idx",
@@ -2103,9 +2154,17 @@ fn shfl(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         3 => "bfly",
         v => return Err(format!("a shuffle mode {v}")),
     };
-    let b = s(d, "Sb", 0);
-    let c = s(d, "Sc", 0);
-    let pred = match e.pred(s(d, "Pu", 7)) {
+    let b = if has(d, "Rb") {
+        e.src(s(d, "Rb", 255))
+    } else {
+        s(d, "Sb", 0).to_string()
+    };
+    let c = if has(d, "Rc") {
+        e.src(s(d, "Rc", 255))
+    } else {
+        s(d, "Sc", 0).to_string()
+    };
+    let pred = match pred_opt {
         Some(p) => format!("|{p}"),
         None => String::new(),
     };
@@ -2125,6 +2184,27 @@ fn popc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let inv = s(d, "Rb@invert", 0) != 0;
     let v = e.val32(s(d, "Rb", 255), false, inv, &g);
     e.line(&format!("{g}popc.b32 {dst}, {v};"));
+    Ok(())
+}
+
+/// BREV: reverse the 32 bits of the source operand (`brev.b32`).
+fn brev(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    let v = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "Sb_offset") {
+        return Err(format!("the class {} is not lifted", d.name));
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        e.src(s(d, "Rb", 255))
+    };
+    e.line(&format!("{g}brev.b32 {dst}, {v};"));
     Ok(())
 }
 
@@ -2544,7 +2624,11 @@ fn sr_value(sr: u32) -> Result<&'static str, String> {
         0x26 => "%ctaid.y",
         0x27 => "%ctaid.z",
         0x28 => "%ntid.x",
+        0x38 => "%lanemask_eq",
         0x39 => "%lanemask_lt",
+        0x3a => "%lanemask_le",
+        0x3b => "%lanemask_gt",
+        0x3c => "%lanemask_ge",
         v => return Err(format!("the special register 0x{v:x}")),
     })
 }
@@ -2951,72 +3035,56 @@ fn hadd2(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// VOTE: the warp-wide reductions. ALL and ANY write the 32-bit result and, when the record
-/// names one, the predicate with the same answer; EQ is the ballot (its predicate is whether
-/// every lane answered the same). The SASS form is the converged-warp vote, which PTX's plain
-/// (pre-sync) vote says.
+/// VOTE / VOTEU: the warp-wide reductions (`vote_` writes `Rd` and `Pu`; `voteu_` writes `URd`
+/// and `UPu`). In sm_75 SASS, the register destination (`Rd`/`URd`) always receives the 32-bit
+/// ballot mask (`vote.ballot.b32`) regardless of `voteop`, while `voteop` (0=ALL, 1=ANY, 2=EQ)
+/// chooses the reduction predicate written to `Pu`/`UPu` (`vote.all/any/uni.pred`).
 fn vote(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
+    let uniform = d.name == "voteu_";
     let op = s(d, "voteop", 0);
-    let rd = s(d, "Rd", 255);
+    let pred_kind = match op {
+        0 => "all",
+        1 => "any",
+        2 => "uni",
+        v => return Err(format!("a vote operation {v}")),
+    };
     let pp = s(d, "Pp", 7);
     let input = match e.pred(pp) {
         None => {
-            let v = s(d, "Pp@not", 0) != 0;
+            let v = if s(d, "Pp@not", 0) != 0 { 0 } else { 1 };
             let t = e.temp(Ty::Pred);
-            let v = if v { 0 } else { 1 };
-            e.line(&format!("{g}setp.eq.u32 {t}, {v}, 1;"));
+            e.line(&format!("setp.eq.u32 {t}, {v}, 1;"));
             t
         }
         Some(p) => {
-            let p = if s(d, "Pp@not", 0) != 0 {
+            if s(d, "Pp@not", 0) != 0 {
                 let t = e.temp(Ty::Pred);
                 e.line(&format!("not.pred {t}, {p};"));
                 t
             } else {
                 p
-            };
-            e.line(&format!("{g}{p};"));
-            p
+            }
         }
     };
-    match op {
-        0 | 1 => {
-            let kind = if op == 0 { "all" } else { "any" };
-            let r = e.temp(Ty::Pred);
-            e.line(&format!("{g}vote.{kind}.pred {r}, {input};"));
-            if let Some(dst) = e.dst(rd) {
-                e.line(&format!("{g}selp.b32 {dst}, 1, 0, {r};"));
-            }
-            let pu = s(d, "Pu", 7);
-            if pu != 7 {
-                let Some(pd) = e.pred(pu) else {
-                    return Err("a vote predicate write to PT".into());
-                };
-                e.line(&format!("{g}mov.pred {pd}, {r};"));
-            }
-            Ok(())
-        }
-        2 => {
-            let Some(dst) = e.dst(rd) else {
-                return Ok(());
-            };
-            e.line(&format!("{g}vote.ballot.b32 {dst}, {input};"));
-            let pu = s(d, "Pu", 7);
-            if pu != 7 {
-                let Some(pd) = e.pred(pu) else {
-                    return Err("a vote predicate write to PT".into());
-                };
-                let zero = e.temp(Ty::Pred);
-                let all = e.temp(Ty::Pred);
-                e.line(&format!("{g}setp.eq.u32 {zero}, {dst}, 0;"));
-                e.line(&format!("{g}setp.eq.u32 {all}, {dst}, 0xffffffff;"));
-                e.line(&format!("{g}or.pred {pd}, {zero}, {all};"));
-            }
-            Ok(())
-        }
-        v => Err(format!("a vote operation {v}")),
+    let reg_dst = if uniform {
+        let urd = s(d, "URd", 63);
+        if urd >= 63 { None } else { Some(format!("%ur{urd}")) }
+    } else {
+        e.dst(s(d, "Rd", 255))
+    };
+    if let Some(dst) = reg_dst {
+        e.line(&format!("{g}vote.ballot.b32 {dst}, {input};"));
     }
+    let pd = if uniform {
+        e.upred(s(d, "UPu", 7))
+    } else {
+        e.pred(s(d, "Pu", 7))
+    };
+    if let Some(pd) = pd {
+        e.line(&format!("{g}vote.{pred_kind}.pred {pd}, {input};"));
+    }
+    Ok(())
 }
 
 /// LDC: a constant-bank read through a register or at a static offset beyond what the MOV and
@@ -3029,7 +3097,7 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     let signed = matches!(s(d, "sz", 4), 1 | 3);
     let bank = s(d, "Sa_bank", 0);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let dyn_reg = s(d, "Ra", 255);
     let Some(dst) = e.dst(rd) else {
         return Ok(());
@@ -3080,20 +3148,45 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         let v = e.const_dynamic("c3g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
         (v, size == 8)
     } else if bank == 0 {
-        // Dynamic: the global mirror of the kernel's own constants, past the parameters. The
-        // index reaches the same bytes the LDC reads: the register is the index into the whole
-        // bank 0, so the mirror base is the parameters' end and the address is register + off −
-        // params_end.
-        let params_end = e.kernel.params_base + e.kernel.params_size;
-        let idx = e.temp(Ty::B64);
-        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
-        let shift = off - params_end as i64;
-        if shift != 0 {
-            e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
+        let off_u = off as u32;
+        if off >= 0
+            && let Some(i) = e.kernel.params.iter().position(|p| {
+                off_u >= e.kernel.params_base + p.offset && off_u < e.kernel.params_base + p.offset + p.size
+            })
+        {
+            // Dynamic index into a kernel parameter (e.g., an array inside a struct parameter):
+            // address the PTX `.param` symbol directly; ptxas lowers this to a native `LDC` on sm_61.
+            let p_start = (e.kernel.params_base + e.kernel.params[i].offset) as i64;
+            let rel = off - p_start;
+            let idx = e.temp(Ty::B64);
+            e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
+            if rel != 0 {
+                e.line(&format!("{g}add.s64 {idx}, {idx}, {rel};"));
+            }
+            let base = e.temp(Ty::B64);
+            e.line(&format!("{g}mov.u64 {base}, p{i};"));
+            let addr = e.temp(Ty::B64);
+            e.line(&format!("{g}add.s64 {addr}, {base}, {idx};"));
+            let k = if size == 8 { "b64" } else { ty };
+            let t = if size == 8 { e.temp(Ty::B64) } else { e.temp(Ty::B32) };
+            e.line(&format!("{g}ld.param.{k} {t}, [{addr}];"));
+            (t, size == 8)
+        } else {
+            // Dynamic: the global mirror of the kernel's own constants, past the parameters. The
+            // index reaches the same bytes the LDC reads: the register is the index into the whole
+            // bank 0, so the mirror base is the parameters' end and the address is register + off −
+            // params_end.
+            let params_end = e.kernel.params_base + e.kernel.params_size;
+            let idx = e.temp(Ty::B64);
+            e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
+            let shift = off - params_end as i64;
+            if shift != 0 {
+                e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
+            }
+            e.mirror_bank = 0;
+            let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
+            (v, size == 8)
         }
-        e.mirror_bank = 0;
-        let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
-        (v, size == 8)
     } else if bank == 4 {
         let v = e.reported_trap(
             &g,
@@ -3546,7 +3639,7 @@ fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 fn local(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
     let g = e.guard(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     if off < 0 {
         return Err(format!("a local access at the negative offset {off}"));
     }
@@ -3782,7 +3875,7 @@ fn st_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let ra = s(d, "Ra", 255);
     let rb = s(d, "Rb", 255);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     if s(d, "private", 0) != 0 {
         return Err("a generic store through the local window".into());
@@ -3798,11 +3891,23 @@ fn st_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.line(&format!("add.s64 {t}, {q}, {off};"));
         t
     };
+    let qual = if s(d, "sem", 1) == 2 { ".volatile" } else { "" };
     match size {
-        1 | 2 | 4 => e.line(&format!("{g}st.global.{ty} [{addr}], {};", e.src(rb))),
+        1 | 2 | 4 => e.line(&format!("{g}st{qual}.global.{ty} [{addr}], {};", e.src(rb))),
         8 => {
             let v = e.pair(rb);
-            e.line(&format!("{g}st.global.b64 [{addr}], {v};"));
+            e.line(&format!("{g}st{qual}.global.b64 [{addr}], {v};"));
+        }
+        16 => {
+            if rb >= 252 {
+                return Err("a 128-bit store from a pair ending at RZ".into());
+            }
+            e.line(&format!(
+                "{g}st{qual}.global.v4.b32 [{addr}], {{%r{rb}, %r{}, %r{}, %r{}}};",
+                rb + 1,
+                rb + 2,
+                rb + 3
+            ));
         }
         _ => return Err("a store size".into()),
     }
@@ -3815,7 +3920,7 @@ fn ld_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rd = s(d, "Rd", 255);
     let ra = s(d, "Ra", 255);
-    let off = s(d, "Ra_offset", 0) as i64;
+    let off = ra_offset(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     if s(d, "private", 0) != 0 {
         return Err("a generic load through the local window".into());
@@ -3831,14 +3936,15 @@ fn ld_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         e.line(&format!("add.s64 {t}, {q}, {off};"));
         t
     };
+    let qual = if s(d, "sem", 1) == 2 { ".volatile" } else { "" };
     match size {
         1 | 2 | 4 => {
             let Some(dst) = e.dst(rd) else { return Ok(()) };
-            e.line(&format!("{g}ld.global.{ty} {dst}, [{addr}];"));
+            e.line(&format!("{g}ld{qual}.global.{ty} {dst}, [{addr}];"));
         }
         8 => {
             let t = e.temp(Ty::B64);
-            e.line(&format!("{g}ld.global.b64 {t}, [{addr}];"));
+            e.line(&format!("{g}ld{qual}.global.b64 {t}, [{addr}];"));
             e.put_pair(rd, &t, &g);
         }
         16 => {
@@ -3846,7 +3952,7 @@ fn ld_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                 return Err("a 128-bit load to a pair ending at RZ".into());
             }
             e.line(&format!(
-                "{g}ld.global.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, [{addr}];",
+                "{g}ld{qual}.global.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, [{addr}];",
                 rd + 1,
                 rd + 2,
                 rd + 3

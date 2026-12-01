@@ -956,11 +956,12 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         writeln!(out, "}};").unwrap();
     }
     for (ki, k) in module.kernels.iter().enumerate() {
-        let params_end = k.params_base + k.params_size;
-        if k.const0.len() > params_end as usize {
-            let bytes = &k.const0[params_end as usize..];
-            // The part of bank 0 the driver does not write: the kernel's own constants.
-            writeln!(out, ".global .align 4 .b8 c0_k{ki}[{}] = {{", bytes.len()).unwrap();
+        let base = k.params_base as usize;
+        if k.const0.len() > base {
+            let bytes = &k.const0[base..];
+            // Bank 0 from params_base onward (parameter gaps and constants past the parameters):
+            // bank32/bank_sub/bank64 all address c0_k{ki} at `off - params_base`.
+            writeln!(out, ".global .align 8 .b8 c0_k{ki}[{}] = {{", bytes.len()).unwrap();
             for (i, chunk) in bytes.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };

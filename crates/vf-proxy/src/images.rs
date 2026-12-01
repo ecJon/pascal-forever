@@ -778,14 +778,19 @@ fn made_of(what: &str, outcome: &Outcome) -> Option<String> {
     }
 }
 
-/// The architecture of the program's PTX that `outcome` retargeted, when it is a later one than this
-/// GPU's. The driver compiles the PTX that the layer gives it, for this GPU, and says that the code
-/// was compiled from PTX for this GPU (`CU_FUNC_ATTRIBUTE_PTX_VERSION`): a program that chooses among
-/// what it was built for by that answer (the algorithms of CUB and Thrust) finds nothing it was built
-/// for, where a GPU of the architecture it is told says what its PTX was for (`hooks::versions`).
+/// The architecture of the program's code that `outcome` turned into PTX for this GPU (either
+/// retargeted PTX or lifted machine code), when it is a later one than this GPU's. The driver
+/// compiles the PTX that the layer gives it, for this GPU, and says that the code was compiled
+/// from PTX for this GPU (`CU_FUNC_ATTRIBUTE_PTX_VERSION`): a program that chooses among what it
+/// was built for by that answer (the algorithms of CUB and Thrust) finds nothing it was built for,
+/// where a GPU of the architecture it is told says what its PTX was for (`hooks::versions`).
 fn retargeted_from(outcome: &Outcome) -> Option<u32> {
     match outcome {
-        Outcome::Retargeted { from_sm, .. } if *from_sm > config().policy.device_sm => Some(*from_sm),
+        Outcome::Retargeted { from_sm, .. } | Outcome::Lifted { from_sm, .. }
+            if *from_sm > config().policy.device_sm =>
+        {
+            Some(*from_sm)
+        }
         _ => None,
     }
 }
@@ -2192,6 +2197,15 @@ mod tests {
         let translated = unsafe { adapt("cuModuleLoadData", cubin.as_ptr().cast(), Some(cubin.len())) }.unwrap();
         assert_eq!(translated.origin, Some(kernels::Origin::MachineCodeTranslated));
         assert_eq!(translated.retargeted_from, None);
+        // Lifted machine code is compiled by the driver from PTX targeted to this GPU, so its
+        // source architecture must be remembered for CU_FUNC_ATTRIBUTE_PTX_VERSION (CUB/Thrust).
+        let lifted = Outcome::Lifted {
+            entries: 1,
+            from_sm: 75,
+            functions: 1,
+            refused: Vec::new(),
+        };
+        assert_eq!(retargeted_from(&lifted), Some(75));
     }
 
     #[test]

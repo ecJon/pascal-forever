@@ -827,3 +827,309 @@ fn kparam_parses_exact_14bit_size_and_alignment() {
         "must emit exact 4-byte size for p3 followed by 8-byte-aligned p4: {ptx}"
     );
 }
+
+#[test]
+fn nanosleep_and_depbar_lift_as_noops() {
+    for (cls, ops) in [
+        ("nanosleep__I", &[("Pg", 7), ("Sb", 0x1c2)][..]),
+        ("nanosleep__R", &[("Pg", 7), ("Rb", 4)][..]),
+        ("nanosleep__U", &[("Pg", 7), ("URb", 4)][..]),
+        ("depbar__LE", &[("Pg", 7), ("sbidx", 0), ("cnt", 0)][..]),
+        ("depbar__noLE", &[("Pg", 7)][..]),
+        ("depbar_all_", &[("Pg", 7)][..]),
+    ] {
+        let ptx = emit_one(cls, ops);
+        assert!(ptx.trim().is_empty(), "{cls} must lift as no-op, got: {ptx}");
+    }
+}
+
+#[test]
+fn r2ur_lifts_plain_move_and_refuses_or_or_predicate_write() {
+    let ok = emit_one("r2ur__noOR", &[("Pg", 7), ("Pu", 7), ("URd", 4), ("Ra", 2)]);
+    assert!(ok.contains("mov.b32 %ur4, %r2;"), "{ok}");
+
+    // Refuses r2ur__OR and predicate-writing forms.
+    use vf_sass::decode::{Decoded, Kind};
+    use vf_sass::generated::fields::OP_NAMES;
+    let kernel = crate::cubin::Kernel {
+        name: "stub".into(),
+        code: Vec::new(),
+        funcs: Vec::new(),
+        params_base: 0x160,
+        params_size: 8,
+        params: vec![crate::cubin::Param { offset: 0, size: 8 }],
+        const0: Vec::new(),
+        const2: Vec::new(),
+        const3: Vec::new(),
+        local_size: 0,
+        shared_size: 0,
+        tables: Vec::new(),
+    };
+    let make_dec = |name: &'static str, ops: &[(&str, u32)]| Decoded {
+        word: 0,
+        class_id: 0,
+        kind: Kind::OTHER,
+        name,
+        mnemonic: "R2UR",
+        ops: ops
+            .iter()
+            .map(|&(k, v)| (OP_NAMES.iter().position(|&n| n == k).unwrap() as u16, v))
+            .collect(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+    let mut e1 = crate::emit::Emitter::new(&kernel, 0);
+    assert!(
+        crate::insn::emit(
+            &mut e1,
+            0,
+            &make_dec("r2ur__OR", &[("Pg", 7), ("Pu", 0), ("URd", 4), ("Ra", 2)]),
+        )
+        .is_err()
+    );
+    let mut e2 = crate::emit::Emitter::new(&kernel, 0);
+    assert!(
+        crate::insn::emit(
+            &mut e2,
+            0,
+            &make_dec("r2ur__noOR", &[("Pg", 7), ("Pu", 0), ("URd", 4), ("Ra", 2)]),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn brev_lifts_register_immediate_uniform_and_bank_sources() {
+    let reg = emit_one("brev__RRR_RRR", &[("Pg", 7), ("Rd", 4), ("Rb", 5)]);
+    assert!(reg.contains("brev.b32 %r4, %r5;"), "{reg}");
+
+    let imm = emit_one("brev__RuIR_RIR", &[("Pg", 7), ("Rd", 4), ("Sb", 0x1234)]);
+    assert!(imm.contains("brev.b32 %r4, 0x1234;"), "{imm}");
+
+    let ur = emit_one("brev__RUR_RUR", &[("Pg", 7), ("Rd", 4), ("URb", 6)]);
+    assert!(ur.contains("brev.b32 %r4, %ur6;"), "{ur}");
+
+    let bank = emit_one(
+        "brev__RCR_RCR",
+        &[("Pg", 7), ("Rd", 4), ("Sb_bank", 0), ("Sb_addr", 0x160 / 4)],
+    );
+    assert!(
+        bank.contains("ld.param.b32") && bank.contains("brev.b32 %r4,"),
+        "{bank}"
+    );
+}
+
+#[test]
+fn vote_and_voteu_write_ballot_mask_and_pred_without_stray_line() {
+    // VOTE.ANY R4, PT, !P2 -> Rd gets 32-bit ballot mask, no bare predicate statement.
+    let v = emit_one(
+        "vote_",
+        &[("Pg", 7), ("voteop", 1), ("Rd", 4), ("Pu", 7), ("Pp", 2), ("Pp@not", 1)],
+    );
+    assert!(v.contains("not.pred"), "{v}");
+    assert!(v.contains("vote.ballot.b32 %r4,"), "Rd must receive 32-bit ballot: {v}");
+    assert!(!v.contains("selp.b32"), "must not collapse ballot to 0/1: {v}");
+    assert!(
+        !v.lines()
+            .any(|l| l.trim().starts_with("%p") || l.trim().starts_with("%c")),
+        "must not emit stray bare predicate line: {v}"
+    );
+
+    // VOTEU.ANY UR4, UP1, PT -> UR4 gets active lane ballot, UP1 gets vote.any.pred.
+    let vu = emit_one("voteu_", &[("Pg", 7), ("voteop", 1), ("URd", 4), ("UPu", 1), ("Pp", 7)]);
+    assert!(vu.contains("vote.ballot.b32 %ur4,"), "{vu}");
+    assert!(vu.contains("vote.any.pred %up1,"), "{vu}");
+}
+
+#[test]
+fn umov_copies_uniform_register_source() {
+    let ur = emit_one("umov__UR", &[("UPg", 7), ("URd", 24), ("URb", 6)]);
+    assert!(ur.contains("mov.b32 %ur24, %ur6;"), "{ur}");
+
+    let ui = emit_one("umov__UI", &[("UPg", 7), ("URd", 9), ("Sb", 8)]);
+    assert!(ui.contains("mov.b32 %ur9, 0x8;"), "{ui}");
+}
+
+#[test]
+fn s2r_supports_all_lanemask_special_registers() {
+    for (sr, expected) in [
+        (0x38, "%lanemask_eq"),
+        (0x39, "%lanemask_lt"),
+        (0x3a, "%lanemask_le"),
+        (0x3b, "%lanemask_gt"),
+        (0x3c, "%lanemask_ge"),
+    ] {
+        let ptx = emit_one("s2r_", &[("Pg", 7), ("Rd", 25), ("SRa", sr)]);
+        assert!(ptx.contains(&format!("mov.u32 %r25, {expected};")), "{ptx}");
+    }
+}
+
+#[test]
+fn strong_loads_and_stores_emit_volatile() {
+    let ld = emit_one(
+        "ld__sImmOffset",
+        &[
+            ("Pg", 7),
+            ("sz", 5),
+            ("sem", 2),
+            ("Rd", 8),
+            ("Ra", 22),
+            ("Ra_offset", 0x100),
+        ],
+    );
+    assert!(ld.contains("ld.volatile.global.b64"), "{ld}");
+
+    let st = emit_one(
+        "st__sImmOffset",
+        &[
+            ("Pg", 7),
+            ("sz", 5),
+            ("sem", 2),
+            ("Ra", 4),
+            ("Rb", 6),
+            ("Ra_offset", 0x100),
+        ],
+    );
+    assert!(st.contains("st.volatile.global.b64"), "{st}");
+
+    let ldg_weak = emit_one(
+        "ldg__sImmOffset",
+        &[("Pg", 7), ("sz", 4), ("sem", 1), ("Rd", 8), ("Ra", 22)],
+    );
+    assert!(
+        ldg_weak.contains("ld.global.b32") && !ldg_weak.contains("volatile"),
+        "{ldg_weak}"
+    );
+}
+
+#[test]
+fn const0_mirror_emitted_from_params_base_when_no_constants_follow_params() {
+    // When .nv.constant0 ends at params_base + params_size, a read of an alignment gap between
+    // parameters references c0_k0 at offset (off - params_base). emit() must emit c0_k0 starting
+    // at params_base so that reference resolves and lands at the right byte.
+    let module = Module {
+        kernels: vec![crate::cubin::Kernel {
+            name: "gap_kernel".into(),
+            code: Vec::new(),
+            funcs: Vec::new(),
+            params_base: 0x160,
+            params_size: 16,
+            params: vec![
+                crate::cubin::Param { offset: 0, size: 4 },
+                crate::cubin::Param { offset: 8, size: 8 },
+            ],
+            const0: vec![0u8; 0x170],
+            const2: Vec::new(),
+            const3: Vec::new(),
+            local_size: 0,
+            shared_size: 0,
+            tables: Vec::new(),
+        }],
+        globals: crate::cubin::Globals { vars: Vec::new() },
+    };
+    let res = crate::emit::emit(&module, &Options::default()).expect("module emits");
+    assert!(
+        res.ptx.contains(".global .align 8 .b8 c0_k0[16]"),
+        "c0_k0 must cover const0[params_base..]: {}",
+        res.ptx
+    );
+}
+
+#[test]
+fn shfl_reads_register_b_and_c_operands() {
+    // SHFL.DOWN PT, R2, R5, 0x1, R6 (shfl__RIR: dynamic clamp in Rc)
+    let rir = emit_one(
+        "shfl__RIR",
+        &[
+            ("Pg", 7),
+            ("shflmd", 2),
+            ("Pu", 7),
+            ("Rd", 2),
+            ("Ra", 5),
+            ("Sb", 1),
+            ("Rc", 6),
+        ],
+    );
+    assert!(
+        rir.contains("shfl.sync.down.b32 %r2, %r5, 1, %r6, 0xffffffff;"),
+        "{rir}"
+    );
+
+    // SHFL.IDX P0, R3, R4, R5, R6 (shfl__RRR: register lane and clamp)
+    let rrr = emit_one(
+        "shfl__RRR",
+        &[
+            ("Pg", 7),
+            ("shflmd", 0),
+            ("Pu", 0),
+            ("Rd", 3),
+            ("Ra", 4),
+            ("Rb", 5),
+            ("Rc", 6),
+        ],
+    );
+    assert!(
+        rrr.contains("shfl.sync.idx.b32 %r3|%p0, %r4, %r5, %r6, 0xffffffff;"),
+        "{rrr}"
+    );
+
+    // SHFL.BFLY PT, R3, R4, R5, 0x1f (shfl__RRI: register delta, immediate clamp)
+    let rri = emit_one(
+        "shfl__RRI",
+        &[
+            ("Pg", 7),
+            ("shflmd", 3),
+            ("Pu", 7),
+            ("Rd", 3),
+            ("Ra", 4),
+            ("Rb", 5),
+            ("Sc", 0x1f),
+        ],
+    );
+    assert!(
+        rri.contains("shfl.sync.bfly.b32 %r3, %r4, %r5, 31, 0xffffffff;"),
+        "{rri}"
+    );
+}
+
+#[test]
+fn ra_offset_sign_extends_24bit_and_32bit_negative_immediates() {
+    // LDG.E.U8.SYS R14, [R2+-0x200] -> Ra_offset is 24-bit signed 0x00fffe00 (-512).
+    let ldg_neg = emit_one(
+        "ldg__sImmOffset",
+        &[("Pg", 7), ("sz", 0), ("Rd", 14), ("Ra", 2), ("Ra_offset", 0x00fffe00)],
+    );
+    assert!(
+        ldg_neg.contains(", -512;"),
+        "24-bit offset must sign-extend to -512: {ldg_neg}"
+    );
+
+    // LD.E R8, [R22+-0x100] -> Ra_offset is 32-bit signed 0xffffff00 (-256).
+    let ld_neg = emit_one(
+        "ld__sImmOffset",
+        &[("Pg", 7), ("sz", 4), ("Rd", 8), ("Ra", 22), ("Ra_offset", 0xffffff00)],
+    );
+    assert!(
+        ld_neg.contains(", -256;"),
+        "32-bit offset must sign-extend to -256: {ld_neg}"
+    );
+}
+
+#[test]
+fn ldc_dynamic_bank0_inside_parameter_addresses_param_symbol() {
+    // LDC.64 R4, c[0x0][R18 + 0x168]: dynamic read inside p1 (params_base=0x160, p1 at offset 8).
+    let ptx = emit_one(
+        "ldc__RaNonRZ",
+        &[
+            ("Pg", 7),
+            ("sz", 5),
+            ("Rd", 4),
+            ("Sa_bank", 0),
+            ("Ra", 18),
+            ("Ra_offset", 0x168),
+        ],
+    );
+    assert!(ptx.contains("mov.u64 ") && ptx.contains(", p1;"), "{ptx}");
+    assert!(ptx.contains("ld.param.b64 "), "{ptx}");
+    assert!(!ptx.contains("c0g_"), "must not read zero-filled c0g_ mirror: {ptx}");
+}
