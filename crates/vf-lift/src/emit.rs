@@ -5,7 +5,7 @@
 //! no equivalent of. A local function is copied once per call site, and each copy returns to its
 //! own site; a call that would recurse is refused.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use vf_sass::decode::{Decoded, Decoder};
@@ -36,6 +36,9 @@ pub struct Emitter<'a> {
     /// The kernel read a constant bank through a register (`ldc`): the PTX gets a `.global`
     /// mirror of the bank's bytes, which generic loads reach.
     pub needs_mirror: bool,
+    /// The convergence regions the source names (BSSY's barrier register → the address its Sa
+    /// field gives): a BREAK of that register branches to the label.
+    pub bssy_targets: HashMap<u32, u64>,
     /// The mirror to emit is the bank-2 one (else the past-parameters part of bank 0).
     pub mirror_is_c2: bool,
     /// The namespace of the range being emitted ("" for the kernel's own code).
@@ -66,6 +69,7 @@ impl<'a> Emitter<'a> {
             copies: 0,
             needs_mirror: false,
             mirror_is_c2: false,
+            bssy_targets: HashMap::new(),
             ns: String::new(),
             ret_label: None,
             labels: HashSet::new(),
@@ -554,6 +558,14 @@ impl<'a> Emitter<'a> {
                 .decode(w)
                 .ok_or_else(|| format!("the word at 0x{at:x} is not an sm_75 instruction"))?;
             if d.mnemonic == "BRA"
+                && let Some(t) = self.target_of(&d, at)?
+                && t >= start as i64
+                && t <= end as i64
+            {
+                self.labels.insert(t as u64);
+            }
+            // A BSSY's region end gets a label too: a BREAK of that region branches there.
+            if d.mnemonic == "BSSY"
                 && let Some(t) = self.target_of(&d, at)?
                 && t >= start as i64
                 && t <= end as i64

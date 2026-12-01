@@ -67,8 +67,27 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     // The source's convergence bookkeeping: PTX branches carry the reconvergence the driver's
     // compiler builds, so these have no instruction of their own (the word route drops them too:
     // "bmov→NOP, bssy→SSY", and the Pascal target's emit has no barrier bookkeeping).
+    if n.starts_with("bssy_") {
+        // The convergence region's name: BREAK of the same register branches to the label.
+        let reg = s(d, "barReg", 0);
+        if let Some(target) = e.target_of(d, pc)? {
+            if target >= 0 {
+                e.bssy_targets.insert(reg, target as u64);
+            }
+        }
+        return Ok(());
+    }
+    if n.starts_with("break") {
+        let g = e.guard(d);
+        let reg = s(d, "barReg", 0);
+        let Some(&target) = e.bssy_targets.get(&reg) else {
+            return Err(format!("a BREAK of barrier register {reg} whose region this lift did not see"));
+        };
+        let l = e.branch_to(pc, target as i64)?;
+        e.line(&format!("{g}bra {l};"));
+        return Ok(());
+    }
     if n == "nop_"
-        || n.starts_with("bssy_")
         || n.starts_with("bsync_")
         || n.starts_with("bmov_")
         || n.starts_with("warpsync")
@@ -1186,6 +1205,15 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let c = rc(e, d)?;
             format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
         }
+        (32, "RRC_RRC") if name.starts_with("ffma") => {
+            // The register-register-bank form: the bank value is the addend.
+            let b = rb(e, d)?;
+            let c = {
+                let t = e.bank32(s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+                e.fsrc_of(&t, false, s(d, "Sc@negate", 0) != 0, width, &g)?
+            };
+            format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
+        }
         (32, "RIR_RIR") => {
             let b = imm32(d, "Sb");
             let c = rc(e, d)?;
@@ -1363,10 +1391,21 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let rb = s(d, "Rb", 255);
     let off = s(d, "Ra_offset", 0) as i64;
     let (ty, size) = mem_type(s(d, "sz", 4))?;
-    if ra >= 255 {
+    // The uniform-addressed form (stg_uniform__RaRZ): the address is the uniform pair.
+    let q = if has(d, "Ra_URb") {
+        let u = s(d, "Ra_URb", 0);
+        let q = e.temp(Ty::B64);
+        if u + 1 >= 63 {
+            e.line(&format!("{g}mov.u64 {q}, 0;"));
+        } else {
+            e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
+        }
+        q
+    } else if ra >= 255 {
         return Err("a store through RZ".into());
-    }
-    let q = e.pair(ra);
+    } else {
+        e.pair(ra)
+    };
     let addr = if off == 0 {
         q
     } else {

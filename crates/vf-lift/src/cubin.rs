@@ -198,8 +198,10 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
     // attribute names holds them (a gap between two is the alignment of the second; the total may
     // round the end up). A read the layout does not explain is refused where it is made.
     let mut end = 0u32;
+    // The parameters are byte-packed (a bool sits at offset 25 in the torch wheel), in the
+    // record order the ordinals give.
     for p in &params {
-        if p.offset < end || !p.offset.is_multiple_of(4) {
+        if p.offset < end {
             return Err(format!(
                 "a parameter at offset {} over the end {end} of the one before it",
                 p.offset
