@@ -327,7 +327,7 @@ def lines(fd, wait):
         if not select.select([fd], [], [], wait)[0]:
             yield None
             return
-        chunk = os.read(fd, 65536)
+        chunk = os.read(fd.fileno(), 65536)
         if not chunk:
             break
         pending += chunk
@@ -360,10 +360,11 @@ def run(groups):
         return 2
     results, problems = {}, 0
     for number, (name, _, _) in enumerate(selected):
-        r, w = os.pipe()
-        r, w = os.fdopen(r, 'rb', 0), os.fdopen(w, 'w', buffering=1)
+        rfd, wfd = os.pipe()
+        os.set_inheritable(wfd, True)      # (the worker reads its verdicts back on this pipe)
+        r, w = os.fdopen(rfd, 'rb', 0), os.fdopen(wfd, 'w', buffering=1)
         p = subprocess.Popen([sys.executable, __file__, '--worker', str(number), str(w.fileno())] + groups,
-                             stdout=subprocess.DEVNULL, stderr=None)
+                             stdout=subprocess.DEVNULL, stderr=None, pass_fds=(w.fileno(),))
         # (The worker's standard error is the supervisor's, and the supervisor's is the log of
         # the group: what PyTorch warns, and what the layer's proxy says about the kernels of
         # the case, land in it. The verdicts travel on the channel alone.)

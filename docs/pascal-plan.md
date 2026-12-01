@@ -355,3 +355,31 @@ RZ 绝对地址装载(298)、PLOP3 双输出(362)、128 位装载/存储(~300)�
 nvJitLink 适配器、vf-translate 各自如实报"lifted to PTX");refused 走普通 218 路径;
 8 个主机测试钉词;`cargo test --workspace` 全绿。提升结果未缓存(每次装载重新提升,
 单 cubin 毫秒级;torch 整库如需缓存再接)。
+
+### 2026-11-30(续):G3 操作集首次实测——torch 2.14.1+cu130 在 1070 上出结果
+
+真实轮子站点(仓库外 /tmp/lift-work/site):torch 主轮 + cudnn 轮解包,cudart/nvrtc/
+cufile 取自本地 CUDA 13.5/12.9.2 树,nccl/cusparselt/nvshmem/cupti 轮下载(种子库外的
+四个组件轮)。libtorch_cuda 的 475 个 fatbin 经层全部走提升路线(日志如实报
+"lifted to PTX, which the driver compiles")。
+
+**G3 操作集(43 用例,harness 修了三个从未跑过的 bug:Popen 少 pass_fds 导致 worker
+秒死、os.read 收文件对象、管道不可继承;审计映射文件在启动器模式下缺位,补全量映射
+文件)首次实测,逐用例与 CPU 参照比**:
+
+| 组 | 结果 |
+|---|---|
+| matmul | **10 ok**,1 refused(mm f32/f64/f16、tb/bt/tt、bmm、addmm、mv、einsum 全过;linear 走的 kernel 在拒库) |
+| conv | 3 refused,6 CRASH(conv2d 系走 cudnn 9.24——其图 API/heuristic 在层下卡死,300s 超时;独立问题) |
+| layout | 1 ok,10 refused(copy/elementwise 变体的 kernel 落在拒库) |
+| softmax | 9 refused(同上) |
+| model | 2 refused,1 CRASH |
+
+10 ok 的判定:与同轮子 CPU 计算逐项一致(rtol/atol 按组)。**CUDA 13 的 torch 由此在
+1070 上第一次算出了正确结果——路线本身的端到端成立**;剩下的 refused 是覆盖问题
+(bank4 设备端启动状态为首项,G3 拒绝摘要按原因给出逐个坐标),CRASH 是 cudnn 的
+独立问题。未验证:性能(未测);11 个 ok 之外的路径。
+
+**下一轮坐标(按 G3 摘要)**:① c[0x0][0xc] 系统值(softmax 系的第一个拒绝,一处补法
+解多个 case);② fadd/fmul 的 RRC_RC 形;③ stl(本地存储)族;④ 0x1a0/0x1bc 越过
+constant0 镜像的读(需采样决定语义);⑤ cudnn 卡死单独定位。
