@@ -409,3 +409,18 @@ ld_generic 末批),conv 的 cudnn 卡死与 philox 系 randn 的 PTX JIT 失败�
 **仍开放(下一轮)**:cudnn 9.24 图 API 在层下卡死(黑盒证据到头,需调试器会话)、
 philox/randn 系 kernel 的 ptxas 失败(有具体 ptxas 错误行可循)、brx_(间接分支,需跳转
 表)、剩余 ~3800 个拒绝 kernel 的长尾。
+
+### 2026-11-30(续三):lazy 子模块 Unknown symbol 的根因与修复
+
+G3 的 layout/softmax 拒绝摘要里 ptxas 报 `Unknown symbol 'c0_<混淆名>'`/
+`'sh_<混淆名>'`——根因:PTX 标识符上限 255 字符,torch 的混淆 kernel 名远超,
+加 `c0_`/`sh_` 前缀必超,声明名与引用名一齐失效。修复:仓库/镜像/仓库名改用
+kernel 在模块内的序号(`c0_k0`、`c2_k0`、`sh_k0`、`lwin_k0`、`c0g_k0`),短而唯一;
+同时静态常量读改为 `ld.global` 要求的寄存器地址形(`mov.u64 base, name` 后
+`ld.global.b32 [base+rel]`——`ld.global` 不吃 `[变量+off]` 形,那是 `ld.const`
+才有的)。1070 回归:k_basic 7/7、阶梯 17/17 逐位一致。完整 G3 复跑见下轮记录
+(本轮 fix 后的构建)。
+
+**分支与发布**:lift 分支推送至 github(ecJon/pascal-forever),README 重写为
+pascal-forever(路线 + 现状 + 已知限制);默认分支切换待用户在 GitHub UI 完成
+(Settings → Branches → lift;SSH 密钥无法调仓库设置 API)。
