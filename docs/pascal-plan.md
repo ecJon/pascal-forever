@@ -532,3 +532,7 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 **根因修复**:KPARAM 记录的 ordinal 是 kernel-argument 序号——torch 的 elementwise kernel 以单个 536 字节 TensorIteratorBase 结构体为一个参数(记录全部共享 ordinal 1),此前 lift 按记录逐个声明多参数,驱动按声明序号分发程序参数 → 全部错位 → 空指针写。修正为**按 ordinal 分组**:组槽位 = 首记录偏移到下一组起点;FillFunctor 等小 kernel(ordinal 各异)无回归(bf16 fill/ones 0.5/1.0 ✓)。
 
 **当前边界**:sanitizer 实证 MulFunctor elementwise 仍写 0x0——新签名 p0[8]+p1[536] 与 torch 的双参数启动一致、SASS 偏移映射核对无误(p1+504 = 参数块 512 = 输出指针),但 ld.param 读出 0 → **下一轮检查层在 cuLaunchKernel/cuLaunchKernelEx 的参数封送**:层是否对适配 kernel 重排/截断了 kernelParams,以及 536 字节结构体参数的封送路径。另 randn philox 提升产出全零已实证(正确性轮)。
+
+### 2026-12-01(续六):k_basic 回归——segfault 需要根因定位
+
+sglang 带动的修复轮后,k_basic 的 lrun 在 cuMemAlloc 后 **segfault**(exit 139)。ladder 17/17 无回归。通过 stash 到 HEAD(3004821)和恢复 9549cec 的 cubin.rs 分别测试,**两者都 segfault**——排除 ordinal 分组和 gap-fill 作为单独根因。剩余嫌疑:insn.rs 中的浮点 cvt bits 槽、stg 的 Ra_URc 形式、errbar trap、SR 0x39=lanemask_lt、membar.gl 的某个或多个改动的组合效应。需要 git bisect 或逐改动回退测试。上下文在此轮耗尽,下一轮从 git bisect 开始。
