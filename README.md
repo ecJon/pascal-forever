@@ -60,7 +60,8 @@ toolchains for the builds:
 | A 17-kernel source-twin ladder (wide multiply-adds, division and remainder magics, double-precision reciprocal and sqrt Newton chains, funnel shifts, conversions) | **17/17 bit-identical** |
 | Lifted saxpy's own SASS | word-identical to the native sm_61 build |
 | torch 2.14.1+cu130 (the real wheel) through the layer | imports; its CUDA 13 kernels lifted and computed; the G3 op set gives **11 of 43 cases ok** — matmul 10/11 (mm f32/f64/f16, tb/bt/tt, bmm, addmm, mv, einsum) plus one layout cast — each case compared against the same wheel's CPU computation |
-| The wheel's own kernels (libtorch_cuda.so) | **18,015 of 21,818 lift (82.6%)**; the rest refuse by function with the reason |
+| The wheel's own kernels (libtorch_cuda.so) | **18,610 of 21,818 lift (85.3%)**; the rest refuse by function with the reason |
+| The jump-table twin (a BRX switch) and the module-constant twin (a bank-3 compare), from a cubin ptxas 13.5 builds of [k_switch.ptx](tests/kernels/k_switch.ptx), through the layer | **bit-identical** to the same PTX's native sm_61 build (256 words, each kernel) |
 
 The GPU regression (the corpus, the ladder) is re-run after every change and
 has never regressed: bit-identical means bit-identical, every time.
@@ -79,11 +80,12 @@ The remaining refusals concentrate on:
 2. **Kernels that read the device-launch state** (constant bank 4: a
    device-side launch's grid and function pointers) are given with that path
    as a **reported trap**: the kernel runs right on every path that does not
-   reach one, and stops loudly (CUDA_ERROR_ASSERT) on a path that does.
-3. **`brx_`** (an indirect branch through a jump table) is not lifted yet.
-4. A long tail of ~3,800 refused kernels remains, each with its reason in the
+   reach one, and stops loudly on a path that does (this driver says 719,
+   CUDA_ERROR_LAUNCH_FAILED; a Volta names the same event 710).
+3. A long tail of ~3,208 refused kernels remains, each with its reason in the
    layer's log (`VF_LOG_LEVEL=2` names every image and every refused
-   function).
+   function); the biggest share is the TMA-shaped cutlass/flash templates of
+   the wheel.
 
 ## Running a program
 

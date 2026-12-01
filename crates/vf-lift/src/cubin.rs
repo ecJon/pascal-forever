@@ -37,6 +37,9 @@ pub struct Kernel {
     pub params: Vec<Param>,
     /// The initial content of constant bank 2 for this kernel (`.nv.constant2.<name>`).
     pub const2: Vec<u8>,
+    /// The initial content of the module's constant bank 3 (`.nv.constant3`, shared by every
+    /// kernel of the module): the bytes that `ld.const` of bank 3 reads.
+    pub const3: Vec<u8>,
     /// The kernel's local-memory frame (EIATTR_FRAME_SIZE of its entry symbol): the size its
     /// `stl`/`ldl` accesses stay within.
     pub local_size: u32,
@@ -46,6 +49,9 @@ pub struct Kernel {
     pub const0: Vec<u8>,
     /// The size in bytes of the static shared memory of this kernel.
     pub shared_size: u32,
+    /// The jump tables of the section's branches through a register (`BRX`), from `.nv.info`'s
+    /// records of attribute 0x34: (the branch's byte offset, the byte offsets it may lead to).
+    pub tables: Vec<(u32, Vec<u32>)>,
 }
 
 impl Kernel {
@@ -222,6 +228,43 @@ fn params_of(info: &[u8]) -> Result<(u32, u32, Vec<Param>), String> {
     Ok((base, total, params))
 }
 
+/// The jump tables of one kernel's `.nv.info` section: attribute 0x34, whose byte-array body is,
+/// for each branch through a register, the words (the branch's byte offset, zero, how many
+/// places) followed by that many words, the byte offsets the branch may lead to. A record whose
+/// shape is otherwise is refused, not guessed at.
+fn tables_of(info: &[u8]) -> Result<Vec<(u32, Vec<u32>)>, String> {
+    let mut out: Vec<(u32, Vec<u32>)> = Vec::new();
+    let mut pos = 0;
+    while pos + 4 <= info.len() {
+        let fmt = info[pos];
+        let attr = info[pos + 1];
+        let step = if fmt == 4 {
+            4 + u16_at(info, pos + 2)? as usize
+        } else {
+            4
+        };
+        if fmt == 4 && attr == 0x34 {
+            let end = (pos + 4 + u16_at(info, pos + 2)? as usize).min(info.len());
+            let whole = (end - pos - 4) / 4;
+            let words: Vec<u32> = (0..whole).map(|j| u32_at(info, pos + 4 + 4 * j).unwrap_or(0)).collect();
+            let mut at = 0;
+            while at < words.len() {
+                if at + 3 > words.len() || words[at + 1] != 0 || at + 3 + words[at + 2] as usize > words.len() {
+                    return Err("a record of jump tables that is not understood".into());
+                }
+                let places = words[at + 3..at + 3 + words[at + 2] as usize].to_vec();
+                match out.iter_mut().find(|(branch, _)| *branch == words[at]) {
+                    Some(entry) => entry.1 = places,
+                    None => out.push((words[at], places)),
+                }
+                at += 3 + words[at + 2] as usize;
+            }
+        }
+        pos += step;
+    }
+    Ok(out)
+}
+
 /// The symbols of one section that are functions: the kernel (bind global) and the local ones.
 fn funcs_of(symbols: &[Symbol], section: usize) -> Vec<FuncSym> {
     let mut out: Vec<FuncSym> = symbols
@@ -323,8 +366,13 @@ impl Module {
                 .ok_or_else(|| format!("{info_name} is missing: the parameter layout is not known"))?;
             let (params_base, params_size, params) =
                 params_of(&info.data).map_err(|why| format!("{info_name}: {why}"))?;
+            let tables = tables_of(&info.data).map_err(|why| format!("{info_name}: {why}"))?;
             let const2 = e
                 .section(&format!(".nv.constant2.{name}"))
+                .map(|i| e.sections[i].data.clone())
+                .unwrap_or_default();
+            let const3 = e
+                .section(".nv.constant3")
                 .map(|i| e.sections[i].data.clone())
                 .unwrap_or_default();
             let const0 = e
@@ -358,8 +406,10 @@ impl Module {
                 params,
                 const0,
                 const2,
+                const3,
                 local_size,
                 shared_size,
+                tables,
             });
         }
         // A module with no kernels (helper-only text, constants) lifts to an empty PTX module:

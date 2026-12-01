@@ -37,6 +37,8 @@ pub struct Emitter<'a> {
     pub decls: String,
     temps: u32,
     copies: u32,
+    /// The brx.idx target lists emitted so far (their labels are counted, one per site).
+    brx_lists: u32,
     /// The kernel read a constant bank through a register (`ldc`): the PTX gets a `.global`
     /// mirror of the bank's bytes, which generic loads reach.
     pub needs_mirror: bool,
@@ -48,8 +50,9 @@ pub struct Emitter<'a> {
     /// the kernel is given, and runs right on every path that does not reach the trap.
     pub traps: Vec<String>,
     pub trap_count: u32,
-    /// The mirror to emit is the bank-2 one (else the past-parameters part of bank 0).
-    pub mirror_is_c2: bool,
+    /// The bank whose mirror the dynamic constant reads asked for (0, 2 or 3): the mirror the
+    /// entry emits when `needs_mirror` is set.
+    pub mirror_bank: u32,
     /// The namespace of the range being emitted ("" for the kernel's own code).
     pub ns: String,
     /// The label a RET of the current range jumps to, when it is a call's copy.
@@ -81,8 +84,9 @@ impl<'a> Emitter<'a> {
             decls: String::new(),
             temps: 0,
             copies: 0,
+            brx_lists: 0,
             needs_mirror: false,
-            mirror_is_c2: false,
+            mirror_bank: 0,
             traps: Vec::new(),
             trap_count: 0,
             bssy_targets: HashMap::new(),
@@ -184,6 +188,40 @@ impl<'a> Emitter<'a> {
     /// The label of an address in the current namespace.
     pub fn label(&self, addr: u64) -> String {
         format!("L{}{:x}", self.ns, addr)
+    }
+
+    /// A fresh label for a brx.idx's target list (no address carries it). The name holds letters
+    /// no address label can pick up, so it collides with none.
+    pub fn fresh_label(&mut self) -> String {
+        let n = self.brx_lists;
+        self.brx_lists += 1;
+        format!("Lbrx{n}")
+    }
+
+    /// The places a branch through a register (BRX) at `at` leads to, as the addresses in the
+    /// section. The register holds a byte offset of the section — an entry of the jump table the
+    /// `.nv.info` records (attribute 0x34) — the immediate is minus where the next instruction
+    /// is, and the target is the sum of the three. A place that is not an instruction of the
+    /// section is refused, not guessed at.
+    pub(crate) fn brx_targets(&self, at: u64, d: &Decoded) -> Result<Vec<u64>, String> {
+        let Some((_, places)) = self.kernel.tables.iter().find(|(off, _)| *off as u64 == at) else {
+            return Err("a branch through a register with no table of its places".into());
+        };
+        if places.is_empty() {
+            return Err("a branch through a register whose table is empty".into());
+        }
+        let imm = d.op_or_name("Ra_offset", 0) as i32 as i64;
+        let mut targets = Vec::with_capacity(places.len());
+        for &p in places {
+            let t = p as i64 + imm + at as i64 + 16;
+            if t < 0 || t % 16 != 0 || t as u64 >= self.kernel.code.len() as u64 {
+                return Err(format!(
+                    "a branch through a register whose place 0x{p:x} lands at 0x{t:x}, no instruction of the section"
+                ));
+            }
+            targets.push(t as u64);
+        }
+        Ok(targets)
     }
 
     /// A 32-bit guest value with its negation/inversion applied (a temp for RZ too when negated).
@@ -389,6 +427,16 @@ impl<'a> Emitter<'a> {
                 }
                 return self.global_static_read(&self.const2_name(), "b32", off as i64, false, guard);
             }
+            3 => {
+                // Bank 3 is the module's constant bank (.nv.constant3, shared by its kernels).
+                let len = self.kernel.const3.len() as u32;
+                if off + 4 > len {
+                    return Err(format!(
+                        "a read of c[0x3][0x{off:x}] past the {len} bytes of .nv.constant3"
+                    ));
+                }
+                return self.global_static_read(&self.const3_name(), "b32", off as i64, false, guard);
+            }
             4 => {
                 // The device-launch state (a device-side launch reads its grid and function
                 // pointers here): a reported trap — the kernel is given, and stops loudly on
@@ -464,14 +512,22 @@ impl<'a> Emitter<'a> {
                 };
                 self.line(&format!("ld.global.{k} {t}, [{name} + {rel}];"));
             }
-            (2, 1) | (2, 2) => {
-                let len = self.kernel.const2.len() as u32;
+            (2, 1) | (2, 2) | (3, 1) | (3, 2) => {
+                let len = if bank == 2 {
+                    self.kernel.const2.len()
+                } else {
+                    self.kernel.const3.len()
+                } as u32;
                 if off + size > len {
                     return Err(format!(
-                        "a sub-word read at c[0x2][0x{off:x}] past the {len} bytes of .nv.constant2"
+                        "a sub-word read at c[0x{bank}][0x{off:x}] past the {len} bytes of the constant bank"
                     ));
                 }
-                let name = self.const2_name();
+                let name = if bank == 2 {
+                    self.const2_name()
+                } else {
+                    self.const3_name()
+                };
                 let k = match (size, signed) {
                     (1, false) => "u8",
                     (1, true) => "s8",
@@ -582,8 +638,22 @@ impl<'a> Emitter<'a> {
                 }
                 return self.global_static_read(&self.const2_name(), "b64", off as i64, true, guard);
             }
+            3 => {
+                let len = self.kernel.const3.len() as u32;
+                if off + 8 > len {
+                    return Err(format!(
+                        "a 64-bit read of c[0x3][0x{off:x}] past the {len} bytes of .nv.constant3"
+                    ));
+                }
+                return self.global_static_read(&self.const3_name(), "b64", off as i64, true, guard);
+            }
             4 => {
-                return Ok(self.reported_trap(guard, "a 64-bit read of the device-launch state in constant bank 4"));
+                // The read is a reported trap; the value the callers go on naming (the path that
+                // reaches it branched away) is a defined zero of the right width, so a caller's
+                // own instruction on it — a pair mov of a uniform load, for one — still compiles.
+                let why = "a 64-bit read of the device-launch state in constant bank 4";
+                let _ = self.reported_trap(guard, why);
+                self.line(&format!("mov.u64 {t}, 0;"));
             }
             b => {
                 return Err(format!(
@@ -596,6 +666,12 @@ impl<'a> Emitter<'a> {
 
     pub fn const2_name(&self) -> String {
         format!("c2_k{}", self.index)
+    }
+
+    /// The name of the mirror of the module's constant bank 3 (shared by the module's kernels;
+    /// the index keeps the name short and unique).
+    pub fn const3_name(&self) -> String {
+        format!("c3_k{}", self.index)
     }
 
     pub fn shared_name(&self) -> String {
@@ -694,6 +770,13 @@ impl<'a> Emitter<'a> {
             {
                 self.labels.insert(t as u64);
             }
+            // The places of a branch through a register get labels too: the brx.idx's list names
+            // each of them.
+            if d.name.starts_with("brx") {
+                for t in self.brx_targets(at, &d)? {
+                    self.labels.insert(t);
+                }
+            }
             // A BSSY's region end gets a label too: a BREAK of that region branches there.
             if d.mnemonic == "BSSY"
                 && let Some(t) = self.target_of(&d, at)?
@@ -771,7 +854,7 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     // they are lifted, and PTX wants the declarations before the code.
     let mut functions = Vec::new();
     let mut entries: Vec<String> = Vec::new();
-    let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, bool)> = Vec::new();
+    let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, u32)> = Vec::new();
     for (ki, k) in module.kernels.iter().enumerate() {
         let end = k.own_end();
         let mut e = Emitter::new(k, ki);
@@ -787,14 +870,18 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                 });
                 if e.needs_mirror {
                     let params_end = k.params_base + k.params_size;
-                    let bytes = if e.mirror_is_c2 {
-                        k.const2.clone()
-                    } else if k.const0.len() > params_end as usize {
-                        k.const0[params_end as usize..].to_vec()
-                    } else {
-                        Vec::new()
+                    let bytes = match e.mirror_bank {
+                        2 => k.const2.clone(),
+                        3 => k.const3.clone(),
+                        _ => {
+                            if k.const0.len() > params_end as usize {
+                                k.const0[params_end as usize..].to_vec()
+                            } else {
+                                Vec::new()
+                            }
+                        }
                     };
-                    mirrors.push((ki, k, bytes, e.mirror_is_c2));
+                    mirrors.push((ki, k, bytes, e.mirror_bank));
                 }
                 entries.push(entry_text(k, &e));
             }
@@ -810,13 +897,14 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     }
 
     // The data the kernels asked for, then the static data sections, then the code.
-    for (ki, _k, bytes, is_c2) in &mirrors {
-        let name = if *is_c2 {
-            format!("c2g_k{ki}")
-        } else {
-            format!("c0g_k{ki}")
+    for (ki, _k, bytes, bank) in &mirrors {
+        let name = match *bank {
+            2 => format!("c2g_k{ki}"),
+            3 => format!("c3g_k{ki}"),
+            _ => format!("c0g_k{ki}"),
         };
-        writeln!(out, ".global .align 4 .b8 {name}[{}] = {{", bytes.len()).unwrap();
+        let align = if *bank == 3 { 8 } else { 4 };
+        writeln!(out, ".global .align {align} .b8 {name}[{}] = {{", bytes.len()).unwrap();
         for (i, chunk) in bytes.chunks(16).enumerate() {
             let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
             let comma = if (i + 1) * 16 < bytes.len() { "," } else { "" };
@@ -842,6 +930,15 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
             for (i, chunk) in k.const2.chunks(16).enumerate() {
                 let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
                 let comma = if (i + 1) * 16 < k.const2.len() { "," } else { "" };
+                writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+            }
+            writeln!(out, "}};").unwrap();
+        }
+        if !k.const3.is_empty() {
+            writeln!(out, ".global .align 8 .b8 c3_k{ki}[{}] = {{", k.const3.len()).unwrap();
+            for (i, chunk) in k.const3.chunks(16).enumerate() {
+                let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+                let comma = if (i + 1) * 16 < k.const3.len() { "," } else { "" };
                 writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
             }
             writeln!(out, "}};").unwrap();

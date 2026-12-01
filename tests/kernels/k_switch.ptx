@@ -1,0 +1,77 @@
+// The twins of the lift's jump-table and register-bank-compare routes, as PTX this tree wrote and
+// ptxas compiles (nvcc lowers even a 64-case switch to a compare chain; the jump table, brx.idx,
+// is written here directly, and ptxas turns it into the BRX class with the .nv.info record of the
+// places it leads to, attribute 0x34, the form the torch wheel's kernels carry). The reference
+// is the same PTX compiled for sm_61: every output word compared.
+//
+//   ptxas -arch=sm_75 -o k_switch.135.sm75.cubin k_switch.ptx
+//   ptxas -arch=sm_61 -o k_switch.sm61.cubin k_switch.ptx
+
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry switch_pick(.param .u64 p_in, .param .u64 p_out)
+{
+	.reg .b64 %q<5>;
+	.reg .b32 %r<8>;
+	ld.param.u64 %q0, [p_in];
+	ld.param.u64 %q1, [p_out];
+	mov.u32 %r0, %tid.x;
+	mul.wide.u32 %q2, %r0, 4;
+	add.s64 %q2, %q0, %q2;
+	ld.global.u32 %r1, [%q2];
+	and.b32 %r2, %r1, 7;
+Ltbl:
+	.branchtargets Lt0, Lt1, Lt2, Lt3, Lt4, Lt5, Lt6, Lt7;
+	brx.idx %r2, Ltbl;
+Lt0:
+	xor.b32 %r3, %r1, 0x10;
+	bra Ldone;
+Lt1:
+	add.u32 %r3, %r1, 0x20;
+	bra Ldone;
+Lt2:
+	sub.u32 %r3, %r1, 0x30;
+	bra Ldone;
+Lt3:
+	or.b32 %r3, %r1, 0x40;
+	bra Ldone;
+Lt4:
+	and.b32 %r3, %r1, 0x50;
+	bra Ldone;
+Lt5:
+	mul.lo.u32 %r3, %r1, 0x60;
+	bra Ldone;
+Lt6:
+	shl.b32 %r3, %r1, 7;
+	bra Ldone;
+Lt7:
+	not.b32 %r3, %r1;
+Ldone:
+	mul.wide.u32 %q3, %r0, 4;
+	add.s64 %q3, %q1, %q3;
+	st.global.u32 [%q3], %r3;
+	ret;
+}
+.const .align 8 .b8 d_threshold[8] = {0, 0, 0, 0, 0, 0, 248, 63};
+
+.visible .entry double_gate(.param .u64 p_in, .param .u64 p_out)
+{
+	.reg .b64 %q<8>;
+	.reg .b32 %r<4>;
+	.reg .pred %p<2>;
+	ld.param.u64 %q0, [p_in];
+	ld.param.u64 %q1, [p_out];
+	mov.u32 %r0, %tid.x;
+	mul.wide.u32 %q2, %r0, 8;
+	add.s64 %q2, %q0, %q2;
+	ld.global.f64 %q3, [%q2];
+	ld.const.u64 %q4, [d_threshold];
+	setp.gt.f64 %p0, %q3, %q4;
+	mul.wide.u32 %q5, %r0, 4;
+	add.s64 %q5, %q1, %q5;
+	selp.u32 %r1, 1, 0, %p0;
+	st.global.u32 [%q5], %r1;
+	ret;
+}

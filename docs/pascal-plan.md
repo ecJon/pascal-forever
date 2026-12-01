@@ -424,3 +424,48 @@ kernel 在模块内的序号(`c0_k0`、`c2_k0`、`sh_k0`、`lwin_k0`、`c0g_k0`)
 **分支与发布**:lift 分支推送至 github(ecJon/pascal-forever),README 重写为
 pascal-forever(路线 + 现状 + 已知限制);默认分支切换待用户在 GitHub UI 完成
 (Settings → Branches → lift;SSH 密钥无法调仓库设置 API)。
+
+### 2026-11-30(续四):brx_ 跳转表 + dsetp bank 形 + 常量 bank 3 + 裸 cubin 缺 NUL——覆盖率 85.1%
+
+四件一起(每件带锚定证据与可失败测试):
+
+- **brx_(跳转表)**:`.nv.info` 的 attr 0x34 记录(体 = [分支偏移, 0, 个数, 地点…])给出
+  寄存器可取的全部地点;寄存器即"节内字节偏移",立即数 = -(下一条指令处)
+  (`reference/translate.py` 的 relative;实测 0xffff2580 = -(0xda70+16)),故目标 = 寄存器值。
+  ptxas 的跳表地点相距甚远(bernoulli 的 [0xdec0, 0xe0b0, 0xe2b0]),PTX 的 brx.idx 只吃连续
+  索引,故取**比较梯**(每地点一条 `setp.eq` + `@%c bra`,guard 时以反向分支整梯跳过——值不在
+  表中时源码本来就乱跳,kernel 自己的界检(随同提升)保证寄存器在表上)。模块 237
+  (DistributionBernoulli/philox 系)161/161 全提升。nvdisasm 对照:`BRX R4 -0xc0 (*"BRANCH_TARGETS …")`。
+- **dsetp__RRC_RC(register-bank 比较)**:分发顺序 bug——`dsetp__RRC_RC → dsetp_bank` 的分支
+  排在 `starts_with("dsetp") → fsetp` 之后,是死代码;移到前面即通。
+- **常量 bank 3(模块级)**:手写 `.const` 的 ptxas cubin 把模块常量放 `.nv.constant3`(裸节、
+  全模块共享),此前 bank 模型只认 0/2/4。补:bank32/bank64/bank_sub 的静态臂(镜像 `c3_k{i}`,
+  .align 8)与 ldc 动态臂(镜像 `c3g_k{i}`);`mirror_is_c2` 重构为 `mirror_bank`。
+- **裸 cubin 缺 NUL 终止(218 的真根因)**:提升路线把 PTX 文本作为替换镜像交给
+  cuModuleLoadDataEx(驱动按 NUL 结尾读文本),`finish(..., terminate=false)` 丢结尾零 →
+  驱动越界读 → 整模块 218("driver refused the adapted image")。ladder 一直能过是堆布局碰巧
+  落零字节。两个 cubin 分支(`translates_cubin` 两侧)都改为 Retargeted/Lifted 时补零。
+  同类修:bank64 的 bank-4 臂把 reported_trap 的 b32 临时当作 b64 值返回,消费方的配对
+  mov 编译失败(k_basic.129 的 mathk "Arguments mismatch for instruction 'mov'");现在 trap 后
+  写入定值零(b64),消费方指令可编译。
+- **mathk-129 定性**:12.9 构建的 mathk 主路径真读 c[0x4][0x0] 并以 LDG 走表
+  (`ULDC.64 UR6, c[0x4][0x0]; LDG.E.CONSTANT.SYS R4, [UR6]`,nvdisasm 同读)——其数学依赖
+  设备端启动状态,本 GPU 上无从算对;report trap(到达即 loudly 停)是既定语义。实测此卡
+  `trap;` 到达 = **719 CUDA_ERROR_LAUNCH_FAILED**(Volta 是 710;最小 PTX 对照独立复现)。
+  G1 套件把该情形记为"设计的停"(sync=719,不算失败);bisect 节(字级翻译路由的历史调查)
+  改为 opt-in(提升路由的 adapt 产 PTX,无机器码可二分)。
+
+**测试**:tests/kernels/k_switch.ptx(本树手写 brx.idx + .branchtargets + .const → ptxas sm_75
+编译;nvcc 对 64 路 switch 也只出比较链,跳表只能这样来)+ 提交的
+k_switch.135.sm75.cubin;两个主机测试(brx_ 的 8 比较梯形状;bank-3 镜像 + setp.gt.f64)
+修复前失败(内核被拒)、修复后过,stash 前后验证。GPU 对照:同一 PTX 的 sm_61 原生构建
+(lrun,256 字)**switch_pick、double_gate 皆 IDENTICAL**。
+
+**结果**:轮子覆盖率 **18610/21818(85.3%)**(brx_/dsetp 修复 +551)。G1 门(终构建)
+exit=0:33/33 IDENTICAL(native-again 7、cubin-135 7、ptx-135 7、ptx-129 7、cubin-129 5,
+mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模块 237 全提升在离线
+ vf-lift 与经层(懒开/懒关)均成立。
+
+**仍开放**:cudnn 9.24 图 API 卡死(需调试器会话);剩余 ~3208 拒绝 kernel 的长尾(首个
+拒绝原因按模块计,大头是 cutlass/flash 的 TMA 系 Blackwell 模板、errbar_、CS2R 特殊寄存器
+读);性能未测。

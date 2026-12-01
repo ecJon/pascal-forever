@@ -1687,7 +1687,13 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
             if let Some(linked) = unsafe { linked(who, bytes, len) } {
                 return Some(linked);
             }
-            return finish(who, "cubin", policy.adapt_cubin(header), None, false, None);
+            let replacement = policy.adapt_cubin(header);
+            // The outcomes whose image is PTX text (the lift, the retarget) go to the driver's
+            // load calls, which read text only to its terminating zero: without it the driver
+            // reads past the image and refuses the whole module (error 218). A cubin names its
+            // own length and needs none.
+            let text = matches!(replacement.outcome, Outcome::Retargeted { .. } | Outcome::Lifted { .. });
+            return finish(who, "cubin", replacement, None, text, None);
         }
         // To be translated, all of it: how far it reaches is in its tables, which the driver would
         // read as well.
@@ -1703,7 +1709,11 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
         };
         let cubin = unsafe { std::slice::from_raw_parts(bytes, length) };
         let replacement = adapted(who, cubin, || policy.adapt_cubin(cubin));
-        let text = matches!(replacement.outcome, Outcome::Retargeted { .. });
+        // The outcomes whose image is PTX text (the lift, the retarget) must carry the
+        // terminating zero the driver's load calls read text to; a cubin names its own length
+        // and needs none. Lifted missed this: the driver read past the image and refused the
+        // whole module (error 218).
+        let text = matches!(replacement.outcome, Outcome::Retargeted { .. } | Outcome::Lifted { .. });
         return finish(who, "cubin", replacement, None, text, Some(cubin));
     }
     log::trace(format_args!(

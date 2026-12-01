@@ -199,6 +199,10 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("fsetp") {
         return fsetp(e, d, false);
     }
+    // The bank form before the generic dsetp route: it reads the second operand from the bank.
+    if n.starts_with("dsetp__RRC_RC") {
+        return dsetp_bank(e, d);
+    }
     if n.starts_with("dsetp") {
         return fsetp(e, d, true);
     }
@@ -225,12 +229,6 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     }
     if n.starts_with("membar") {
         return membar(e, d);
-    }
-    if n.starts_with("dfma__RRC_RRC") || n.starts_with("dfma__RsIR_RIR") {
-        return dfma_more(e, d);
-    }
-    if n.starts_with("dsetp__RRC_RC") {
-        return dsetp_bank(e, d);
     }
     if n.starts_with("fset__") {
         return fset(e, d);
@@ -308,6 +306,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         e.line(&format!("{g}bra {l};"));
         return Ok(());
     }
+    if n.starts_with("brx") {
+        return brx_(e, d, pc);
+    }
     if n.starts_with("call") {
         let g = e.guard(d);
         let Some(target) = e.target_of(d, pc)? else {
@@ -331,6 +332,47 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     } else {
         Err(format!("the class {n} is not lifted"))
     }
+}
+
+/// BRX: the branch through a register whose table the `.nv.info` records (attribute 0x34). The
+/// register holds the byte offset of the target in the section and the immediate is minus where
+/// the next instruction is (`reference/translate.py`, `relative`), so the target is the
+/// register's own value — one of the places of the table, and the places of a compiler's table
+/// sit far apart (each case of the switch is a block of its own). PTX has no indexed branch to
+/// scattered targets, so the lift takes the compare form: one `setp.eq` and a guarded `bra` per
+/// place. On a value that is no place of the table the source jumps as wildly as this falls
+/// through: the kernel's own bounds check, lifted with the rest, is what keeps the register on
+/// the table. Under a guard the ladder is skipped whole: the inverse branch of the guard jumps
+/// past it, so the compares never run where the source's branch does not.
+fn brx_(e: &mut Emitter, d: &Decoded, pc: u64) -> Result<(), String> {
+    let g = e.guard(d);
+    let ra = s(d, "Ra", 255);
+    if ra >= 255 {
+        return Err("a branch through RZ".into());
+    }
+    let targets = e.brx_targets(pc, d)?;
+    let skip = if g.is_empty() {
+        None
+    } else {
+        // The inverse of the guard: where it would not run, the ladder is left out whole.
+        let g = g.trim().trim_start_matches('@');
+        let (p, neg) = match g.strip_prefix('!') {
+            Some(p) => (p, false),
+            None => (g, true),
+        };
+        let l = e.fresh_label();
+        e.line(&format!("@{}{p} bra {l};", if neg { "" } else { "!" }));
+        Some(l)
+    };
+    for t in &targets {
+        let c = e.temp(Ty::Pred);
+        e.line(&format!("setp.eq.u32 {c}, %r{ra}, {t:#x};"));
+        e.line(&format!("@{c} bra {};", e.label(*t)));
+    }
+    if let Some(l) = skip {
+        e.line(&format!("{l}:"));
+    }
+    Ok(())
 }
 
 // ---- Data movement ----
@@ -2429,12 +2471,23 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     } else if bank == 2 {
         // Dynamic: the global mirror of bank 2, through the generic window.
         let idx = e.temp(Ty::B64);
-        e.mirror_is_c2 = true;
+        e.mirror_bank = 2;
         e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
         if off != 0 {
             e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
         }
         let v = e.const_dynamic("c2g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
+        (v, size == 8)
+    } else if bank == 3 {
+        // Dynamic: the global mirror of the module's constant bank (shared by the module's
+        // kernels); the index is into that bank, so the offset rides as it is.
+        let idx = e.temp(Ty::B64);
+        e.mirror_bank = 3;
+        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
+        if off != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
+        }
+        let v = e.const_dynamic("c3g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
         (v, size == 8)
     } else if bank == 0 {
         // Dynamic: the global mirror of the kernel's own constants, past the parameters. The
@@ -2448,7 +2501,7 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         if shift != 0 {
             e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
         }
-        e.mirror_is_c2 = false;
+        e.mirror_bank = 0;
         let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
         (v, size == 8)
     } else if bank == 4 {

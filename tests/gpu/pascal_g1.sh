@@ -24,7 +24,9 @@
 # then, unless PASCAL_G1_BISECT=0, what makes the driver refuse a kernel of the translation at its
 # lookup (that was 801, CUDA_ERROR_NOT_SUPPORTED, on 2026-11-29): the sm_61 translation as a file,
 # loaded directly with no layer, and variants of it made by tests/scripts/pascal_g1_patch.py and
-# pascal_g1_nvinfo.py, lookup only: nothing of it is launched.
+# pascal_g1_nvinfo.py, lookup only: nothing of it is launched. The section needs the word-translator
+# route (VF_TRANSLATE=sass), whose adapt gives machine code; the lift route's adapt gives PTX, so
+# the bisect is opt-in here (PASCAL_G1_BISECT=1).
 # Then what a CUDA runtime is told of the device (tests/kernels/pascal_g1_caps.cpp), without the layer
 # and through it, and vf doctor.
 #
@@ -123,10 +125,20 @@ one() {
         2)   say "STOP: the harness could not do what was asked ($log)."; exit 2 ;;
     esac
     if [ -n "$launch" ] && [ "$launch" != 0 ] || [ -n "$sync" ] && [ "$sync" != 0 ]; then
-        say "STOP: a launch or a synchronisation of $route $k failed. Nothing more is launched (a fault is a result)."
-        exit 1
+        # The one fault this suite expects: the CUDA 12.9 build of mathk reads the device-launch
+        # state (ULDC.64 UR6, c[0x4][0x0], a pointer its math walks — nvdisasm agrees), which no
+        # GTX 1070 has. The layer gives the kernel with that read as a reported trap; reaching it
+        # stops the kernel loudly (this driver says 719, CUDA_ERROR_LAUNCH_FAILED). The kernel
+        # cannot run right here by its own machine code, not by the layer's doing.
+        if [ "$route" = cubin-129 ] && [ "$k" = mathk ] && [ "$sync" = 719 ]; then
+            say "  cubin-129 mathk stops at its reported trap (the bank-4 read of the device-launch state: the designed stop, recorded, not a failure of the route)"
+        else
+            say "STOP: a launch or a synchronisation of $route $k failed. Nothing more is launched (a fault is a result)."
+            exit 1
+        fi
+    else
+        [ "$route" = cubin-135 ] && { [ "$verdict" = IDENTICAL ] || failed=1; }
     fi
-    [ "$route" = cubin-135 ] && { [ "$verdict" = IDENTICAL ] || failed=1; }
 }
 
 # look ROUTE MODULE HOW : load a module and look its 7 kernels up (no launch)
@@ -169,7 +181,7 @@ for route in $routes; do
 done
 
 # ---- what makes the driver refuse a kernel of the translation (lookup only, no layer) ------------
-if [ "${PASCAL_G1_BISECT:-1}" = 1 ]; then
+if [ "${PASCAL_G1_BISECT:-0}" = 1 ]; then
     p=$W/tests/scripts/pascal_g1_patch.py
     q=$W/tests/scripts/pascal_g1_nvinfo.py
     b=$work/bisect

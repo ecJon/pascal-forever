@@ -30,6 +30,11 @@ fn body(ptx: &str, kernel: &str) -> String {
 // The corpus: the CUDA 13 build of tests/kernels/k_basic.cu (sm_75 machine code, no PTX).
 const KBASIC: &[u8] = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
 
+// The corpus of the jump table and the module's constant bank: tests/kernels/k_switch.ptx, which
+// this tree wrote, compiled by ptxas for sm_75 (its brx.idx becomes the BRX class with the record
+// of the places, attribute 0x34; its module `.const` lands in bank 3).
+const KSWITCH: &[u8] = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+
 #[test]
 fn the_wide_multiply_reads_the_bank_as_its_64bit_addend() {
     // saxpy's `IMAD.WIDE R2, R0, R3, c[0x0][0x160]` (fmt 1: the product is signed): mul.wide of
@@ -138,4 +143,38 @@ fn the_ptx_names_the_device_the_driver_compiles_for() {
     assert!(result.ptx.contains(".version 8.0"), "{}", result.ptx);
     assert!(result.ptx.contains(".target sm_61"), "{}", result.ptx);
     assert!(result.ptx.contains(".address_size 64"));
+}
+
+#[test]
+fn the_jump_table_branch_becomes_one_compare_per_place_of_the_table() {
+    // switch_pick's BRX: the register holds a byte offset of the section (an entry of the table
+    // the .nv.info records), and the lift takes the compare form — one `setp.eq` and a guarded
+    // `bra` per place, the label of each place defined where its instruction sits. Fewer or more
+    // compares, or a missing label, is the rule broken; on the GPU this kernel is compared with
+    // its native sm_61 build (IDENTICAL, 2026-11-30).
+    let ptx = lifted_kernel(KSWITCH, "switch_pick");
+    let b = body(&ptx, "switch_pick");
+    assert_eq!(b.matches("setp.eq.u32").count(), 8, "one compare per place: {b}");
+    assert!(b.contains(", 0xc0;"), "the first place as the compared value: {b}");
+    assert!(b.contains("bra Lc0;"), "{b}");
+    for label in ["Lc0:", "Le0:", "L100:", "L180:"] {
+        assert!(ptx.contains(label), "the label of a place, defined: {ptx}");
+    }
+}
+
+#[test]
+fn the_register_bank_compare_reads_the_module_constants_of_bank_3() {
+    // double_gate's dsetp__RRC_RC: the second operand is the bank value — routed to the bank
+    // form, which reads the module's constant bank 3 (`.nv.constant3`) through its mirror. The
+    // compare against Rb's register, or a refusal naming the bank, is the rule broken; on the
+    // GPU this kernel is compared with its native sm_61 build (IDENTICAL, 2026-11-30).
+    let ptx = lifted_kernel(KSWITCH, "double_gate");
+    let b = body(&ptx, "double_gate");
+    assert!(b.contains("setp.gt.f64"), "the compare: {b}");
+    assert!(
+        ptx.contains(".global .align 8 .b8 c3_k0[8]"),
+        "the mirror of bank 3, declared with its bytes: {ptx}"
+    );
+    assert!(b.contains("c3_k0;"), "the read through the mirror: {b}");
+    assert!(ptx.contains("248, 63"), "1.5's high bytes in the mirror: {ptx}");
 }
