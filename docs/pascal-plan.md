@@ -512,3 +512,10 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 - **KPARAM 尺寸平铺**等前四项见前节。
 
 **probe 推进**:contiguous ✓ → bf16→f32 cast ✓ → add ✓ → pow ✓ → **mean: 编译运行,非法内存访问**——归约 kernel(CUB 风格,shuffle+barrier+LTMASK)内部还有提升正确性错误,需要 lift-vs-SASS 逐指令比对(下一轮目标)。sglang 生成路径中 cumsum/rope 已 CPU 化,不受此影响。
+
+### 2026-12-01(续三):memcheck 过 mean 关——推进到 EncodingStage 的空指针写
+
+- **RMSNorm/Gemma 三处 forward_native 的方差改 matmul 形**:torch 的 reduce_kernel(MeanOps)提升后索引寄存器坏(sanitizer 实证:16 字节向量化读越界 3.26GB);matmul 宽阵强制走 cuBLAS 原生 sm_61(注意:窄阵会派发 torch 自己的 GEMV kernel,同样不跑;切片须 `[..., :1]`,`[:, :1]` 在 3-D 上切错轴)。capability 门无效——层的伪装让 torch 也报 7.5,site 为 Pascal 专用故无条件走 matmul 形。
+- **compute-sanitizer 与层兼容**(绝对路径直跑),每轮 sanitizer 精确点名下一个坏 kernel。
+- **当前边界**:memcheck 全程 0 非法访问后的真实运行,在 **EncodingStage** 倒下:`BUnaryFunctor` elementwise 写入地址 **0x0**(输出指针为空——疑参数序/ comfy_kitchen 在 sm_61 的空张量路径),by thread (0,0,0) block (0,0,0)。
+- **下一轮第一步**:在 EncodingStage 的 encode_prompt 前向(sub_attention/convrot linear/embed)逐点插 sync 打印定位空张量的产生点;philox randn 提升产出全零也已实证(randn 样本方差 0),其整数位混合路径的 LOP3/IMAD 提升需对照验证——影响噪声采样正确性。
