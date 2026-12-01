@@ -31,6 +31,59 @@ fn hexf64(hi: u32) -> String {
     format!("0d{:016x}", (hi as u64) << 32)
 }
 
+/// The uniform carry-in predicate of an `.X` instruction, as the 0/1 value an add takes
+/// (unguarded: it only reads).
+fn ucarry_in(e: &mut Emitter, p: u32, not: bool) -> String {
+    let t = e.temp(Ty::B32);
+    match e.upred(p) {
+        None => {
+            let v = if not { 0 } else { 1 };
+            e.line(&format!("mov.u32 {t}, {v};"));
+        }
+        Some(pr) => {
+            if not {
+                e.line(&format!("selp.u32 {t}, 0, 1, {pr};"));
+            } else {
+                e.line(&format!("selp.u32 {t}, 1, 0, {pr};"));
+            }
+        }
+    }
+    t
+}
+
+/// A 32-bit addend widened to 64 bits with its negate/invert modifier applied.
+/// On non-`.X` adds, hardware negation `-x` is `(~x) + 1` in 33-bit arithmetic, so `-0`
+/// produces `0x1_0000_0000` (sum 0, carry 1 — no borrow in a 64-bit subtraction).
+fn add_operand64(e: &mut Emitter, src: &str, neg: bool, inv: bool, g: &str) -> String {
+    let q = e.temp(Ty::B64);
+    if inv {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}not.b32 {t}, {src};"));
+        e.line(&format!("{g}cvt.u64.u32 {q}, {t};"));
+    } else if neg {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}not.b32 {t}, {src};"));
+        e.line(&format!("{g}cvt.u64.u32 {q}, {t};"));
+        e.line(&format!("{g}add.u64 {q}, {q}, 1;"));
+    } else {
+        e.line(&format!("{g}cvt.u64.u32 {q}, {src};"));
+    }
+    q
+}
+
+/// A uniform register pair `URlo:URlo+1` as a `.b64` temporary (URZ is 0).
+fn upair(e: &mut Emitter, lo: u32, g: &str) -> String {
+    let q = e.temp(Ty::B64);
+    if lo >= 63 {
+        e.line(&format!("{g}mov.u64 {q}, 0;"));
+    } else if lo + 1 >= 63 {
+        e.line(&format!("{g}cvt.u64.u32 {q}, %ur{lo};"));
+    } else {
+        e.line(&format!("{g}mov.b64 {q}, {{%ur{lo}, %ur{}}};", lo + 1));
+    }
+    q
+}
+
 /// The rounding suffix of a Round1 field (RN/RM/RP/RZ).
 fn rnd1(v: u32) -> Result<&'static str, String> {
     Ok(match v {
@@ -402,7 +455,11 @@ fn usel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     }
     let a = e.usrc(s(d, "URa", 63));
-    let b = e.usrc(s(d, "URb", 63));
+    let b = if has(d, "Sb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        e.usrc(s(d, "URb", 63))
+    };
     let Some(p) = e.upred(s(d, "UPp", 7)) else {
         let not = s(d, "UPp@not", 0) != 0;
         let v = if not { b } else { a };
@@ -545,43 +602,84 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     } else {
         None
     };
+    let (c_neg, c_inv) = match &add {
+        Src3::Reg(_) => (s(d, "Rc@negate", 0) != 0, s(d, "Rc@invert", 0) != 0),
+        Src3::UReg(_) => (s(d, "URc@negate", 0) != 0, s(d, "URc@invert", 0) != 0),
+        Src3::Bank(..) => (s(d, "Sc@negate", 0) != 0, s(d, "Sc@invert", 0) != 0),
+        Src3::Imm(_) => (false, false),
+    };
 
     if hi_form {
         // IMAD.HI: the upper half of a product-sum — the 64-bit product of Ra and the
-        // immediate/register plus the 64-bit register pair at Rc, shifted right 32. The pair is
-        // what makes the compiler's `((u64)a*K + ((u64)a<<32 | C)) >> 32` one instruction: it
-        // places C in Rc and lets the pair's high register hold `a` (t_imad_wide_add: the three
-        // words match the native run on all 256 inputs through this form).
+        // immediate/register plus the 64-bit addend pair at Rc, shifted right 32, with 64-bit
+        // carry-out written to Pu when present.
         let a = e.val32(ra, ra_neg, false, &g);
         let b = match f2 {
             Src2::Reg(r) => e.src(r),
-            Src2::UReg(u) => {
-                if u >= 63 {
-                    "0".to_string()
-                } else {
-                    format!("%ur{u}")
-                }
-            }
+            Src2::UReg(u) => e.usrc(u),
             Src2::Imm(v) => hex(v),
             Src2::Bank(bank, off) => e.bank32(&g, bank, off)?,
         };
         let prod = e.temp(Ty::B64);
         let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
         e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
-        let rc = match add {
-            Src3::Reg(r) => r,
-            Src3::UReg(_) => return Err("an IMAD.HI with a uniform addend pair".into()),
-            Src3::Imm(_) | Src3::Bank(..) => {
-                return Err("an IMAD.HI whose addend is not a register pair".into());
+        let pair = match add {
+            Src3::Reg(r) => e.pair(r),
+            Src3::UReg(u) => upair(e, u, &g),
+            Src3::Bank(bank, off) => e.bank64(&g, bank, off)?,
+            Src3::Imm(v) => {
+                let q = e.temp(Ty::B64);
+                e.line(&format!("{g}mov.u64 {q}, {};", hex(v)));
+                q
             }
         };
-        let pair = e.pair(rc);
         let sum = e.temp(Ty::B64);
-        e.line(&format!("{g}add.u64 {sum}, {prod}, {pair};"));
+        if c_inv {
+            let inv_q = e.temp(Ty::B64);
+            e.line(&format!("{g}not.b64 {inv_q}, {pair};"));
+            e.line(&format!("{g}add.u64 {sum}, {prod}, {inv_q};"));
+        } else if c_neg {
+            e.line(&format!("{g}sub.u64 {sum}, {prod}, {pair};"));
+        } else {
+            e.line(&format!("{g}add.u64 {sum}, {prod}, {pair};"));
+        }
+        let mut total = sum.clone();
+        let mut cin_added = false;
+        if let Some((p, not)) = cin
+            && !(p >= 7 && not)
+        {
+            let c = e.carry_in(p, not)?;
+            let c64 = e.temp(Ty::B64);
+            e.line(&format!("{g}cvt.u64.u32 {c64}, {c};"));
+            let t = e.temp(Ty::B64);
+            e.line(&format!("{g}add.u64 {t}, {total}, {c64};"));
+            total = t;
+            cin_added = true;
+        }
         let hi = e.temp(Ty::B64);
-        e.line(&format!("{g}shr.u64 {hi}, {sum}, 32;"));
+        e.line(&format!("{g}shr.u64 {hi}, {total}, 32;"));
         if let Some(dst) = e.dst(rd) {
             e.line(&format!("{g}cvt.u32.u64 {dst}, {hi};"));
+        }
+        if pu != 7 {
+            let Some(pd) = e.pred(pu) else {
+                return Err("a carry-out to PT".into());
+            };
+            let c1 = e.temp(Ty::Pred);
+            if c_neg {
+                e.line(&format!("{g}setp.ge.u64 {c1}, {prod}, {pair};"));
+            } else {
+                e.line(&format!("{g}setp.lt.u64 {c1}, {sum}, {prod};"));
+            }
+            if cin_added {
+                let c2 = e.temp(Ty::Pred);
+                let c3 = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.lt.u64 {c2}, {total}, {sum};"));
+                e.line(&format!("{g}or.pred {c3}, {c1}, {c2};"));
+                e.line(&format!("{g}mov.pred {pd}, {c3};"));
+            } else {
+                e.line(&format!("{g}mov.pred {pd}, {c1};"));
+            }
         }
         return Ok(());
     }
@@ -592,7 +690,7 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         match f2 {
             Src2::Reg(r) => e.line(&format!("{g}{mop} {prod}, {a}, {};", e.src(r))),
             Src2::UReg(u) => {
-                let b = if u >= 63 { "0".to_string() } else { format!("%ur{u}") };
+                let b = e.usrc(u);
                 e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
             }
             Src2::Imm(v) => e.line(&format!("{g}{mop} {prod}, {a}, {v};")),
@@ -602,39 +700,52 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
         }
         let sum = e.temp(Ty::B64);
-        match add {
-            Src3::Reg(r) => {
-                let q = e.pair(r);
-                e.line(&format!("{g}add.u64 {sum}, {prod}, {q};"));
+        let addend_q = match add {
+            Src3::Reg(r) => Some(e.pair(r)),
+            Src3::UReg(u) => Some(upair(e, u, &g)),
+            Src3::Bank(bank, off) => Some(e.bank64(&g, bank, off)?),
+            Src3::Imm(v) => {
+                e.line(&format!("{g}add.u64 {sum}, {prod}, {v};"));
+                None
             }
-            Src3::UReg(u) => {
-                let q = e.temp(Ty::B64);
-                e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
-                e.line(&format!("{g}add.u64 {sum}, {prod}, {q};"));
-            }
-            Src3::Imm(v) => e.line(&format!("{g}add.u64 {sum}, {prod}, {v};")),
-            Src3::Bank(bank, off) => {
-                let q = e.bank64(&g, bank, off)?;
+        };
+        if let Some(ref q) = addend_q {
+            if c_inv {
+                let inv_q = e.temp(Ty::B64);
+                e.line(&format!("{g}not.b64 {inv_q}, {q};"));
+                e.line(&format!("{g}add.u64 {sum}, {prod}, {inv_q};"));
+            } else if c_neg {
+                e.line(&format!("{g}sub.u64 {sum}, {prod}, {q};"));
+            } else {
                 e.line(&format!("{g}add.u64 {sum}, {prod}, {q};"));
             }
         }
         let mut total = sum.clone();
-        if let Some((p, not)) = cin {
+        let mut cin_added = false;
+        if let Some((p, not)) = cin
+            && !(p >= 7 && not)
+        {
             let c = e.carry_in(p, not)?;
             let c64 = e.temp(Ty::B64);
             e.line(&format!("{g}cvt.u64.u32 {c64}, {c};"));
             let t = e.temp(Ty::B64);
             e.line(&format!("{g}add.u64 {t}, {total}, {c64};"));
             total = t;
+            cin_added = true;
         }
+        e.put_pair(rd, &total, &g);
         if pu != 7 {
             let Some(pd) = e.pred(pu) else {
                 return Err("a carry-out to PT".into());
             };
             // The sum of non-negative 64-bit addends wrapped, in the first or the second add.
             let c1 = e.temp(Ty::Pred);
-            e.line(&format!("{g}setp.lt.u64 {c1}, {total}, {prod};"));
-            if cin.is_some() {
+            if c_neg && let Some(ref q) = addend_q {
+                e.line(&format!("{g}setp.ge.u64 {c1}, {prod}, {q};"));
+            } else {
+                e.line(&format!("{g}setp.lt.u64 {c1}, {sum}, {prod};"));
+            }
+            if cin_added {
                 let c2 = e.temp(Ty::Pred);
                 let c3 = e.temp(Ty::Pred);
                 e.line(&format!("{g}setp.lt.u64 {c2}, {total}, {sum};"));
@@ -644,36 +755,32 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                 e.line(&format!("{g}mov.pred {pd}, {c1};"));
             }
         }
-        e.put_pair(rd, &total, &g);
         return Ok(());
     }
 
     let a = e.val32(ra, ra_neg, false, &g);
     let b = match f2 {
         Src2::Reg(r) => e.src(r),
-        Src2::UReg(u) => {
-            if u >= 63 {
-                "0".to_string()
-            } else {
-                format!("%ur{u}")
-            }
-        }
+        Src2::UReg(u) => e.usrc(u),
         Src2::Imm(v) => hex(v),
         Src2::Bank(bank, off) => e.bank32(&g, bank, off)?,
     };
     let prod = e.temp(Ty::B32);
     let mop = if signed { "mul.lo.s32" } else { "mul.lo.u32" };
     e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
-    let c = match add {
+    let c_raw = match add {
         Src3::Reg(r) => e.src(r),
         Src3::UReg(u) => e.usrc(u),
         Src3::Imm(v) => hex(v),
         Src3::Bank(bank, off) => e.bank32(&g, bank, off)?,
     };
+    let c = e.val32_of(&c_raw, c_neg, c_inv, &g);
     let addop = if signed { "add.s32" } else { "add.u32" };
     let mut sum = e.temp(Ty::B32);
     e.line(&format!("{g}{addop} {sum}, {prod}, {c};"));
-    if let Some((p, not)) = cin {
+    if let Some((p, not)) = cin
+        && !(p >= 7 && not)
+    {
         let ci = e.carry_in(p, not)?;
         let t = e.temp(Ty::B32);
         e.line(&format!("{g}add.u32 {t}, {sum}, {ci};"));
@@ -703,10 +810,9 @@ fn imad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// IADD3: `Rd = Ra + b + c` (+ the carry-in of `Pp` on `.X`). The carry out is bit 32 of the sum
-/// of the three 32-bit addends (each its wrapped two's complement when a field negates or
-/// inverts it), which the 64-bit sum below is exact for. On the `.X` classes the carry out is
-/// `Pq`; on the others `Pu`.
+/// IADD3: `Rd = Ra + b + c` (+ the carry-ins of `Pp` and `Pq` on `.X`). The carry out is `Pu`
+/// (and `Pv` when present) from the 64-bit unsigned sum of the three 32-bit addends (with
+/// `@negate` as `(~x) + 1` in 64-bit so `-0` produces carry 1, and `@invert` as `~x`).
 fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let xf = d.name.contains("_x_");
@@ -724,32 +830,36 @@ fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         ),
         // The mixed shape: the middle operand is a uniform register (iadd3__RUR_RUR).
         "RUR_RUR" => (
-            {
-                let u = s(d, "URb", 63);
-                if u >= 63 { "0".to_string() } else { format!("%ur{u}") }
-            },
+            e.usrc(s(d, "URb", 63)),
             e.src(s(d, "Rc", 255)),
-            false,
-            false,
+            s(d, "URb@negate", 0) != 0,
+            s(d, "URb@invert", 0) != 0,
         ),
         "RCR_RCR" => (
             e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
             e.src(s(d, "Rc", 255)),
-            false,
-            false,
+            s(d, "Sb@negate", 0) != 0,
+            s(d, "Sb@invert", 0) != 0,
         ),
         "RsIR_RIR" | "RIR_RIR" => (hex(s(d, "Sb", 0)), e.src(s(d, "Rc", 255)), false, false),
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     let c_neg = s(d, "Rc@negate", 0) != 0;
-    let cout = if xf { s(d, "Pq", 7) } else { s(d, "Pu", 7) };
-    let cin = if xf {
+    let c_inv = s(d, "Rc@invert", 0) != 0;
+    let cout = s(d, "Pu", 7);
+    let cout2 = s(d, "Pv", 7);
+    let cin1 = if xf {
         Some((s(d, "Pp", 7), s(d, "Pp@not", 0) != 0))
     } else {
         None
     };
+    let cin2 = if xf && has(d, "Pq") {
+        Some((s(d, "Pq", 7), s(d, "Pq@not", 0) != 0))
+    } else {
+        None
+    };
 
-    let simple = !ra_neg && !ra_inv && !rb_neg && !rb_inv && !c_neg && cout == 7 && cin.is_none();
+    let simple = !ra_neg && !ra_inv && !rb_neg && !rb_inv && !c_neg && !c_inv && cout == 7 && cout2 == 7 && !xf;
     if simple {
         if let Some(dst) = e.dst(rd) {
             let t = e.temp(Ty::B32);
@@ -759,28 +869,18 @@ fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     }
 
-    let a = e.val32(ra, ra_neg, ra_inv, &g);
-    let bv = if b.starts_with('%') && (rb_neg || rb_inv) {
-        e.val32_of(&b, rb_neg, rb_inv, &g)
-    } else {
-        b
-    };
-    let cv = if c.starts_with('%') && c_neg {
-        e.val32_of(&c, true, false, &g)
-    } else {
-        c
-    };
-    let qa = e.temp(Ty::B64);
-    let qb = e.temp(Ty::B64);
-    let qc = e.temp(Ty::B64);
-    e.line(&format!("{g}cvt.u64.u32 {qa}, {a};"));
-    e.line(&format!("{g}cvt.u64.u32 {qb}, {bv};"));
-    e.line(&format!("{g}cvt.u64.u32 {qc}, {cv};"));
+    let qa = add_operand64(e, &e.src(ra), ra_neg, ra_inv, &g);
+    let qb = add_operand64(e, &b, rb_neg, rb_inv, &g);
+    let qc = add_operand64(e, &c, c_neg, c_inv, &g);
     let t = e.temp(Ty::B64);
     let mut sum = e.temp(Ty::B64);
     e.line(&format!("{g}add.u64 {t}, {qa}, {qb};"));
     e.line(&format!("{g}add.u64 {sum}, {t}, {qc};"));
-    if let Some((p, not)) = cin {
+    for cin in [cin1, cin2].into_iter().flatten() {
+        let (p, not) = cin;
+        if p >= 7 && not {
+            continue;
+        }
         let ci = e.carry_in(p, not)?;
         let ci64 = e.temp(Ty::B64);
         e.line(&format!("{g}cvt.u64.u32 {ci64}, {ci};"));
@@ -791,27 +891,42 @@ fn iadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     if let Some(dst) = e.dst(rd) {
         e.line(&format!("{g}cvt.u32.u64 {dst}, {sum};"));
     }
-    if cout != 7 {
-        let Some(pd) = e.pred(cout) else {
-            return Err("a carry-out to PT".into());
-        };
+    if cout != 7 || cout2 != 7 {
         let hi = e.temp(Ty::B64);
-        let bit = e.temp(Ty::B64);
         e.line(&format!("{g}shr.u64 {hi}, {sum}, 32;"));
-        e.line(&format!("{g}and.b64 {bit}, {hi}, 1;"));
-        e.line(&format!("{g}setp.ne.u64 {pd}, {bit}, 0;"));
+        if cout != 7 && cout2 != 7 {
+            let Some(pd) = e.pred(cout) else {
+                return Err("a carry-out to PT".into());
+            };
+            let Some(pd2) = e.pred(cout2) else {
+                return Err("a carry-out to PT".into());
+            };
+            let c1 = e.temp(Ty::Pred);
+            let c2 = e.temp(Ty::Pred);
+            e.line(&format!("{g}setp.ne.u64 {c1}, {hi}, 0;"));
+            e.line(&format!("{g}setp.ge.u64 {c2}, {hi}, 2;"));
+            e.line(&format!("{g}mov.pred {pd}, {c1};"));
+            e.line(&format!("{g}mov.pred {pd2}, {c2};"));
+        } else if cout != 7 {
+            let Some(pd) = e.pred(cout) else {
+                return Err("a carry-out to PT".into());
+            };
+            e.line(&format!("{g}setp.ne.u64 {pd}, {hi}, 0;"));
+        } else {
+            let Some(pd2) = e.pred(cout2) else {
+                return Err("a carry-out to PT".into());
+            };
+            e.line(&format!("{g}setp.ge.u64 {pd2}, {hi}, 2;"));
+        }
     }
     Ok(())
 }
 
-/// LEA: the address arithmetic. `LEA.LO Rd, Ra, b, c, scale` is the low word of
-/// `(Ra << scale) + b + c`; `LEA.HI`) is `(Ra >> (32 - scale)) + b + c` — the high word of the
-/// shifted operand plus the two addends, NOT the high word of the sum (the division magic says
-/// so: `LEA.HI R0, R4, R5, RZ, 0x1f` then `SHF.R.U32.HI ..., 0xd` gives `(a/12345)` only as
-/// `(R4 >> 1) + R5`). `.SX32` sign-extends Ra before that shift (the record's own reading:
-/// "the high word of (sx(Ra) << scale) is Ra shifted right arithmetically by 32 - scale"). The
-/// carry out `Pu` is the carry of the word the instruction computes, and `.X` takes the carry in
-/// of `Pp`.
+/// LEA: the address arithmetic. `LEA.LO Rd, Ra, b, scale` is the low word of `(Ra << scale) + b`;
+/// `LEA.HI Rd, Ra, b, Rc, scale` is `((Rc << scale) | (Ra >> (32 - scale))) + b` — the high word
+/// of the 64-bit pair `(Rc:Ra)` shifted left by `scale`, plus `b`. `.SX32` sign-extends Ra before
+/// that shift (`(i32)Ra >> (32 - scale)`). The carry out `Pu` is the carry of the word the
+/// instruction computes, and `.X` takes the carry in of `Pp`.
 fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let shape = d.name.rsplit("__").next().unwrap_or("");
@@ -821,94 +936,126 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let sx32 = s(d, "sx32", 0) == 1;
     let xf = d.name.contains("_x_");
     let ra = s(d, "Ra", 255);
-    let ra_neg = s(d, "Ra@negate", 0) != 0 || s(d, "Ra@invert", 0) != 0;
-    let rb = s(d, "Rb", 255);
-    let rb_neg = s(d, "Rb@negate", 0) != 0 || s(d, "Rb@invert", 0) != 0;
-    let (bank, rc, imm, urb) = match shape {
-        "RRR_RRR" => (None, s(d, "Rc", 255), None, None),
-        "RCR_RCR" => (
-            Some((s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)),
-            s(d, "Rc", 255),
-            None,
+    let ra_neg = s(d, "Ra@negate", 0) != 0;
+    let ra_inv = s(d, "Ra@invert", 0) != 0;
+    let (b, b_neg, b_inv, rc, sc_imm) = match shape {
+        "RRR_RRR" => (
+            e.src(s(d, "Rb", 255)),
+            s(d, "Rb@negate", 0) != 0,
+            s(d, "Rb@invert", 0) != 0,
+            if has(d, "Rc") { s(d, "Rc", 255) } else { 255 },
             None,
         ),
-        // The immediate forms: the second operand is the immediate (lea_lo has no third
-        // operand; lea_hi takes Rc as the carry-in register of its .X pair).
-        "RuIR_RIR" => {
-            let rc = if has(d, "Rc") && s(d, "Rc", 255) != 255 {
-                s(d, "Rc", 255)
-            } else {
-                255
-            };
-            (None, rc, Some(s(d, "Sb", 0)), None)
-        }
-        // The mixed shape (lea_lo_noimm__RUR_RUR, lea_hi_noimm_sx32_x__RUR_RUR): the second
-        // operand is a uniform register.
-        "RUR_RUR" => (None, 255, None, Some(s(d, "URb", 63))),
+        "RCR_RCR" => (
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?,
+            s(d, "Sb@negate", 0) != 0,
+            s(d, "Sb@invert", 0) != 0,
+            if has(d, "Rc") { s(d, "Rc", 255) } else { 255 },
+            None,
+        ),
+        "RuIR_RIR" => (
+            hex(s(d, "Sb", 0)),
+            false,
+            false,
+            if has(d, "Rc") { s(d, "Rc", 255) } else { 255 },
+            None,
+        ),
+        "RRuI_RRI" => (
+            e.src(s(d, "Rb", 255)),
+            s(d, "Rb@negate", 0) != 0,
+            s(d, "Rb@invert", 0) != 0,
+            255,
+            Some(s(d, "Sc", 0)),
+        ),
+        "RUR_RUR" => (
+            e.usrc(s(d, "URb", 63)),
+            s(d, "URb@negate", 0) != 0,
+            s(d, "URb@invert", 0) != 0,
+            if has(d, "Rc") { s(d, "Rc", 255) } else { 255 },
+            None,
+        ),
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     if scale == 0 || scale >= 32 {
         return Err(format!("a LEA with scale {scale}"));
     }
 
-    // The word of Ra<<scale that the instruction computes.
+    // The word of (Rc:Ra)<<scale (or sx(Ra)<<scale) that the instruction computes.
     let part = e.temp(Ty::B32);
+    let part_neg;
     if hi {
+        part_neg = false;
         if sx32 {
-            // (i32)Ra >> (32 - scale), arithmetic
-            e.line(&format!("{g}shr.s32 {part}, {}, {};", e.src(ra), 32 - scale));
+            let a = e.val32(ra, ra_neg, ra_inv, &g);
+            e.line(&format!("{g}shr.s32 {part}, {a}, {};", 32 - scale));
         } else {
-            let a = e.val32(ra, ra_neg, false, &g);
-            e.line(&format!("{g}shr.u32 {part}, {a}, {};", 32 - scale));
-        }
-    } else {
-        let a = e.val32(ra, ra_neg, false, &g);
-        e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
-    }
-    let b = match (bank, imm, urb) {
-        (Some((bank, off)), _, _) => e.bank32(&g, bank, off)?,
-        (None, Some(v), _) => hex(v),
-        (None, None, Some(u)) => {
-            if u >= 63 {
-                "0".to_string()
+            let a = e.val32(ra, ra_neg, ra_inv, &g);
+            if let Some(sc) = sc_imm {
+                let lo_p = e.temp(Ty::B32);
+                e.line(&format!("{g}shr.u32 {lo_p}, {a}, {};", 32 - scale));
+                e.line(&format!("{g}or.b32 {part}, {lo_p}, {};", hex(sc.wrapping_shl(scale))));
+            } else if rc < 255 {
+                let lo_p = e.temp(Ty::B32);
+                let hi_p = e.temp(Ty::B32);
+                e.line(&format!("{g}shr.u32 {lo_p}, {a}, {};", 32 - scale));
+                e.line(&format!("{g}shl.b32 {hi_p}, {}, {scale};", e.src(rc)));
+                e.line(&format!("{g}or.b32 {part}, {hi_p}, {lo_p};"));
             } else {
-                format!("%ur{u}")
+                e.line(&format!("{g}shr.u32 {part}, {a}, {};", 32 - scale));
             }
         }
-        (None, None, None) => e.val32(rb, rb_neg, false, &g),
-    };
-    let t = e.temp(Ty::B32);
-    let mut sum = e.temp(Ty::B32);
-    e.line(&format!("{g}add.u32 {t}, {part}, {b};"));
-    e.line(&format!("{g}add.u32 {sum}, {t}, {};", e.src(rc)));
-    if xf {
-        let (p, not) = (s(d, "Pp", 7), s(d, "Pp@not", 0) != 0);
-        let ci = e.carry_in(p, not)?;
-        let t2 = e.temp(Ty::B32);
-        e.line(&format!("{g}add.u32 {t2}, {sum}, {ci};"));
-        sum = t2;
+    } else {
+        part_neg = ra_neg;
+        let a = e.val32(ra, false, ra_inv, &g);
+        e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
     }
-    if let Some(dst) = e.dst(rd) {
-        e.line(&format!("{g}mov.b32 {dst}, {sum};"));
-    }
+
     let pu = s(d, "Pu", 7);
     if pu != 7 {
         let Some(pd) = e.pred(pu) else {
             return Err("a carry-out to PT".into());
         };
-        // The carry out of the 32-bit sum.
-        let q = e.temp(Ty::B64);
-        let qa = e.temp(Ty::B64);
-        let qb = e.temp(Ty::B64);
-        let qc = e.temp(Ty::B64);
-        e.line(&format!("{g}cvt.u64.u32 {qa}, {part};"));
-        e.line(&format!("{g}cvt.u64.u32 {qb}, {b};"));
-        e.line(&format!("{g}cvt.u64.u32 {qc}, {};", e.src(rc)));
+        // Compute the 64-bit sum (including carry-in) BEFORE writing Rd so Rd==Rb/Rc never
+        // clobbers a source operand needed for the carry-out.
+        let qa = add_operand64(e, &part, part_neg, false, &g);
+        let qb = add_operand64(e, &b, b_neg, b_inv, &g);
+        let mut q = e.temp(Ty::B64);
         e.line(&format!("{g}add.u64 {q}, {qa}, {qb};"));
-        e.line(&format!("{g}add.u64 {q}, {q}, {qc};"));
+        if xf {
+            let (p, not) = (s(d, "Pp", 7), s(d, "Pp@not", 0) != 0);
+            if !(p >= 7 && not) {
+                let ci = e.carry_in(p, not)?;
+                let ci64 = e.temp(Ty::B64);
+                e.line(&format!("{g}cvt.u64.u32 {ci64}, {ci};"));
+                let q2 = e.temp(Ty::B64);
+                e.line(&format!("{g}add.u64 {q2}, {q}, {ci64};"));
+                q = q2;
+            }
+        }
+        if let Some(dst) = e.dst(rd) {
+            e.line(&format!("{g}cvt.u32.u64 {dst}, {q};"));
+        }
         let h = e.temp(Ty::B64);
         e.line(&format!("{g}shr.u64 {h}, {q}, 32;"));
         e.line(&format!("{g}setp.ne.u64 {pd}, {h}, 0;"));
+        return Ok(());
+    }
+
+    let pv = e.val32_of(&part, part_neg, false, &g);
+    let bv = e.val32_of(&b, b_neg, b_inv, &g);
+    let mut sum = e.temp(Ty::B32);
+    e.line(&format!("{g}add.u32 {sum}, {pv}, {bv};"));
+    if xf {
+        let (p, not) = (s(d, "Pp", 7), s(d, "Pp@not", 0) != 0);
+        if !(p >= 7 && not) {
+            let ci = e.carry_in(p, not)?;
+            let t2 = e.temp(Ty::B32);
+            e.line(&format!("{g}add.u32 {t2}, {sum}, {ci};"));
+            sum = t2;
+        }
+    }
+    if let Some(dst) = e.dst(rd) {
+        e.line(&format!("{g}mov.b32 {dst}, {sum};"));
     }
     Ok(())
 }
@@ -1025,9 +1172,8 @@ fn shf(e: &mut Emitter, d: &Decoded, uniform: bool) -> Result<(), String> {
 }
 
 /// LOP3: PTX's `lop3.b32` takes the same truth table and operand order, so the LUT passes
-/// through. With a predicate destination (`Pu` not PT) the register result is not written (the
-/// source prints the predicate where the register would be); the predicate is `result != 0`
-/// combined with `Pp` by `pop` (POR/PAND) — warp_sum's `LOP3.LUT RZ, R9, 0x1f, RZ, 0xc0, !PT`
+/// through. Writes `Rd` (when not RZ) and, when `Pu` is not PT, also writes `Pu` as
+/// `(result != 0) pop Pp` (POR/PAND) — warp_sum's `LOP3.LUT RZ, R9, 0x1f, RZ, 0xc0, !PT`
 /// writing `P0` is `(R9 & 0x1f) != 0`.
 fn lop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
@@ -1038,7 +1184,11 @@ fn lop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let pop = s(d, "pop", 0);
     let lut = s(d, "imm8", 0);
     let a = e.src(s(d, "Ra", 255));
-    let b = if has(d, "Sb") {
+    let b = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") {
         let t = e.temp(Ty::B32);
         e.line(&format!("mov.b32 {t}, {};", hex(s(d, "Sb", 0))));
         t
@@ -1048,6 +1198,9 @@ fn lop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let c = e.src(s(d, "Rc", 255));
     let res = e.temp(Ty::B32);
     e.line(&format!("{g}lop3.b32 {res}, {a}, {b}, {c}, {};", hex(lut)));
+    if let Some(dst) = e.dst(rd) {
+        e.line(&format!("{g}mov.b32 {dst}, {res};"));
+    }
     if pu != 7 {
         let Some(pd) = e.pred(pu) else {
             return Err("a predicate write to PT".into());
@@ -1082,10 +1235,6 @@ fn lop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             }
             (_, _, p) => return Err(format!("a predicate combine mode {p}")),
         }
-        return Ok(());
-    }
-    if let Some(dst) = e.dst(rd) {
-        e.line(&format!("{g}mov.b32 {dst}, {res};"));
     }
     Ok(())
 }
@@ -1095,7 +1244,11 @@ fn sel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rd = s(d, "Rd", 255);
     let ra = e.src(s(d, "Ra", 255));
-    let b = if has(d, "Sb") {
+    let b = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") {
         hex(s(d, "Sb", 0))
     } else {
         e.src(s(d, "Rb", 255))
@@ -1137,21 +1290,23 @@ fn icmp_suffix(code: u32, unsigned: bool) -> Result<&'static str, String> {
     })
 }
 
-/// ISETP: `Pu = (Ra cmp b) bop Pp`; `fmt` chooses the signed or unsigned comparison.
+/// ISETP: `Pu = (Ra cmp b) bop Pp`; `fmt` chooses the signed or unsigned comparison. When `.EX`
+/// (`ex != 0`), extends a 64-bit comparison using carry-in `Pr` (with `Pr@not`) from the low-word
+/// comparison.
 fn isetp(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
-    let Some(pd) = e.pred(s(d, "Pu", 7)) else {
+    let pu = e.pred(s(d, "Pu", 7));
+    let pv = e.pred(s(d, "Pv", 7));
+    if pu.is_none() && pv.is_none() {
         return Ok(());
-    };
+    }
     let unsigned = s(d, "fmt", 0) == 0;
-    let cmp = icmp_suffix(s(d, "icmp", 0), unsigned)?;
     let ty = if unsigned { ".u32" } else { ".s32" };
     let a = e.src(s(d, "Ra", 255));
     let b = if has(d, "URb") {
         // The mixed form (isetp__RUR_RUR): the second operand is a uniform register
         // (block_sum's loop bound: P1 = (RZ != UR4), UR4 = blockDim.x >> 1).
-        let ur = s(d, "URb", 63);
-        if ur >= 63 { "0".to_string() } else { format!("%ur{ur}") }
+        e.usrc(s(d, "URb", 63))
     } else if has(d, "Rb") && !has(d, "Sb") {
         e.src(s(d, "Rb", 255))
     } else if has(d, "Sb_bank") {
@@ -1159,9 +1314,99 @@ fn isetp(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     } else {
         hex(s(d, "Sb", 0))
     };
-    let t = e.temp(Ty::Pred);
-    e.line(&format!("{g}setp{cmp}{ty} {t}, {a}, {b};"));
-    e.combine(t, pd, d, &g)
+    let ex = s(d, "ex", 0) != 0;
+    let t = if ex {
+        let pr = s(d, "Pr", 7);
+        let pr_not = s(d, "Pr@not", 0) != 0;
+        let carry_in = match e.pred(pr) {
+            None => {
+                let c = e.temp(Ty::Pred);
+                let v = if pr_not { 0 } else { 1 };
+                e.line(&format!("{g}setp.eq.u32 {c}, {v}, 1;"));
+                c
+            }
+            Some(p) => {
+                if pr_not {
+                    let c = e.temp(Ty::Pred);
+                    e.line(&format!("{g}not.pred {c}, {p};"));
+                    c
+                } else {
+                    p
+                }
+            }
+        };
+        let icmp = s(d, "icmp", 0);
+        match icmp {
+            // EQ: (a == b) && carry_in
+            2 => {
+                let eq = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {res}, {eq}, {carry_in};"));
+                res
+            }
+            // NE: (a != b) || carry_in
+            5 => {
+                let ne = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.ne{ty} {ne}, {a}, {b};"));
+                e.line(&format!("{g}or.pred {res}, {ne}, {carry_in};"));
+                res
+            }
+            // LT / LE (unsigned LO / LS): (a < b) || ((a == b) && carry_in)
+            1 | 3 => {
+                let lt_op = if unsigned { ".lo" } else { ".lt" };
+                let lt = e.temp(Ty::Pred);
+                let eq = e.temp(Ty::Pred);
+                let andp = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp{lt_op}{ty} {lt}, {a}, {b};"));
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {andp}, {eq}, {carry_in};"));
+                e.line(&format!("{g}or.pred {res}, {lt}, {andp};"));
+                res
+            }
+            // GT / GE (unsigned HI / HS): (a > b) || ((a == b) && carry_in)
+            4 | 6 => {
+                let gt_op = if unsigned { ".hi" } else { ".gt" };
+                let gt = e.temp(Ty::Pred);
+                let eq = e.temp(Ty::Pred);
+                let andp = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp{gt_op}{ty} {gt}, {a}, {b};"));
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {andp}, {eq}, {carry_in};"));
+                e.line(&format!("{g}or.pred {res}, {gt}, {andp};"));
+                res
+            }
+            code => return Err(format!("an integer comparator {code}")),
+        }
+    } else {
+        let cmp = icmp_suffix(s(d, "icmp", 0), unsigned)?;
+        let t = e.temp(Ty::Pred);
+        e.line(&format!("{g}setp{cmp}{ty} {t}, {a}, {b};"));
+        t
+    };
+    match (pu, pv) {
+        (Some(pd), None) => e.combine(t, pd, d, &g),
+        (None, Some(pdv)) => {
+            let nt = e.temp(Ty::Pred);
+            e.line(&format!("{g}not.pred {nt}, {t};"));
+            e.combine(nt, pdv, d, &g)
+        }
+        (Some(pd), Some(pdv)) => {
+            let nt = e.temp(Ty::Pred);
+            e.line(&format!("{g}not.pred {nt}, {t};"));
+            let t1 = e.temp(Ty::Pred);
+            let t2 = e.temp(Ty::Pred);
+            e.combine(t, t1.clone(), d, &g)?;
+            e.combine(nt, t2.clone(), d, &g)?;
+            e.line(&format!("{g}mov.pred {pd}, {t1};"));
+            e.line(&format!("{g}mov.pred {pdv}, {t2};"));
+            Ok(())
+        }
+        (None, None) => Ok(()),
+    }
 }
 
 /// The FTX comparators of FSETP/DSETP (FCMP/DSETP_FCMP: MIN, LT .. MAX).
@@ -1312,7 +1557,7 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let b = rb(e, d)?;
             let c = {
                 let t = e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
-                e.fsrc_of(&t, false, s(d, "Sc@negate", 0) != 0, width, &g)?
+                e.fsrc_of(&t, s(d, "Sc@absolute", 0) != 0, s(d, "Sc@negate", 0) != 0, width, &g)?
             };
             format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
         }
@@ -1377,7 +1622,7 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         (32, "RRC_RC") if name.starts_with("fadd") => {
             let c = {
                 let t = e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
-                e.fsrc_of(&t, false, s(d, "Sc@negate", 0) != 0, width, &g)?
+                e.fsrc_of(&t, s(d, "Sc@absolute", 0) != 0, s(d, "Sc@negate", 0) != 0, width, &g)?
             };
             format!("add{rnd}{f}{sat}.f32 {{r}}, {a}, {c};")
         }
@@ -1391,8 +1636,11 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
         }
         (64, "RRC_RC") if name.starts_with("dadd") => {
-            let b = bank_f(e, d)?;
-            format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {b};")
+            let c = {
+                let q = e.bank64(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
+                e.fsrc_of(&q, s(d, "Sc@absolute", 0) != 0, s(d, "Sc@negate", 0) != 0, width, &g)?
+            };
+            format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
         }
         // DMUL.
         (64, "RsIR_RI") => {
@@ -1445,17 +1693,24 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     if s(d, "private", 0) != 0 {
         return Err("a generic (private) global load".into());
     }
-    // The uniform-addressed form (ldg_uniform__RaRZ): the address is the uniform pair at URb —
-    // the pointer the kernel loaded from its parameters (ULDC.64 UR4, c[0x0][0x168] before it).
+    // The uniform-addressed forms (ldg_uniform__RaRZ / Ra32 / Ra64): the base is the uniform pair
+    // at Ra_URb, plus the optional 32-bit (unsigned) or 64-bit Ra register offset.
     let q = if has(d, "Ra_URb") {
-        let u = s(d, "Ra_URb", 0);
-        let q = e.temp(Ty::B64);
-        if u + 1 >= 63 {
-            e.line(&format!("{g}mov.u64 {q}, 0;"));
+        let base = upair(e, s(d, "Ra_URb", 63), &g);
+        if ra < 255 {
+            let idx = if has(d, "input_reg_sz_64_dist") || d.name.ends_with("Ra64") {
+                e.pair(ra)
+            } else {
+                let t = e.temp(Ty::B64);
+                e.line(&format!("{g}cvt.u64.u32 {t}, {};", e.src(ra)));
+                t
+            };
+            let sum = e.temp(Ty::B64);
+            e.line(&format!("{g}add.u64 {sum}, {base}, {idx};"));
+            sum
         } else {
-            e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
+            base
         }
-        q
     } else if ra >= 255 {
         return Err("a load through RZ".into());
     } else {
@@ -1465,7 +1720,7 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         q
     } else {
         let t = e.temp(Ty::B64);
-        e.line(&format!("add.s64 {t}, {q}, {off};"));
+        e.line(&format!("{g}add.s64 {t}, {q}, {off};"));
         t
     };
     match size {
@@ -1501,16 +1756,29 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let rb = s(d, "Rb", 255);
     let off = s(d, "Ra_offset", 0) as i64;
     let (ty, size) = mem_type(s(d, "sz", 4))?;
-    // The uniform-addressed form (stg_uniform__RaRZ): the address is the uniform pair.
-    let q = if has(d, "Ra_URb") {
-        let u = s(d, "Ra_URb", 0);
-        let q = e.temp(Ty::B64);
-        if u + 1 >= 63 {
-            e.line(&format!("{g}mov.u64 {q}, 0;"));
+    // The uniform-addressed forms (stg_uniform__RaRZ / Ra32 / Ra64): the base is the uniform pair
+    // at Ra_URc (or Ra_URb), plus the optional 32-bit (unsigned) or 64-bit Ra register offset.
+    let q = if has(d, "Ra_URc") || has(d, "Ra_URb") {
+        let u = if has(d, "Ra_URc") {
+            s(d, "Ra_URc", 63)
         } else {
-            e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
+            s(d, "Ra_URb", 63)
+        };
+        let base = upair(e, u, &g);
+        if ra < 255 {
+            let idx = if has(d, "input_reg_sz_64_dist") || d.name.ends_with("Ra64") {
+                e.pair(ra)
+            } else {
+                let t = e.temp(Ty::B64);
+                e.line(&format!("{g}cvt.u64.u32 {t}, {};", e.src(ra)));
+                t
+            };
+            let sum = e.temp(Ty::B64);
+            e.line(&format!("{g}add.u64 {sum}, {base}, {idx};"));
+            sum
+        } else {
+            base
         }
-        q
     } else if ra >= 255 {
         return Err("a store through RZ".into());
     } else {
@@ -1520,7 +1788,7 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         q
     } else {
         let t = e.temp(Ty::B64);
-        e.line(&format!("add.s64 {t}, {q}, {off};"));
+        e.line(&format!("{g}add.s64 {t}, {q}, {off};"));
         t
     };
     match size {
@@ -1833,7 +2101,8 @@ fn flo(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 // ---- Conversions and rounding ----
 
 /// I2F: an integer to float conversion, 32- or 64-bit on either side (`i2f_Rd64__Rb_32b` is
-/// `I2F.F64.S32` and `i2f_Rd64__Rb_64b` with srcfmt 7 is `I2F.F64.S64`).
+/// `I2F.F64.S32` and `i2f_Rd64__Rb_64b` with srcfmt 7 is `I2F.F64.S64`), reading from a general
+/// register, uniform register, constant bank, or immediate.
 fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rnd = rnd1(s(d, "rnd", 0))?;
@@ -1850,19 +2119,47 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         v => return Err(format!("an integer source format {v}")),
     };
     let wide_src = srcfmt >= 6;
-    if d.name.contains("Rd64") || s(d, "dstfmt", 0) == 3 {
-        let q = if wide_src {
-            e.pair(s(d, "Rb", 255))
+    let src_val = if wide_src {
+        if has(d, "URb") {
+            upair(e, s(d, "URb", 63), &g)
+        } else if has(d, "Sb_bank") {
+            e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        } else if has(d, "Sb") {
+            if srcfmt == 7 {
+                format!("{}", s(d, "Sb", 0) as i32 as i64)
+            } else {
+                hex(s(d, "Sb", 0))
+            }
         } else {
-            let q = e.temp(Ty::B64);
-            let v = e.src(s(d, "Rb", 255));
-            let t = e.temp(Ty::B64);
-            e.line(&format!("{g}cvt.u64.u32 {t}, {v};"));
-            let _ = q;
-            t
+            e.pair(s(d, "Rb", 255))
+        }
+    } else {
+        let mut v = if has(d, "URb") {
+            e.usrc(s(d, "URb", 63))
+        } else if has(d, "Sb_bank") {
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        } else if has(d, "Sb") {
+            hex(s(d, "Sb", 0))
+        } else {
+            e.src(s(d, "Rb", 255))
         };
+        if srcfmt <= 1 {
+            let bsel = s(d, "bsel", 0);
+            if bsel != 0 {
+                let t = e.temp(Ty::B32);
+                e.line(&format!("{g}shr.u32 {t}, {v}, {};", bsel * 8));
+                v = t;
+            }
+        } else if srcfmt <= 3 && s(d, "hsel", 0) != 0 {
+            let t = e.temp(Ty::B32);
+            e.line(&format!("{g}shr.u32 {t}, {v}, 16;"));
+            v = t;
+        }
+        v
+    };
+    if d.name.contains("Rd64") || s(d, "dstfmt", 0) == 3 {
         let r = e.temp(Ty::F64);
-        e.line(&format!("{g}cvt{rnd}.f64.{src} {r}, {q};"));
+        e.line(&format!("{g}cvt{rnd}.f64.{src} {r}, {src_val};"));
         e.put_float(s(d, "Rd", 255), &r, 64, &g);
         return Ok(());
     }
@@ -1870,15 +2167,7 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     };
     let r = e.temp(Ty::F32);
-    if wide_src {
-        let q = e.pair(s(d, "Rb", 255));
-        e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {q};"));
-    } else if src == "f32" {
-        let fsrc = e.bits_to_f32(&e.src(s(d, "Rb", 255)), &g);
-        e.line(&format!("{g}cvt{rnd}.f32.f32 {r}, {fsrc};"));
-    } else {
-        e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {};", e.src(s(d, "Rb", 255))));
-    }
+    e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {src_val};"));
     e.line(&format!("{g}mov.b32 {dst}, {r};"));
     Ok(())
 }
@@ -1933,7 +2222,7 @@ fn f2i(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// F2F: float to float conversions (the corpus has F64 to F32).
+/// F2F: float to float conversions (F64 to F32, F16 to/from F32, F32 to F64).
 fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let rnd = rnd1(s(d, "rnd", 0))?;
@@ -1943,7 +2232,23 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             let Some(dst) = e.dst(s(d, "Rd", 255)) else {
                 return Ok(());
             };
-            let q = e.pair(s(d, "Rb", 255));
+            let q = if has(d, "Sb_bank") {
+                let raw = e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+                e.fsrc_of(&raw, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 64, &g)?
+            } else if has(d, "URb") {
+                let raw = upair(e, s(d, "URb", 63), &g);
+                e.fsrc_of(&raw, s(d, "URb@absolute", 0) != 0, s(d, "URb@negate", 0) != 0, 64, &g)?
+            } else if has(d, "Sb") {
+                hexf64(s(d, "Sb", 0))
+            } else {
+                e.fsrc(
+                    s(d, "Rb", 255),
+                    s(d, "Rb@absolute", 0) != 0,
+                    s(d, "Rb@negate", 0) != 0,
+                    64,
+                    &g,
+                )?
+            };
             let r = e.temp(Ty::F32);
             e.line(&format!("{g}cvt{rnd}{f}.f32.f64 {r}, {q};"));
             e.line(&format!("{g}mov.b32 {dst}, {r};"));
@@ -1954,23 +2259,59 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             let Some(dst) = e.dst(s(d, "Rd", 255)) else {
                 return Ok(());
             };
+            let src = if has(d, "Sb_bank") {
+                let raw = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+                e.fsrc_of(&raw, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+            } else if has(d, "URb") {
+                let raw = e.usrc(s(d, "URb", 63));
+                e.fsrc_of(&raw, s(d, "URb@absolute", 0) != 0, s(d, "URb@negate", 0) != 0, 32, &g)?
+            } else if has(d, "Sb") {
+                hexf32(s(d, "Sb", 0))
+            } else {
+                e.fsrc(
+                    s(d, "Rb", 255),
+                    s(d, "Rb@absolute", 0) != 0,
+                    s(d, "Rb@negate", 0) != 0,
+                    32,
+                    &g,
+                )?
+            };
             let h = e.temp(Ty::B16);
-            e.line(&format!("{g}cvt{rnd}{f}.f16.f32 {h}, {};", e.src(s(d, "Rb", 255))));
+            e.line(&format!("{g}cvt{rnd}{f}.f16.f32 {h}, {src};"));
             e.line(&format!("{g}mov.b32 {dst}, 0;"));
             e.line(&format!("{g}cvt.u32.u16 {dst}, {h};"));
             Ok(())
         }
         19 => {
             // F64.F32: the f32 to f64 upconvert (the destination is the pair).
-            let q = e.pair(s(d, "Rd", 255));
-            // The instruction produces an .f64: the destination temp is an .f64,
-            // assembled into the register pair; the source register is a general
-            // .b32 and crosses into .f32 through the reinterpretation slot.
+            let rd = s(d, "Rd", 255);
+            let fsrc = if has(d, "Sb_bank") {
+                let raw = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+                let f = e.bits_to_f32(&raw, &g);
+                e.fsrc_of(&f, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+            } else if has(d, "URb") {
+                let raw = e.usrc(s(d, "URb", 63));
+                let f = if raw == "0" {
+                    "0f00000000".to_string()
+                } else {
+                    e.bits_to_f32(&raw, &g)
+                };
+                e.fsrc_of(&f, s(d, "URb@absolute", 0) != 0, s(d, "URb@negate", 0) != 0, 32, &g)?
+            } else if has(d, "Sb") {
+                hexf32(s(d, "Sb", 0))
+            } else {
+                let raw = e.src(s(d, "Rb", 255));
+                let f = if raw == "0" {
+                    "0f00000000".to_string()
+                } else {
+                    e.bits_to_f32(&raw, &g)
+                };
+                e.fsrc_of(&f, s(d, "Rb@absolute", 0) != 0, s(d, "Rb@negate", 0) != 0, 32, &g)?
+            };
             let r = e.temp(Ty::F64);
-            let fsrc = e.bits_to_f32(&e.src(s(d, "Rb", 255)), &g);
             // The f32 to f64 upconvert is exact: PTX takes no rounding or ftz here.
             e.line(&format!("{g}cvt.f64.f32 {r}, {fsrc};"));
-            e.line(&format!("{g}mov.b64 {q}, {r};"));
+            e.put_pair(rd, &r, &g);
             Ok(())
         }
         v => Err(format!("the float conversion form {v}")),
@@ -2181,77 +2522,210 @@ fn s2ur(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// UIMAD: the uniform-register multiply-add (32 bits, no carry forms in the corpus).
+/// UIMAD: the uniform-register multiply-add (32-bit and wide 64-bit, with optional `.X` carry-in
+/// and `URc@negate`/`URc@invert`).
 fn uimad(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
-    let shape = d.name.rsplit("__").next().unwrap_or("").to_string();
-    if shape == "URsIUR_URIUR" {
-        // The wide uniform form: URd:URd+1 = URa * imm + URc:URc+1 (the carry out to UPu, as the
-        // ordinary wide form computes it).
-        let signed = s(d, "fmt", 0) == 1;
-        let urd = s(d, "URd", 63);
-        if urd >= 62 {
-            return Ok(());
-        }
-        let a = e.usrc(s(d, "URa", 63));
-        let v = hex(s(d, "Sb", 0));
+    let wide = d.name.starts_with("uimad_wide");
+    let xf = d.name.contains("_x__");
+    let shape = d.name.rsplit("__").next().unwrap_or("");
+    let signed = s(d, "fmt", 0) == 1;
+    let urd = s(d, "URd", 63);
+    let a = e.usrc(s(d, "URa", 63));
+    let (b, c_is_imm) = match shape {
+        "URURUR_URURUR" => (e.usrc(s(d, "URb", 63)), false),
+        "URsIUR_URIUR" => (hex(s(d, "Sb", 0)), false),
+        "URURsI_URURI" => (e.usrc(s(d, "URb", 63)), true),
+        _ => return Err(format!("the operand shape {shape} of {}", d.name)),
+    };
+    let c_neg = !c_is_imm && s(d, "URc@negate", 0) != 0;
+    let c_inv = !c_is_imm && s(d, "URc@invert", 0) != 0;
+    let cin = if xf {
+        Some((s(d, "UPp", 7), s(d, "UPp@not", 0) != 0))
+    } else {
+        None
+    };
+
+    if wide {
+        // The wide uniform form: URd:URd+1 = URa * b + URc:URc+1 (+ UPp if .X), carry-out to UPu.
         let prod = e.temp(Ty::B64);
         let mop = if signed { "mul.wide.s32" } else { "mul.wide.u32" };
-        e.line(&format!("{g}{mop} {prod}, {a}, {v};"));
-        let u = s(d, "URc", 63);
-        let pair = e.temp(Ty::B64);
-        if u >= 62 {
-            // The pair at the uniform zero registers: the addend is zero.
-            e.line(&format!("{g}mov.u64 {pair}, 0;"));
-        } else {
-            e.line(&format!("{g}mov.b64 {pair}, {{%ur{u}, %ur{}}};", u + 1));
-        }
+        e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
+        let pair = upair(e, s(d, "URc", 63), &g);
         let sum = e.temp(Ty::B64);
-        e.line(&format!("{g}add.u64 {sum}, {prod}, {pair};"));
+        if c_inv {
+            let inv_q = e.temp(Ty::B64);
+            e.line(&format!("{g}not.b64 {inv_q}, {pair};"));
+            e.line(&format!("{g}add.u64 {sum}, {prod}, {inv_q};"));
+        } else if c_neg {
+            e.line(&format!("{g}sub.u64 {sum}, {prod}, {pair};"));
+        } else {
+            e.line(&format!("{g}add.u64 {sum}, {prod}, {pair};"));
+        }
+        let mut total = sum.clone();
+        let mut cin_added = false;
+        if let Some((p, not)) = cin
+            && !(p >= 7 && not)
+        {
+            let ci = ucarry_in(e, p, not);
+            let ci64 = e.temp(Ty::B64);
+            e.line(&format!("{g}cvt.u64.u32 {ci64}, {ci};"));
+            let t = e.temp(Ty::B64);
+            e.line(&format!("{g}add.u64 {t}, {total}, {ci64};"));
+            total = t;
+            cin_added = true;
+        }
+        if urd < 62 {
+            e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {total};", urd + 1));
+        }
         if let Some(pd) = e.upred(s(d, "UPu", 7)) {
             let c1 = e.temp(Ty::Pred);
-            e.line(&format!("{g}setp.lt.u64 {c1}, {sum}, {prod};"));
-            e.line(&format!("{g}mov.pred {pd}, {c1};"));
+            if c_neg {
+                e.line(&format!("{g}setp.ge.u64 {c1}, {prod}, {pair};"));
+            } else {
+                e.line(&format!("{g}setp.lt.u64 {c1}, {sum}, {prod};"));
+            }
+            if cin_added {
+                let c2 = e.temp(Ty::Pred);
+                let c3 = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.lt.u64 {c2}, {total}, {sum};"));
+                e.line(&format!("{g}or.pred {c3}, {c1}, {c2};"));
+                e.line(&format!("{g}mov.pred {pd}, {c3};"));
+            } else {
+                e.line(&format!("{g}mov.pred {pd}, {c1};"));
+            }
         }
-        e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {sum};", urd + 1));
         return Ok(());
     }
-    if shape != "URURUR_URURUR" {
-        return Err(format!("the operand shape {shape} of {}", d.name));
-    }
-    let urd = s(d, "URd", 63);
+
     if urd >= 63 {
         return Ok(());
     }
-    let a = e.usrc(s(d, "URa", 63));
-    let b = e.usrc(s(d, "URb", 63));
-    let c = e.usrc(s(d, "URc", 63));
-    let signed = s(d, "fmt", 0) == 1;
     let prod = e.temp(Ty::B32);
     let mop = if signed { "mul.lo.s32" } else { "mul.lo.u32" };
     e.line(&format!("{g}{mop} {prod}, {a}, {b};"));
+    let c_raw = if c_is_imm {
+        hex(s(d, "Sc", 0))
+    } else {
+        e.usrc(s(d, "URc", 63))
+    };
+    let c = e.val32_of(&c_raw, c_neg, c_inv, &g);
     let addop = if signed { "add.s32" } else { "add.u32" };
-    e.line(&format!("{g}{addop} %ur{urd}, {prod}, {c};"));
+    if let Some((p, not)) = cin
+        && !(p >= 7 && not)
+    {
+        let sum = e.temp(Ty::B32);
+        e.line(&format!("{g}{addop} {sum}, {prod}, {c};"));
+        let ci = ucarry_in(e, p, not);
+        e.line(&format!("{g}add.u32 %ur{urd}, {sum}, {ci};"));
+    } else {
+        e.line(&format!("{g}{addop} %ur{urd}, {prod}, {c};"));
+    }
     Ok(())
 }
 
-/// UIADD3: the uniform-register three-input add with an immediate (no carry forms in the corpus).
+/// UIADD3: the uniform-register three-input add (`URd = URa + b + URc` + carry-ins `UPp`, `UPq`
+/// on `.X`, with carry-outs `UPu`, `UPv` and `@negate`/`@invert` modifiers).
 fn uiadd3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    if d.name.starts_with("uiadd3_64") {
+        return Err(format!("the class {} is not lifted", d.name));
+    }
     let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let xf = d.name.contains("_x__");
+    let shape = d.name.rsplit("__").next().unwrap_or("");
     let urd = s(d, "URd", 63);
-    if urd >= 63 {
+    let a = e.usrc(s(d, "URa", 63));
+    let ra_neg = s(d, "URa@negate", 0) != 0;
+    let ra_inv = s(d, "URa@invert", 0) != 0;
+    let (b, rb_neg, rb_inv) = match shape {
+        "URURUR_URURUR" => (
+            e.usrc(s(d, "URb", 63)),
+            s(d, "URb@negate", 0) != 0,
+            s(d, "URb@invert", 0) != 0,
+        ),
+        "URsIUR_RIR" => (hex(s(d, "Sb", 0)), false, false),
+        _ => return Err(format!("the operand shape {shape} of {}", d.name)),
+    };
+    let c = e.usrc(s(d, "URc", 63));
+    let c_neg = s(d, "URc@negate", 0) != 0;
+    let c_inv = s(d, "URc@invert", 0) != 0;
+    let cout = s(d, "UPu", 7);
+    let cout2 = s(d, "UPv", 7);
+    let cin1 = if xf {
+        Some((s(d, "UPp", 7), s(d, "UPp@not", 0) != 0))
+    } else {
+        None
+    };
+    let cin2 = if xf && has(d, "UPq") {
+        Some((s(d, "UPq", 7), s(d, "UPq@not", 0) != 0))
+    } else {
+        None
+    };
+
+    let simple = !ra_neg && !ra_inv && !rb_neg && !rb_inv && !c_neg && !c_inv && cout == 7 && cout2 == 7 && !xf;
+    if simple {
+        if urd < 63 {
+            let t = e.temp(Ty::B32);
+            e.line(&format!("{g}add.u32 {t}, {a}, {b};"));
+            e.line(&format!("{g}add.u32 %ur{urd}, {t}, {c};"));
+        }
         return Ok(());
     }
-    let a = e.usrc(s(d, "URa", 63));
-    let imm = hex(s(d, "Sb", 0));
-    let c = e.usrc(s(d, "URc", 63));
-    let t = e.temp(Ty::B32);
-    e.line(&format!("{g}add.u32 {t}, {a}, {imm};"));
-    e.line(&format!("{g}add.u32 %ur{urd}, {t}, {c};"));
+
+    let qa = add_operand64(e, &a, ra_neg, ra_inv, &g);
+    let qb = add_operand64(e, &b, rb_neg, rb_inv, &g);
+    let qc = add_operand64(e, &c, c_neg, c_inv, &g);
+    let t = e.temp(Ty::B64);
+    let mut sum = e.temp(Ty::B64);
+    e.line(&format!("{g}add.u64 {t}, {qa}, {qb};"));
+    e.line(&format!("{g}add.u64 {sum}, {t}, {qc};"));
+    for cin in [cin1, cin2].into_iter().flatten() {
+        let (p, not) = cin;
+        if p >= 7 && not {
+            continue;
+        }
+        let ci = ucarry_in(e, p, not);
+        let ci64 = e.temp(Ty::B64);
+        e.line(&format!("{g}cvt.u64.u32 {ci64}, {ci};"));
+        let t2 = e.temp(Ty::B64);
+        e.line(&format!("{g}add.u64 {t2}, {sum}, {ci64};"));
+        sum = t2;
+    }
+    if urd < 63 {
+        e.line(&format!("{g}cvt.u32.u64 %ur{urd}, {sum};"));
+    }
+    if cout != 7 || cout2 != 7 {
+        let hi = e.temp(Ty::B64);
+        e.line(&format!("{g}shr.u64 {hi}, {sum}, 32;"));
+        if cout != 7 && cout2 != 7 {
+            let Some(pd) = e.upred(cout) else {
+                return Err("a uniform carry-out to UPT".into());
+            };
+            let Some(pd2) = e.upred(cout2) else {
+                return Err("a uniform carry-out to UPT".into());
+            };
+            let c1 = e.temp(Ty::Pred);
+            let c2 = e.temp(Ty::Pred);
+            e.line(&format!("{g}setp.ne.u64 {c1}, {hi}, 0;"));
+            e.line(&format!("{g}setp.ge.u64 {c2}, {hi}, 2;"));
+            e.line(&format!("{g}mov.pred {pd}, {c1};"));
+            e.line(&format!("{g}mov.pred {pd2}, {c2};"));
+        } else if cout != 7 {
+            let Some(pd) = e.upred(cout) else {
+                return Err("a uniform carry-out to UPT".into());
+            };
+            e.line(&format!("{g}setp.ne.u64 {pd}, {hi}, 0;"));
+        } else {
+            let Some(pd2) = e.upred(cout2) else {
+                return Err("a uniform carry-out to UPT".into());
+            };
+            e.line(&format!("{g}setp.ge.u64 {pd2}, {hi}, 2;"));
+        }
+    }
     Ok(())
 }
 
-/// ULEA (low): the uniform-register `(URa << scale) + URb`, with the carry out to `UPu`.
+/// ULEA: the uniform-register `(URa << scale) + URb` (or `.HI`), with the carry out to `UPu`.
 fn ulea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
     let shape = d.name.rsplit("__").next().unwrap_or("").to_string();
@@ -2278,18 +2752,29 @@ fn ulea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Err(format!("the operand shape {shape} of {}", d.name));
     }
     let urd = s(d, "URd", 63);
-    if urd >= 63 {
-        return Ok(());
-    }
     let scale = s(d, "scaleU5", 0);
     if scale == 0 || scale >= 32 {
         return Err(format!("a uniform LEA with scale {scale}"));
     }
+    let hi = s(d, "hilo", 0) == 1;
+    let xf = d.name.contains("_x_");
     let a = e.usrc(s(d, "URa", 63));
     let b = e.usrc(s(d, "URb", 63));
     let sh = e.temp(Ty::B32);
-    e.line(&format!("{g}shl.b32 {sh}, {a}, {scale};"));
-    e.line(&format!("{g}add.u32 %ur{urd}, {sh}, {b};"));
+    if hi {
+        let urc = s(d, "URc", 63);
+        if urc < 63 {
+            let lo_p = e.temp(Ty::B32);
+            let hi_p = e.temp(Ty::B32);
+            e.line(&format!("{g}shr.u32 {lo_p}, {a}, {};", 32 - scale));
+            e.line(&format!("{g}shl.b32 {hi_p}, %ur{urc}, {scale};"));
+            e.line(&format!("{g}or.b32 {sh}, {hi_p}, {lo_p};"));
+        } else {
+            e.line(&format!("{g}shr.u32 {sh}, {a}, {};", 32 - scale));
+        }
+    } else {
+        e.line(&format!("{g}shl.b32 {sh}, {a}, {scale};"));
+    }
     let pu = s(d, "UPu", 7);
     if pu != 7 {
         let Some(pd) = e.upred(pu) else {
@@ -2297,14 +2782,43 @@ fn ulea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         };
         let qa = e.temp(Ty::B64);
         let qb = e.temp(Ty::B64);
-        let q = e.temp(Ty::B64);
-        let h = e.temp(Ty::B64);
+        let mut q = e.temp(Ty::B64);
         e.line(&format!("{g}cvt.u64.u32 {qa}, {sh};"));
         e.line(&format!("{g}cvt.u64.u32 {qb}, {b};"));
         e.line(&format!("{g}add.u64 {q}, {qa}, {qb};"));
+        if xf {
+            let (p, not) = (s(d, "UPp", 7), s(d, "UPp@not", 0) != 0);
+            if !(p >= 7 && not) {
+                let ci = ucarry_in(e, p, not);
+                let ci64 = e.temp(Ty::B64);
+                e.line(&format!("{g}cvt.u64.u32 {ci64}, {ci};"));
+                let q2 = e.temp(Ty::B64);
+                e.line(&format!("{g}add.u64 {q2}, {q}, {ci64};"));
+                q = q2;
+            }
+        }
+        if urd < 63 {
+            e.line(&format!("{g}cvt.u32.u64 %ur{urd}, {q};"));
+        }
+        let h = e.temp(Ty::B64);
         e.line(&format!("{g}shr.u64 {h}, {q}, 32;"));
         e.line(&format!("{g}setp.ne.u64 {pd}, {h}, 0;"));
+        return Ok(());
     }
+    if urd >= 63 {
+        return Ok(());
+    }
+    if xf {
+        let (p, not) = (s(d, "UPp", 7), s(d, "UPp@not", 0) != 0);
+        if !(p >= 7 && not) {
+            let sum = e.temp(Ty::B32);
+            e.line(&format!("{g}add.u32 {sum}, {sh}, {b};"));
+            let ci = ucarry_in(e, p, not);
+            e.line(&format!("{g}add.u32 %ur{urd}, {sum}, {ci};"));
+            return Ok(());
+        }
+    }
+    e.line(&format!("{g}add.u32 %ur{urd}, {sh}, {b};"));
     Ok(())
 }
 
@@ -2566,7 +3080,9 @@ fn ulop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let pop = s(d, "pop", 0);
     let lut = s(d, "imm8", 0);
     let a = e.usrc(s(d, "URa", 63));
-    let b = if has(d, "Sb") {
+    let b = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "Sb") {
         let t = e.temp(Ty::B32);
         e.line(&format!("mov.b32 {t}, {};", hex(s(d, "Sb", 0))));
         t
@@ -2580,6 +3096,9 @@ fn ulop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         };
         let res = e.temp(Ty::B32);
         e.line(&format!("{g}lop3.b32 {res}, {a}, {b}, {c}, {};", hex(lut)));
+        if urd < 63 {
+            e.line(&format!("{g}mov.b32 %ur{urd}, {res};"));
+        }
         let nz = e.temp(Ty::Pred);
         e.line(&format!("{g}setp.ne.s32 {nz}, {res}, 0;"));
         let input = e.upred(upp);
@@ -2618,53 +3137,147 @@ fn ulop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// UISETP: the uniform-register integer comparison, writing a uniform predicate.
+/// UISETP: the uniform-register integer comparison, writing a uniform predicate. When `.EX`
+/// (`ex != 0`), extends a 64-bit comparison using carry-in `UPr` (with `UPr@not`).
 fn uisetp(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
-    let Some(pd) = e.upred(s(d, "UPu", 7)) else {
+    let pu = e.upred(s(d, "UPu", 7));
+    let pv = e.upred(s(d, "UPv", 7));
+    if pu.is_none() && pv.is_none() {
         return Ok(());
-    };
+    }
     let unsigned = s(d, "fmt", 0) == 0;
-    let cmp = icmp_suffix(s(d, "icmp", 0), unsigned)?;
     let ty = if unsigned { ".u32" } else { ".s32" };
     let a = e.usrc(s(d, "URa", 63));
-    let b = e.usrc(s(d, "URb", 63));
-    let t = e.temp(Ty::Pred);
-    e.line(&format!("{g}setp{cmp}{ty} {t}, {a}, {b};"));
-    // The boolean combination with the input uniform predicate UPp.
-    let bop = s(d, "bop", 0);
-    let p = s(d, "UPp", 7);
-    let not = s(d, "UPp@not", 0) != 0;
-    let input = e.upred(p);
-    match (input, not) {
-        (None, false) => match bop {
-            0 => e.line(&format!("{g}mov.pred {pd}, {t};")),
-            1 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 1;")),
-            2 => e.line(&format!("{g}not.pred {pd}, {t};")),
-            b => return Err(format!("a boolean operation {b}")),
-        },
-        (None, true) => match bop {
-            0 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
-            1 | 2 => e.line(&format!("{g}mov.pred {pd}, {t};")),
-            b => return Err(format!("a boolean operation {b}")),
-        },
-        (Some(pr), _) => {
-            let pr = if not {
-                let t2 = e.temp(Ty::Pred);
-                e.line(&format!("not.pred {t2}, {pr};"));
-                t2
-            } else {
-                pr
-            };
-            match bop {
-                0 => e.line(&format!("{g}and.pred {pd}, {t}, {pr};")),
-                1 => e.line(&format!("{g}or.pred {pd}, {t}, {pr};")),
-                2 => e.line(&format!("{g}xor.pred {pd}, {t}, {pr};")),
+    let b = if has(d, "Sb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        e.usrc(s(d, "URb", 63))
+    };
+    let ex = s(d, "ex", 0) != 0;
+    let t = if ex {
+        let pr = s(d, "UPr", 7);
+        let pr_not = s(d, "UPr@not", 0) != 0;
+        let carry_in = match e.upred(pr) {
+            None => {
+                let c = e.temp(Ty::Pred);
+                let v = if pr_not { 0 } else { 1 };
+                e.line(&format!("{g}setp.eq.u32 {c}, {v}, 1;"));
+                c
+            }
+            Some(p) => {
+                if pr_not {
+                    let c = e.temp(Ty::Pred);
+                    e.line(&format!("{g}not.pred {c}, {p};"));
+                    c
+                } else {
+                    p
+                }
+            }
+        };
+        let icmp = s(d, "icmp", 0);
+        match icmp {
+            2 => {
+                let eq = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {res}, {eq}, {carry_in};"));
+                res
+            }
+            5 => {
+                let ne = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp.ne{ty} {ne}, {a}, {b};"));
+                e.line(&format!("{g}or.pred {res}, {ne}, {carry_in};"));
+                res
+            }
+            1 | 3 => {
+                let lt_op = if unsigned { ".lo" } else { ".lt" };
+                let lt = e.temp(Ty::Pred);
+                let eq = e.temp(Ty::Pred);
+                let andp = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp{lt_op}{ty} {lt}, {a}, {b};"));
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {andp}, {eq}, {carry_in};"));
+                e.line(&format!("{g}or.pred {res}, {lt}, {andp};"));
+                res
+            }
+            4 | 6 => {
+                let gt_op = if unsigned { ".hi" } else { ".gt" };
+                let gt = e.temp(Ty::Pred);
+                let eq = e.temp(Ty::Pred);
+                let andp = e.temp(Ty::Pred);
+                let res = e.temp(Ty::Pred);
+                e.line(&format!("{g}setp{gt_op}{ty} {gt}, {a}, {b};"));
+                e.line(&format!("{g}setp.eq{ty} {eq}, {a}, {b};"));
+                e.line(&format!("{g}and.pred {andp}, {eq}, {carry_in};"));
+                e.line(&format!("{g}or.pred {res}, {gt}, {andp};"));
+                res
+            }
+            code => return Err(format!("an integer comparator {code}")),
+        }
+    } else {
+        let cmp = icmp_suffix(s(d, "icmp", 0), unsigned)?;
+        let t = e.temp(Ty::Pred);
+        e.line(&format!("{g}setp{cmp}{ty} {t}, {a}, {b};"));
+        t
+    };
+    let ucombine = |e: &mut Emitter, nz: String, pd: String| -> Result<(), String> {
+        let bop = s(d, "bop", 0);
+        let p = s(d, "UPp", 7);
+        let not = s(d, "UPp@not", 0) != 0;
+        let input = e.upred(p);
+        match (input, not) {
+            (None, false) => match bop {
+                0 => e.line(&format!("{g}mov.pred {pd}, {nz};")),
+                1 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 1;")),
+                2 => e.line(&format!("{g}not.pred {pd}, {nz};")),
                 b => return Err(format!("a boolean operation {b}")),
+            },
+            (None, true) => match bop {
+                0 => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+                1 | 2 => e.line(&format!("{g}mov.pred {pd}, {nz};")),
+                b => return Err(format!("a boolean operation {b}")),
+            },
+            (Some(pr), _) => {
+                let pr = if not {
+                    let t2 = e.temp(Ty::Pred);
+                    e.line(&format!("not.pred {t2}, {pr};"));
+                    t2
+                } else {
+                    pr
+                };
+                match bop {
+                    0 => e.line(&format!("{g}and.pred {pd}, {nz}, {pr};")),
+                    1 => e.line(&format!("{g}or.pred {pd}, {nz}, {pr};")),
+                    2 => e.line(&format!("{g}xor.pred {pd}, {nz}, {pr};")),
+                    b => return Err(format!("a boolean operation {b}")),
+                }
             }
         }
+        Ok(())
+    };
+    match (pu, pv) {
+        (Some(pd), None) => ucombine(e, t, pd),
+        (None, Some(pdv)) => {
+            let nt = e.temp(Ty::Pred);
+            e.line(&format!("{g}not.pred {nt}, {t};"));
+            ucombine(e, nt, pdv)
+        }
+        (Some(pd), Some(pdv)) => {
+            let nt = e.temp(Ty::Pred);
+            e.line(&format!("{g}not.pred {nt}, {t};"));
+            let t1 = e.temp(Ty::Pred);
+            let t2 = e.temp(Ty::Pred);
+            ucombine(e, t, t1.clone())?;
+            ucombine(e, nt, t2.clone())?;
+            e.line(&format!("{g}mov.pred {pd}, {t1};"));
+            e.line(&format!("{g}mov.pred {pdv}, {t2};"));
+            Ok(())
+        }
+        (None, None) => Ok(()),
     }
-    Ok(())
 }
 
 /// FMNMX: the float minimum or maximum with an immediate second operand; the predicate chooses

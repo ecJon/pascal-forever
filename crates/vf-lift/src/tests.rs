@@ -178,3 +178,501 @@ fn the_register_bank_compare_reads_the_module_constants_of_bank_3() {
     assert!(b.contains("c3_k0;"), "the read through the mirror: {b}");
     assert!(ptx.contains("248, 63"), "1.5's high bytes in the mirror: {ptx}");
 }
+
+/// Emit one synthetic decoded sm_75 instruction against a stub kernel with two parameters
+/// (`p0` at 0x160..0x168 and `p1` at 0x168..0x170) and return the emitted PTX body lines.
+fn emit_one(name: &'static str, ops: &[(&str, u32)]) -> String {
+    use vf_sass::decode::{Decoded, Kind};
+    use vf_sass::generated::fields::OP_NAMES;
+
+    let kernel = crate::cubin::Kernel {
+        name: "stub".into(),
+        code: Vec::new(),
+        funcs: Vec::new(),
+        params_base: 0x160,
+        params_size: 16,
+        params: vec![
+            crate::cubin::Param { offset: 0, size: 8 },
+            crate::cubin::Param { offset: 8, size: 8 },
+        ],
+        const0: Vec::new(),
+        const2: Vec::new(),
+        const3: Vec::new(),
+        local_size: 0,
+        shared_size: 0,
+        tables: Vec::new(),
+    };
+    let mut e = crate::emit::Emitter::new(&kernel, 0);
+    let op_pairs: Vec<(u16, u32)> = ops
+        .iter()
+        .map(|&(op_name, val)| {
+            let id = OP_NAMES
+                .iter()
+                .position(|&n| n == op_name)
+                .unwrap_or_else(|| panic!("unknown operand name {op_name}"));
+            (id as u16, val)
+        })
+        .collect();
+    let d = Decoded {
+        word: 0,
+        class_id: 0,
+        kind: Kind::OTHER,
+        mnemonic: "",
+        name,
+        ops: op_pairs,
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+    crate::insn::emit(&mut e, 0, &d).expect("instruction lifts");
+    e.body
+}
+
+#[test]
+fn isetp_ex_combines_high_word_compare_with_carry_in_predicate() {
+    // ISETP.GE.AND.EX P0, PT, R3, R0, PT, P0 (signed >= with carry-in P0).
+    let ge = emit_one(
+        "isetp__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("icmp", 6),
+            ("fmt", 1),
+            ("bop", 0),
+            ("ex", 1),
+            ("Pu", 0),
+            ("Pv", 7),
+            ("Ra", 3),
+            ("Rb", 0),
+            ("Pp", 7),
+            ("Pr", 0),
+        ],
+    );
+    assert!(ge.contains("setp.gt.s32"), "{ge}");
+    assert!(ge.contains("setp.eq.s32"), "{ge}");
+    assert!(ge.contains("and.pred"), "{ge}");
+    assert!(ge.contains(", %p0;"), "reads carry-in Pr (%p0): {ge}");
+    assert!(ge.contains("or.pred"), "{ge}");
+    assert!(ge.contains("mov.pred %p0,"), "{ge}");
+
+    // ISETP.NE.AND.EX P0, PT, RZ, RZ, PT, P0 -> (a != b) || P0.
+    let ne = emit_one(
+        "isetp__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("icmp", 5),
+            ("fmt", 1),
+            ("bop", 0),
+            ("ex", 1),
+            ("Pu", 0),
+            ("Pv", 7),
+            ("Ra", 255),
+            ("Rb", 255),
+            ("Pp", 7),
+            ("Pr", 0),
+        ],
+    );
+    assert!(ne.contains("setp.ne.s32"), "{ne}");
+    assert!(ne.contains("or.pred") && ne.contains(", %p0;"), "{ne}");
+
+    // ISETP.LT.U32.AND.EX P1, PT, R2, R4, PT, !P0 -> unsigned .lo.u32 with negated Pr.
+    let lo = emit_one(
+        "isetp__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("icmp", 1),
+            ("fmt", 0),
+            ("bop", 0),
+            ("ex", 1),
+            ("Pu", 1),
+            ("Pv", 7),
+            ("Ra", 2),
+            ("Rb", 4),
+            ("Pp", 7),
+            ("Pr", 0),
+            ("Pr@not", 1),
+        ],
+    );
+    assert!(lo.contains("not.pred") && lo.contains(", %p0;"), "{lo}");
+    assert!(lo.contains("setp.lo.u32"), "{lo}");
+    assert!(lo.contains("setp.eq.u32"), "{lo}");
+}
+
+#[test]
+fn uiadd3_handles_register_form_modifiers_and_carries() {
+    // UIADD3 UR6, UP0, -UR6, UR4, URZ (register form with negate and carry-out UP0).
+    let lo = emit_one(
+        "uiadd3__URURUR_URURUR",
+        &[
+            ("UPg", 7),
+            ("URd", 6),
+            ("UPu", 0),
+            ("UPv", 7),
+            ("URa", 6),
+            ("URa@negate", 1),
+            ("URb", 4),
+            ("URc", 63),
+        ],
+    );
+    assert!(lo.contains("not.b32") && lo.contains(", %ur6;"), "{lo}");
+    assert!(lo.contains("cvt.u64.u32") && lo.contains(", %ur4;"), "{lo}");
+    assert!(lo.contains("cvt.u32.u64 %ur6,"), "{lo}");
+    assert!(lo.contains("setp.ne.u64 %up0,"), "{lo}");
+
+    // UIADD3.X UR7, UR5, -0x1, URZ, UP0, !UPT (immediate .X form with UPp carry-in).
+    let hi = emit_one(
+        "uiadd3_x__URsIUR_RIR",
+        &[
+            ("UPg", 7),
+            ("URd", 7),
+            ("UPu", 7),
+            ("UPv", 7),
+            ("URa", 5),
+            ("Sb", 0xffff_ffff),
+            ("URc", 63),
+            ("UPp", 0),
+            ("UPq", 7),
+            ("UPq@not", 1),
+        ],
+    );
+    assert!(hi.contains("selp.u32") && hi.contains(", %up0;"), "{hi}");
+    assert!(hi.contains("cvt.u32.u64 %ur7,"), "{hi}");
+}
+
+#[test]
+fn uimad_wide_handles_register_operands() {
+    // UIMAD.WIDE.U32 UR4, UR4, UR5, URZ
+    let ptx = emit_one(
+        "uimad_wide__URURUR_URURUR",
+        &[
+            ("UPg", 7),
+            ("fmt", 0),
+            ("URd", 4),
+            ("UPu", 7),
+            ("URa", 4),
+            ("URb", 5),
+            ("URc", 63),
+        ],
+    );
+    assert!(ptx.contains("mul.wide.u32"), "{ptx}");
+    assert!(ptx.contains(", %ur4, %ur5;"), "{ptx}");
+    assert!(ptx.contains("mov.b64 {%ur4, %ur5},"), "{ptx}");
+}
+
+#[test]
+fn stg_and_ldg_uniform_forms_add_ra32_and_ra64_offsets() {
+    // STG.E.U8 [R25.U32+UR4], R34
+    let stg32 = emit_one(
+        "stg_uniform__Ra32",
+        &[
+            ("Pg", 7),
+            ("sz", 0),
+            ("Ra", 25),
+            ("input_reg_sz_32_dist", 0),
+            ("Ra_URc", 4),
+            ("Ra_offset", 0),
+            ("Rb", 34),
+        ],
+    );
+    assert!(stg32.contains("{%ur4, %ur5}"), "{stg32}");
+    assert!(stg32.contains("cvt.u64.u32") && stg32.contains(", %r25;"), "{stg32}");
+    assert!(stg32.contains("add.u64"), "{stg32}");
+    assert!(stg32.contains("st.global.u8"), "{stg32}");
+
+    // STG.E.64 [R6.64+UR6], R2
+    let stg64 = emit_one(
+        "stg_uniform__Ra64",
+        &[
+            ("Pg", 7),
+            ("sz", 5),
+            ("Ra", 6),
+            ("input_reg_sz_64_dist", 1),
+            ("Ra_URc", 6),
+            ("Ra_offset", 0),
+            ("Rb", 2),
+        ],
+    );
+    assert!(stg64.contains("{%ur6, %ur7}"), "{stg64}");
+    assert!(stg64.contains("{%r6, %r7}"), "{stg64}");
+    assert!(stg64.contains("add.u64"), "{stg64}");
+
+    // LDG.E.32 R8, [R10.U32+UR4]
+    let ldg32 = emit_one(
+        "ldg_uniform__Ra32",
+        &[
+            ("Pg", 7),
+            ("sz", 4),
+            ("Rd", 8),
+            ("Ra", 10),
+            ("input_reg_sz_32_dist", 0),
+            ("Ra_URb", 4),
+            ("Ra_offset", 0),
+        ],
+    );
+    assert!(ldg32.contains("{%ur4, %ur5}"), "{ldg32}");
+    assert!(ldg32.contains("cvt.u64.u32") && ldg32.contains(", %r10;"), "{ldg32}");
+    assert!(ldg32.contains("add.u64"), "{ldg32}");
+    assert!(ldg32.contains("ld.global.b32 %r8,"), "{ldg32}");
+}
+
+#[test]
+fn imad_applies_rc_modifiers_and_imad_hi_writes_carry_out_pu() {
+    // IMAD.MOV R21, RZ, RZ, -R26
+    let neg_c = emit_one(
+        "imad__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("fmt", 1),
+            ("Rd", 21),
+            ("Ra", 255),
+            ("Rb", 255),
+            ("Rc", 26),
+            ("Rc@negate", 1),
+        ],
+    );
+    assert!(neg_c.contains("neg.s32") && neg_c.contains(", %r26;"), "{neg_c}");
+
+    // IMAD.HI.U32 R28, P1, R27, R19, R28
+    let hi_pu = emit_one(
+        "imad_hi__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("fmt", 0),
+            ("Rd", 28),
+            ("Pu", 1),
+            ("Ra", 27),
+            ("Rb", 19),
+            ("Rc", 28),
+        ],
+    );
+    assert!(hi_pu.contains("mul.wide.u32"), "{hi_pu}");
+    assert!(hi_pu.contains("setp.lt.u64"), "{hi_pu}");
+    assert!(hi_pu.contains("mov.pred %p1,"), "{hi_pu}");
+    assert!(hi_pu.contains("cvt.u32.u64 %r28,"), "{hi_pu}");
+}
+
+#[test]
+fn lop3_and_ulop3_read_bank_and_urb_and_still_write_rd_with_pu() {
+    // LOP3.LUT P0, R6, R5, c[0x0][0x164], R2, 0x96, !PT
+    let bank = emit_one(
+        "lop3_lut__RCR_RCR",
+        &[
+            ("Pg", 7),
+            ("pop", 0),
+            ("Pu", 0),
+            ("Rd", 6),
+            ("Ra", 5),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x164 / 4),
+            ("Rc", 2),
+            ("imm8", 0x96),
+            ("Pp", 7),
+            ("Pp@not", 1),
+        ],
+    );
+    assert!(bank.contains("ld.param.b32") && bank.contains("[p0+4]"), "{bank}");
+    assert!(
+        bank.contains("mov.b32 %r6,"),
+        "Rd must still be written when Pu != PT: {bank}"
+    );
+    assert!(bank.contains("mov.pred %p0,"), "{bank}");
+
+    // LOP3.LUT R8, R5, UR6, R8, 0x96, !PT
+    let urb = emit_one(
+        "lop3_lut__RUR_RUR",
+        &[
+            ("Pg", 7),
+            ("pop", 0),
+            ("Pu", 7),
+            ("Rd", 8),
+            ("Ra", 5),
+            ("URb", 6),
+            ("Rc", 8),
+            ("imm8", 0x96),
+            ("Pp", 7),
+            ("Pp@not", 1),
+        ],
+    );
+    assert!(
+        urb.contains("lop3.b32") && urb.contains(", %r5, %ur6, %r8, 0x96;"),
+        "{urb}"
+    );
+
+    // ULOP3.LUT UP0, UR4, UR5, UR6, URZ, 0xc0, !UPT
+    let ul = emit_one(
+        "ulop3_lut__URURUR_URURUR",
+        &[
+            ("UPg", 7),
+            ("pop", 0),
+            ("UPu", 0),
+            ("URd", 4),
+            ("URa", 5),
+            ("URb", 6),
+            ("URc", 63),
+            ("imm8", 0xc0),
+            ("UPp", 7),
+            ("UPp@not", 1),
+        ],
+    );
+    assert!(
+        ul.contains("mov.b32 %ur4,"),
+        "URd must still be written when UPu != UPT: {ul}"
+    );
+    assert!(ul.contains("mov.pred %up0,"), "{ul}");
+}
+
+#[test]
+fn i2f_reads_urb_bank_and_immediate_sources() {
+    // I2F.U64.RP R17, UR4
+    let ur64 = emit_one(
+        "i2f__UR_64b",
+        &[
+            ("Pg", 7),
+            ("dstfmt", 2),
+            ("srcfmt", 6),
+            ("rnd", 2),
+            ("Rd", 17),
+            ("URb", 4),
+        ],
+    );
+    assert!(ur64.contains("{%ur4, %ur5}"), "{ur64}");
+    assert!(ur64.contains("cvt.rp.f32.u64"), "{ur64}");
+
+    // I2F.U32.RP R0, UR8
+    let ur32 = emit_one(
+        "i2f__UR_32b",
+        &[
+            ("Pg", 7),
+            ("dstfmt", 2),
+            ("srcfmt", 4),
+            ("rnd", 2),
+            ("Rd", 0),
+            ("URb", 8),
+        ],
+    );
+    assert!(ur32.contains("cvt.rp.f32.u32") && ur32.contains(", %ur8;"), "{ur32}");
+
+    // I2F.S32.RN R2, c[0x0][0x160]
+    let bank = emit_one(
+        "i2f__Cb_32b",
+        &[
+            ("Pg", 7),
+            ("dstfmt", 2),
+            ("srcfmt", 5),
+            ("rnd", 0),
+            ("Rd", 2),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x160 / 4),
+        ],
+    );
+    assert!(bank.contains("ld.param.b32") && bank.contains("[p0+0]"), "{bank}");
+    assert!(bank.contains("cvt.rn.f32.s32"), "{bank}");
+
+    // I2F.U32.RN R3, 0x2a
+    let imm = emit_one(
+        "i2f__IU_32b",
+        &[
+            ("Pg", 7),
+            ("dstfmt", 2),
+            ("srcfmt", 4),
+            ("rnd", 0),
+            ("Rd", 3),
+            ("Sb", 0x2a),
+        ],
+    );
+    assert!(imm.contains("cvt.rn.f32.u32") && imm.contains(", 0x2a;"), "{imm}");
+}
+
+#[test]
+fn iadd3_applies_urb_modifiers_and_x_uses_pu_out_with_pp_and_pq_in() {
+    // IADD3 R7, R7, -UR8, RZ
+    let neg_ur = emit_one(
+        "iadd3_noimm__RUR_RUR",
+        &[
+            ("Pg", 7),
+            ("Rd", 7),
+            ("Pu", 7),
+            ("Pv", 7),
+            ("Ra", 7),
+            ("URb", 8),
+            ("URb@negate", 1),
+            ("Rc", 255),
+        ],
+    );
+    assert!(neg_ur.contains("not.b32") && neg_ur.contains(", %ur8;"), "{neg_ur}");
+
+    // IADD3.X R17, P3, RZ, RZ, R17, P2, P1
+    let x_both = emit_one(
+        "iadd3_x_noimm__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("Rd", 17),
+            ("Pu", 3),
+            ("Pv", 7),
+            ("Ra", 255),
+            ("Rb", 255),
+            ("Rc", 17),
+            ("Pp", 2),
+            ("Pq", 1),
+        ],
+    );
+    assert!(x_both.contains("selp.u32") && x_both.contains(", %p2;"), "{x_both}");
+    assert!(x_both.contains(", %p1;"), "Pq must be read as carry-in: {x_both}");
+    assert!(x_both.contains("setp.ne.u64 %p3,"), "Pu must be carry-out: {x_both}");
+}
+
+#[test]
+fn sel_reads_urb_and_bank_sources() {
+    // SEL R22, R22, UR6, !P1
+    let urb = emit_one(
+        "sel__RUR_RUR",
+        &[("Pg", 7), ("Rd", 22), ("Ra", 22), ("URb", 6), ("Pp", 1), ("Pp@not", 1)],
+    );
+    assert!(urb.contains("selp.b32 %r22, %ur6, %r22, %p1;"), "{urb}");
+
+    // SEL R2, R3, c[0x0][0x160], P0
+    let bank = emit_one(
+        "sel__RCR_RCR",
+        &[
+            ("Pg", 7),
+            ("Rd", 2),
+            ("Ra", 3),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x160 / 4),
+            ("Pp", 0),
+        ],
+    );
+    assert!(bank.contains("ld.param.b32") && bank.contains("[p0+0]"), "{bank}");
+    assert!(bank.contains("selp.b32 %r2, %r3,"), "{bank}");
+}
+
+#[test]
+fn lea_computes_carry_sum_before_writing_rd() {
+    // LEA R12, P0, R23, R12, 0x2 (Rd == Rb)
+    let ptx = emit_one(
+        "lea_lo_noimm__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("hilo", 0),
+            ("Rd", 12),
+            ("Pu", 0),
+            ("Ra", 23),
+            ("Rb", 12),
+            ("scaleU5", 2),
+        ],
+    );
+    let read_r12 = ptx.find(", %r12;").expect("reads %r12 for sum");
+    let write_r12 = ptx.find("cvt.u32.u64 %r12,").expect("writes %r12");
+    let write_p0 = ptx.find("setp.ne.u64 %p0,").expect("writes carry-out %p0");
+    assert!(read_r12 < write_r12, "must read %r12 before clobbering it: {ptx}");
+    assert!(write_r12 < write_p0, "{ptx}");
+}
+
+#[test]
+fn f2f_f64_f32_writes_destination_register_pair() {
+    // F2F.F64.F32 R4, R0
+    let ptx = emit_one(
+        "f2f_f64_upconvert__R_R32_R_RRR",
+        &[("Pg", 7), ("dstfmt.srcfmt", 19), ("rnd", 0), ("Rd", 4), ("Rb", 0)],
+    );
+    assert!(ptx.contains("cvt.f64.f32"), "{ptx}");
+    assert!(ptx.contains("mov.b64 {%r4, %r5},"), "must write Rd:Rd+1 pair: {ptx}");
+}
