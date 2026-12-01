@@ -157,6 +157,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("p2r") {
         return p2r(e, d);
     }
+    if n.starts_with("plop3") {
+        return plop3(e, d);
+    }
     if n.starts_with("fchk") {
         return fchk(e, d);
     }
@@ -1293,10 +1296,22 @@ fn ldg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     if s(d, "private", 0) != 0 {
         return Err("a generic (private) global load".into());
     }
-    if ra >= 255 {
+    // The uniform-addressed form (ldg_uniform__RaRZ): the address is the uniform pair at URb —
+    // the pointer the kernel loaded from its parameters (ULDC.64 UR4, c[0x0][0x168] before it).
+    let q = if has(d, "Ra_URb") {
+        let u = s(d, "Ra_URb", 0);
+        let q = e.temp(Ty::B64);
+        if u + 1 >= 63 {
+            e.line(&format!("{g}mov.u64 {q}, 0;"));
+        } else {
+            e.line(&format!("{g}mov.b64 {q}, {{%ur{u}, %ur{}}};", u + 1));
+        }
+        q
+    } else if ra >= 255 {
         return Err("a load through RZ".into());
-    }
-    let q = e.pair(ra);
+    } else {
+        e.pair(ra)
+    };
     let addr = if off == 0 {
         q
     } else {
@@ -1354,6 +1369,17 @@ fn stg(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             let v = e.pair(rb);
             e.line(&format!("{g}st.global.b64 [{addr}], {v};"));
         }
+        16 => {
+            if rb >= 252 {
+                return Err("a 128-bit store from a pair ending at RZ".into());
+            }
+            e.line(&format!(
+                "{g}st.global.v4.b32 [{addr}], {{%r{rb}, %r{}, %r{}, %r{}}};",
+                rb + 1,
+                rb + 2,
+                rb + 3
+            ));
+        }
         _ => return Err("a store size".into()),
     }
     Ok(())
@@ -1406,6 +1432,17 @@ fn shared(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
                 e.line(&format!("{g}ld.shared.b64 {t}, {aop};"));
                 e.put_pair(rd, &t, &g);
             }
+            16 => {
+                if rd > 251 {
+                    return Err("a 128-bit shared load to a pair ending at RZ".into());
+                }
+                e.line(&format!(
+                    "{g}ld.shared.v4.b32 {{%r{rd}, %r{}, %r{}, %r{}}}, {aop};",
+                    rd + 1,
+                    rd + 2,
+                    rd + 3
+                ));
+            }
             _ => return Err("a shared load size".into()),
         }
     } else {
@@ -1415,6 +1452,17 @@ fn shared(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
             8 => {
                 let v = e.pair(rb);
                 e.line(&format!("{g}st.shared.b64 {aop}, {v};"));
+            }
+            16 => {
+                if rb >= 252 {
+                    return Err("a 128-bit shared store from a pair ending at RZ".into());
+                }
+                e.line(&format!(
+                    "{g}st.shared.v4.b32 {aop}, {{%r{rb}, %r{}, %r{}, %r{}}};",
+                    rb + 1,
+                    rb + 2,
+                    rb + 3
+                ));
             }
             _ => return Err("a shared store size".into()),
         }
@@ -2515,6 +2563,108 @@ fn fchk(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Ok(());
     };
     e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;"));
+    Ok(())
+}
+
+/// PLOP3 (two outputs): the predicate logic `Pu = uimm8(Pp, Pq, Pr)` and `Pv = vimm8(...)`,
+/// the truth table of the same shape LOP3's is (bit index = a + 2b + 4c over the three inputs,
+/// the pass-through of which the GPU comparison of the lifted corpora checks). Each output is
+/// the OR of the minterms its table's bits name; the inputs' inversions are applied first. The
+/// corpus writes one output (Pv is PT) with the tables 0x80 (Pp AND Pq AND Pr) and 0xa8
+/// (Pp AND (Pq OR Pr)).
+fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    // The inputs as (predicate, inverted); a PT or !PT input is (None, inverted).
+    let ins: Vec<(Option<String>, bool)> = [("Pp", "Pp@not"), ("Pq", "Pq@not"), ("Pr", "Pr@not")]
+        .iter()
+        .map(|&(name, not_name)| {
+            let v = s(d, name, 7);
+            let not = s(d, not_name, 0) != 0;
+            (e.pred(v), not)
+        })
+        .collect();
+    // A minterm: the AND of the inputs at the values the combo names. A constant input that
+    // disagrees with its value makes the term false (skipped); one that agrees drops out.
+    let term = |e: &mut Emitter, combo: usize, g: &str| -> Result<Option<String>, String> {
+        let mut acc: Option<String> = None;
+        for (bit, (p, not)) in ins.iter().enumerate() {
+            let want = (combo >> bit) & 1 == 1;
+            match p {
+                None => {
+                    // The constant PT (true) or !PT (false).
+                    if *not == want {
+                        return Ok(None); // false term
+                    }
+                }
+                Some(pr) => {
+                    let inverted = *not != want;
+                    let v = if inverted {
+                        let t = e.temp(Ty::Pred);
+                        e.line(&format!("{g}not.pred {t}, {pr};"));
+                        t
+                    } else {
+                        pr.clone()
+                    };
+                    acc = Some(match acc {
+                        None => v,
+                        Some(a) => {
+                            let t = e.temp(Ty::Pred);
+                            e.line(&format!("{g}and.pred {t}, {a}, {v};"));
+                            t
+                        }
+                    });
+                }
+            }
+        }
+        Ok(acc)
+    };
+    let build = |e: &mut Emitter, table: u32, pd: String, g: &str| -> Result<(), String> {
+        let mut acc: Option<String> = None;
+        let mut any = false;
+        let mut all_false = false;
+        for combo in 0..8usize {
+            if table & (1 << combo) == 0 {
+                continue;
+            }
+            any = true;
+            match term(e, combo, g)? {
+                None => {}
+                Some(m) => {
+                    acc = Some(match acc {
+                        None => m,
+                        Some(a) => {
+                            let t = e.temp(Ty::Pred);
+                            e.line(&format!("{g}or.pred {t}, {a}, {m};"));
+                            t
+                        }
+                    });
+                }
+            }
+            // The constant-true term (all three constants agreeing): the table folds to true.
+            if combo == 7 && ins.iter().all(|(p, _)| p.is_none()) {
+                all_false = table != 0; // a constant input set cannot reach here; placeholder
+            }
+        }
+        let _ = all_false;
+        if !any {
+            return Err("a PLOP3 with an empty truth table".into());
+        }
+        match acc {
+            Some(t) => e.line(&format!("{g}mov.pred {pd}, {t};")),
+            None => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+        }
+        Ok(())
+    };
+    let pu = s(d, "Pu", 7);
+    if let Some(pd) = e.pred(pu) {
+        build(e, s(d, "uimm8", 0), pd, &g)?;
+    }
+    let pv = s(d, "Pv", 7);
+    if pv != 7
+        && let Some(pd) = e.pred(pv)
+    {
+        build(e, s(d, "vimm8", 0), pd, &g)?;
+    }
     Ok(())
 }
 
