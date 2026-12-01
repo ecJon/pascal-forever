@@ -241,9 +241,9 @@ impl<'a> Emitter<'a> {
     /// The .f32 register holding the bits of a general .b32 register.
     pub fn bits_to_f32(&mut self, src: &str, g: &str) -> String {
         let slot = self.bits_slot();
-        self.line(&format!("{g}st.local.b32 {slot}, {src};"));
+        self.line(&format!("{g}st.local.b32 {slot}[0], {src};"));
         let f = self.temp(Ty::F32);
-        self.line(&format!("{g}ld.local.f32 {f}, {slot};"));
+        self.line(&format!("{g}ld.local.f32 {f}, {slot}[0];"));
         f
     }
 

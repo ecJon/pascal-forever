@@ -500,3 +500,15 @@ mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模�
 4. **浮点 cvt 的源寄存器类型**:ptxas 严格匹配操作数类型且 b32/f32 不能寄存器直转——经无类型 local 槽位重解释(bits_to_f32)。
 
 **结果**:torch.ones/填充/拷贝基础 kernel 经层运行 ✓;sglang 生成推进到 RMSNorm.forward_native 的 `x.to(torch.float32)`——bf16→f32 cast kernel 走库加载路径(非 lazy),其重定向 PTX 在驱动内编译失败。**下一轮**:给 cuLibraryLoadData 的适配产物加 dump,离线复现 cast kernel 的 ptxas 错误,修 vf-ptx lowering;循环到出图。RMSNorm 等已可走原生 torch 路径(sgl_kernel 的 fatbin 仅 sm_100+,已按 capability 门回原生)。
+
+### 2026-12-01(续二):torch 逐 kernel 破障——errbar/cctl/LTMASK/membar.gl,mean 归约到 IMA
+
+对 torch fatbin 的 kernel 类,逐个以实证落地:
+- **errbar_ → reported trap**:错误屏障(无 sm_61 形)只在归约 kernel 的 abort 路径——trap 的语义本来就是响亮停,既定处理;此门一开,torch 的 mean/sum/归约全家从整 kernel 拒绝变为可提升。
+- **cctl → no-op**:缓存管理是提示类指令(同 ldg 丢 cache hint 的先例);提升后的数据流走普通 load/store 序列。
+- **SR 0x39 = SR_LTMASK → %lanemask_lt**(vf-tables/assembly.rs 为证;第一次猜 %smid 是错的——归约 kernel 的 IMA 即为猜错的直接后果,改为查表后仍 IMA,见下)。
+- **MEMBAR → membar.gl**:`fence` 要求 .target sm_70,Pascal 上非法(fence.sc 是 Volta 线的映射,在此卡死);经典 membar 全代系支持、scope 同。
+- **浮点 cvt 源类型**:cvt.rn.f64.f32 的源必须 .f32;目标是 .f64(该分支此前从未真机验证);经无类型 local 槽位重解释。
+- **KPARAM 尺寸平铺**等前四项见前节。
+
+**probe 推进**:contiguous ✓ → bf16→f32 cast ✓ → add ✓ → pow ✓ → **mean: 编译运行,非法内存访问**——归约 kernel(CUB 风格,shuffle+barrier+LTMASK)内部还有提升正确性错误,需要 lift-vs-SASS 逐指令比对(下一轮目标)。sglang 生成路径中 cumsum/rope 已 CPU 化,不受此影响。

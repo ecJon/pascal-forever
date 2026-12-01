@@ -297,6 +297,23 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
         e.line(&format!("{g}exit;"));
         return Ok(());
     }
+    if n.starts_with("cctl") {
+        // Cache management (invalidate/write-back): no sm_61 form. It is a
+        // hint-class instruction — the lifted kernel's data flow goes through
+        // the ordinary load/store sequence on this GPU, as with the cache hints
+        // of ldg, which the plain family drops.
+        return Ok(());
+    }
+    if n.starts_with("errbar") {
+        // ERRBAR raises the grid's error barrier: the abort path of the reduction
+        // kernels (there is no sm_61 form). The path is exactly the one that wants
+        // the kernel to stop loudly: a reported trap says it, per the multimem
+        // treatment, and every other path of the kernel runs as written.
+        let g = e.guard(d);
+        let v = e.reported_trap(&g, "the error barrier (ERRBAR, the abort path of a reduction)");
+        let _ = v;
+        return Ok(());
+    }
     if n.starts_with("bra_") {
         let g = e.guard(d);
         let Some(target) = e.target_of(d, pc)? else {
@@ -458,6 +475,7 @@ fn s2r(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         0x26 => "%ctaid.y".to_string(),
         0x27 => "%ctaid.z".to_string(),
         0x28 => "%ntid.x".to_string(),
+        0x39 => "%lanemask_lt".to_string(),
         0x51 => {
             // SR_CLOCKHI: the high word of the 64-bit clock.
             let q = e.temp(Ty::B64);
@@ -1945,10 +1963,13 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         19 => {
             // F64.F32: the f32 to f64 upconvert (the destination is the pair).
             let q = e.pair(s(d, "Rd", 255));
-            let r = e.temp(Ty::F32);
-            // The source register is a general .b32; the float cvt reads an .f32.
+            // The instruction produces an .f64: the destination temp is an .f64,
+            // assembled into the register pair; the source register is a general
+            // .b32 and crosses into .f32 through the reinterpretation slot.
+            let r = e.temp(Ty::F64);
             let fsrc = e.bits_to_f32(&e.src(s(d, "Rb", 255)), &g);
-            e.line(&format!("{g}cvt{rnd}{f}.f64.f32 {r}, {fsrc};"));
+            // The f32 to f64 upconvert is exact: PTX takes no rounding or ftz here.
+            e.line(&format!("{g}cvt.f64.f32 {r}, {fsrc};"));
             e.line(&format!("{g}mov.b64 {q}, {r};"));
             Ok(())
         }
@@ -2133,6 +2154,7 @@ fn sr_value(sr: u32) -> Result<&'static str, String> {
         0x26 => "%ctaid.y",
         0x27 => "%ctaid.z",
         0x28 => "%ntid.x",
+        0x39 => "%lanemask_lt",
         v => return Err(format!("the special register 0x{v:x}")),
     })
 }
@@ -3059,19 +3081,21 @@ fn fset(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// MEMBAR: the memory fence. PTX's `fence.sc.cta/gpu` (the semantics of the SASS MEMBAR's
-/// scope and sequence).
+/// MEMBAR: the memory fence. PTX's `membar.cta/gl` — the `fence` instruction
+/// requires .target sm_70 and does not exist on Pascal (found on the torch wheel's
+/// reduction kernels); the classic `membar` runs on every generation and carries the
+/// same scope.
 fn membar(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let sco = s(d, "sco", 0);
     let scope = match sco {
         0 => ".cta",
-        1 => ".gpu", // SM scope's effect on a single-SM GPU equals the GPU's; the PTX name is sc.gpu
-        2 => ".gpu",
-        3 => ".sc",
+        1 => ".gl",
+        2 => ".gl",
+        3 => ".gl",
         v => return Err(format!("a memory fence scope {v}")),
     };
-    e.line(&format!("{g}fence.sc{scope};"));
+    e.line(&format!("{g}membar{scope};"));
     Ok(())
 }
 
