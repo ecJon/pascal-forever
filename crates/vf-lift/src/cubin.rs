@@ -49,6 +49,10 @@ pub struct Kernel {
     pub const0: Vec<u8>,
     /// The size in bytes of the static shared memory of this kernel.
     pub shared_size: u32,
+    /// The register count of the entry symbol (EIATTR_REGCOUNT): emitted as the entry's
+    /// `.maxnreg` cap, so the driver's compiler keeps the register budget the source kernel
+    /// launched with. 0 when the ELF records no count (no cap).
+    pub regcount: u32,
     /// The jump tables of the section's branches through a register (`BRX`), from `.nv.info`'s
     /// records of attribute 0x34: (the branch's byte offset, the byte offsets it may lead to).
     pub tables: Vec<(u32, Vec<u32>)>,
@@ -93,6 +97,8 @@ pub struct Globals {
 }
 
 pub struct Module {
+    /// Target SM architecture of the cubin (`75` for Turing, `80` for Ampere).
+    pub sm: u32,
     pub kernels: Vec<Kernel>,
     pub globals: Globals,
 }
@@ -286,6 +292,13 @@ fn funcs_of(symbols: &[Symbol], section: usize) -> Vec<FuncSym> {
 
 impl Module {
     pub fn parse(data: &[u8]) -> Result<Module, String> {
+        if data.len() < 0x34 {
+            return Err("the cubin header is cut short".into());
+        }
+        let sm = if data[8] >= 8 { data[0x31] } else { data[0x30] } as u32;
+        if !matches!(sm, 75 | 80) {
+            return Err(format!("unsupported cubin target sm_{sm} (only sm_75 and sm_80 lift)"));
+        }
         let e = Elf::parse(data)?;
         let symbols = e.symbols()?;
 
@@ -327,9 +340,11 @@ impl Module {
             }
         }
 
-        // The frame sizes of the module's functions, from .nv.info's EIATTR_FRAME_SIZE records
-        // (attr 0x11: the function's symbol index, then the size in bytes).
+        // The frame sizes and the register counts of the module's functions, from .nv.info's
+        // EIATTR_FRAME_SIZE records (attr 0x11: the function's symbol index, then the size in
+        // bytes) and EIATTR_REGCOUNT records (attr 0x2f: the symbol index, then the count).
         let mut frame_sizes: Vec<(usize, u32)> = Vec::new();
+        let mut regcounts: Vec<(usize, u32)> = Vec::new();
         for s in e.sections.iter() {
             if s.name != ".nv.info" || s.stype != 1879048192 {
                 continue;
@@ -339,11 +354,15 @@ impl Module {
                 let fmt = s.data[pos];
                 let attr = s.data[pos + 1];
                 let len = u16_at(&s.data, pos + 2).unwrap_or(0) as usize;
-                if fmt == 4 && attr == 0x11 && len == 8 {
+                if fmt == 4 && len == 8 {
                     let body = &s.data[pos + 4..pos + 12];
                     let symidx = u32_at(body, 0).unwrap_or(0) as usize;
                     let size = u32_at(body, 4).unwrap_or(0);
-                    frame_sizes.push((symidx, size));
+                    if attr == 0x11 {
+                        frame_sizes.push((symidx, size));
+                    } else if attr == 0x2f {
+                        regcounts.push((symidx, size));
+                    }
                 }
                 pos += 4 + len;
             }
@@ -383,11 +402,12 @@ impl Module {
                 .section(&format!(".nv.constant0.{name}"))
                 .map(|i| e.sections[i].data.clone())
                 .unwrap_or_default();
-            // The frame sizes of the section's functions, from .nv.info's EIATTR_FRAME_SIZE
-            // records (attr 0x11: the function's symbol index, then the size in bytes). The
-            // kernel's own is its entry symbol's record; its call-copied functions keep
-            // whatever the record names for them.
-            let local_size = frame_sizes
+            // The frame the local window must cover, from .nv.info's EIATTR_FRAME_SIZE records
+            // (attr 0x11: the function's symbol index, then the size in bytes): the kernel's
+            // own (its entry symbol's record), plus the frames of its call-copied functions,
+            // whose prologues shift the frame pointer down inside the window — the sum bounds
+            // the deepest call path.
+            let kernel_frame = frame_sizes
                 .iter()
                 .filter(|(sym, _)| {
                     symbols
@@ -395,6 +415,31 @@ impl Module {
                         .is_some_and(|sym| sym.shndx as usize == si && sym.value == 0)
                 })
                 .map(|(_, size)| *size)
+                .max()
+                .unwrap_or(0);
+            let mut local_size = kernel_frame;
+            for (sym, size) in &frame_sizes {
+                if *size > 0
+                    && symbols
+                        .get(*sym)
+                        .is_some_and(|sym| sym.shndx as usize == si && sym.value != 0)
+                {
+                    local_size = local_size
+                        .checked_add(*size)
+                        .ok_or_else(|| format!("{}: its functions' frame sizes sum past 4 GiB", section.name))?;
+                }
+            }
+            // The register count of the kernel's entry symbol (attr 0x2f): the cap the lifted
+            // PTX carries so the driver's compiler keeps the launch contract of the source GPU
+            // (a block size the kernel launched with there stays launchable here).
+            let regcount = regcounts
+                .iter()
+                .filter(|(sym, _)| {
+                    symbols
+                        .get(*sym)
+                        .is_some_and(|sym| sym.shndx as usize == si && sym.value == 0)
+                })
+                .map(|(_, count)| *count)
                 .max()
                 .unwrap_or(0);
             let shared_size = e
@@ -413,11 +458,12 @@ impl Module {
                 const3,
                 local_size,
                 shared_size,
+                regcount,
                 tables,
             });
         }
         // A module with no kernels (helper-only text, constants) lifts to an empty PTX module:
         // there is nothing in it the program can look up.
-        Ok(Module { kernels, globals })
+        Ok(Module { sm, kernels, globals })
     }
 }

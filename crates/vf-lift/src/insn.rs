@@ -233,6 +233,12 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     if n.starts_with("shf") {
         return shf(e, d, false);
     }
+    if n.starts_with("usgxt") {
+        return sgxt(e, d, true);
+    }
+    if n.starts_with("sgxt") {
+        return sgxt(e, d, false);
+    }
     if n.starts_with("lop3") {
         return lop3(e, d);
     }
@@ -358,6 +364,9 @@ pub fn emit(e: &mut Emitter, pc: u64, d: &Decoded) -> Result<(), String> {
     }
     if n.starts_with("hmul2") {
         return hmul2(e, d);
+    }
+    if n.starts_with("hfma2") {
+        return hfma2(e, d);
     }
     if n.starts_with("exit") {
         let Some(g) = e.cf_guard(d) else {
@@ -1528,12 +1537,23 @@ fn fsetp(e: &mut Emitter, d: &Decoded, dbl: bool) -> Result<(), String> {
         width,
         &g,
     )?;
+    if has(d, "Sb_offset") || has(d, "Sc_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
     let b = if has(d, "Rb") {
         // The register form of FSETP (fsetp__RRR_RRR).
         e.fsrc(
             s(d, "Rb", 255),
             s(d, "Rb@absolute", 0) != 0,
             s(d, "Rb@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
             width,
             &g,
         )?
@@ -1546,7 +1566,24 @@ fn fsetp(e: &mut Emitter, d: &Decoded, dbl: bool) -> Result<(), String> {
             width,
             &g,
         )?
-    } else if width == 32 {
+    } else if has(d, "URc") {
+        e.ufsrc(
+            s(d, "URc", 63),
+            s(d, "URc@absolute", 0) != 0,
+            s(d, "URc@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let bank = s(d, "Sb_bank", 0);
+        let off = s(d, "Sb_addr", 0) * 4;
+        let raw = if width == 64 {
+            e.bank64(&g, bank, off)?
+        } else {
+            e.bank32(&g, bank, off)?
+        };
+        e.fsrc_of(&raw, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)?
+    } else if has(d, "Sb") && width == 32 {
         let bits = s(d, "Sb", 0);
         let bits = if s(d, "Sb@negate", 0) != 0 {
             bits ^ 0x8000_0000
@@ -1554,7 +1591,7 @@ fn fsetp(e: &mut Emitter, d: &Decoded, dbl: bool) -> Result<(), String> {
             bits
         };
         hexf32(bits)
-    } else if has(d, "Sc") {
+    } else if has(d, "Sc") && width == 64 {
         let bits = s(d, "Sc", 0);
         let bits = if s(d, "Sc@negate", 0) != 0 {
             bits ^ 0x8000_0000
@@ -1562,8 +1599,6 @@ fn fsetp(e: &mut Emitter, d: &Decoded, dbl: bool) -> Result<(), String> {
             bits
         };
         hexf64(bits)
-    } else if has(d, "Sb_bank") {
-        e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
     } else {
         return Err(format!("the float comparison {} is not lifted", d.name));
     };
@@ -1626,6 +1661,24 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         |e: &mut Emitter, d: &Decoded| -> Result<String, String> { e.fsrc(s(d, "Rb", 255), rb_abs, rb_neg, width, &g) };
     let rc =
         |e: &mut Emitter, d: &Decoded| -> Result<String, String> { e.fsrc(s(d, "Rc", 255), rc_abs, rc_neg, width, &g) };
+    let urb = |e: &mut Emitter, d: &Decoded| -> Result<String, String> {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            width,
+            &g,
+        )
+    };
+    let urc = |e: &mut Emitter, d: &Decoded| -> Result<String, String> {
+        e.ufsrc(
+            s(d, "URc", 63),
+            s(d, "URc@absolute", 0) != 0,
+            s(d, "URc@negate", 0) != 0,
+            width,
+            &g,
+        )
+    };
     let ins = match (width, shape) {
         // FFMA shapes.
         (32, "RCR_RCR") if name.starts_with("ffma") => {
@@ -1640,6 +1693,16 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
                 let t = e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?;
                 e.fsrc_of(&t, s(d, "Sc@absolute", 0) != 0, s(d, "Sc@negate", 0) != 0, width, &g)?
             };
+            format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
+        }
+        (32, "RUR_RUR") if name.starts_with("ffma") => {
+            let b = urb(e, d)?;
+            let c = rc(e, d)?;
+            format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
+        }
+        (32, "RRU_RRU") if name.starts_with("ffma") => {
+            let b = rb(e, d)?;
+            let c = urc(e, d)?;
             format!("fma{rnd}{f}{sat}.f32 {{r}}, {a}, {b}, {c};")
         }
         (32, "RIR_RIR") => {
@@ -1662,6 +1725,10 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let c = rc(e, d)?;
             format!("add{rnd}{f}{sat}.f32 {{r}}, {a}, {c};")
         }
+        (32, "RRU_RU") if name.starts_with("fadd") => {
+            let c = urc(e, d)?;
+            format!("add{rnd}{f}{sat}.f32 {{r}}, {a}, {c};")
+        }
         (32, "RRI_RI") => {
             let c = imm32(d, "Sc");
             format!("add{rnd}{f}{sat}.f32 {{r}}, {a}, {c};")
@@ -1669,6 +1736,10 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         // FMUL shapes.
         (32, "RRR_RR") => {
             let b = rb(e, d)?;
+            format!("mul{rnd}{f}{sat}.f32 {{r}}, {a}, {b};")
+        }
+        (32, "RUR_RU") if name.starts_with("fmul") => {
+            let b = urb(e, d)?;
             format!("mul{rnd}{f}{sat}.f32 {{r}}, {a}, {b};")
         }
         (32, "RIR_RI") => {
@@ -1687,6 +1758,16 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         (64, "RRR_RRR") if name.starts_with("dfma") => {
             let b = rb(e, d)?;
             let c = rc(e, d)?;
+            format!("fma{rnd}{f}{sat}.f64 {{r}}, {a}, {b}, {c};")
+        }
+        (64, "RUR_RUR") if name.starts_with("dfma") => {
+            let b = urb(e, d)?;
+            let c = rc(e, d)?;
+            format!("fma{rnd}{f}{sat}.f64 {{r}}, {a}, {b}, {c};")
+        }
+        (64, "RRU_RRU") if name.starts_with("dfma") => {
+            let b = rb(e, d)?;
+            let c = urc(e, d)?;
             format!("fma{rnd}{f}{sat}.f64 {{r}}, {a}, {b}, {c};")
         }
         (64, "RRsI_RRI") => {
@@ -1712,6 +1793,10 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
             let c = rc(e, d)?;
             format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
         }
+        (64, "RRU_RU") if name.starts_with("dadd") => {
+            let c = urc(e, d)?;
+            format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
+        }
         (64, "RRsI_RI") if name.starts_with("dadd") => {
             let c = imm64(d, "Sc");
             format!("add{rnd}{f}{sat}.f64 {{r}}, {a}, {c};")
@@ -1730,6 +1815,10 @@ fn f_arith(e: &mut Emitter, d: &Decoded, width: u32) -> Result<(), String> {
         }
         (64, "RCR_RC") => {
             let b = bank_f(e, d)?;
+            format!("mul{rnd}{f}{sat}.f64 {{r}}, {a}, {b};")
+        }
+        (64, "RUR_RU") if name.starts_with("dmul") => {
+            let b = urb(e, d)?;
             format!("mul{rnd}{f}{sat}.f64 {{r}}, {a}, {b};")
         }
         (64, "RRR_RR") => {
@@ -2093,12 +2182,15 @@ fn red(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 /// forms, `rcp.approx.ftz.f64` as the single `MUFU.RCP64H` the source has (checked with the 12.9
 /// ptxas).
 fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    if d.name.starts_with("mufu_fp16") {
+        return Err(format!("the half-precision MUFU {} is not lifted", d.name));
+    }
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
     let g = e.guard(d);
     let op = s(d, "mufuop", 0);
     let rd = s(d, "Rd", 255);
-    let rb = s(d, "Rb", 255);
-    let abs = s(d, "Rb@absolute", 0) != 0;
-    let neg = s(d, "Rb@negate", 0) != 0;
     if op == 6 || op == 7 {
         // MUFU.RCP64H / MUFU.RSQ64H: the double reciprocal / reciprocal-sqrt estimates, which
         // are `rcp.approx.ftz.f64` and `rsqrt.approx.f64` — the seeds of the Newton corrections
@@ -2108,14 +2200,32 @@ fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         // 1.1412e-8 for d = 8.76e7 only in that reading, with the caller's `IADD3 R6, R5,
         // 0x300402` overwriting the result pair's low word as the Newton correction (Rd = 7
         // odd, Rb = 5 odd; the pairs are even-aligned).
-        if rb == 0 || rb % 2 != 1 || rd % 2 != 1 {
-            return Err(format!(
-                "an RCP64H/RSQ64H whose pair is not even-aligned (Rb {rb}, Rd {rd})"
-            ));
+        if rd % 2 != 1 {
+            return Err(format!("an RCP64H/RSQ64H whose Rd pair is not even-aligned (Rd {rd})"));
         }
-        let q = e.temp(Ty::B64);
-        e.line(&format!("{g}mov.b64 {q}, {{%r{}, %r{rb}}};", rb - 1));
-        let q = e.fsrc_of(&q, abs, neg, 64, &g)?;
+        let q = if has(d, "Rb") {
+            let rb = s(d, "Rb", 255);
+            if rb == 0 || rb % 2 != 1 {
+                return Err(format!(
+                    "an RCP64H/RSQ64H whose pair is not even-aligned (Rb {rb}, Rd {rd})"
+                ));
+            }
+            let q = e.temp(Ty::B64);
+            e.line(&format!("{g}mov.b64 {q}, {{%r{}, %r{rb}}};", rb - 1));
+            e.fsrc_of(&q, s(d, "Rb@absolute", 0) != 0, s(d, "Rb@negate", 0) != 0, 64, &g)?
+        } else if has(d, "URb") {
+            let urb = s(d, "URb", 63);
+            if urb == 0 || urb % 2 != 1 {
+                return Err(format!(
+                    "an RCP64H/RSQ64H whose pair is not even-aligned (URb {urb}, Rd {rd})"
+                ));
+            }
+            let q = e.temp(Ty::B64);
+            e.line(&format!("{g}mov.b64 {q}, {{%ur{}, %ur{urb}}};", urb - 1));
+            e.fsrc_of(&q, s(d, "URb@absolute", 0) != 0, s(d, "URb@negate", 0) != 0, 64, &g)?
+        } else {
+            return Err(format!("a 64-bit MUFU operand form in {}", d.name));
+        };
         let r = e.temp(Ty::F64);
         if op == 6 {
             e.line(&format!("{g}rcp.approx.ftz.f64 {r}, {q};"));
@@ -2127,7 +2237,30 @@ fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         }
         return Ok(());
     }
-    let src = e.fsrc(rb, abs, neg, 32, &g)?;
+    let src = if has(d, "Rb") {
+        e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+    } else if has(d, "Sb") {
+        hexf32(s(d, "Sb", 0))
+    } else {
+        return Err(format!("a MUFU source operand in {}", d.name));
+    };
     let f = e.temp(Ty::F32);
     let op = match op {
         0 => "cos.approx.f32",
@@ -2304,7 +2437,8 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         }
         v
     };
-    if d.name.contains("Rd64") || s(d, "dstfmt", 0) == 3 {
+    let dstfmt = s(d, "dstfmt", 2);
+    if d.name.contains("Rd64") || dstfmt == 3 {
         let r = e.temp(Ty::F64);
         e.line(&format!("{g}cvt{rnd}.f64.{src} {r}, {src_val};"));
         e.put_float(s(d, "Rd", 255), &r, 64, &g);
@@ -2313,9 +2447,45 @@ fn i2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
-    let r = e.temp(Ty::F32);
-    e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {src_val};"));
-    e.line(&format!("{g}mov.b32 {dst}, {r};"));
+    match dstfmt {
+        1 => {
+            // I2F.F16: convert integer to fp16 in the low 16 bits of Rd (high 16 bits zeroed).
+            // Widen sub-32-bit integer sources into a .b32 temp because PTX `cvt.f16.{u,s}16`
+            // expects a .b16 operand and `cvt.f16.{u,s}8` does not exist.
+            let (cvtsrc, cvtval) = match srcfmt {
+                0 => {
+                    let t = e.temp(Ty::B32);
+                    e.line(&format!("{g}and.b32 {t}, {src_val}, 0xff;"));
+                    ("u32", t)
+                }
+                1 => {
+                    let t = e.temp(Ty::B32);
+                    e.line(&format!("{g}bfe.s32 {t}, {src_val}, 0, 8;"));
+                    ("s32", t)
+                }
+                2 => {
+                    let t = e.temp(Ty::B32);
+                    e.line(&format!("{g}and.b32 {t}, {src_val}, 0xffff;"));
+                    ("u32", t)
+                }
+                3 => {
+                    let t = e.temp(Ty::B32);
+                    e.line(&format!("{g}bfe.s32 {t}, {src_val}, 0, 16;"));
+                    ("s32", t)
+                }
+                _ => (src, src_val),
+            };
+            let h = e.temp(Ty::B16);
+            e.line(&format!("{g}cvt{rnd}.f16.{cvtsrc} {h}, {cvtval};"));
+            e.line(&format!("{g}cvt.u32.u16 {dst}, {h};"));
+        }
+        2 => {
+            let r = e.temp(Ty::F32);
+            e.line(&format!("{g}cvt{rnd}.f32.{src} {r}, {src_val};"));
+            e.line(&format!("{g}mov.b32 {dst}, {r};"));
+        }
+        v => return Err(format!("an I2F destination format {v}")),
+    }
     Ok(())
 }
 
@@ -2999,57 +3169,175 @@ fn prmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// HADD2: the half2 add, in the F16_V2 output and the F32-widened forms, as HMUL2.
+/// Prepare a packed f16x2 operand in a `.b32` register with lane swizzle (`iswz`: 0 = H0_H1,
+/// 2 = H0_H0, 3 = H1_H1; 1 = F32 refuses) and IEEE-754 `abs`/`neg` applied to both 16-bit lanes.
+/// Always returns a register name (constants are moved into a temp) so PTX `*.f16x2` accepts it.
+pub(crate) fn hsrc2(e: &mut Emitter, raw: &str, iswz: u32, abs: bool, neg: bool, g: &str) -> Result<String, String> {
+    if raw == "0" {
+        let t = e.temp(Ty::B32);
+        let imm = if neg { "0x80008000" } else { "0" };
+        e.line(&format!("{g}mov.b32 {t}, {imm};"));
+        return Ok(t);
+    }
+    let mut v = match iswz {
+        0 => raw.to_string(),
+        2 => {
+            let t = e.temp(Ty::B32);
+            e.line(&format!("{g}prmt.b32 {t}, {raw}, 0, 0x1010;"));
+            t
+        }
+        3 => {
+            let t = e.temp(Ty::B32);
+            e.line(&format!("{g}prmt.b32 {t}, {raw}, 0, 0x3232;"));
+            t
+        }
+        v => return Err(format!("a half2 lane swizzle {v}")),
+    };
+    if abs && neg {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}or.b32 {t}, {v}, 0x80008000;"));
+        v = t;
+    } else if abs {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}and.b32 {t}, {v}, 0x7fff7fff;"));
+        v = t;
+    } else if neg {
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}xor.b32 {t}, {v}, 0x80008000;"));
+        v = t;
+    }
+    Ok(v)
+}
+
+/// The operand names an f16x2 source may take: the register, the uniform register, the constant
+/// bank (whose fields are prefixed), and the packed-halves immediate.
+struct HOps {
+    reg: &'static str,
+    ureg: &'static str,
+    bank: &'static str,
+    imm_lo: &'static str,
+    imm_hi: &'static str,
+    /// The swizzle fields, most specific first (a class may name one of several aliases).
+    swz: &'static [&'static str],
+}
+
+const RA2: HOps = HOps {
+    reg: "Ra",
+    ureg: "URa",
+    bank: "Sa",
+    imm_lo: "Sa",
+    imm_hi: "Sa1",
+    swz: &["iswzA"],
+};
+const RB2: HOps = HOps {
+    reg: "Rb",
+    ureg: "URb",
+    bank: "Sb",
+    imm_lo: "Sb",
+    imm_hi: "Sb1",
+    swz: &["iswzB"],
+};
+const RB2_AS_C: HOps = HOps {
+    reg: "Rb",
+    ureg: "URb",
+    bank: "Sb",
+    imm_lo: "Sb",
+    imm_hi: "Sb1",
+    swz: &["iswzB", "iswzC_as_B"],
+};
+const RC2: HOps = HOps {
+    reg: "Rc",
+    ureg: "URc",
+    bank: "Sc",
+    imm_lo: "Sc",
+    imm_hi: "Sc1",
+    swz: &["iswzC", "iswzB_as_C"],
+};
+const RC2_AS_B: HOps = HOps {
+    reg: "Rc",
+    ureg: "URc",
+    bank: "Sc",
+    imm_lo: "Sc",
+    imm_hi: "Sc1",
+    swz: &["iswzB_as_C", "iswzB"],
+};
+
+/// Read an f16x2 operand from a register, uniform register, constant bank, or packed half2 immediate.
+fn h_op(e: &mut Emitter, d: &Decoded, ops: &HOps, g: &str) -> Result<String, String> {
+    let reg_name = ops.reg;
+    let ureg_name = ops.ureg;
+    let bank_prefix = ops.bank;
+    if has(d, &format!("{bank_prefix}_offset")) {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let swz = ops.swz.iter().find(|&&k| has(d, k)).map_or(0, |&k| s(d, k, 0));
+    if has(d, reg_name) {
+        let raw = e.src(s(d, reg_name, 255));
+        let abs = s(d, &format!("{reg_name}@absolute"), 0) != 0;
+        let neg = s(d, &format!("{reg_name}@negate"), 0) != 0;
+        hsrc2(e, &raw, swz, abs, neg, g)
+    } else if has(d, ureg_name) {
+        let raw = e.usrc(s(d, ureg_name, 63));
+        let abs = s(d, &format!("{ureg_name}@absolute"), 0) != 0;
+        let neg = s(d, &format!("{ureg_name}@negate"), 0) != 0;
+        hsrc2(e, &raw, swz, abs, neg, g)
+    } else if has(d, &format!("{bank_prefix}_bank")) {
+        let raw = e.bank32(
+            g,
+            s(d, &format!("{bank_prefix}_bank"), 0),
+            s(d, &format!("{bank_prefix}_addr"), 0) * 4,
+        )?;
+        let abs = s(d, &format!("{bank_prefix}@absolute"), 0) != 0;
+        let neg = s(d, &format!("{bank_prefix}@negate"), 0) != 0;
+        hsrc2(e, &raw, swz, abs, neg, g)
+    } else if has(d, ops.imm_lo) {
+        let lo = s(d, ops.imm_lo, 0) & 0xffff;
+        let hi = s(d, ops.imm_hi, lo) & 0xffff;
+        let packed = (hi << 16) | lo;
+        let t = e.temp(Ty::B32);
+        e.line(&format!("{g}mov.b32 {t}, 0x{packed:08x};"));
+        Ok(t)
+    } else {
+        Err(format!("a half2 source operand ({reg_name}) in {}", d.name))
+    }
+}
+
+/// Widen the low f16 lane of a `.b32` register into an `.f32` temporary.
+fn h_lo_to_f32(e: &mut Emitter, src: &str, g: &str) -> String {
+    let half = e.temp(Ty::B16);
+    let f = e.temp(Ty::F32);
+    e.line(&format!("{g}cvt.u16.u32 {half}, {src};"));
+    e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
+    f
+}
+
+/// HADD2: the half2 add, in both F16_V2 and F32-widened output forms, with lane swizzles and
+/// source abs/neg modifiers.
 fn hadd2(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
-    let ofmt = s(d, "ofmt", 0);
-    let ra = s(d, "Ra", 255);
-    let rc = s(d, "Rc", 255);
-    if ofmt == 0 {
-        if s(d, "ftz", 0) != 0 {
-            return Err("a half2 add with flush-to-zero".into());
-        }
-        let sat = if s(d, "sat", 0) != 0 { ".sat" } else { "" };
-        e.line(&format!("{g}add.rn.f16x2{sat} {dst}, {}, {};", e.src(ra), e.src(rc)));
-        return Ok(());
+    if s(d, "ftz", 0) != 0 {
+        return Err("a half2 add with flush-to-zero".into());
     }
-    // F32: the selected halves, widened, added in f32 (the corpus uses H0_H0 on both sides).
-    let lane_a = s(d, "iswzA", 0);
-    let lane_b = s(d, "iswzB_as_C", s(d, "iswzB", 0));
-    let widen = |e: &mut Emitter, r: u32, lane: u32| -> Result<String, String> {
-        let f = e.temp(Ty::F32);
-        match lane {
-            0 => {
-                let half = e.temp(Ty::B16);
-                e.line(&format!("{g}cvt.u16.u32 {half}, {};", e.src(r)));
-                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
-            }
-            2 => {
-                // H0_H0: the low half.
-                let half = e.temp(Ty::B16);
-                e.line(&format!("{g}cvt.u16.u32 {half}, {};", e.src(r)));
-                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
-            }
-            3 => {
-                // H1_H1: the high half.
-                let hi = e.temp(Ty::B32);
-                let half = e.temp(Ty::B16);
-                e.line(&format!("{g}shr.b32 {hi}, {}, 16;", e.src(r)));
-                e.line(&format!("{g}cvt.u16.u32 {half}, {hi};"));
-                e.line(&format!("{g}cvt.f32.f16 {f}, {half};"));
-            }
-            _ => return Err(format!("an HADD2.F32 with the lane {lane}")),
+    let ofmt = s(d, "ofmt", 0);
+    let sat = if s(d, "sat", 0) != 0 { ".sat" } else { "" };
+    let a = h_op(e, d, &RA2, &g)?;
+    let c = h_op(e, d, &RC2_AS_B, &g)?;
+    match ofmt {
+        0 => {
+            e.line(&format!("{g}add.rn.f16x2{sat} {dst}, {a}, {c};"));
         }
-        Ok(f)
-    };
-    let fa = widen(e, ra, lane_a)?;
-    let fb = widen(e, rc, lane_b)?;
-    let f = e.temp(Ty::F32);
-    e.line(&format!("{g}add.rn.f32 {f}, {fa}, {fb};"));
-    e.line(&format!("{g}mov.b32 {dst}, {f};"));
+        1 => {
+            let fa = h_lo_to_f32(e, &a, &g);
+            let fc = h_lo_to_f32(e, &c, &g);
+            let f = e.temp(Ty::F32);
+            e.line(&format!("{g}add.rn{sat}.f32 {f}, {fa}, {fc};"));
+            e.line(&format!("{g}mov.b32 {dst}, {f};"));
+        }
+        v => return Err(format!("an HADD2 output format {v}")),
+    }
     Ok(())
 }
 
@@ -3453,7 +3741,29 @@ fn fmnmx(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         32,
         &g,
     )?;
-    let b = if has(d, "Sb") {
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let b = if has(d, "Rb") {
+        e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+    } else if has(d, "Sb") {
         let bits = s(d, "Sb", 0);
         let bits = if s(d, "Sb@negate", 0) != 0 {
             bits ^ 0x8000_0000
@@ -3462,7 +3772,7 @@ fn fmnmx(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         };
         hexf32(bits)
     } else {
-        e.fsrc(s(d, "Rb", 255), false, s(d, "Rb@negate", 0) != 0, 32, &g)?
+        return Err(format!("a float source operand in {}", d.name));
     };
     let (mn, mx) = (e.temp(Ty::F32), e.temp(Ty::F32));
     e.line(&format!("{g}min.f32{f} {mn}, {a}, {b};"));
@@ -3649,19 +3959,44 @@ fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// STL/LDL: the thread's local memory (register spills). The base register holds the local
-/// window base — the stack pointer, which the lift reads as zero (c[0x0][0x28]) — so every
-/// access is `[depot + offset]`, the depot declared from the kernel's EIATTR_FRAME_SIZE. The
-/// base register's value is not read: the only base the corpus computes is the window base
-/// itself (spill slots at fixed positive offsets from it).
+/// STL/LDL: the thread's local memory (register spills and addressable frame slots). The ABI:
+/// `c[0x0][0x28]` is the top of the thread's local stack, the prologue computes the frame
+/// pointer `R1 = c[0x0][0x28] - frame_size` (the `IADD3 R1, R1, -0x20` of the G1 corpus), and
+/// an access `[Rn + imm]` names the byte `V = Rn + imm` of that stack: the frame counts from
+/// the frame pointer down, which puts the kernel's frame — and, when a call-copied function
+/// subtracts its own frame size from R1, its frame below — in
+/// `[c[0x0][0x28] - frame, c[0x0][0x28])`. The lift reads `c[0x0][0x28]` as zero, so a lifted
+/// register holds `V - c[0x0][0x28]`, and the offset in the declared window (`lwin_k{i}`, its
+/// size covering the kernel's frame and the frames of its call-copied functions) is
+/// `V + local_size`, wrapped at 32 bits. The sum rides in the one `add.u32` (the wrap is the
+/// arithmetic: `0xFFFFFFE0 + 0x38` is `0x18`), then the byte offset is the address. Static
+/// spills (`[R1+0x18]`) and the dynamic indexing of the trig slow path (`IMAD R14, R0, 0x4,
+/// R1`, then `LDL [R14+-0x4]` with its negative immediate) take the one rule. A uniform
+/// register as the base is a different beast and refuses; so does a local access in a kernel
+/// whose declared frame is 0 (the depot the access names would not exist).
 fn local(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
+    if d.name.contains("uniform") {
+        return Err("a uniform-addressed local access".into());
+    }
     let g = e.guard(d);
     let (ty, size) = mem_type(s(d, "sz", 4))?;
     let off = ra_offset(d);
-    if off < 0 {
-        return Err(format!("a local access at the negative offset {off}"));
+    let ra = s(d, "Ra", 255);
+    let frame = i64::from(e.kernel.local_size);
+    if frame == 0 {
+        return Err("a local access in a kernel whose frame is 0".into());
     }
-    let aop = format!("[{}+{off}]", e.local_depot());
+    let disp = (off + frame) as u32;
+    let base = e.local_base();
+    let addr = e.temp(Ty::B32);
+    if ra >= 255 {
+        e.line(&format!("add.u32 {addr}, {base}, 0x{disp:x};"));
+    } else {
+        let slot = e.temp(Ty::B32);
+        e.line(&format!("add.u32 {slot}, {}, 0x{disp:x};", e.src(ra)));
+        e.line(&format!("add.u32 {addr}, {base}, {slot};"));
+    }
+    let aop = format!("[{addr}]");
     if load {
         let rd = s(d, "Rd", 255);
         match size {
@@ -3803,7 +4138,29 @@ fn fset(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         32,
         &g,
     )?;
-    let b = if has(d, "Sb") {
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let b = if has(d, "Rb") {
+        e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+    } else if has(d, "Sb") {
         let bits = s(d, "Sb", 0);
         let bits = if s(d, "Sb@negate", 0) != 0 {
             bits ^ 0x8000_0000
@@ -3812,7 +4169,7 @@ fn fset(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         };
         hexf32(bits)
     } else {
-        e.fsrc(s(d, "Rb", 255), false, s(d, "Rb@negate", 0) != 0, 32, &g)?
+        return Err(format!("a float source operand in {}", d.name));
     };
     let t = e.temp(Ty::Pred);
     e.line(&format!("{g}setp{cmp}{f}.f32 {t}, {a}, {b};"));
@@ -3981,33 +4338,114 @@ fn ld_generic(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     Ok(())
 }
 
-/// HMUL2 with the F32 output and H0_H0 lanes: the product of the low halves widened to f32, which
-/// is what the native sm_61 build of half_dot does too (`HMUL2.F32 R8, R2.H0_H0, R4.H0_H0` feeding
-/// `FADD R8, R8, ...`). The f16 multiply rounds once, as `__hmul` must.
+/// HMUL2: half2 multiply in both F16_V2 (`ofmt=0`) and F32-widened (`ofmt=1`) forms, with lane
+/// swizzles and abs/neg modifiers. The f16 multiply rounds once, as `__hmul` must.
 fn hmul2(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let g = e.guard(d);
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
+    if s(d, "fmz", 0) != 0 {
+        return Err("an HMUL2 with flush-to-zero".into());
+    }
     let ofmt = s(d, "ofmt", 0);
-    let a = s(d, "iswzA", 0);
-    let b = s(d, "iswzB", 0);
-    if ofmt != 1 || a != 2 || b != 2 {
-        return Err(format!("an HMUL2 with ofmt {ofmt} and lanes {a}/{b}"));
+    let sat = if s(d, "sat", 0) != 0 { ".sat" } else { "" };
+    let a = h_op(e, d, &RA2, &g)?;
+    let b = h_op(e, d, &RB2, &g)?;
+    match ofmt {
+        0 => {
+            e.line(&format!("{g}mul.rn.f16x2{sat} {dst}, {a}, {b};"));
+        }
+        1 => {
+            let prod = e.temp(Ty::B32);
+            e.line(&format!("{g}mul.rn.f16x2{sat} {prod}, {a}, {b};"));
+            let f = h_lo_to_f32(e, &prod, &g);
+            e.line(&format!("{g}mov.b32 {dst}, {f};"));
+        }
+        v => return Err(format!("an HMUL2 output format {v}")),
     }
-    if s(d, "sat", 0) != 0 || s(d, "fmz", 0) != 0 {
-        return Err("an HMUL2 with saturation or flush-to-zero".into());
+    Ok(())
+}
+
+/// HFMA2: half2 fused multiply-add in both F16_V2 (`ofmt=0`) and F32-widened (`ofmt=1`) forms,
+/// with lane swizzles and source abs/neg modifiers.
+fn hfma2(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    let g = e.guard(d);
+    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
+        return Ok(());
+    };
+    if s(d, "fmz", 0) != 0 {
+        return Err("an HFMA2 with flush-to-zero".into());
     }
-    let prod = e.temp(Ty::B32);
-    e.line(&format!(
-        "{g}mul.rn.f16x2 {prod}, {}, {};",
-        e.src(s(d, "Ra", 255)),
-        e.src(s(d, "Rb", 255))
-    ));
-    let lo = e.temp(Ty::B16);
-    e.line(&format!("{g}cvt.u16.u32 {lo}, {prod};"));
-    let f = e.temp(Ty::F32);
-    e.line(&format!("{g}cvt.f32.f16 {f}, {lo};"));
-    e.line(&format!("{g}mov.b32 {dst}, {f};"));
+    let ofmt = s(d, "ofmt", 0);
+    let sat = if s(d, "sat", 0) != 0 { ".sat" } else { "" };
+    let a = h_op(e, d, &RA2, &g)?;
+    let b = h_op(e, d, &RB2_AS_C, &g)?;
+    let c = h_op(e, d, &RC2, &g)?;
+    match ofmt {
+        0 => {
+            e.line(&format!("{g}fma.rn.f16x2{sat} {dst}, {a}, {b}, {c};"));
+        }
+        1 => {
+            let prod = e.temp(Ty::B32);
+            e.line(&format!("{g}fma.rn.f16x2{sat} {prod}, {a}, {b}, {c};"));
+            let f = h_lo_to_f32(e, &prod, &g);
+            e.line(&format!("{g}mov.b32 {dst}, {f};"));
+        }
+        v => return Err(format!("an HFMA2 output format {v}")),
+    }
+    Ok(())
+}
+
+/// SGXT/USGXT: sign-extend (`fmt=1`, default) or zero-extend (`fmt=0`, `.U32`) the low `width`
+/// bits of a 32-bit integer. With `cw=0` (clamp, default), `width` is clamped to `32`, so
+/// `bfe.{s32|u32} dst, a, 0, min(width, 32)` matches hardware for every width (0 -> 0, 1..31 ->
+/// sign/zero extend low bits, >=32 -> unchanged). Wrapping mode (`cw=1`, `.W`) refuses.
+fn sgxt(e: &mut Emitter, d: &Decoded, uniform: bool) -> Result<(), String> {
+    let g = if uniform {
+        e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0))
+    } else {
+        e.guard(d)
+    };
+    if s(d, "cw", 0) != 0 {
+        return Err("a wrapping sign-extension (SGXT.W)".into());
+    }
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let rd = s(d, if uniform { "URd" } else { "Rd" }, if uniform { 63 } else { 255 });
+    let dst = if uniform {
+        if rd >= 63 { None } else { Some(format!("%ur{rd}")) }
+    } else {
+        e.dst(rd)
+    };
+    let Some(dst) = dst else { return Ok(()) };
+    let ty = match s(d, "fmt", 1) {
+        0 => "u32",
+        1 => "s32",
+        v => return Err(format!("an SGXT format {v}")),
+    };
+    let a = if uniform {
+        e.usrc(s(d, "URa", 63))
+    } else {
+        e.src(s(d, "Ra", 255))
+    };
+    let len = if has(d, "Sb") {
+        format!("{}", s(d, "Sb", 0).min(32))
+    } else {
+        let raw = if has(d, "Rb") {
+            e.src(s(d, "Rb", 255))
+        } else if has(d, "URb") {
+            e.usrc(s(d, "URb", 63))
+        } else if has(d, "Sb_bank") {
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0))?
+        } else {
+            return Err(format!("an SGXT width operand in {}", d.name));
+        };
+        let clamped = e.temp(Ty::B32);
+        e.line(&format!("{g}min.u32 {clamped}, {raw}, 32;"));
+        clamped
+    };
+    e.line(&format!("{g}bfe.{ty} {dst}, {a}, 0, {len};"));
     Ok(())
 }

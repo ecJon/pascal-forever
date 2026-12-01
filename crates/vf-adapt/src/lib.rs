@@ -763,7 +763,9 @@ impl Policy {
     /// itself; a kernel it cannot lift is refused (`218`), not translated by the other route,
     /// whose result is not validated to run right (`docs/pascal-plan.md`, G1).
     fn lifts(&self, sm: u32) -> bool {
-        self.device_sm == 61 && sm == 75 && matches!(self.translate, Translate::WithoutPtx | Translate::First)
+        self.device_sm == 61
+            && matches!(sm, 75 | 80)
+            && matches!(self.translate, Translate::WithoutPtx | Translate::First)
     }
 
     /// Lift a cubin's machine code to PTX for the device's compiler. `None` when the route does
@@ -771,7 +773,8 @@ impl Policy {
     /// translator, which refuses honestly). A function the lift does not know refuses its kernel:
     /// the kernel is left out of the PTX, named in the outcome, and refused at its lookup.
     fn lift_cubin(&self, cubin: &[u8]) -> Option<Adapted> {
-        if !self.lifts(75) || fatbin::cubin_sm(cubin) != Some(75) {
+        let sm = fatbin::cubin_sm(cubin)?;
+        if !self.lifts(sm) {
             return None;
         }
         let result = vf_lift::lift(cubin, &vf_lift::Options::default()).ok()?;
@@ -793,7 +796,7 @@ impl Policy {
         Some(Adapted {
             outcome: Outcome::Lifted {
                 entries: 1,
-                from_sm: 75,
+                from_sm: sm,
                 functions,
                 refused,
             },

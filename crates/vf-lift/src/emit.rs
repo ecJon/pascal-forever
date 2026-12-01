@@ -8,8 +8,17 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use vf_sass::assemble::{
+    OpVal::{Int, Str},
+    assemble,
+};
 use vf_sass::decode::{Decoded, Decoder};
 use vf_sass::field;
+use vf_sass::generated::ampere::{
+    ATOM_ADD32, BF16_ADD, BF16_PACK, BRA_MASK_ALL, COMMIT, HALF_CONSTANT, LOAD, LOAD_CONST, PACK, STORE,
+};
+use vf_sass::generated::special::USCHED;
+use vf_sass::translate::{AmpereWord, ampere_word};
 
 use crate::cubin::{FuncSym, Kernel, Module};
 use crate::insn;
@@ -32,6 +41,8 @@ pub struct Emitter<'a> {
     /// not the kernel's name — PTX identifiers end at 255 characters and torch's mangled kernel
     /// names pass that long before a prefix fits.
     pub index: usize,
+    /// Source SM architecture of the kernel's machine code (`75` or `80`).
+    pub sm: u32,
     pub dec: Decoder,
     pub body: String,
     pub decls: String,
@@ -63,6 +74,10 @@ pub struct Emitter<'a> {
     range: (u64, u64),
     calls: Vec<CallCopy>,
     active: Vec<(u64, u64)>,
+    /// Whether this kernel's body referenced shared memory (`LDS`/`STS`): when `shared_size == 0`,
+    /// it uses launch-supplied dynamic shared memory and needs a module-scope `.extern .shared`
+    /// declaration.
+    pub uses_shared: bool,
     pub lifted: u32,
 }
 
@@ -78,9 +93,14 @@ struct CallCopy {
 
 impl<'a> Emitter<'a> {
     pub fn new(kernel: &'a Kernel, index: usize) -> Self {
+        Self::new_with_sm(kernel, index, 75)
+    }
+
+    pub fn new_with_sm(kernel: &'a Kernel, index: usize, sm: u32) -> Self {
         Self {
             kernel,
             index,
+            sm,
             dec: Decoder::new(75),
             body: String::new(),
             decls: String::new(),
@@ -99,6 +119,7 @@ impl<'a> Emitter<'a> {
             range: (0, 0),
             calls: Vec::new(),
             active: Vec::new(),
+            uses_shared: false,
             lifted: 0,
         }
     }
@@ -370,27 +391,47 @@ impl<'a> Emitter<'a> {
     pub fn fsrc(&mut self, r: u32, abs: bool, neg: bool, width: u32, g: &str) -> Result<String, String> {
         if r >= 255 {
             return Ok(if width == 64 {
-                "0d0000000000000000".to_string()
+                if neg {
+                    "0d8000000000000000"
+                } else {
+                    "0d0000000000000000"
+                }
+                .to_string()
             } else {
-                "0f00000000".to_string()
+                if neg { "0f80000000" } else { "0f00000000" }.to_string()
             });
         }
         let src = if width == 64 { self.pair(r) } else { format!("%r{r}") };
-        if !abs && !neg {
-            return Ok(src);
+        self.fsrc_of(&src, abs, neg, width, g)
+    }
+
+    /// A uniform register (or uniform pair for 64-bit) as a float source, with optional
+    /// absolute-value and negation modifiers.
+    pub fn ufsrc(&mut self, ur: u32, abs: bool, neg: bool, width: u32, g: &str) -> Result<String, String> {
+        if ur >= 63 {
+            return Ok(if width == 64 {
+                if neg {
+                    "0d8000000000000000"
+                } else {
+                    "0d0000000000000000"
+                }
+                .to_string()
+            } else {
+                if neg { "0f80000000" } else { "0f00000000" }.to_string()
+            });
         }
-        let ty = if width == 64 { ".f64" } else { ".f32" };
-        let t = self.temp(if width == 64 { Ty::F64 } else { Ty::F32 });
-        if abs && neg {
-            let u = self.temp(if width == 64 { Ty::F64 } else { Ty::F32 });
-            self.line(&format!("{g}abs{ty} {u}, {src};"));
-            self.line(&format!("{g}neg{ty} {t}, {u};"));
-        } else if abs {
-            self.line(&format!("{g}abs{ty} {t}, {src};"));
+        let src = if width == 64 {
+            let q = self.temp(Ty::B64);
+            if ur + 1 >= 63 {
+                self.line(&format!("{g}cvt.u64.u32 {q}, %ur{ur};"));
+            } else {
+                self.line(&format!("{g}mov.b64 {q}, {{%ur{ur}, %ur{}}};", ur + 1));
+            }
+            q
         } else {
-            self.line(&format!("{g}neg{ty} {t}, {src};"));
-        }
-        Ok(t)
+            format!("%ur{ur}")
+        };
+        self.fsrc_of(&src, abs, neg, width, g)
     }
 
     /// A float temporary written into a guest register (or the pair of a 64-bit one).
@@ -658,6 +699,9 @@ impl<'a> Emitter<'a> {
             0x10 => Some("%nctaid.y"),
             0x14 => Some("%nctaid.z"),
             0x20 | 0x28 => Some("0"),
+            // On sm_80, c[0x0][0x118] holds the 64-bit system descriptor paired with default
+            // global LDG/STG instructions (which lift to ordinary PTX global accesses).
+            0x118 if self.sm == 80 => Some("0"),
             _ => None,
         }
     }
@@ -688,6 +732,14 @@ impl<'a> Emitter<'a> {
     /// The name of the kernel's local-memory depot (`stl`/`ldl` addresses it by offset).
     pub fn local_depot(&self) -> String {
         format!("lwin_k{}", self.index)
+    }
+
+    /// The local-space address of the kernel's local-memory depot (`lwin_k{i}`).
+    pub fn local_base(&mut self) -> String {
+        let t = self.temp(Ty::B32);
+        let name = self.local_depot();
+        self.line(&format!("mov.u32 {t}, {name};"));
+        t
     }
 
     /// Read a 64-bit value from constant bank `bank` at byte offset `off`.
@@ -771,8 +823,9 @@ impl<'a> Emitter<'a> {
         format!("sh_k{}", self.index)
     }
 
-    /// The shared-space address of the kernel's static shared memory.
+    /// The shared-space address of the kernel's shared memory (static or dynamic).
     pub fn shared_base(&mut self) -> String {
+        self.uses_shared = true;
         let t = self.temp(Ty::B32);
         let name = self.shared_name();
         self.line(&format!("mov.u32 {t}, {name};"));
@@ -837,6 +890,423 @@ impl<'a> Emitter<'a> {
             .ok_or_else(|| format!("the address 0x{at:x} is outside the section"))?;
         Ok(u128::from_le_bytes(s.try_into().unwrap()))
     }
+}
+
+const CONTROLS: u128 = 0x1ffff << USCHED;
+const REUSE: u128 = 0xf << 122;
+const BYTE: u128 = 0xff;
+
+/// sm_80 `HFMA2.MMA Rd, Ra, Rb, Rc` (register-register-register, optional guard, abs/neg, sat).
+const HFMA2_MMA: (u128, u128) = (0x0000000000000000_0000000000000235, 0x00000000001823ff_c00000fffffff000);
+
+fn matches_form(bits: u128, (fixed, var): (u128, u128)) -> bool {
+    bits & !var == fixed
+}
+
+enum LiftedWord {
+    Sm75(Decoded),
+    Bf16Pack {
+        pg: u32,
+        pg_not: u32,
+        rd: u32,
+        ra: u32,
+        rb: u32,
+    },
+    F16Pack {
+        pg: u32,
+        pg_not: u32,
+        rd: u32,
+        ra: u32,
+        rb: u32,
+    },
+    Bf16Add {
+        pg: u32,
+        pg_not: u32,
+        rd: u32,
+        ra: u32,
+        rc: u32,
+    },
+    Hfma2Mma {
+        pg: u32,
+        pg_not: u32,
+        rd: u32,
+        ra: u32,
+        rb: u32,
+        rc: u32,
+        ra_abs: bool,
+        ra_neg: bool,
+        rb_abs: bool,
+        rb_neg: bool,
+        rc_abs: bool,
+        rc_neg: bool,
+        sat: bool,
+    },
+}
+
+/// Round one f32 value in a `.b32` register to its 16-bit bf16 bits in the low half of a `.b32`
+/// temp (ties to even, canonical quiet NaN `0x7fff`).
+fn bf16_round_to_u32(e: &mut Emitter, src: &str, g: &str) -> String {
+    let bit16 = e.temp(Ty::B32);
+    let sum = e.temp(Ty::B32);
+    let rounded = e.temp(Ty::B32);
+    let mag = e.temp(Ty::B32);
+    let isnan = e.temp(Ty::Pred);
+    let out = e.temp(Ty::B32);
+    e.line(&format!("{g}shr.u32 {bit16}, {src}, 16;"));
+    e.line(&format!("{g}and.b32 {bit16}, {bit16}, 1;"));
+    e.line(&format!("{g}add.u32 {sum}, {src}, 0x7fff;"));
+    e.line(&format!("{g}add.u32 {sum}, {sum}, {bit16};"));
+    e.line(&format!("{g}shr.u32 {rounded}, {sum}, 16;"));
+    e.line(&format!("{g}and.b32 {mag}, {src}, 0x7fffffff;"));
+    e.line(&format!("{g}setp.gt.u32 {isnan}, {mag}, 0x7f800000;"));
+    e.line(&format!("{g}selp.u32 {out}, 0x7fff, {rounded}, {isnan};"));
+    out
+}
+
+impl<'a> Emitter<'a> {
+    fn decode_word(&mut self, at: u64) -> Result<LiftedWord, String> {
+        let w = self.word(at)?;
+        if self.sm == 75 {
+            let d = self
+                .dec
+                .decode(w)
+                .ok_or_else(|| format!("the word at 0x{at:x} is not an sm_75 instruction"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        // sm_80: match Ampere-specific encodings first (explicitly verified bitmasks from
+        // `vf_tables::ampere`), then accept only words verified identical to sm_75 by the two
+        // grammar descriptions (`AmpereWord::Same | AmpereWord::Described`).
+        let bits = w & !(CONTROLS | REUSE);
+        let pg = ((w >> 12) & 7) as u32;
+        let pg_not = ((w >> 15) & 1) as u32;
+        let rd = ((w >> 16) & BYTE) as u32;
+        let addr = ((w >> 24) & BYTE) as u32;
+        let rb = ((w >> 32) & BYTE) as u32;
+        let offset = (w >> 40) as u32 & 0xff_ffff;
+        let size = (w >> 73) as u32 & 7;
+
+        let is_load = matches_form(bits, LOAD);
+        let is_load_const = matches_form(bits, LOAD_CONST);
+        let is_store = matches_form(bits, STORE);
+        if is_load || is_load_const || is_store {
+            if size == 7 {
+                return Err(format!("invalid size of an sm_80 global access at 0x{at:x}"));
+            }
+            let desc = if is_store {
+                (w >> 64) as u8 & 63
+            } else {
+                (w >> 32) as u8 & 63
+            };
+            if (desc > 60 && desc != 62 && desc != 63)
+                || (desc <= 60 && !desc.is_multiple_of(2))
+                || addr > 252
+                || !addr.is_multiple_of(2)
+            {
+                return Err(format!("unsupported sm_80 address register pair at 0x{at:x}"));
+            }
+            if size >= 5 {
+                let vector = if is_store { rb } else { rd };
+                let width = if size == 6 { 4 } else { 2 };
+                let zero_store = is_store && size == 6 && vector == 255;
+                let valid_group = vector.is_multiple_of(width) && vector <= 256 - 2 * width;
+                if !(valid_group || zero_store) {
+                    return Err(format!("invalid register group for sm_80 vector access at 0x{at:x}"));
+                }
+            }
+            let norm = if is_load || is_load_const {
+                assemble(
+                    "ldg__sImmOffset",
+                    &[
+                        ("e", Str("E")),
+                        ("sz", Int(size)),
+                        ("sem", Str(if is_load { "WEAK" } else { "CONSTANT" })),
+                        ("sco", Str("SYS")),
+                        ("cop", Str("EN")),
+                        ("Rd", Int(rd)),
+                        ("Ra", Int(addr)),
+                        ("Ra_offset", Int(offset)),
+                        ("Pu", Int(7)),
+                        ("Pg", Int(pg)),
+                        ("Pg_not", Int(pg_not)),
+                    ],
+                )
+            } else {
+                assemble(
+                    "stg__sImmOffset",
+                    &[
+                        ("e", Str("E")),
+                        ("sz", Int(size)),
+                        ("sem", Str("WEAK")),
+                        ("sco", Str("SYS")),
+                        ("cop", Str("EN")),
+                        ("Pg", Int(pg)),
+                        ("Pg_not", Int(pg_not)),
+                        ("Rb", Int(rb)),
+                        ("Ra", Int(addr)),
+                        ("Ra_offset", Int(offset)),
+                    ],
+                )
+            }
+            .ok_or_else(|| format!("cannot normalize sm_80 global access at 0x{at:x}"))?;
+            let d = self
+                .dec
+                .decode(norm)
+                .ok_or_else(|| format!("cannot decode normalized sm_80 global access at 0x{at:x}"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        if matches_form(bits, BRA_MASK_ALL) {
+            let norm = assemble("bra_", &[("Pg", Int(7)), ("Pp", Int(7)), ("cond", Str("DIV"))])
+                .map(|op| op | (bits & BRA_MASK_ALL.1))
+                .ok_or_else(|| format!("cannot normalize sm_80 branch at 0x{at:x}"))?;
+            let d = self
+                .dec
+                .decode(norm)
+                .ok_or_else(|| format!("cannot decode normalized sm_80 branch at 0x{at:x}"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        if matches_form(bits, ATOM_ADD32) {
+            let desc = (w >> 64) as u8 & 63;
+            if (desc > 60 && desc != 62 && desc != 63)
+                || (desc <= 60 && !desc.is_multiple_of(2))
+                || addr > 252
+                || !addr.is_multiple_of(2)
+            {
+                return Err(format!("unsupported sm_80 atomic address pair at 0x{at:x}"));
+            }
+            let norm = assemble(
+                "atomg__RaNonRZ",
+                &[
+                    ("Rd", Int(rd)),
+                    ("Pu", Int(7)),
+                    ("Ra", Int(addr)),
+                    ("Ra_offset", Int(offset)),
+                    ("Rb", Int(rb)),
+                    ("e", Str("E")),
+                    ("sz", Str("32")),
+                    ("op", Str("ADD")),
+                    ("cop", Str("EN")),
+                    ("sem", Str("STRONG")),
+                    ("sco", Str("GPU")),
+                ],
+            )
+            .ok_or_else(|| format!("cannot normalize sm_80 atomic at 0x{at:x}"))?;
+            let d = self
+                .dec
+                .decode(norm)
+                .ok_or_else(|| format!("cannot decode normalized sm_80 atomic at 0x{at:x}"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        if matches_form(bits, HALF_CONSTANT) {
+            let pair = (w >> 32) as u32;
+            if [pair, pair >> 16].iter().any(|&half| half & 0x7c00 == 0x7c00) {
+                return Err(format!("nonfinite sm_80 half constant at 0x{at:x}"));
+            }
+            let norm = assemble(
+                "imad__RRsI_RRI",
+                &[("Rd", Int(rd)), ("Ra", Int(255)), ("Rb", Int(255)), ("Sc", Int(pair))],
+            )
+            .ok_or_else(|| format!("cannot normalize sm_80 half constant at 0x{at:x}"))?;
+            let d = self
+                .dec
+                .decode(norm)
+                .ok_or_else(|| format!("cannot decode normalized sm_80 half constant at 0x{at:x}"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        if matches_form(bits, COMMIT) {
+            let norm = assemble("membar_", &[("sem", Str("SC")), ("sco", Str("CTA"))])
+                .ok_or_else(|| format!("cannot normalize sm_80 commit at 0x{at:x}"))?;
+            let d = self
+                .dec
+                .decode(norm)
+                .ok_or_else(|| format!("cannot decode normalized sm_80 commit at 0x{at:x}"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        let bf16_pack_pred = (BF16_PACK.0 & !0xf000, BF16_PACK.1 | 0xf000);
+        if matches_form(bits, bf16_pack_pred) {
+            return Ok(LiftedWord::Bf16Pack {
+                pg,
+                pg_not,
+                rd,
+                ra: addr,
+                rb,
+            });
+        }
+        let pack_pred = (PACK.0 & !0xf000, PACK.1 | 0xf000);
+        if matches_form(bits, pack_pred) {
+            return Ok(LiftedWord::F16Pack {
+                pg,
+                pg_not,
+                rd,
+                ra: addr,
+                rb,
+            });
+        }
+        let bf16_add_pred = (BF16_ADD.0 & !0xf000, BF16_ADD.1 | 0xf000);
+        if matches_form(bits, bf16_add_pred) {
+            let rc = ((w >> 64) & BYTE) as u32;
+            return Ok(LiftedWord::Bf16Add {
+                pg,
+                pg_not,
+                rd,
+                ra: addr,
+                rc,
+            });
+        }
+        if matches_form(bits, HFMA2_MMA) {
+            let rc = ((w >> 64) & BYTE) as u32;
+            return Ok(LiftedWord::Hfma2Mma {
+                pg,
+                pg_not,
+                rd,
+                ra: addr,
+                rb,
+                rc,
+                ra_neg: ((w >> 72) & 1) != 0,
+                ra_abs: ((w >> 73) & 1) != 0,
+                rb_abs: ((w >> 62) & 1) != 0,
+                rb_neg: ((w >> 63) & 1) != 0,
+                rc_abs: ((w >> 83) & 1) != 0,
+                rc_neg: ((w >> 84) & 1) != 0,
+                sat: ((w >> 77) & 1) != 0,
+            });
+        }
+        // Any remaining word must be verified identical between sm_80 and sm_75 by the two
+        // descriptions (`Same` or `Described`), or be an FP16 `HADD2`/`HMUL2`/`HFMA2` (verified
+        // identical to sm_75 when sm_80-only `.RELU` bit 79 and `.BF16_V2` bit 85 are zero).
+        let aw = ampere_word(w);
+        let aw = if matches!(aw, AmpereWord::Same | AmpereWord::Described) {
+            aw
+        } else {
+            ampere_word(w & !REUSE)
+        };
+        if matches!(aw, AmpereWord::Same | AmpereWord::Described) {
+            let d = self
+                .dec
+                .decode(w)
+                .ok_or_else(|| format!("the sm_80 word at 0x{at:x} failed to decode"))?;
+            return Ok(LiftedWord::Sm75(d));
+        }
+        if let Some(d) = self.dec.decode(w)
+            && (matches!(d.mnemonic, "HADD2" | "HMUL2")
+                || (d.mnemonic == "HFMA2" && (w & ((1u128 << 79) | (1u128 << 85))) == 0))
+            && matches!(
+                d.name,
+                "hadd2__RR"
+                    | "hadd2__RI"
+                    | "hadd2__RC"
+                    | "hadd2__RU"
+                    | "hmul2__RR"
+                    | "hmul2__RI"
+                    | "hmul2__RC"
+                    | "hmul2__RU"
+                    | "hfma2__RRR"
+                    | "hfma2__RIR"
+                    | "hfma2__RCR"
+                    | "hfma2__RUR"
+                    | "hfma2__RRI"
+                    | "hfma2__RRC"
+                    | "hfma2__RRU"
+            )
+        {
+            return Ok(LiftedWord::Sm75(d));
+        }
+        Err(format!("unsupported sm_80 instruction {w:032x} at 0x{at:x}"))
+    }
+
+    fn emit_word(&mut self, at: u64, lw: &LiftedWord) -> Result<(), String> {
+        match lw {
+            LiftedWord::Sm75(d) => insn::emit(self, at, d),
+            &LiftedWord::Bf16Pack { pg, pg_not, rd, ra, rb } => {
+                let g = self.guard_of(pg, pg_not);
+                let Some(dst) = self.dst(rd) else { return Ok(()) };
+                // F2FP.BF16.PACK_AB Rd, Ra, Rb: low half = bf16(Rb), high half = bf16(Ra).
+                let lo = if rb >= 255 {
+                    "0".to_string()
+                } else {
+                    bf16_round_to_u32(self, &format!("%r{rb}"), &g)
+                };
+                if ra >= 255 {
+                    self.line(&format!("{g}mov.b32 {dst}, {lo};"));
+                } else {
+                    let hi = bf16_round_to_u32(self, &format!("%r{ra}"), &g);
+                    self.line(&format!("{g}prmt.b32 {dst}, {lo}, {hi}, 0x5410;"));
+                }
+                Ok(())
+            }
+            &LiftedWord::F16Pack { pg, pg_not, rd, ra, rb } => {
+                let g = self.guard_of(pg, pg_not);
+                let Some(dst) = self.dst(rd) else { return Ok(()) };
+                // F2FP.PACK_AB Rd, Ra, Rb: low half = f16(Rb), high half = f16(Ra).
+                let h_lo = self.temp(Ty::B16);
+                let h_hi = self.temp(Ty::B16);
+                if rb >= 255 {
+                    self.line(&format!("{g}mov.b16 {h_lo}, 0;"));
+                } else {
+                    self.line(&format!("{g}cvt.rn.f16.f32 {h_lo}, %r{rb};"));
+                }
+                if ra >= 255 {
+                    self.line(&format!("{g}mov.b16 {h_hi}, 0;"));
+                } else {
+                    self.line(&format!("{g}cvt.rn.f16.f32 {h_hi}, %r{ra};"));
+                }
+                self.line(&format!("{g}mov.b32 {dst}, {{{h_lo}, {h_hi}}};"));
+                Ok(())
+            }
+            &LiftedWord::Bf16Add { pg, pg_not, rd, ra, rc } => {
+                let g = self.guard_of(pg, pg_not);
+                let Some(dst) = self.dst(rd) else { return Ok(()) };
+                let a = self.src(ra);
+                let c = self.src(rc);
+                let (a_lo, c_lo, a_hi, c_hi) = (
+                    self.temp(Ty::B32),
+                    self.temp(Ty::B32),
+                    self.temp(Ty::B32),
+                    self.temp(Ty::B32),
+                );
+                self.line(&format!("{g}shl.b32 {a_lo}, {a}, 16;"));
+                self.line(&format!("{g}shl.b32 {c_lo}, {c}, 16;"));
+                self.line(&format!("{g}and.b32 {a_hi}, {a}, 0xffff0000;"));
+                self.line(&format!("{g}and.b32 {c_hi}, {c}, 0xffff0000;"));
+                let (s_lo, s_hi) = (self.temp(Ty::F32), self.temp(Ty::F32));
+                self.line(&format!("{g}add.rn.f32 {s_lo}, {a_lo}, {c_lo};"));
+                self.line(&format!("{g}add.rn.f32 {s_hi}, {a_hi}, {c_hi};"));
+                let (b_lo, b_hi) = (self.temp(Ty::B32), self.temp(Ty::B32));
+                self.line(&format!("{g}mov.b32 {b_lo}, {s_lo};"));
+                self.line(&format!("{g}mov.b32 {b_hi}, {s_hi};"));
+                let lo = bf16_round_to_u32(self, &b_lo, &g);
+                let hi = bf16_round_to_u32(self, &b_hi, &g);
+                self.line(&format!("{g}prmt.b32 {dst}, {lo}, {hi}, 0x5410;"));
+                Ok(())
+            }
+            &LiftedWord::Hfma2Mma {
+                pg,
+                pg_not,
+                rd,
+                ra,
+                rb,
+                rc,
+                ra_abs,
+                ra_neg,
+                rb_abs,
+                rb_neg,
+                rc_abs,
+                rc_neg,
+                sat,
+            } => {
+                let g = self.guard_of(pg, pg_not);
+                let Some(dst) = self.dst(rd) else { return Ok(()) };
+                let a_raw = self.src(ra);
+                let b_raw = self.src(rb);
+                let c_raw = self.src(rc);
+                let a = insn::hsrc2(self, &a_raw, 0, ra_abs, ra_neg, &g)?;
+                let b = insn::hsrc2(self, &b_raw, 0, rb_abs, rb_neg, &g)?;
+                let c = insn::hsrc2(self, &c_raw, 0, rc_abs, rc_neg, &g)?;
+                let sat_s = if sat { ".sat" } else { "" };
+                self.line(&format!("{g}fma.rn.f16x2{sat_s} {dst}, {a}, {b}, {c};"));
+                Ok(())
+            }
+        }
+    }
 
     /// Lift one range of the section: `start..end`, labels prefixed with `ns`, RET going to `ret`.
     fn emit_range(&mut self, start: u64, end: u64, ns: String, ret: Option<String>) -> Result<(), String> {
@@ -851,47 +1321,40 @@ impl<'a> Emitter<'a> {
         self.range = (start, end);
         let mut at = start;
         while at < end {
-            let w = self.word(at)?;
-            let d = self
-                .dec
-                .decode(w)
-                .ok_or_else(|| format!("the word at 0x{at:x} is not an sm_75 instruction"))?;
-            if d.mnemonic == "BRA"
-                && let Some(t) = self.target_of(&d, at)?
-                && t >= start as i64
-                && t <= end as i64
-            {
-                self.labels.insert(t as u64);
-            }
-            // The places of a branch through a register get labels too: the brx.idx's list names
-            // each of them.
-            if d.name.starts_with("brx") {
-                for t in self.brx_targets(at, &d)? {
-                    self.labels.insert(t);
+            if let LiftedWord::Sm75(d) = self.decode_word(at)? {
+                if d.mnemonic == "BRA"
+                    && let Some(t) = self.target_of(&d, at)?
+                    && t >= start as i64
+                    && t <= end as i64
+                {
+                    self.labels.insert(t as u64);
                 }
-            }
-            // A BSSY's region end gets a label too: a BREAK of that region branches there.
-            if d.mnemonic == "BSSY"
-                && let Some(t) = self.target_of(&d, at)?
-                && t >= start as i64
-                && t <= end as i64
-            {
-                self.labels.insert(t as u64);
+                // The places of a branch through a register get labels too: the brx.idx's list names
+                // each of them.
+                if d.name.starts_with("brx") {
+                    for t in self.brx_targets(at, &d)? {
+                        self.labels.insert(t);
+                    }
+                }
+                // A BSSY's region end gets a label too: a BREAK of that region branches there.
+                if d.mnemonic == "BSSY"
+                    && let Some(t) = self.target_of(&d, at)?
+                    && t >= start as i64
+                    && t <= end as i64
+                {
+                    self.labels.insert(t as u64);
+                }
             }
             at += 16;
         }
         let mut at = start;
         while at < end {
-            let w = self.word(at)?;
-            let d = self
-                .dec
-                .decode(w)
-                .ok_or_else(|| format!("the word at 0x{at:x} is not an sm_75 instruction"))?;
+            let lw = self.decode_word(at)?;
             if self.labels.contains(&at) {
                 let l = self.label(at);
                 self.line(&format!("{l}:"));
             }
-            insn::emit(self, at, &d).map_err(|why| format!("0x{at:x}: {why}"))?;
+            self.emit_word(at, &lw).map_err(|why| format!("0x{at:x}: {why}"))?;
             self.lifted += 1;
             at += 16;
         }
@@ -919,7 +1382,12 @@ impl<'a> Emitter<'a> {
 pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     let mut out = String::new();
     writeln!(out, "//").unwrap();
-    writeln!(out, "// Lifted from sm_75 machine code by vf-lift. Not edited by hand.").unwrap();
+    writeln!(
+        out,
+        "// Lifted from sm_{} machine code by vf-lift. Not edited by hand.",
+        module.sm
+    )
+    .unwrap();
     writeln!(out, "//").unwrap();
     writeln!(out, ".version {}.{}", opts.version_major, opts.version_minor).unwrap();
     writeln!(out, ".target sm_{}", opts.target_sm).unwrap();
@@ -948,9 +1416,10 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     let mut functions = Vec::new();
     let mut entries: Vec<String> = Vec::new();
     let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, u32)> = Vec::new();
+    let mut dyn_shared: Vec<String> = Vec::new();
     for (ki, k) in module.kernels.iter().enumerate() {
         let end = k.own_end();
-        let mut e = Emitter::new(k, ki);
+        let mut e = Emitter::new_with_sm(k, ki, module.sm);
         e.active.push((0, end));
         let lifted = e.emit_range(0, end, String::new(), None);
         match lifted {
@@ -961,6 +1430,9 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                     instructions: e.lifted,
                     refused: None,
                 });
+                if e.uses_shared && k.shared_size == 0 {
+                    dyn_shared.push(e.shared_name());
+                }
                 if e.needs_mirror {
                     let params_end = k.params_base + k.params_size;
                     let bytes = match e.mirror_bank {
@@ -990,6 +1462,9 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     }
 
     // The data the kernels asked for, then the static data sections, then the code.
+    for name in &dyn_shared {
+        writeln!(out, ".extern .shared .align 16 .b8 {name}[];").unwrap();
+    }
     for (ki, _k, bytes, bank) in &mirrors {
         let name = match *bank {
             2 => format!("c2g_k{ki}"),
@@ -1079,6 +1554,15 @@ fn entry_text(k: &Kernel, e: &Emitter) -> String {
         prev_end = p.offset + p.size;
     }
     writeln!(out, ".visible .entry {}({})", k.name, params.join(", ")).unwrap();
+    if k.regcount > 0 {
+        // The source kernel's register budget: the launch configuration the program uses was
+        // valid for a kernel of this many registers on the source GPU, and both architectures
+        // have the same 64K-register SM file — without the cap the driver's compiler may use
+        // more (the lift's temporaries enlarge the pressure) and every launch refuses with
+        // "too many resources requested for launch". ptxas spills to meet the cap; the spills
+        // are its own local allocations and never touch the window the LDL/STL names.
+        writeln!(out, ".maxnreg {}", k.regcount).unwrap();
+    }
     writeln!(out, "{{").unwrap();
     writeln!(out, "\t.reg .b32 %r<256>;").unwrap();
     writeln!(out, "\t.reg .pred %p<7>;").unwrap();

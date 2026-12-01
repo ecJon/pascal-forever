@@ -182,6 +182,11 @@ fn the_register_bank_compare_reads_the_module_constants_of_bank_3() {
 /// Emit one synthetic decoded sm_75 instruction against a stub kernel with two parameters
 /// (`p0` at 0x160..0x168 and `p1` at 0x168..0x170) and return the emitted PTX body lines.
 fn emit_one(name: &'static str, ops: &[(&str, u32)]) -> String {
+    emit_one_frame(0, name, ops).expect("instruction lifts")
+}
+
+/// The same, against a stub kernel whose local window is `local_size` bytes.
+fn emit_one_frame(local_size: u32, name: &'static str, ops: &[(&str, u32)]) -> Result<String, String> {
     use vf_sass::decode::{Decoded, Kind};
     use vf_sass::generated::fields::OP_NAMES;
 
@@ -198,8 +203,9 @@ fn emit_one(name: &'static str, ops: &[(&str, u32)]) -> String {
         const0: Vec::new(),
         const2: Vec::new(),
         const3: Vec::new(),
-        local_size: 0,
+        local_size,
         shared_size: 0,
+        regcount: 0,
         tables: Vec::new(),
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
@@ -223,8 +229,8 @@ fn emit_one(name: &'static str, ops: &[(&str, u32)]) -> String {
         reads: Vec::new(),
         writes: Vec::new(),
     };
-    crate::insn::emit(&mut e, 0, &d).expect("instruction lifts");
-    e.body
+    crate::insn::emit(&mut e, 0, &d)?;
+    Ok(e.body)
 }
 
 #[test]
@@ -863,6 +869,7 @@ fn r2ur_lifts_plain_move_and_refuses_or_or_predicate_write() {
         const3: Vec::new(),
         local_size: 0,
         shared_size: 0,
+        regcount: 0,
         tables: Vec::new(),
     };
     let make_dec = |name: &'static str, ops: &[(&str, u32)]| Decoded {
@@ -1008,6 +1015,7 @@ fn const0_mirror_emitted_from_params_base_when_no_constants_follow_params() {
     // parameters references c0_k0 at offset (off - params_base). emit() must emit c0_k0 starting
     // at params_base so that reference resolves and lands at the right byte.
     let module = Module {
+        sm: 75,
         kernels: vec![crate::cubin::Kernel {
             name: "gap_kernel".into(),
             code: Vec::new(),
@@ -1023,6 +1031,7 @@ fn const0_mirror_emitted_from_params_base_when_no_constants_follow_params() {
             const3: Vec::new(),
             local_size: 0,
             shared_size: 0,
+            regcount: 0,
             tables: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
@@ -1122,6 +1131,7 @@ fn control_flow_combines_pg_and_pp_predicates() {
     code.extend_from_slice(&bra_word.to_le_bytes());
     code.extend_from_slice(&exit_word.to_le_bytes());
     let module = Module {
+        sm: 75,
         kernels: vec![crate::cubin::Kernel {
             name: "k".into(),
             code,
@@ -1134,6 +1144,7 @@ fn control_flow_combines_pg_and_pp_predicates() {
             const3: Vec::new(),
             local_size: 0,
             shared_size: 0,
+            regcount: 0,
             tables: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
@@ -1162,6 +1173,7 @@ fn brx_guarded_skips_when_guard_false() {
         const3: Vec::new(),
         local_size: 0,
         shared_size: 0,
+        regcount: 0,
         tables: vec![(0, vec![16, 32])],
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
@@ -1275,6 +1287,332 @@ fn ra_offset_sign_extends_24bit_and_32bit_negative_immediates() {
     assert!(
         ld_neg.contains(", -256;"),
         "32-bit offset must sign-extend to -256: {ld_neg}"
+    );
+}
+
+#[test]
+fn a_local_store_adds_the_frame_size_to_the_frame_derived_base() {
+    // STL [R1+0x18], R5 after the prologue `R1 = c[0x0][0x28](lifted as 0) - 0x20`: %r1 holds
+    // -0x20, and the window offset of the access is 0x18 — the add wraps
+    // (0xFFFFFFE0 + 0x38 = 0x18) and is added to the local-space base of `lwin_k0`.
+    let stl = emit_one_frame(
+        0x20,
+        "stl__sImmOffset",
+        &[("Pg", 7), ("sz", 4), ("Ra", 1), ("Rb", 5), ("Ra_offset", 0x18)],
+    )
+    .expect("stl lifts");
+    assert!(stl.contains("mov.u32 %t0, lwin_k0;"), "local depot base: {stl}");
+    assert!(
+        stl.contains("add.u32 %t2, %r1, 0x38;"),
+        "offset 0x18 + frame 0x20: {stl}"
+    );
+    assert!(stl.contains("add.u32 %t1, %t0, %t2;"), "depot base + slot: {stl}");
+    assert!(stl.contains("st.local.b32 [%t1], %r5;"), "store at local addr: {stl}");
+    assert!(!stl.contains("lwin_k0+"), "no static slot in place of the sum: {stl}");
+}
+
+#[test]
+fn a_negative_local_offset_indexes_the_frame_dynamically() {
+    // LDL R3, [R14+-0x4] with R14 = R1 + R0*4 (the trig slow path's Payne-Hanek indexing):
+    // the -4 rides in the same add (-4 + 0x20 = 0x1c) and R14's value carries the rest,
+    // added onto the local-space base of `lwin_k0`.
+    let ldl = emit_one_frame(
+        0x20,
+        "ldl__sImmOffset",
+        &[("Pg", 7), ("sz", 4), ("Rd", 3), ("Ra", 14), ("Ra_offset", 0xfffffc)],
+    )
+    .expect("the negative offset lifts");
+    assert!(ldl.contains("mov.u32 %t0, lwin_k0;"), "local depot base: {ldl}");
+    assert!(ldl.contains("add.u32 %t2, %r14, 0x1c;"), "-4 + frame 0x20: {ldl}");
+    assert!(ldl.contains("add.u32 %t1, %t0, %t2;"), "depot base + slot: {ldl}");
+    assert!(ldl.contains("ld.local.b32 %r3, [%t1];"), "load from local addr: {ldl}");
+    assert!(!ldl.contains("lwin_k0+"), "no static slot in place of the sum: {ldl}");
+}
+
+#[test]
+fn a_local_access_without_a_frame_refuses() {
+    // No EIATTR_FRAME_SIZE, no depot: the emission would name a symbol that is not declared.
+    let err = emit_one_frame(
+        0,
+        "stl__sImmOffset",
+        &[("Pg", 7), ("sz", 4), ("Ra", 1), ("Rb", 5), ("Ra_offset", 0x18)],
+    )
+    .expect_err("a local access without a frame refuses");
+    assert!(err.contains("frame is 0"), "{err}");
+}
+
+#[test]
+fn sgxt_and_usgxt_lift_to_bfe_with_clamp_and_refuse_wrap() {
+    // SGXT R3, R16, 0x1 (fmt=1 signed, cw=0 clamp) -> bfe.s32 %r3, %r16, 0, 1;
+    let signed_imm = emit_one(
+        "sgxt__RuIR_RIR",
+        &[("Pg", 7), ("cw", 0), ("fmt", 1), ("Rd", 3), ("Ra", 16), ("Sb", 1)],
+    );
+    assert!(signed_imm.contains("bfe.s32 %r3, %r16, 0, 1;"), "{signed_imm}");
+
+    // SGXT.U32 R2, R2, 0x1 (fmt=0 unsigned, cw=0 clamp) -> bfe.u32 %r2, %r2, 0, 1;
+    let unsigned_imm = emit_one(
+        "sgxt__RuIR_RIR",
+        &[("Pg", 7), ("cw", 0), ("fmt", 0), ("Rd", 2), ("Ra", 2), ("Sb", 1)],
+    );
+    assert!(unsigned_imm.contains("bfe.u32 %r2, %r2, 0, 1;"), "{unsigned_imm}");
+
+    // Register width clamps to 32 before bfe so widths >= 32 keep all bits (unlike raw bfe & 0xff).
+    let reg_w = emit_one(
+        "sgxt__RRR_RRR",
+        &[("Pg", 7), ("cw", 0), ("fmt", 1), ("Rd", 4), ("Ra", 5), ("Rb", 6)],
+    );
+    assert!(reg_w.contains("min.u32 %t0, %r6, 32;"), "{reg_w}");
+    assert!(reg_w.contains("bfe.s32 %r4, %r5, 0, %t0;"), "{reg_w}");
+
+    // Uniform USGXT.U32 UR2, UR9, 0x4.
+    let usgxt = emit_one(
+        "usgxt__URuIUR_URIR",
+        &[("UPg", 7), ("cw", 0), ("fmt", 0), ("URd", 2), ("URa", 9), ("Sb", 4)],
+    );
+    assert!(usgxt.contains("bfe.u32 %ur2, %ur9, 0, 4;"), "{usgxt}");
+
+    // Wrapping mode (cw=1, SGXT.W) is refused rather than guessed.
+    let err = emit_one_frame(
+        0,
+        "sgxt__RuIR_RIR",
+        &[("Pg", 7), ("cw", 1), ("fmt", 0), ("Rd", 2), ("Ra", 2), ("Sb", 4)],
+    )
+    .expect_err("wrapping SGXT.W must refuse");
+    assert!(err.contains("wrapping"), "{err}");
+}
+
+#[test]
+fn float_ops_and_mufu_read_uniform_register_operands() {
+    // FADD.FTZ R7, -RZ, -UR4 (fadd__RRU_RU) from Triton _layernorm_modulate_kernel at 0xa610.
+    let fadd = emit_one(
+        "fadd__RRU_RU",
+        &[
+            ("Pg", 7),
+            ("ftz", 1),
+            ("rnd", 0),
+            ("sat", 0),
+            ("Rd", 7),
+            ("Ra", 255),
+            ("Ra@negate", 1),
+            ("URc", 4),
+            ("URc@negate", 1),
+        ],
+    );
+    assert!(fadd.contains("neg.f32 ") && fadd.contains(", %ur4;"), "{fadd}");
+    assert!(fadd.contains("add.rn.ftz.f32 "), "{fadd}");
+    assert!(fadd.contains("0f80000000"), "-RZ is -0.0: {fadd}");
+
+    // MUFU.RCP R3, UR4 (mufu__RUR_RU) from Triton _layernorm_modulate_kernel at 0xa620.
+    let mufu = emit_one("mufu__RUR_RU", &[("Pg", 7), ("mufuop", 4), ("Rd", 3), ("URb", 4)]);
+    assert!(
+        mufu.contains("rcp.approx.f32 ") && mufu.contains(", %ur4;"),
+        "mufu__RUR_RU must read %ur4, not RZ: {mufu}"
+    );
+
+    // FMUL, FFMA, FSETP, FMNMX with uniform register sources.
+    let fmul = emit_one("fmul__RUR_RU", &[("Pg", 7), ("Rd", 2), ("Ra", 3), ("URb", 5)]);
+    assert!(fmul.contains("mul.rn.f32 ") && fmul.contains(", %r3, %ur5;"), "{fmul}");
+
+    let ffma_b = emit_one(
+        "ffma__RUR_RUR",
+        &[("Pg", 7), ("Rd", 2), ("Ra", 3), ("URb", 5), ("Rc", 6)],
+    );
+    assert!(
+        ffma_b.contains("fma.rn.f32 ") && ffma_b.contains(", %r3, %ur5, %r6;"),
+        "{ffma_b}"
+    );
+
+    let ffma_c = emit_one(
+        "ffma__RRU_RRU",
+        &[("Pg", 7), ("Rd", 2), ("Ra", 3), ("Rb", 6), ("URc", 5)],
+    );
+    assert!(
+        ffma_c.contains("fma.rn.f32 ") && ffma_c.contains(", %r3, %r6, %ur5;"),
+        "{ffma_c}"
+    );
+
+    let fsetp = emit_one(
+        "fsetp__RUR_RUR",
+        &[
+            ("Pg", 7),
+            ("fcomp", 4),
+            ("bop", 0),
+            ("Pu", 0),
+            ("Ra", 3),
+            ("URb", 5),
+            ("Pp", 7),
+        ],
+    );
+    assert!(
+        fsetp.contains("setp.gt.f32 ") && fsetp.contains(", %r3, %ur5;"),
+        "{fsetp}"
+    );
+
+    let fmnmx = emit_one(
+        "fmnmx__RUR_RUR",
+        &[("Pg", 7), ("Rd", 2), ("Ra", 3), ("URb", 5), ("Pp", 7)],
+    );
+    assert!(fmnmx.contains("min.f32 ") && fmnmx.contains(", %r3, %ur5;"), "{fmnmx}");
+}
+
+#[test]
+fn dynamic_shared_memory_emits_extern_shared_declaration() {
+    // A kernel with shared_size == 0 (e.g. Triton's `.extern .shared .b8 global_smem[]`) that
+    // executes STS/LDS must declare `.extern .shared .align 16 .b8 sh_k0[];` at module scope so
+    // `mov.u32 %t, sh_k0` resolves to the launch-supplied dynamic shared memory.
+    let sts: u128 = 0x000fe40000000800_0000001013007388; // STS [R19], R16
+    let exit: u128 = 0x000fea0003800000_000000000000794d; // EXIT
+    let mut code = Vec::new();
+    code.extend_from_slice(&sts.to_le_bytes());
+    code.extend_from_slice(&exit.to_le_bytes());
+    let module = crate::cubin::Module {
+        sm: 75,
+        kernels: vec![crate::cubin::Kernel {
+            name: "dyn_sh".into(),
+            code,
+            funcs: Vec::new(),
+            params_base: 0x160,
+            params_size: 0,
+            params: Vec::new(),
+            const0: Vec::new(),
+            const2: Vec::new(),
+            const3: Vec::new(),
+            local_size: 0,
+            shared_size: 0,
+            regcount: 0,
+            tables: Vec::new(),
+        }],
+        globals: crate::cubin::Globals { vars: Vec::new() },
+    };
+    let res = crate::emit::emit(&module, &Options::default()).expect("module emits");
+    assert!(
+        res.ptx.contains(".extern .shared .align 16 .b8 sh_k0[];"),
+        "missing extern shared declaration: {}",
+        res.ptx
+    );
+    assert!(
+        res.ptx.contains("mov.u32 ") && res.ptx.contains(", sh_k0;"),
+        "{}",
+        res.ptx
+    );
+}
+
+#[test]
+fn i2f_f16_and_half2_ops_lift_with_swizzles_and_negate() {
+    // I2F.F16 R4, R4 (dstfmt=1, srcfmt=5 s32) -> cvt.rn.f16.s32 + zero-extend to %r4.
+    let i2f_f16 = emit_one(
+        "i2f__Rb_32b",
+        &[
+            ("Pg", 7),
+            ("dstfmt", 1),
+            ("srcfmt", 5),
+            ("rnd", 0),
+            ("Rd", 4),
+            ("Rb", 4),
+        ],
+    );
+    assert!(i2f_f16.contains("cvt.rn.f16.s32 "), "{i2f_f16}");
+    assert!(i2f_f16.contains("cvt.u32.u16 %r4,"), "{i2f_f16}");
+
+    // HMUL2 R11, R3.H1_H1, R14.H0_H0 (ofmt=0 f16x2, iswzA=3 H1_H1, iswzB=2 H0_H0).
+    let hmul = emit_one(
+        "hmul2__RR",
+        &[
+            ("Pg", 7),
+            ("ofmt", 0),
+            ("Rd", 11),
+            ("Ra", 3),
+            ("iswzA", 3),
+            ("Rb", 14),
+            ("iswzB", 2),
+        ],
+    );
+    assert!(
+        hmul.contains("prmt.b32 ") && hmul.contains("0x3232;"),
+        "H1_H1 swizzle: {hmul}"
+    );
+    assert!(
+        hmul.contains("prmt.b32 ") && hmul.contains("0x1010;"),
+        "H0_H0 swizzle: {hmul}"
+    );
+    assert!(hmul.contains("mul.rn.f16x2 %r11,"), "{hmul}");
+
+    // HFMA2 R20, R3.H0_H0, R20.H0_H0, -R3.H1_H1 (ofmt=0, Rc@negate=1, iswzC=3).
+    let hfma = emit_one(
+        "hfma2__RRR",
+        &[
+            ("Pg", 7),
+            ("ofmt", 0),
+            ("Rd", 20),
+            ("Ra", 3),
+            ("iswzA", 2),
+            ("Rb", 20),
+            ("iswzB", 2),
+            ("Rc", 3),
+            ("Rc@negate", 1),
+            ("iswzC", 3),
+        ],
+    );
+    assert!(
+        hfma.contains("xor.b32 ") && hfma.contains("0x80008000;"),
+        "Rc negate: {hfma}"
+    );
+    assert!(hfma.contains("fma.rn.f16x2 %r20,"), "{hfma}");
+
+    // HADD2.F32 R19, -RZ, R19.H0_H0 (ofmt=1, Ra=255, Ra@negate=1).
+    let hadd = emit_one(
+        "hadd2__RR",
+        &[
+            ("Pg", 7),
+            ("ofmt", 1),
+            ("Rd", 19),
+            ("Ra", 255),
+            ("Ra@negate", 1),
+            ("Rc", 19),
+            ("iswzB_as_C", 2),
+        ],
+    );
+    assert!(hadd.contains("0x80008000"), "-RZ must carry negative zero: {hadd}");
+    assert!(hadd.contains("add.rn.f32 "), "{hadd}");
+}
+
+#[test]
+fn sm80_cubin_lifts_supported_kernels_and_refuses_unsupported_instructions() {
+    let bytes = include_bytes!("../../../tests/kernels/translate/k_ampere.sm80.cubin");
+    let result = lift(bytes, &Options::default()).expect("sm_80 module lifts");
+    let mem = result
+        .functions
+        .iter()
+        .find(|f| f.name == "memory_check")
+        .expect("memory_check present");
+    assert!(mem.refused.is_none(), "memory_check should lift: {:?}", mem.refused);
+    let bad = result
+        .functions
+        .iter()
+        .find(|f| f.name == "unsupported_atomic")
+        .expect("unsupported_atomic present");
+    assert!(bad.refused.is_some(), "unsupported_atomic must refuse, not guess");
+}
+
+#[test]
+fn the_entry_carries_the_source_register_budget_as_maxnreg() {
+    // EIATTR_REGCOUNT of the entry symbol becomes `.maxnreg`: the launch configuration the
+    // program uses was valid for that register count on the source GPU, and without the cap
+    // the driver's compiler may use more and every launch refuses with "too many resources
+    // requested for launch". k_basic's kernels carry REGCOUNT records (counts 24-40); on the
+    // GPU this was the difference for the VAE decoder's conv on the 1070.
+    let result = lift(KBASIC, &Options::default()).expect("the module lifts");
+    assert!(result.ptx.contains(".maxnreg "), "no .maxnreg: {}", result.ptx);
+    // Each cap is the plain decimal count of the entry's ELF record.
+    assert!(
+        result
+            .ptx
+            .lines()
+            .filter(|l| l.starts_with(".maxnreg "))
+            .all(|l| l[".maxnreg ".len()..].parse::<u32>().is_ok()),
+        "a cap that is not a register count: {}",
+        result.ptx
     );
 }
 
