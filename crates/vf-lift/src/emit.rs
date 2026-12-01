@@ -391,11 +391,15 @@ impl<'a> Emitter<'a> {
 
     fn system_value(&self, off: u32) -> Option<&'static str> {
         match off {
+            // The sm_75 system area: the block's dimensions, then the grid's (gridDim has no
+            // S2R; the kernels read it here), then the stack pointer and the local window base,
+            // which are meaningful only to code with local memory and read as zero.
             0x0 => Some("%ntid.x"),
             0x4 => Some("%ntid.y"),
             0x8 => Some("%ntid.z"),
-            // The stack pointer and the local window base are meaningful only to code with
-            // local memory, which this lift refuses elsewhere; here they read as zero.
+            0x10 => Some("%nctaid.x"),
+            0x14 => Some("%nctaid.y"),
+            0x18 => Some("%nctaid.z"),
             0x20 | 0x28 => Some("0"),
             _ => None,
         }

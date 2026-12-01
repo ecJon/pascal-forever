@@ -703,11 +703,12 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let ra_neg = s(d, "Ra@negate", 0) != 0 || s(d, "Ra@invert", 0) != 0;
     let rb = s(d, "Rb", 255);
     let rb_neg = s(d, "Rb@negate", 0) != 0 || s(d, "Rb@invert", 0) != 0;
-    let (bank, rc, imm) = match shape {
-        "RRR_RRR" => (None, s(d, "Rc", 255), None),
+    let (bank, rc, imm, urb) = match shape {
+        "RRR_RRR" => (None, s(d, "Rc", 255), None, None),
         "RCR_RCR" => (
             Some((s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)),
             s(d, "Rc", 255),
+            None,
             None,
         ),
         // The immediate forms: the second operand is the immediate (lea_lo has no third
@@ -718,8 +719,11 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             } else {
                 255
             };
-            (None, rc, Some(s(d, "Sb", 0)))
+            (None, rc, Some(s(d, "Sb", 0)), None)
         }
+        // The mixed shape (lea_lo_noimm__RUR_RUR, lea_hi_noimm_sx32_x__RUR_RUR): the second
+        // operand is a uniform register.
+        "RUR_RUR" => (None, 255, None, Some(s(d, "URb", 63))),
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     if scale == 0 || scale >= 32 {
@@ -740,10 +744,18 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         let a = e.val32(ra, ra_neg, false, &g);
         e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
     }
-    let b = match (bank, imm) {
-        (Some((bank, off)), _) => e.bank32(bank, off)?,
-        (None, Some(v)) => hex(v),
-        (None, None) => e.val32(rb, rb_neg, false, &g),
+    let b = match (bank, imm, urb) {
+        (Some((bank, off)), _, _) => e.bank32(bank, off)?,
+        (None, Some(v), _) => hex(v),
+        (None, None, Some(u)) => {
+            if u >= 63 {
+                "0".to_string()
+            } else {
+                format!("%ur{u}")
+            }
+        }
+        (None, None, None) => e.val32(rb, rb_neg, false, &g),
+        _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
     let t = e.temp(Ty::B32);
     let mut sum = e.temp(Ty::B32);
