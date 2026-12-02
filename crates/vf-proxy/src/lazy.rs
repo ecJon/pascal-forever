@@ -106,6 +106,9 @@ struct LazyLibrary {
     /// The variables that the program was given by name: a kernel that reads one comes from the
     /// whole module, where the program's copy is.
     named: HashSet<String>,
+    /// Dev-time `VF_CAPTURE_SM61=DIR` metadata for lifted lazy libraries (`None` when disabled or
+    /// not lifted).
+    capture_source: Option<crate::capture::CaptureSource>,
 }
 
 /// An entry of a library restored from the cache: its name, whether it compiles alone, and the
@@ -289,6 +292,7 @@ pub unsafe fn setup(
     library_values: *mut *mut c_void,
     library_count: c_uint,
     cache_key: Option<crate::cache::CacheKey>,
+    capture_source: Option<crate::capture::CaptureSource>,
 ) -> bool {
     if !enabled() || handle.is_null() {
         return false;
@@ -354,6 +358,7 @@ pub unsafe fn setup(
             cache_key,
             None, // no original bytes kept: adapted_data already holds the adapted image
             None,
+            capture_source,
             jit_options,
             jit_values,
             jit_count,
@@ -449,6 +454,13 @@ pub unsafe fn setup_from_cache(
         .any(|e| e.trap_only)
         .then(|| (original_bytes.len(), crate::images::xxh64(&original_bytes)));
 
+    let capture_source = if crate::capture::enabled() {
+        let policy = crate::images::policy();
+        crate::capture::register_cached_if_lifted(&original_bytes, &policy)
+    } else {
+        None
+    };
+
     // SAFETY: options pointers are the originals from the caller, still valid.
     let result = unsafe {
         setup_common(
@@ -460,6 +472,7 @@ pub unsafe fn setup_from_cache(
             Some(cache_key),
             Some(original_bytes),
             None,
+            capture_source,
             jit_options,
             jit_values,
             jit_count,
@@ -626,6 +639,7 @@ pub unsafe fn setup_linked(
             None,
             None,
             Some(entries),
+            None,
             jit_options,
             jit_values,
             jit_count,
@@ -650,6 +664,7 @@ unsafe fn setup_common(
     cache_key: Option<crate::cache::CacheKey>,
     original_bytes: Option<Vec<u8>>,
     linked_entries: Option<HashMap<String, Vec<usize>>>,
+    capture_source: Option<crate::capture::CaptureSource>,
     jit_options: *mut c_int,
     jit_values: *mut *mut c_void,
     jit_count: c_uint,
@@ -729,6 +744,7 @@ unsafe fn setup_common(
         pins: 0,
         copies: HashMap::new(),
         named: HashSet::new(),
+        capture_source,
     };
 
     let (mutex, _) = &*LAZY_LIBS;
@@ -1201,6 +1217,7 @@ unsafe fn materialize_load(mut libs: Libs, library: usize, id: u64) -> Result<us
     let jit_vals = lazy_lib.jit_values.clone();
     let lib_opts = lazy_lib.library_options.clone();
     let lib_vals = lazy_lib.library_values.clone();
+    let capture_source = lazy_lib.capture_source.clone();
     let entry_count = if let Some(ref entries) = lazy_lib.linked_entries {
         entries.len()
     } else if let Some(ref entries) = lazy_lib.cached_entries {
@@ -1248,6 +1265,10 @@ unsafe fn materialize_load(mut libs: Libs, library: usize, id: u64) -> Result<us
         unsafe { load_whole(adapted_data, &jit_opts, &jit_vals, &lib_opts, &lib_vals) }
             .map(|(handle, data, refused)| (handle, Some(data), refused))
     };
+
+    if let (Ok((_, Some(data), _)), Some(src)) = (&loaded, &capture_source) {
+        crate::capture::on_lazy_materialized(src, data);
+    }
 
     let mut libs = mutex.lock().unwrap_or_else(|e| e.into_inner());
     let result = match (loaded, same(&mut libs, library, id)) {
@@ -1490,8 +1511,18 @@ pub unsafe fn get_kernel(library: usize, name: *const c_char, kernel: *mut *mut 
         };
         match lazy_lib.kernels.get(&name_str) {
             Some(KernelState::Ready(entry)) => {
+                let kernel_handle = entry.kernel_handle;
+                let capture_hit = if crate::capture::enabled() {
+                    lazy_lib.capture_source.clone()
+                } else {
+                    None
+                };
+                drop(libs);
+                if let Some(src) = capture_hit {
+                    crate::capture::on_lazy_kernel_hit(&src, &name_str);
+                }
                 // SAFETY: `kernel` is writable per the caller's contract.
-                unsafe { *kernel = entry.kernel_handle as *mut c_void };
+                unsafe { *kernel = kernel_handle as *mut c_void };
                 return CUDA_SUCCESS;
             }
             Some(KernelState::Compiling) => {
@@ -1636,6 +1667,7 @@ pub unsafe fn get_kernel(library: usize, name: *const c_char, kernel: *mut *mut 
     let jit_vals = lazy_lib.jit_values.clone();
     let lib_opts = lazy_lib.library_options.clone();
     let lib_vals = lazy_lib.library_values.clone();
+    let capture_source = lazy_lib.capture_source.clone();
 
     // Release the lock during JIT compilation (may take seconds).
     drop(libs);
@@ -1718,6 +1750,12 @@ pub unsafe fn get_kernel(library: usize, name: *const c_char, kernel: *mut *mut 
         && let Some(ref ck) = cache_key_clone
     {
         crate::cache::save_submodule(ck, &name_str, &sub_ptx_z[..sub_ptx_z.len() - 1]);
+    }
+
+    if result == CUDA_SUCCESS
+        && let Some(ref src) = capture_source
+    {
+        crate::capture::on_lazy_kernel_compiled(src, &name_str, &sub_ptx_z[..sub_ptx_z.len() - 1]);
     }
 
     if result != CUDA_SUCCESS {

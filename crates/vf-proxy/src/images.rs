@@ -90,6 +90,9 @@ pub struct Replacement {
     /// The image's machine code that a GPU of the capability told loads, when the layer gave the
     /// program other code (`kernels::Elsewhere`): for a lookup that fails.
     pub elsewhere: Option<kernels::Elsewhere>,
+    /// Capture metadata for dev-time `VF_CAPTURE_SM61=DIR` when this image was lifted from machine
+    /// code; always `None` when `VF_CAPTURE_SM61` is unset.
+    pub(crate) lifted_capture: Option<crate::capture::CaptureSource>,
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -129,6 +132,7 @@ impl Replacement {
             paired: Vec::new(),
             identity: OnceLock::new(),
             elsewhere: None,
+            lifted_capture: None,
         }
     }
 
@@ -181,6 +185,7 @@ impl Replacement {
         next.program = self.program.clone();
         next.paired = self.paired.clone();
         next.elsewhere = self.elsewhere.clone();
+        next.lifted_capture = self.lifted_capture.clone();
         Some((next, retry.functions))
     }
 
@@ -286,6 +291,7 @@ impl Replacement {
         loaded.program = self.program;
         loaded.paired = self.paired;
         loaded.elsewhere = self.elsewhere;
+        loaded.lifted_capture = self.lifted_capture;
         loaded
     }
 
@@ -1231,8 +1237,14 @@ fn finish(
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
         }
-        Outcome::Lifted { refused, .. } => {
+        Outcome::Lifted { from_sm, refused, .. } => {
             replacement.refused = refused;
+            if crate::capture::enabled()
+                && let Some(orig) = original
+            {
+                let orig_kind = if fatbin::is_elf(orig) { "cubin" } else { "fatbin" };
+                replacement.lifted_capture = crate::capture::register_lifted_original(orig, orig_kind, from_sm);
+            }
         }
         _ => {}
     }
