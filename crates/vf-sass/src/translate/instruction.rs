@@ -822,13 +822,20 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // lowerings build (docs/pascal-plan.md, the runs of 2026-11-28). The Turing `fmt`
         // drops: the 32-bit product is the same signed and unsigned.
         if name == "mov__RC" {
-            let w = super::pascal::lower_mov_const(
+            // the guard's inversion rides bit 15 of the Turing word and bit 19 of the Maxwell
+            // one; dropped, `@!P0 MOV R4, c[0x0][0x160]` ran on the wrong side of its compare
+            // (the same hole the break round closed on the SHF and LOP32I words, closed here
+            // for the constant-bank MOV, the immediate FADD and FRND: the expm1 kernels).
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+            let mut words = vec![super::pascal::lower_mov_const(
                 d.op_or(OP_RD, 255),
-                d.op_or(OP_PG, 7),
+                pg,
                 d.op_or(OP_SB_BANK, 0),
                 d.op_or(OP_SB_ADDR, 0),
-            );
-            return Ok(vec![Item::new(w as u128, i, "mov->bank MOV", true)]);
+            )];
+            super::pascal::carry_the_guard(&mut words, pg, pg_not);
+            return Ok(vec![Item::new(words[0] as u128, i, "mov->bank MOV", true)]);
         }
         if name == "mov__RI" {
             // the guard's inversion rides bit 15 of the Turing word and bit 19 of the
@@ -2208,7 +2215,10 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 return Err(Refused(format!("{} at 0x{:x} rounds RZ", d.name, 16 * i)));
             }
             let word = super::pascal::lower_frnd(rd, src, d.op_or(OP_PG, 7));
-            return Ok(vec![Item::new(word as u128, i, "frnd->F2F.ROUND", true)]);
+            // the guard's inversion (Pg@not, bit 19): carried, as on every lowered word
+            let mut words = vec![word];
+            super::pascal::carry_the_guard(&mut words, d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
+            return Ok(vec![Item::new(words[0] as u128, i, "frnd->F2F.ROUND", true)]);
         }
         // Plain global load/store with widths `U8=0, S8=1, U16=2, S16=3, 128=6` not covered by the
         // pre-computed sm_61 rule (`sz` allowed `[2, 4, 5]`): `lower_global_mem_61` and the one
@@ -2440,6 +2450,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let r = ctx.r(urd)?;
+            // The Maxwell word carries the predicate and not its inversion (the plain MOV32I of
+            // the corpus word, unguarded): an inverted uniform guard refuses here rather than
+            // run on the wrong side of its compare.
+            if d.op_or(OP_UPG_AT_NOT, 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} inverts its uniform guard - the lowering takes the plain word",
+                    d.name,
+                    16 * i
+                )));
+            }
             let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0, 0);
             return Ok(vec![Item::new(w as u128, i, "umov->MOV32I 0", true)]);
         }
@@ -2459,18 +2479,26 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     16 * i
                 )));
             }
-            let w = super::pascal::lower_fadd_imm(
+            let pg = d.op_or(OP_PG, 7);
+            let mut words = vec![super::pascal::lower_fadd_imm(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
-                d.op_or(OP_PG, 7),
+                pg,
                 imm,
                 ((d.word >> 80) & 1) as u64,
                 rnd,
                 sat,
                 ((d.word >> 72) & 1) as u64,
                 ((d.word >> 73) & 1) as u64,
-            );
-            return Ok(vec![Item::new(w as u128, i, "fadd->FADD32I", true)]);
+            )];
+            // The guard's inversion (Pg@not, bit 19): the GTX 1070 found it dropped. PyTorch's
+            // expm1 computes `k` with `@!P1 FADD R13, R13, -1` and undoes it with `@!P1 FADD
+            // R12, R12, R12`; with the first word predicated `@P1` the kernel decremented where
+            // it should not and never doubled, exp(x)/2 - 1 for every input (the merge round,
+            // 2026-12-03; the oracle carries the guard at [16..18] and its inversion at [19] on
+            // the class: `@P2 FADD R9, R7, -1` = 0x3958003f80020709).
+            super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
+            return Ok(vec![Item::new(words[0] as u128, i, "fadd->FADD32I", true)]);
         }
         // The immediate float multiply (`FMUL Rd, Ra, F32Imm`): Imm_FMUL for the aligned
         // floats, FMUL32I for the rest - lower_fmul_imm, the same pairing lower_fadd_imm
@@ -3453,6 +3481,16 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
         ("Pg", assemble::OpVal::Int(ctx.p(upg)?)),
         ("Pg_not", assemble::OpVal::Int(upg_not)),
     ];
+    // The Pascal target's constant-bank MOV (`lower_mov_const`) carries the predicate and not
+    // its inversion: an inverted uniform guard refuses there rather than run on the wrong side
+    // of its compare (the sm_70 word below carries it).
+    if ctx.target_sm == 61 && upg_not != 0 {
+        return Err(Refused(format!(
+            "{} at 0x{:x} inverts its uniform guard - the Pascal lowering takes the plain word",
+            d.name,
+            16 * i
+        )));
+    }
 
     // Determine size from enum value (SZ_U8_S8_U16_S16_32_64 enum of uldc_const__RCR)
     let sizes: Vec<&str> = match sz_val {

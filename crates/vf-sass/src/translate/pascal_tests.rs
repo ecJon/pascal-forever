@@ -4432,3 +4432,67 @@ fn wave2_even_address_refusal_is_the_plain_word_not_the_uniform_offset() {
     assert_eq!(out.len(), 2, "LDG.E.CI.U8 + EXIT");
     assert_eq!(out[0], 0xeed0_a000_0007_0404, "exact LDG.E.CI.U8 R4, [R4]");
 }
+
+/// The guard's inversion on the words the break round did not reach (the merge round's GTX
+/// 1070 finding): PyTorch's `expm1` computes `k` with `@!P1 FADD R13, R13, -1` and undoes it
+/// with `@!P1 FADD R12, R12, R12`; the first word came out `@P1`, so the kernel decremented
+/// where it should not and never doubled - exp(x)/2 - 1 for every input, and a fault on the
+/// 6389-element shape (the vectorized kernel, which only the merged tree translated: 28
+/// translated kernels carry such a word). The same hole was in the constant-bank MOV and in
+/// FRND (no word under an inverted guard reaches them in the capture today); the immediate
+/// ISETP already refused its inverted guard, and the two uniform paths now refuse theirs.
+/// - `@!P0 MOV R1, c[0x0][0x28]` (PyTorch `expm1` 0x0 under the guard): bits [19:16] = 8
+/// - `@!P1 FADD R13, R13, -1` (PyTorch `expm1` 0x4b0): bits [19:16] = 9
+/// - `@!P0 FRND R0, R0` (PyTorch `expm1` 0x2020 under the guard): bits [19:16] = 8
+///
+/// Each is the unguarded word with those bits alone different (the oracle carries the guard at
+/// [16..18] and its inversion at [19] on these classes: `@P2 FADD R9, R7, -1` =
+/// 0x3958003f80020709, `@P2 F2F.F32.F32.ROUND R8, R7` = 0x5ca8040000720a08, `@!P0 STG.E [R2],
+/// R0` = 0xeedc200000080200).
+#[test]
+fn negated_guard_preserved_on_mov_const_fadd_imm_and_frnd() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let mov_r1: u128 = 0x000f_e400_0000_0f00_0000_0a00_0001_7a02; // MOV R1, c[0x0][0x28]
+    let fadd_np1: u128 = 0x000f_e400_0000_0000_bf80_0000_0d0d_9421; // @!P1 FADD R13, R13, -1
+    let frnd_r0: u128 = 0x000e_6400_0020_1000_0000_0000_0000_7307; // FRND R0, R0
+    let np0 = |w: u128| (w & !(7u128 << 12)) | (1 << 15); // the guard @!P0: Pg = 0, Pg@not = 1
+    let (guarded, _) = translate_sm75_seq_61(&[np0(mov_r1), fadd_np1, np0(frnd_r0), exit_75], &[], None)
+        .expect("the guarded words lower");
+    assert_eq!(guarded.len(), 4, "MOV + FADD + FRND + EXIT");
+    let (plain, _) = translate_sm75_seq_61(&[mov_r1, fadd_np1 & !(1 << 15), frnd_r0, exit_75], &[], None)
+        .expect("the unguarded words lower");
+    assert_eq!(plain.len(), 4);
+    for (k, want, plain_guard) in [(0usize, 8u64, 7u64), (1, 9, 1), (2, 8, 7)] {
+        assert_eq!(
+            (guarded[k] >> 16) & 0xf,
+            want,
+            "word {k} must keep the inverted guard (bits [19:16]): 0x{:016x}",
+            guarded[k]
+        );
+        assert_eq!(
+            (plain[k] >> 16) & 0xf,
+            plain_guard,
+            "the unguarded word {k}: 0x{:016x}",
+            plain[k]
+        );
+        assert_eq!(
+            guarded[k] & !0xf_0000,
+            plain[k] & !0xf_0000,
+            "word {k} differs in the guard alone"
+        );
+    }
+
+    // the uniform paths refuse an inverted uniform guard rather than drop it: `ULDC UR4,
+    // c[0x0][0x168]` (k_basic warp_sum 0x190) and `UMOV UR4, URZ` (k_basic.129 mathk 0x1b0)
+    let uldc: u128 = 0x000f_e400_0000_0a00_0000_5a00_0004_7ab9;
+    let err = translate_sm75_seq_61(&[np0(uldc), exit_75], &[(4, 8)], None)
+        .expect_err("an inverted uniform guard on ULDC must refuse");
+    assert!(format!("{err:?}").contains("inverts its uniform guard"), "{err:?}");
+    let (out, _) = translate_sm75_seq_61(&[uldc, exit_75], &[(4, 8), (5, 9)], None).expect("ULDC lowers unguarded");
+    assert_eq!(out.len(), 3, "the 64-bit ULDC is two constant MOVs, then EXIT");
+    // `UMOV UR4, URZ`: k_basic.129 mathk 0x1b0
+    let umov: u128 = 0x000f_e200_0800_0000_0000_003f_0004_7c82;
+    let err = translate_sm75_seq_61(&[np0(umov), exit_75], &[(4, 8)], None)
+        .expect_err("an inverted uniform guard on UMOV must refuse");
+    assert!(format!("{err:?}").contains("inverts its uniform guard"), "{err:?}");
+}
