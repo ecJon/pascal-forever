@@ -74,6 +74,7 @@ fn current() -> Option<usize> {
 /// kept for a module that the driver gives for a library: see `destroyed`.)
 pub fn loaded(module: usize) {
     crate::lazy::forget_module(module);
+    crate::hybrid::forget_module(module);
     let context = current();
     let mut modules = modules();
     match context {
@@ -93,6 +94,7 @@ pub fn loaded(module: usize) {
 /// `destroyed`.)
 pub fn forget(handle: usize) {
     crate::lazy::forget_module(handle);
+    crate::hybrid::forget_module(handle);
     modules().remove(&handle);
 }
 

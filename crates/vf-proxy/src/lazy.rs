@@ -197,7 +197,11 @@ fn extract_ptx_from_adapted(data: &[u8]) -> Option<Vec<u8>> {
 ///
 /// # Safety
 /// The option and value pointers must be valid for `count` elements.
-unsafe fn filter_jit_options(options: *mut c_int, values: *mut *mut c_void, count: c_uint) -> (Vec<c_int>, Vec<usize>) {
+pub(crate) unsafe fn filter_jit_options(
+    options: *mut c_int,
+    values: *mut *mut c_void,
+    count: c_uint,
+) -> (Vec<c_int>, Vec<usize>) {
     // (Arrays that are not both there are not read: `options_readable`.)
     if count == 0 || options.is_null() || values.is_null() {
         return (Vec::new(), Vec::new());
@@ -241,7 +245,7 @@ pub fn options_readable(options: *const c_int, values: *const *mut c_void, count
 ///
 /// # Safety
 /// The option and value pointers must be valid for `count` elements.
-unsafe fn save_library_options(
+pub(crate) unsafe fn save_library_options(
     options: *mut c_int,
     values: *mut *mut c_void,
     count: c_uint,
@@ -853,17 +857,17 @@ fn real_library_load() -> unsafe extern "C" fn(
 /// What the driver answered to a load, with the messages of its compiler: `cuLibraryLoadData` can
 /// return success for a module of which the compiler refused functions, and then fail every lookup of
 /// a kernel in it.
-struct LoadResult {
-    code: CUresult,
-    handle: usize,
-    error_log: String,
+pub(crate) struct LoadResult {
+    pub(crate) code: CUresult,
+    pub(crate) handle: usize,
+    pub(crate) error_log: String,
 }
 
 /// Load an image through the driver, with a buffer of our own for the compiler's messages.
 ///
 /// # Safety
 /// `data` must point to a valid image (fat binary or null-terminated PTX).
-unsafe fn load_through_driver(
+pub(crate) unsafe fn load_through_driver(
     data: *const c_void,
     jit_options: &[c_int],
     jit_values: &[usize],
@@ -919,7 +923,7 @@ unsafe fn load_through_driver(
 }
 
 /// The beginning of the compiler's messages, for a log line.
-fn first_messages(log: &str) -> String {
+pub(crate) fn first_messages(log: &str) -> String {
     let lines: Vec<&str> = log.lines().filter(|line| !line.trim().is_empty()).take(3).collect();
     if lines.is_empty() {
         "the compiler gave no message".to_string()
@@ -938,7 +942,7 @@ fn first_messages(log: &str) -> String {
 ///
 /// # Safety
 /// `image` must be a fat binary or null-terminated PTX; the options must be valid for the driver.
-unsafe fn load_whole(
+pub(crate) unsafe fn load_whole(
     mut image: Vec<u8>,
     jit_options: &[c_int],
     jit_values: &[usize],

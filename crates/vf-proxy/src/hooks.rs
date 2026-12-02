@@ -11,8 +11,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::guard;
 use crate::images::{CUDA_ERROR_INVALID_PTX, Replacement};
 use crate::{
-    COUNTS, REALS, callers, capture, config, contexts, fault, fit, idx, images, kernels, lazy, log, own_entry, profile,
-    told,
+    COUNTS, REALS, callers, capture, config, contexts, fault, fit, hybrid, idx, images, kernels, lazy, log, own_entry,
+    profile, told,
 };
 
 type CUresult = c_int;
@@ -441,11 +441,32 @@ unsafe fn load_adapted(
     let result = call(replacement.as_ptr());
     if result == CUDA_SUCCESS {
         let mod_handle = (!handle.is_null()).then(|| unsafe { *handle } as usize);
-        if let Some(ref source) = replacement.lifted_capture {
+        let hybrid_plan = replacement.hybrid.take();
+        let lifted_capture = if hybrid_plan.is_some() {
+            replacement.lifted_capture.take()
+        } else {
+            None
+        };
+        if hybrid_plan.is_none()
+            && let Some(ref source) = replacement.lifted_capture
+        {
             capture::on_eager_loaded(mod_handle, source, who, replacement.data_bytes());
         }
         if let Some(mod_handle) = mod_handle {
             images::keep(mod_handle, replacement);
+            if let Some(plan) = hybrid_plan {
+                hybrid::register(
+                    mod_handle,
+                    false,
+                    plan,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    lifted_capture,
+                );
+            }
         }
         return Ok(());
     }
@@ -835,6 +856,19 @@ unsafe fn lookup(
     result
 }
 
+fn record_lookup_route(owner: usize, kernel_handle: usize, name: &str) {
+    if config().policy.device_sm != 61 {
+        return;
+    }
+    if let Some((_, from_sm, sass_reason)) = hybrid::route_of_lifted(owner, name) {
+        hybrid::record_given(kernel_handle, name, hybrid::Route::Lifted, from_sm, Some(&sass_reason));
+    } else if let Some(from_sm) = hybrid::route_of_sass(owner, name) {
+        hybrid::record_given(kernel_handle, name, hybrid::Route::Sass, from_sm, None);
+    } else if let Some((route, from_sm)) = images::machine_route_of(owner) {
+        hybrid::record_given(kernel_handle, name, route, from_sm, None);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleGetFunction(
     function: *mut *mut c_void,
@@ -845,6 +879,12 @@ pub unsafe extern "C" fn cuModuleGetFunction(
         real!(cuModuleGetFunction: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CUresult);
     let result = unsafe {
         lookup(module as usize, name, function, told::Through::Module, || {
+            if !name.is_null() {
+                let name_str = CStr::from_ptr(name).to_string_lossy();
+                if hybrid::route_of_lifted(module as usize, &name_str).is_some() {
+                    return hybrid::get_module_function(module as usize, &name_str, name, function);
+                }
+            }
             real(function, module, name)
         })
     };
@@ -852,8 +892,11 @@ pub unsafe extern "C" fn cuModuleGetFunction(
     if result == CUDA_SUCCESS && !function.is_null() && !name.is_null() && !told::gave(unsafe { *function } as usize) {
         let func_handle = unsafe { *function } as usize;
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        fit::register_kernel(func_handle, module as usize, &name_str, false);
-        if capture::enabled() {
+        if !hybrid::is_lifted_handle(func_handle) {
+            fit::register_kernel(func_handle, module as usize, &name_str, false);
+        }
+        record_lookup_route(module as usize, func_handle, &name_str);
+        if capture::enabled() && !hybrid::is_hybrid(module as usize) {
             capture::on_kernel_lookup(module as usize, "cuModuleGetFunction", &name_str);
         }
     }
@@ -862,17 +905,24 @@ pub unsafe extern "C" fn cuModuleGetFunction(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuModuleUnload(module: *mut c_void) -> CUresult {
-    let (result, taken) = unsafe { module_unload(module) };
+    let (result, taken, hybrid_taken) = unsafe { module_unload(module) };
     // (Outside `ending`: the unload of what the layer loaded beside it is a call of its own.
     // What was taken is handed over, not kept for the thread: a program unloads its modules
     // also while a thread ends, when what the thread keeps is gone.)
     if let Some(taken) = taken {
         unsafe { unloaded_told(module as usize, taken, result) };
     }
+    if let Some(hybrid_taken) = hybrid_taken {
+        if result == CUDA_SUCCESS {
+            unsafe { hybrid::unload_taken(hybrid_taken) };
+        } else {
+            hybrid::restore(hybrid_taken);
+        }
+    }
     result
 }
 
-unsafe fn module_unload(module: *mut c_void) -> (CUresult, Option<told::Taken>) {
+unsafe fn module_unload(module: *mut c_void) -> (CUresult, Option<told::Taken>, Option<hybrid::Taken>) {
     let _ending = kernels::ending();
     let real = real!(cuModuleUnload: unsafe extern "C" fn(*mut c_void) -> CUresult);
     // What is kept for the module is forgotten before the driver unloads it: from then on, the
@@ -881,13 +931,14 @@ unsafe fn module_unload(module: *mut c_void) -> (CUresult, Option<told::Taken>) 
     capture::on_unload(module as usize);
     let released = images::release(module as usize);
     let taken = told::take(module as usize);
+    let hybrid_taken = hybrid::take(module as usize);
     let result = unsafe { real(module) };
     if result != CUDA_SUCCESS {
         // (Known again first: a fault reported here names its kernels as they still are.)
         images::unload_failed(released);
         fault::check_module(result, "cuModuleUnload", module as usize);
     }
-    (result, Some(taken))
+    (result, Some(taken), hybrid_taken)
 }
 
 // ---- globals and textures: mark modules from which the program accessed these -----------------------
@@ -940,6 +991,9 @@ pub unsafe extern "C" fn cuModuleGetGlobal(
     {
         return CUDA_ERROR_NOT_SUPPORTED;
     }
+    if !unsafe { hybrid::may_name_global(module as usize, name) } {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
     let result = unsafe { real(dptr, size, module, name) };
     if result == CUDA_SUCCESS {
         fit::asked_for_data(module as usize);
@@ -959,6 +1013,9 @@ pub unsafe extern "C" fn cuModuleGetGlobal_v2(
     if let Some(library) = lazy::module_owner(module as usize)
         && !unsafe { may_name_global(library, name) }
     {
+        return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if !unsafe { hybrid::may_name_global(module as usize, name) } {
         return CUDA_ERROR_NOT_SUPPORTED;
     }
     let result = unsafe { real(dptr, size, module, name) };
@@ -1211,8 +1268,9 @@ unsafe extern "C" fn library_load_data(
         return result;
     }
 
-    // Try lazy compilation: defer JIT of a multi-entry PTX module.
-    if lazy::enabled() {
+    // Try lazy compilation: defer JIT of a multi-entry PTX module (not hybrid: hybrid loads its
+    // primary SASS cubin eagerly and defers only its lifted fallback kernels inside `hybrid`).
+    if lazy::enabled() && replacement.hybrid.is_none() {
         let adapted_data = replacement.data_bytes().to_vec();
         if unsafe {
             lazy::setup(
@@ -1252,6 +1310,7 @@ unsafe extern "C" fn library_load_data(
             library_options,
             library_values,
             library_count,
+            cache_key,
         )
     };
     match loaded {
@@ -1275,13 +1334,14 @@ unsafe extern "C" fn library_load_data(
 #[allow(clippy::too_many_arguments)]
 unsafe fn load_library(
     library: *mut *mut c_void,
-    replacement: Replacement,
+    mut replacement: Replacement,
     jit_options: *mut c_int,
     jit_values: *mut *mut c_void,
     jit_count: c_uint,
     library_options: *mut c_int,
     library_values: *mut *mut c_void,
     library_count: c_uint,
+    cache_key: Option<crate::cache::CacheKey>,
 ) -> Result<(), CUresult> {
     let image = replacement.data_bytes().to_vec();
     let (handle, image, refused) = unsafe {
@@ -1302,10 +1362,34 @@ unsafe fn load_library(
         return Err(1);
     }
     unsafe { *library = handle as *mut c_void };
-    if let Some(ref source) = replacement.lifted_capture {
+    let hybrid_plan = replacement.hybrid.take();
+    let lifted_capture = if hybrid_plan.is_some() {
+        replacement.lifted_capture.take()
+    } else {
+        None
+    };
+    if hybrid_plan.is_none()
+        && let Some(ref source) = replacement.lifted_capture
+    {
         capture::on_eager_loaded(Some(handle), source, "cuLibraryLoadData", &image);
     }
     images::keep(handle, replacement.loaded_as(image, refused));
+    if let Some(plan) = hybrid_plan {
+        let (jit_opts, jit_vals) = unsafe { lazy::filter_jit_options(jit_options, jit_values, jit_count) };
+        let (lib_opts, lib_vals) =
+            unsafe { lazy::save_library_options(library_options, library_values, library_count) };
+        hybrid::register(
+            handle,
+            true,
+            plan,
+            jit_opts,
+            jit_vals,
+            lib_opts,
+            lib_vals,
+            cache_key,
+            lifted_capture,
+        );
+    }
     Ok(())
 }
 
@@ -1382,6 +1466,7 @@ unsafe extern "C" fn library_load_from_file(
             library_options,
             library_values,
             library_count,
+            None,
         )
     };
     match loaded {
@@ -1399,14 +1484,21 @@ unsafe extern "C" fn library_load_from_file(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuLibraryUnload(library: *mut c_void) -> CUresult {
-    let (result, taken) = unsafe { library_unload(library) };
+    let (result, taken, hybrid_taken) = unsafe { library_unload(library) };
     if let Some(taken) = taken {
         unsafe { unloaded_told(library as usize, taken, result) };
+    }
+    if let Some(hybrid_taken) = hybrid_taken {
+        if result == CUDA_SUCCESS {
+            unsafe { hybrid::unload_taken(hybrid_taken) };
+        } else {
+            hybrid::restore(hybrid_taken);
+        }
     }
     result
 }
 
-unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>) {
+unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>, Option<hybrid::Taken>) {
     let _ending = kernels::ending();
     // Check if this is a lazy library: unload its sub-modules and stand-in.
     // (Forgotten before the driver's unload: see `cuModuleUnload`.)
@@ -1415,7 +1507,7 @@ unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>
         capture::on_unload(library as usize);
         let _kept = images::release(library as usize);
         if let Some(result) = lazy::unload(library as usize) {
-            return (result, None);
+            return (result, None, None);
         }
     }
     let real = real!(cuLibraryUnload: unsafe extern "C" fn(*mut c_void) -> CUresult);
@@ -1423,11 +1515,12 @@ unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>
     capture::on_unload(library as usize);
     let released = images::release(library as usize);
     let taken = told::take(library as usize);
+    let hybrid_taken = hybrid::take(library as usize);
     let result = unsafe { real(library) };
     if result != CUDA_SUCCESS {
         images::unload_failed(released);
     }
-    (result, Some(taken))
+    (result, Some(taken), hybrid_taken)
 }
 
 // ---- lazy kernel compilation hooks -------------------------------------------------------------------
@@ -1446,6 +1539,12 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
         if lazy::is_lazy(handle) {
             return unsafe { lazy::get_kernel(handle, name, kernel) };
         }
+        if !name.is_null() {
+            let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+            if hybrid::route_of_lifted(handle, &name_str).is_some() {
+                return unsafe { hybrid::get_library_kernel(handle, &name_str, name, kernel) };
+            }
+        }
         let real: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CUresult =
             unsafe { std::mem::transmute(REALS[idx::cuLibraryGetKernel].load(Relaxed)) };
         unsafe { real(kernel, library, name) }
@@ -1454,8 +1553,11 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
     if result == CUDA_SUCCESS && !kernel.is_null() && !name.is_null() && !told::gave(unsafe { *kernel } as usize) {
         let kernel_handle = unsafe { *kernel } as usize;
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-        fit::register_kernel(kernel_handle, handle, &name_str, true);
-        if capture::enabled() {
+        if !hybrid::is_lifted_handle(kernel_handle) {
+            fit::register_kernel(kernel_handle, handle, &name_str, true);
+        }
+        record_lookup_route(handle, kernel_handle, &name_str);
+        if capture::enabled() && !hybrid::is_hybrid(handle) {
             capture::on_kernel_lookup(handle, "cuLibraryGetKernel", &name_str);
         }
     }
@@ -1558,26 +1660,52 @@ impl Enumeration {
     /// a refused first entry must not hide a usable entry later in the list.
     unsafe fn allowed(&self) -> Result<Vec<*mut c_void>, CUresult> {
         let count = unsafe { self.driver_count()? };
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut entries = vec![std::ptr::null_mut(); count as usize];
-        let rc = unsafe { (self.enumerate)(entries.as_mut_ptr(), count, self.handle) };
-        if rc != CUDA_SUCCESS {
-            return Err(rc);
-        }
+        let owner = self.owner as usize;
+        let is_hybrid = hybrid::is_hybrid(owner);
+        let mut entries = if count == 0 {
+            Vec::new()
+        } else {
+            let mut entries = vec![std::ptr::null_mut(); count as usize];
+            let rc = unsafe { (self.enumerate)(entries.as_mut_ptr(), count, self.handle) };
+            if rc != CUDA_SUCCESS {
+                return Err(rc);
+            }
+            entries
+        };
         let mut allowed = Vec::new();
-        for handle in entries {
+        let mut seen_lifted = std::collections::HashSet::new();
+        for handle in entries.drain(..) {
             let name = self.name_of(handle)?;
-            if !kernels::refused(self.owner as usize, &name) {
-                allowed.push(handle);
+            if kernels::refused(owner, &name) {
+                continue;
+            }
+            if is_hybrid && hybrid::route_of_lifted(owner, &name).is_some() {
+                seen_lifted.insert(name.to_string());
+                if let Some(live) = unsafe { hybrid::resolve_for_enumeration(owner, &name, self.library)? } {
+                    allowed.push(live);
+                }
+                continue;
+            }
+            allowed.push(handle);
+        }
+        // In a multi-cubin hybrid fatbin, a cubin whose SASS count was 0 lives only in `M_lift`
+        // and has no symbol in `M_sass`; include its live lifted handles as well.
+        if is_hybrid {
+            for name in hybrid::lifted_names(owner) {
+                if seen_lifted.contains(&name) || kernels::refused(owner, &name) {
+                    continue;
+                }
+                if let Some(live) = unsafe { hybrid::resolve_for_enumeration(owner, &name, self.library)? } {
+                    allowed.push(live);
+                }
             }
         }
         Ok(allowed)
     }
 
     unsafe fn write_count(&self, count: *mut c_uint) -> CUresult {
-        if count.is_null() || !kernels::has_refused(self.owner as usize) {
+        let owner = self.owner as usize;
+        if count.is_null() || (!kernels::has_refused(owner) && !hybrid::is_hybrid(owner)) {
             return unsafe { (self.count)(count, self.handle) };
         }
         match unsafe { self.allowed() } {
@@ -1594,7 +1722,8 @@ impl Enumeration {
             // Preserve the driver's argument validation.
             return unsafe { (self.enumerate)(out, capacity, self.handle) };
         }
-        let written = if kernels::has_refused(self.owner as usize) {
+        let owner = self.owner as usize;
+        let written = if kernels::has_refused(owner) || hybrid::is_hybrid(owner) {
             let allowed = match unsafe { self.allowed() } {
                 Ok(entries) => entries,
                 Err(rc) => return rc,
@@ -1615,14 +1744,17 @@ impl Enumeration {
         };
         let returned = unsafe { std::slice::from_raw_parts(out, written) };
         if self.owner != self.handle {
-            lazy::register_enumerated(self.owner as usize, returned);
+            lazy::register_enumerated(owner, returned);
         }
         for &entry in returned {
             if !entry.is_null()
                 && let Ok(name) = self.name_of(entry)
             {
-                fault::taken(entry as usize, self.owner as usize, &name);
-                fit::register_kernel(entry as usize, self.owner as usize, &name, self.library);
+                fault::taken(entry as usize, owner, &name);
+                if !hybrid::is_lifted_handle(entry as usize) {
+                    fit::register_kernel(entry as usize, owner, &name, self.library);
+                }
+                record_lookup_route(owner, entry as usize, &name);
             }
         }
         CUDA_SUCCESS
@@ -1798,6 +1930,7 @@ unsafe fn share_kernels(result: CUresult, module: *mut *mut c_void, library: usi
         contexts::loaded(module_handle);
         share_on_this_device(module_handle, library);
         fit::share_module(module_handle, library);
+        hybrid::share_module(module_handle, library);
     }
 }
 
@@ -1841,6 +1974,9 @@ pub unsafe extern "C" fn cuLibraryGetGlobal(
             }
             Err(code) => return code,
         }
+    }
+    if !unsafe { hybrid::may_name_global(handle, name) } {
+        return CUDA_ERROR_NOT_SUPPORTED;
     }
     let real: unsafe extern "C" fn(*mut u64, *mut usize, *mut c_void, *const c_char) -> CUresult =
         unsafe { std::mem::transmute(REALS[idx::cuLibraryGetGlobal].load(Relaxed)) };
@@ -1931,43 +2067,51 @@ pub unsafe extern "C" fn cuKernelGetFunction(function: *mut *mut c_void, kernel:
         return result;
     }
     let mut library = std::ptr::null_mut();
-    // For a submodule or materialized image, refusal metadata belongs to the stand-in.
-    let owner = if let Some(handle) = lazy::kernel_library(kernel as usize) {
-        handle
-    } else {
-        let get_library: GetHandle = unsafe { std::mem::transmute(REALS[idx::cuKernelGetLibrary].load(Relaxed)) };
-        if unsafe { get_library(&mut library, kernel) } != CUDA_SUCCESS {
-            fault::alias(unsafe { *function } as usize, kernel as usize, None);
-            return result;
-        }
-        library as usize
-    };
+    // For a submodule, hybrid fallback, or materialized image, refusal metadata belongs to the primary owner.
+    let owner =
+        if let Some(handle) = hybrid::library_of(kernel as usize).or_else(|| lazy::kernel_library(kernel as usize)) {
+            handle
+        } else {
+            let get_library: GetHandle = unsafe { std::mem::transmute(REALS[idx::cuKernelGetLibrary].load(Relaxed)) };
+            if unsafe { get_library(&mut library, kernel) } != CUDA_SUCCESS {
+                fault::alias(unsafe { *function } as usize, kernel as usize, None);
+                return result;
+            }
+            library as usize
+        };
     let get_module: GetHandle = unsafe { std::mem::transmute(REALS[idx::cuFuncGetModule].load(Relaxed)) };
     let mut module = std::ptr::null_mut();
     let found = unsafe { get_module(&mut module, *function) } == CUDA_SUCCESS;
+    let mod_opt = (found && !module.is_null()).then_some(module as usize);
     // (The module first: `contexts` gives the context of the function from it.)
-    fault::alias(
-        unsafe { *function } as usize,
-        kernel as usize,
-        (found && !module.is_null()).then_some(module as usize),
-    );
-    if found {
+    fault::alias(unsafe { *function } as usize, kernel as usize, mod_opt);
+    if hybrid::is_lifted_handle(kernel as usize) {
+        hybrid::register_lifted_function(unsafe { *function } as usize, kernel as usize, mod_opt);
+        if found {
+            contexts::loaded(module as usize);
+            share_on_this_device(module as usize, owner);
+        }
+    } else if found {
         // (The context's record first: see `contexts::destroyed`.)
         contexts::loaded(module as usize);
         share_on_this_device(module as usize, owner);
         lazy::module_of(module as usize, owner);
+        hybrid::share_module(module as usize, owner);
     }
     result
 }
 
-/// `cuKernelGetLibrary`: for a kernel from a lazy library, return the lazy library handle.
+/// `cuKernelGetLibrary`: for a kernel from a lazy or hybrid library, return the primary library handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuKernelGetLibrary(library: *mut *mut c_void, kernel: *mut c_void) -> CUresult {
     if crate::config().stats {
         COUNTS[idx::cuKernelGetLibrary].fetch_add(1, Relaxed);
     }
-    // (A kernel given from the image's code for the capability told: the library that was asked.)
-    if let Some(lib_handle) = told::library_of(kernel as usize).or_else(|| lazy::kernel_library(kernel as usize)) {
+    // (A kernel given from the image's code for the capability told, hybrid fallback, or lazy submodule.)
+    if let Some(lib_handle) = told::library_of(kernel as usize)
+        .or_else(|| hybrid::library_of(kernel as usize))
+        .or_else(|| lazy::kernel_library(kernel as usize))
+    {
         if !library.is_null() {
             unsafe { *library = lib_handle as *mut c_void };
         }
@@ -2059,6 +2203,7 @@ unsafe fn link_add_data(
     size: usize,
     call: impl Fn(c_int, *mut c_void, usize) -> CUresult,
 ) -> CUresult {
+    let _single = images::ForSingleImage::link();
     let replacement = match input {
         _ if !link_for_this_gpu(state) => None,
         // (Read within the size given, which is the length of the input, as the header has it: of
@@ -2090,6 +2235,7 @@ unsafe fn link_add_file(
     add_data: impl FnOnce(c_int, *mut c_void, usize) -> CUresult,
     call_file: impl FnOnce() -> CUresult,
 ) -> CUresult {
+    let _single = images::ForSingleImage::link();
     let replacement =
         if path.is_null() || !link_for_this_gpu(state) || !matches!(input, INPUT_CUBIN | INPUT_PTX | INPUT_FATBINARY) {
             None
@@ -2412,6 +2558,9 @@ unsafe fn launched(
     if result != CUDA_SUCCESS {
         fault::check(result, entry.name());
         return result;
+    }
+    if config().policy.device_sm == 61 {
+        hybrid::record_launch(function as usize);
     }
     let kept = fault::launched(function, grid, block, stream, entry, fitted);
     if let Some(shared_memory) = profiled

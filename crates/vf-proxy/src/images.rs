@@ -93,6 +93,12 @@ pub struct Replacement {
     /// Capture metadata for dev-time `VF_CAPTURE_SM61=DIR` when this image was lifted from machine
     /// code; always `None` when `VF_CAPTURE_SM61` is unset.
     pub(crate) lifted_capture: Option<crate::capture::CaptureSource>,
+    /// Hybrid per-kernel routing payload (`Outcome::Hybrid` on `sm_61`): primary SASS image is
+    /// `self.data`, lifted fallback units are kept here until registered with `hybrid::register`.
+    pub(crate) hybrid: Option<crate::hybrid::HybridPlan>,
+    /// For non-hybrid `sm_61` machine-code images (`Outcome::Translated` or `Outcome::Lifted`):
+    /// `(route, from_sm)` used for per-kernel route logging and exit route accounting.
+    pub(crate) machine_route: Option<(crate::hybrid::Route, u32)>,
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -133,6 +139,8 @@ impl Replacement {
             identity: OnceLock::new(),
             elsewhere: None,
             lifted_capture: None,
+            hybrid: None,
+            machine_route: None,
         }
     }
 
@@ -186,6 +194,8 @@ impl Replacement {
         next.paired = self.paired.clone();
         next.elsewhere = self.elsewhere.clone();
         next.lifted_capture = self.lifted_capture.clone();
+        next.hybrid = self.hybrid.clone();
+        next.machine_route = self.machine_route;
         Some((next, retry.functions))
     }
 
@@ -292,6 +302,8 @@ impl Replacement {
         loaded.paired = self.paired;
         loaded.elsewhere = self.elsewhere;
         loaded.lifted_capture = self.lifted_capture;
+        loaded.hybrid = self.hybrid;
+        loaded.machine_route = self.machine_route;
         loaded
     }
 
@@ -457,12 +469,22 @@ pub fn release(handle: usize) -> Released {
     }
 }
 
+/// Machine-code route and source SM for a kept non-hybrid `sm_61` image (`Translated` or `Lifted`).
+pub fn machine_route_of(owner: usize) -> Option<(crate::hybrid::Route, u32)> {
+    let primary = crate::lazy::module_owner(owner).unwrap_or(owner);
+    KEPT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&primary)
+        .and_then(|r| r.machine_route)
+}
+
 /// The module `handle` went with its context (`contexts::destroyed`, which holds its record's
 /// lock and has dropped the record): what is kept for it is dropped.
 pub fn dropped(handle: usize) {
     KEPT.lock().unwrap_or_else(|e| e.into_inner()).remove(&handle);
     // (What the layer loaded beside it was a module of the same context: it went too.)
     drop(crate::told::take(handle));
+    crate::hybrid::dropped(handle);
     kernels::forget(handle);
 }
 
@@ -839,6 +861,9 @@ pub fn origin_text(owner: usize, kernel: usize, name: &str) -> String {
                 .to_string(),
         ),
     }
+    if let Some(route) = crate::hybrid::route_description(owner, kernel, name) {
+        parts.push(route);
+    }
     let lazily = crate::lazy::given_as(owner, kernel);
     match lazily {
         Some(Some(alone)) => {
@@ -1040,6 +1065,7 @@ pub fn policy() -> vf_adapt::Policy {
         policy.told_sm = Some(sm);
     }
     policy.keep_sources = FOR_LIBRARY.get();
+    policy.single_image = FOR_SINGLE_IMAGE.get();
     if policy.lowering.reported_traps && !without_multicast() {
         policy.lowering.reported_traps = false;
     }
@@ -1145,6 +1171,25 @@ fn ask_multicast() -> bool {
 thread_local! {
     /// The load this thread is making is a library's (`ForLibrary`).
     static FOR_LIBRARY: Cell<bool> = const { Cell::new(false) };
+    /// The image this thread adapts must remain a single buffer (linker inputs, `ForSingleImage`).
+    static FOR_SINGLE_IMAGE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, the images that this thread adapts are single-image linker inputs
+/// (`vf_adapt::Policy::single_image`): mixed `sm_61` cubins collapse to lifted PTX rather than
+/// `Outcome::Hybrid`.
+pub struct ForSingleImage(bool);
+
+impl ForSingleImage {
+    pub fn link() -> ForSingleImage {
+        ForSingleImage(FOR_SINGLE_IMAGE.replace(true))
+    }
+}
+
+impl Drop for ForSingleImage {
+    fn drop(&mut self) {
+        FOR_SINGLE_IMAGE.set(self.0);
+    }
 }
 
 /// While it lives, the images that this thread adapts are those of a library, which the driver
@@ -1270,25 +1315,6 @@ fn finish(
             replacement.trap_only = stubs.trap_only;
         }
         Outcome::Translated {
-            refused,
-            emulated,
-            stubs,
-            ..
-        } => {
-            replacement.refused = refused;
-            replacement.emulated = emulated;
-            replacement.trap_only = stubs.trap_only;
-        }
-        Outcome::Lifted { from_sm, refused, .. } => {
-            replacement.refused = refused;
-            if crate::capture::enabled()
-                && let Some(orig) = original
-            {
-                let orig_kind = if fatbin::is_elf(orig) { "cubin" } else { "fatbin" };
-                replacement.lifted_capture = crate::capture::register_lifted_original(orig, orig_kind, from_sm);
-            }
-        }
-        Outcome::Hybrid {
             from_sm,
             refused,
             emulated,
@@ -1298,6 +1324,34 @@ fn finish(
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
+            replacement.machine_route = Some((crate::hybrid::Route::Sass, from_sm));
+        }
+        Outcome::Lifted { from_sm, refused, .. } => {
+            replacement.refused = refused;
+            replacement.machine_route = Some((crate::hybrid::Route::Lifted, from_sm));
+            if crate::capture::enabled()
+                && let Some(orig) = original
+            {
+                let orig_kind = if fatbin::is_elf(orig) { "cubin" } else { "fatbin" };
+                replacement.lifted_capture = crate::capture::register_lifted_original(orig, orig_kind, from_sm);
+            }
+        }
+        Outcome::Hybrid {
+            from_sm,
+            sass_kernels,
+            refused,
+            emulated,
+            stubs,
+            ..
+        } => {
+            replacement.refused = refused;
+            replacement.emulated = emulated;
+            replacement.trap_only = stubs.trap_only;
+            replacement.hybrid = Some(crate::hybrid::HybridPlan {
+                from_sm,
+                sass_kernels: sass_kernels.into_iter().collect(),
+                fallback: adapted.fallback,
+            });
             if crate::capture::enabled()
                 && let Some(orig) = original
             {
@@ -1500,6 +1554,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
     let mut object_traps = Vec::new();
     let mut check_external_calls = false;
     let mut next = wrapper.extra.cast::<*const u8>();
+    let _single = ForSingleImage::link();
     loop {
         let ptr = unsafe { next.read() };
         if ptr.is_null() {
@@ -2294,5 +2349,39 @@ mod tests {
         assert_eq!(replacement.trap_only, ["k"]);
         // The size and digest of the file, as `xxhsum -H1` gives them, not those of the adapted image.
         assert_eq!(replacement.program_image, Some((text.len(), xxh64(text))));
+    }
+
+    #[test]
+    fn hybrid_finish_sets_plan_origin_and_origin_text() {
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let policy = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        };
+        let adapted = policy.adapt_cubin(sw);
+        assert!(matches!(adapted.outcome, Outcome::Hybrid { .. }));
+        let mut rep = finish(&"cuModuleLoadData", "cubin", adapted, None, false, Some(sw)).expect("hybrid replacement");
+        assert_eq!(rep.origin, Some(kernels::Origin::MachineCodeTranslated));
+        assert_eq!(rep.retargeted_from, None);
+        assert!(rep.how.as_deref().is_some_and(|h| h.contains("SASS + lift")));
+        let plan = rep.hybrid.take().expect("hybrid plan populated");
+        assert!(plan.sass_kernels.contains("double_gate"));
+        assert_eq!(plan.fallback.len(), 1);
+        assert_eq!(plan.fallback[0].kernels, vec!["switch_pick".to_string()]);
+
+        let owner = 0x7e57_8001usize;
+        keep(owner, rep);
+        crate::hybrid::register(owner, false, plan, vec![], vec![], vec![], vec![], None, None);
+        let sass_origin = origin_text(owner, 0xaaaa_0001, "double_gate");
+        assert!(
+            sass_origin.contains("SASS word translation"),
+            "SASS kernel origin_text must name SASS route: {sass_origin}"
+        );
+        let lift_origin = origin_text(owner, 0xaaaa_0002, "switch_pick");
+        assert!(
+            lift_origin.contains("lifted fallback to PTX"),
+            "lifted kernel origin_text must name lifted fallback route: {lift_origin}"
+        );
+        dropped(owner);
     }
 }

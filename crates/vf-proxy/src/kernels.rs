@@ -263,10 +263,11 @@ pub fn ending_now() -> bool {
     ENDING.load(SeqCst) != 0
 }
 
-/// Whether a module or library known here has a refused kernel.
+/// Whether a module or library known here has a refused kernel, or an active hybrid module whose
+/// `M_sass` stub handles must be blocked by `guard`.
 #[inline]
 pub fn refusing() -> bool {
-    REFUSING.load(SeqCst) != 0
+    REFUSING.load(SeqCst) != 0 || crate::hybrid::has_active()
 }
 
 /// The current generation (`GENERATION`).
@@ -587,6 +588,9 @@ pub fn refusal(handle: usize, name: &str) -> Option<String> {
 /// `handle` must be one that the driver accepts for a question about a function or a kernel, or
 /// that it refuses.
 pub unsafe fn retargeted_from(handle: usize) -> Option<u32> {
+    if let Some(sm) = crate::hybrid::lifted_from_sm(handle) {
+        return Some(sm);
+    }
     let (owner, _) = unsafe { owner_of(handle) }?;
     let of = |owner: usize| metadata(&known(), owner).and_then(|kernels| kernels.retargeted_from);
     of(owner).or_else(|| crate::lazy::module_owner(owner).and_then(of))
@@ -717,6 +721,7 @@ pub fn refused(handle: usize, name: &str) -> bool {
     let Some((function, reason)) = kernels.refused.get(name) else {
         return false;
     };
+    crate::hybrid::record_refused_asked(name);
     let shown = kernels.shown.clone();
     let explain = EXPLAINED.lock().unwrap_or_else(|e| e.into_inner()).refused(
         name,
@@ -901,7 +906,9 @@ unsafe fn owner_of(handle: usize) -> Option<(usize, usize)> {
     let get_library: GetHandle = unsafe { driver(idx::cuKernelGetLibrary) };
     let mut library = std::ptr::null_mut();
     if unsafe { get_library(&mut library, handle as *mut c_void) } == 0 && !library.is_null() {
-        let owner = crate::lazy::kernel_library(handle).unwrap_or(library as usize);
+        let owner = crate::hybrid::library_of(handle)
+            .or_else(|| crate::lazy::kernel_library(handle))
+            .unwrap_or(library as usize);
         return Some((owner, idx::cuKernelGetName));
     }
     let get_module: GetHandle = unsafe { driver(idx::cuFuncGetModule) };
@@ -909,7 +916,8 @@ unsafe fn owner_of(handle: usize) -> Option<(usize, usize)> {
     if unsafe { get_module(&mut module, handle as *mut c_void) } != 0 || module.is_null() {
         return None;
     }
-    Some((module as usize, idx::cuFuncGetName))
+    let owner = crate::hybrid::fallback_owner(module as usize).unwrap_or(module as usize);
+    Some((owner, idx::cuFuncGetName))
 }
 
 /// What the driver says `handle` is (`owner_of`), with its name.
@@ -1040,6 +1048,9 @@ pub unsafe fn verdict(handle: usize, device: Option<c_int>) -> Verdict {
         Some(device) => crate::hooks::device_needs_adapting(device),
         None => crate::hooks::context_needs_adapting(),
     };
+    if let Some((_primary, is_lib)) = crate::hybrid::is_sass_stub(owner, handle, &name) {
+        return hybrid_stub_verdict(name, is_lib, on_this_gpu());
+    }
     // A refusal of `library` (or a kernel of it without code): for the GPU where the handle is used,
     // where the driver runs the library's own code for another GPU. (The module that the driver gives
     // for a library in a context is known here only for a context on this GPU.)
@@ -1145,9 +1156,41 @@ pub fn summary_line() -> Option<String> {
     ANNOUNCER.summary(config().emulation_warnings)
 }
 
+/// Guard verdict for a direct handle to an `M_sass` stub whose kernel is routed to `M_lift`:
+/// refused on the target GPU (`sm_61`); on another GPU of a multi-GPU process a library keeps its
+/// original native entries (`keep_sources`), so `AllowedHere` lets the other GPU run natively.
+fn hybrid_stub_verdict(name: String, is_library: bool, on_this_gpu: bool) -> Verdict {
+    if is_library && !on_this_gpu {
+        return Verdict::AllowedHere;
+    }
+    Verdict::Refused(Refusal {
+        function: name.clone(),
+        name,
+        reason: "this handle points to the stub in the primary SASS image for a kernel routed to the lifted PTX \
+                 fallback"
+            .into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_stub_verdict_blocks_on_this_gpu_and_allows_other_gpu_library() {
+        assert!(matches!(
+            hybrid_stub_verdict("switch_pick".into(), false, true),
+            Verdict::Refused(ref r) if r.name == "switch_pick" && r.reason.contains("stub in the primary SASS image")
+        ));
+        assert!(matches!(
+            hybrid_stub_verdict("switch_pick".into(), true, true),
+            Verdict::Refused(_)
+        ));
+        assert!(matches!(
+            hybrid_stub_verdict("switch_pick".into(), true, false),
+            Verdict::AllowedHere
+        ));
+    }
 
     #[test]
     fn the_architecture_retargeted_from_holds_for_the_modules_of_a_library() {

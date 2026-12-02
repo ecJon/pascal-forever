@@ -83,6 +83,7 @@ mod fault;
 pub mod fit;
 mod guard;
 mod hooks;
+mod hybrid;
 mod images;
 mod kernels;
 mod lazy;
@@ -430,6 +431,9 @@ fn report_lines() -> Vec<(u8, String)> {
     }
     if let Some(line) = fit::summary_line() {
         lines.push((2, line));
+    }
+    if let Some((level, line)) = hybrid::summary_line() {
+        lines.push((level, line));
     }
     if !config().stats {
         return lines;
