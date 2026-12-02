@@ -37,6 +37,9 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
     let mut dec70 = Decoder::new(target_sm);
     let mut e = Elf::parse(data)?;
     let arch = super::ampere::source(&e.header)?;
+    if arch == 80 && target_sm != 70 {
+        return Err(format!("sm_80 machine code has no sm_{target_sm} word translation"));
+    }
     let symbols = e.symbols()?;
 
     let texts: Vec<usize> = e

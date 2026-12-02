@@ -679,6 +679,12 @@ fn check_convergence(steps: &[Step], reg: u32, helper: Option<usize>) -> Result<
 }
 
 pub(super) fn emit(ctx: &mut Ctx<'_>, i: usize, d: &Decoded, op: &Operation) -> Result<Vec<Item>, Refused> {
+    if ctx.target_sm != 70 {
+        return Err(Refused(format!(
+            "sm_80 machine code has no sm_{} word translation",
+            ctx.target_sm
+        )));
+    }
     let (global_offset, shared_offset) = match op {
         Operation::Pack => return pack(ctx, i, d),
         Operation::Bf16Add => return bf16_add(ctx, i, d),
@@ -1775,5 +1781,122 @@ mod tests {
         let mut before = code.clone();
         put(&mut before, 0x7f0, word(0x7f0) + (0x10 << 32));
         assert!(normalize(&before, &mut Decoder::new(75), helper).is_ok());
+    }
+
+    #[test]
+    fn refuses_sm80_to_sm61_on_whole_image_and_per_function_routes() {
+        use super::super::function::translate_function;
+        use super::super::parse::parse_function;
+        use super::super::{Options, translate_with_options};
+
+        let opts61 = Options {
+            target_sm: 61,
+            ..Options::default()
+        };
+        // Whole-image route: every real sm_80 cubin must be refused cleanly for target_sm == 61.
+        for (label, cubin) in [("k_ampere", IMAGE), ("k_ampere_helper", LOCAL), ("k_told", TOLD)] {
+            let err = match translate_with_options(cubin, false, &opts61) {
+                Ok(_) => panic!("{label}: sm_80 cubin must not translate to sm_61"),
+                Err(e) => e,
+            };
+            assert!(
+                err.contains("sm_80 machine code has no sm_61 word translation"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+
+        // Per-function route: translate_function must refuse an sm_80 FuncData for target_sm == 61,
+        // and ampere::emit itself must refuse ctx.target_sm == 61.
+        let e = Elf::parse(IMAGE).unwrap();
+        let sec = e.section(".text.memory_check").unwrap();
+        let code = &e.sections[sec].data;
+        let registers = e.sections[sec].info >> 24;
+        let mut dec75 = Decoder::new(75);
+        let normalized = normalize(code, &mut dec75, None).unwrap();
+        let mut fd = parse_function(&mut dec75, "memory_check", &normalized.words, registers, Vec::new()).unwrap();
+        fd.ampere = true;
+        fd.ampere_ops = normalized.operations;
+
+        let mut dec61 = Decoder::new(61);
+        let preds = super::super::context::stand_ins(&fd).unwrap();
+        let place = HashMap::new();
+        let hold_at = HashMap::new();
+        let fn_err = match translate_function(
+            61,
+            &mut dec61,
+            &fd,
+            &preds,
+            &place,
+            Some((32, 4)),
+            None,
+            None,
+            None,
+            None,
+            Some(36),
+            44,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            false,
+            false,
+            &hold_at,
+            None,
+        ) {
+            Ok(_) => panic!("translate_function must refuse sm_80 FuncData for target_sm == 61"),
+            Err(r) => r.0,
+        };
+        assert!(
+            fn_err.contains("sm_80 machine code has no sm_61 word translation"),
+            "translate_function unexpected error: {fn_err}"
+        );
+
+        // Direct ampere::emit call with ctx.target_sm == 61.
+        let (&op_idx, op) = fd.ampere_ops.iter().next().unwrap();
+        let mut ctx = Ctx {
+            target_sm: 61,
+            dec70: &mut dec61,
+            place: &place,
+            pool_at: Some(32),
+            pool_reserved: 4,
+            save_at: None,
+            lane_at: None,
+            kept_at: None,
+            gathered_at: None,
+            scratch_at_reg: Some(36),
+            src: &fd.src,
+            entered: Some(std::collections::HashSet::new()),
+            holds: None,
+            next_register: 44,
+            predicates: &preds,
+            at: op_idx,
+            q: None,
+            rows_at: HashMap::new(),
+            kept_rows: HashMap::new(),
+            rows_n: std::collections::BTreeMap::new(),
+            aligned_rows: false,
+            hold_at: &hold_at,
+            borrow: None,
+            pool_taken: HashMap::new(),
+            pool_width: HashMap::new(),
+            given: [0; 4],
+            given_at: HashMap::new(),
+            lane_taken: HashMap::new(),
+            scratch_taken: HashMap::new(),
+            mem_regs: HashMap::new(),
+            base_reg: None,
+            spilled: HashMap::new(),
+            lower_item_idx: None,
+            top_again: None,
+            entry_sets_r1: false,
+            barriers61: super::super::pascal::BarrierPlan61::default(),
+        };
+        let emit_err = match emit(&mut ctx, op_idx, &fd.src[op_idx], op) {
+            Ok(_) => panic!("ampere::emit must refuse target_sm == 61"),
+            Err(r) => r.0,
+        };
+        assert!(
+            emit_err.contains("sm_80 machine code has no sm_61 word translation"),
+            "ampere::emit unexpected error: {emit_err}"
+        );
     }
 }
