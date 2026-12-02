@@ -547,6 +547,10 @@ pub unsafe fn setup_from_cache(
 /// and `.target sm_70` header to load through the driver. When the original is a fat binary, we
 /// extract the PTX header from it; otherwise use a fixed one.
 fn build_standin_from_original(original: &[u8]) -> Option<Vec<u8>> {
+    build_standin_from_original_for(original, &crate::config().policy)
+}
+
+fn build_standin_from_original_for(original: &[u8], policy: &vf_adapt::Policy) -> Option<Vec<u8>> {
     // Try to extract PTX from the original to get the right .address_size.
     // For a fat binary wrapper or fat binary, parse and find PTX.
     if original.len() >= 4 {
@@ -564,7 +568,6 @@ fn build_standin_from_original(original: &[u8]) -> Option<Vec<u8>> {
                         &payload
                     };
                     // Build a retargeted stand-in header from this PTX.
-                    let policy = &crate::config().policy;
                     let mut header_ptx = text[..vf_ptx::deps::find_header_end_pub(text)].to_vec();
                     vf_ptx::retarget(&mut header_ptx, policy.ptx_max, policy.device_sm);
                     if !header_ptx.ends_with(b"\n") {
@@ -582,7 +585,6 @@ fn build_standin_from_original(original: &[u8]) -> Option<Vec<u8>> {
         .is_some_and(|b| b.is_ascii_graphic() || b.is_ascii_whitespace())
         && vf_ptx::header(original).is_some()
     {
-        let policy = &crate::config().policy;
         let mut header_ptx = original[..vf_ptx::deps::find_header_end_pub(original)].to_vec();
         vf_ptx::retarget(&mut header_ptx, policy.ptx_max, policy.device_sm);
         if !header_ptx.ends_with(b"\n") {
@@ -591,8 +593,16 @@ fn build_standin_from_original(original: &[u8]) -> Option<Vec<u8>> {
         header_ptx.push(0);
         return Some(header_ptx);
     }
-    // Fallback: a fixed stand-in.
-    Some(b".version 9.0\n.target sm_70\n.address_size 64\n\0".to_vec())
+    // Fallback: a fixed stand-in matching the target GPU's architecture (sm_70 on Volta, sm_61 on
+    // Pascal).
+    let version = if policy.device_sm >= 70 { "9.0" } else { "8.0" };
+    Some(
+        format!(
+            ".version {version}\n.target sm_{}\n.address_size 64\n\0",
+            policy.device_sm
+        )
+        .into_bytes(),
+    )
 }
 
 /// Set up an image containing separate device-link inputs. Only retained, unambiguous leaf
@@ -1237,15 +1247,6 @@ unsafe fn materialize_load(mut libs: Libs, library: usize, id: u64) -> Result<us
 
     log::info(format_args!("lazy: materializing full module ({entry_count} entries)"));
 
-    // TEMP DIAG: dump the full adapted module PTX.
-    {
-        let dir = std::path::Path::new("/tmp/vf-lazy-dumps");
-        let _ = std::fs::create_dir_all(dir);
-        if let Some(ptx) = extract_ptx_from_adapted(&adapted_data) {
-            let _ = std::fs::write(dir.join("FULL_MODULE.ptx"), &ptx);
-        }
-    }
-
     // Load the full adapted image outside the lock (the compilation may take seconds).
     // SAFETY: `adapted_data` is the adapted image; the options are those saved from the program's call.
     let loaded = if let Some(image) = linked {
@@ -1680,13 +1681,6 @@ pub unsafe fn get_kernel(library: usize, name: *const c_char, kernel: *mut *mut 
         "lazy: compiling sub-module for kernel {name_str} ({} bytes)",
         sub_ptx_z.len() - 1
     ));
-    // TEMP DIAG: dump the sub-module PTX for offline ptxas analysis.
-    {
-        let dir = std::path::Path::new("/tmp/vf-lazy-dumps");
-        let _ = std::fs::create_dir_all(dir);
-        let safe = name_str.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-        let _ = std::fs::write(dir.join(format!("{}.ptx", safe)), &sub_ptx_z);
-    }
 
     // SAFETY: sub_ptx_z is a valid null-terminated PTX string; option vectors are our own copies.
     let t_driver_start = std::time::Instant::now();
@@ -1889,5 +1883,30 @@ mod tests {
         let (image, info) = ensure_adapted(ptx, &policy, None).expect("adapted PTX");
         assert!(image.ends_with(&[0]));
         assert!(info.entries.iter().any(|e| e == "a"));
+    }
+
+    #[test]
+    fn standin_from_original_uses_target_device_sm() {
+        let cubin = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        let sm61 = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        };
+        let standin61 = build_standin_from_original_for(cubin, &sm61).expect("sm_61 standin");
+        let text61 = std::str::from_utf8(standin61.strip_suffix(&[0]).unwrap()).unwrap();
+        assert!(
+            text61.contains(".target sm_61"),
+            "expected sm_61 stand-in target, got: {text61}"
+        );
+        assert!(!text61.contains(".target sm_70"), "must not hardcode sm_70: {text61}");
+
+        // Volta remains unchanged.
+        let sm70 = vf_adapt::Policy::default();
+        let standin70 = build_standin_from_original_for(cubin, &sm70).expect("sm_70 standin");
+        let text70 = std::str::from_utf8(standin70.strip_suffix(&[0]).unwrap()).unwrap();
+        assert!(
+            text70.contains(".target sm_70"),
+            "Volta stand-in must remain sm_70, got: {text70}"
+        );
     }
 }

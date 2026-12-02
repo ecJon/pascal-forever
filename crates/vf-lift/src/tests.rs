@@ -209,6 +209,7 @@ fn emit_one_frame(local_size: u32, name: &'static str, ops: &[(&str, u32)]) -> R
         reqntid: None,
         maxntid: None,
         tables: Vec::new(),
+        relocations: Vec::new(),
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
     let op_pairs: Vec<(u16, u32)> = ops
@@ -936,6 +937,7 @@ fn r2ur_lifts_plain_move_and_refuses_or_or_predicate_write() {
         reqntid: None,
         maxntid: None,
         tables: Vec::new(),
+        relocations: Vec::new(),
     };
     let make_dec = |name: &'static str, ops: &[(&str, u32)]| Decoded {
         word: 0,
@@ -1100,6 +1102,7 @@ fn const0_mirror_emitted_from_params_base_when_no_constants_follow_params() {
             reqntid: None,
             maxntid: None,
             tables: Vec::new(),
+            relocations: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
     };
@@ -1215,6 +1218,7 @@ fn control_flow_combines_pg_and_pp_predicates() {
             reqntid: None,
             maxntid: None,
             tables: Vec::new(),
+            relocations: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
     };
@@ -1246,6 +1250,7 @@ fn brx_guarded_skips_when_guard_false() {
         reqntid: None,
         maxntid: None,
         tables: vec![(0, vec![16, 32])],
+        relocations: Vec::new(),
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
     // @P0 BRX R4, -0x10 -> must skip the switch ladder when !P0 (@!%p0 bra Lbrx0;)
@@ -1555,6 +1560,7 @@ fn dynamic_shared_memory_emits_extern_shared_declaration() {
             reqntid: None,
             maxntid: None,
             tables: Vec::new(),
+            relocations: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
     };
@@ -1951,6 +1957,7 @@ fn bank64_and_bank32_straddling_adjacent_parameters_load_each_param() {
         reqntid: None,
         maxntid: None,
         tables: Vec::new(),
+        relocations: Vec::new(),
     };
 
     // ULDC.64 UR4, c[0x0][0x160]: spans p0 and p1.
@@ -2181,4 +2188,63 @@ fn fsel_imnmx_and_prmt_read_constant_bank_and_uniform_operands() {
         prmt_f4e.contains("prmt.b32.f4e %r4, %r5, %r7, %r6;"),
         "PRMT.F4E with Rb must pass %r6 as selector: {prmt_f4e}"
     );
+}
+
+#[test]
+fn lift_refuses_kernel_with_text_relocation_and_keeps_others() {
+    let mut elf = vf_sass::elf::Elf::parse(KBASIC).expect("parse k_basic cubin");
+    let text_idx = elf.section(".text.saxpy").expect(".text.saxpy section");
+    let symtab_idx = elf
+        .sections
+        .iter()
+        .position(|s| s.stype == 2)
+        .expect("SHT_SYMTAB section");
+    let shstr_idx = u16::from_le_bytes([elf.header[0x3e], elf.header[0x3f]]) as usize;
+    let name_offset = elf.sections[shstr_idx].data.len() as u32;
+    elf.sections[shstr_idx].data.extend_from_slice(b".rel.text.saxpy\0");
+    // One Elf64_Rel entry: r_offset = 0x10, r_info = (sym=1 << 32) | type=0x2a (R_CUDA_ABS32_LO_32).
+    let mut rel_data = Vec::with_capacity(16);
+    rel_data.extend_from_slice(&0x10u64.to_le_bytes());
+    let r_info: u64 = (1u64 << 32) | 0x2au64;
+    rel_data.extend_from_slice(&r_info.to_le_bytes());
+    elf.sections.push(vf_sass::elf::Section {
+        name: ".rel.text.saxpy".into(),
+        name_offset,
+        stype: 9, // SHT_REL
+        flags: 0,
+        addr: 0,
+        offset: 0,
+        size: rel_data.len() as u64,
+        link: symtab_idx as u32,
+        info: text_idx as u32,
+        align: 8,
+        entsize: 16,
+        data: rel_data,
+    });
+    let new_shnum = elf.sections.len() as u16;
+    elf.header[0x3c..0x3e].copy_from_slice(&new_shnum.to_le_bytes());
+    let cubin_with_rel = elf.write();
+
+    let res = crate::lift(&cubin_with_rel, &crate::Options::default()).expect("module lifts other kernels");
+    let saxpy = res
+        .functions
+        .iter()
+        .find(|f| f.name == "saxpy")
+        .expect("saxpy reported");
+    assert!(
+        saxpy.refused.as_deref().is_some_and(|r| r.contains("relocation")),
+        "saxpy must be refused for unhandled .text relocation, got: {:?}",
+        saxpy.refused
+    );
+    assert!(
+        !res.ptx.contains(".entry saxpy("),
+        "refused saxpy must not be emitted in PTX"
+    );
+    let dbl = res.functions.iter().find(|f| f.name == "dbl").expect("dbl reported");
+    assert!(
+        dbl.refused.is_none(),
+        "unrelated dbl must still lift: {:?}",
+        dbl.refused
+    );
+    assert!(res.ptx.contains(".entry dbl("), "dbl must remain in emitted PTX");
 }

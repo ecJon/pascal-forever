@@ -871,13 +871,21 @@ fn second_module(module: usize, id: u64, name: &str, library: bool) -> Option<us
 /// The cubin translated within each kernel's budget, and the kernels refused that way. (Not kept
 /// in the cache of translations: it is made for the few modules that have a refused launch.)
 fn translate_again(original: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
+    translate_again_with(original, crate::config().policy)
+}
+
+fn translate_again_with(original: &[u8], base: vf_adapt::Policy) -> Option<(Vec<u8>, Vec<String>)> {
     let policy = vf_adapt::Policy {
         borrow: 5,
-        ..crate::config().policy
+        translate: if base.device_sm == 61 {
+            vf_adapt::Translate::Sass
+        } else {
+            base.translate
+        },
+        ..base
     };
     let adapted = policy.adapt_cubin(original);
-    let (vf_adapt::Outcome::Translated { refused, .. } | vf_adapt::Outcome::Lifted { refused, .. }) = adapted.outcome
-    else {
+    let vf_adapt::Outcome::Translated { refused, .. } = adapted.outcome else {
         log::warn(format_args!(
             "fit: the cubin was not translated a second time ({:?})",
             adapted.outcome
@@ -1044,6 +1052,30 @@ mod tests {
         assert!(!state.launches_from(0x200, 0x100, None, 0x301));
         state.modules.get_mut(&0x100).unwrap().asked_for_data = true;
         assert!(!state.launches_from(0x200, 0x100, Some(8), 0x301));
+    }
+
+    #[test]
+    fn translate_again_forces_sass_cubin_on_sm61_and_keeps_volta() {
+        let cubin = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+
+        let sm61 = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        };
+        let (bytes61, _) = translate_again_with(cubin, sm61).expect("sm_61 second translation");
+        assert_eq!(
+            vf_fatbin::cubin_sm(&bytes61),
+            Some(61),
+            "fit::translate_again on sm_61 must return a word-translated sm_61 cubin, not lifted PTX"
+        );
+
+        let fit_cubin = include_bytes!("../../../tests/kernels/k_fit_test.135.sm75.cubin");
+        let (bytes70, _) = translate_again_with(fit_cubin, vf_adapt::Policy::default()).expect("sm_70 second");
+        assert_eq!(
+            vf_fatbin::cubin_sm(&bytes70),
+            Some(70),
+            "Volta fit::translate_again must remain sm_70 cubin"
+        );
     }
 
     /// Many threads at once want the second translation of one module: one makes it.

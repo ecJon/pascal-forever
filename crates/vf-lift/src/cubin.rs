@@ -21,6 +21,15 @@ pub struct FuncSym {
     pub size: u64,
 }
 
+/// A code relocation targeting a `.text.<kernel>` section (`SHT_REL` or `SHT_RELA`).
+/// `vf-lift` does not apply code relocations, so any kernel carrying one is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeReloc {
+    pub offset: u64,
+    pub rtype: u32,
+    pub target: String,
+}
+
 /// One kernel of the module: the code of its text section and what the lift needs of its metadata.
 #[derive(Clone)]
 pub struct Kernel {
@@ -64,6 +73,10 @@ pub struct Kernel {
     /// The jump tables of the section's branches through a register (`BRX`), from `.nv.info`'s
     /// records of attribute 0x34: (the branch's byte offset, the byte offsets it may lead to).
     pub tables: Vec<(u32, Vec<u32>)>,
+    /// Code relocations (`SHT_REL`/`SHT_RELA`) targeting this kernel's `.text.<name>` section.
+    /// `vf-lift` applies no code relocations today; a non-empty list causes `emit` to refuse only
+    /// this kernel.
+    pub relocations: Vec<CodeReloc>,
 }
 
 impl Kernel {
@@ -508,6 +521,51 @@ impl Module {
                 .section(&format!(".nv.shared.{name}"))
                 .map(|i| e.sections[i].size as u32)
                 .unwrap_or(0);
+            let rel_name = format!(".rel.text.{name}");
+            let rela_name = format!(".rela.text.{name}");
+            let mut relocations = Vec::new();
+            for rel_sec in &e.sections {
+                if !matches!(rel_sec.stype, 4 | 9) {
+                    continue;
+                }
+                if rel_sec.info as usize != si && rel_sec.name != rel_name && rel_sec.name != rela_name {
+                    continue;
+                }
+                let entsize = if rel_sec.entsize != 0 {
+                    rel_sec.entsize as usize
+                } else if rel_sec.stype == 4 {
+                    24
+                } else {
+                    16
+                };
+                if entsize < 16 || !rel_sec.data.len().is_multiple_of(entsize) {
+                    relocations.push(CodeReloc {
+                        offset: 0,
+                        rtype: 0,
+                        target: format!("malformed relocation section {}", rel_sec.name),
+                    });
+                    continue;
+                }
+                for chunk in rel_sec.data.chunks_exact(entsize) {
+                    let offset = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                    let r_info = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                    let rtype = (r_info & 0xffff_ffff) as u32;
+                    let rsym = (r_info >> 32) as usize;
+                    let target = symbols
+                        .get(rsym)
+                        .map(|sym| {
+                            if !sym.name.is_empty() {
+                                sym.name.clone()
+                            } else if let Some(sec) = e.sections.get(sym.shndx as usize) {
+                                sec.name.clone()
+                            } else {
+                                format!("sym#{rsym}")
+                            }
+                        })
+                        .unwrap_or_else(|| format!("sym#{rsym}"));
+                    relocations.push(CodeReloc { offset, rtype, target });
+                }
+            }
             kernels.push(Kernel {
                 name,
                 code: section.data.clone(),
@@ -524,6 +582,7 @@ impl Module {
                 reqntid,
                 maxntid,
                 tables,
+                relocations,
             });
         }
         // A module with no kernels (helper-only text, constants) lifts to an empty PTX module:

@@ -1484,6 +1484,18 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, u32)> = Vec::new();
     let mut dyn_shared: Vec<String> = Vec::new();
     for (ki, k) in module.kernels.iter().enumerate() {
+        if let Some(rel) = k.relocations.first() {
+            functions.push(FunctionReport {
+                name: k.name.clone(),
+                entry: true,
+                instructions: 0,
+                refused: Some(format!(
+                    "an unhandled code relocation (type 0x{:x} at 0x{:x} targeting {})",
+                    rel.rtype, rel.offset, rel.target
+                )),
+            });
+            continue;
+        }
         let end = k.own_end();
         let mut e = Emitter::new_with_sm(k, ki, module.sm);
         e.active.push((0, end));

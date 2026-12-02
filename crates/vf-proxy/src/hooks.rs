@@ -2003,6 +2003,17 @@ fn link_for_this_gpu(state: *mut c_void) -> bool {
     }
 }
 
+fn link_input_kind(input: c_int, replacement: &images::Replacement) -> c_int {
+    if input == INPUT_CUBIN
+        && (matches!(replacement.origin, Some(kernels::Origin::PtxRewritten))
+            || vf_ptx::header(replacement.data_bytes()).is_some())
+    {
+        INPUT_PTX
+    } else {
+        input
+    }
+}
+
 unsafe fn link_add_replacement(
     who: &str,
     state: *mut c_void,
@@ -2021,11 +2032,7 @@ unsafe fn link_add_replacement(
             first.reason
         ));
     }
-    let kind = if input == INPUT_CUBIN && matches!(replacement.origin, Some(kernels::Origin::PtxRewritten)) {
-        INPUT_PTX
-    } else {
-        input
-    };
+    let kind = link_input_kind(input, &replacement);
     let result = add_data(kind, replacement.as_ptr() as *mut c_void, replacement.len());
     if result == CUDA_SUCCESS {
         if let Some(ref source) = replacement.lifted_capture {
@@ -3944,5 +3951,35 @@ mod tests {
         assert_eq!(version_answer(FUNCTION_PTX_VERSION, 70, Some(70), never), None);
         // Other attributes are not changed.
         assert_eq!(version_answer(4, 70, Some(75), never), None);
+    }
+
+    #[test]
+    fn link_input_kind_switches_cubin_to_ptx_for_lifted_and_retargeted() {
+        let cubin = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+
+        // Lifted cubin carries PTX text even though origin is MachineCodeTranslated.
+        let lifted = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        }
+        .adapt_cubin(cubin);
+        let mut lifted_bytes = lifted.image.expect("lifted PTX");
+        lifted_bytes.push(0);
+        let mut lifted_rep = images::Replacement::from_vec(lifted_bytes);
+        lifted_rep.origin = Some(kernels::Origin::MachineCodeTranslated);
+        assert_eq!(link_input_kind(INPUT_CUBIN, &lifted_rep), INPUT_PTX);
+        assert_eq!(link_input_kind(INPUT_FATBINARY, &lifted_rep), INPUT_FATBINARY);
+
+        // Retargeted PTX (from embedded PTX recovery on a cubin).
+        let mut retargeted_rep =
+            images::Replacement::from_vec(b".version 8.0\n.target sm_70\n.address_size 64\n\0".to_vec());
+        retargeted_rep.origin = Some(kernels::Origin::PtxRewritten);
+        assert_eq!(link_input_kind(INPUT_CUBIN, &retargeted_rep), INPUT_PTX);
+
+        // Word-translated cubin on Volta (and sm_61 sass) stays INPUT_CUBIN.
+        let volta = vf_adapt::Policy::default().adapt_cubin(cubin);
+        let mut volta_rep = images::Replacement::from_vec(volta.image.expect("sm_70 cubin"));
+        volta_rep.origin = Some(kernels::Origin::MachineCodeTranslated);
+        assert_eq!(link_input_kind(INPUT_CUBIN, &volta_rep), INPUT_CUBIN);
     }
 }
