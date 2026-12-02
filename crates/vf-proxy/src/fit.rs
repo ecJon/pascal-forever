@@ -876,7 +876,8 @@ fn translate_again(original: &[u8]) -> Option<(Vec<u8>, Vec<String>)> {
         ..crate::config().policy
     };
     let adapted = policy.adapt_cubin(original);
-    let vf_adapt::Outcome::Translated { refused, .. } = adapted.outcome else {
+    let (vf_adapt::Outcome::Translated { refused, .. } | vf_adapt::Outcome::Lifted { refused, .. }) = adapted.outcome
+    else {
         log::warn(format_args!(
             "fit: the cubin was not translated a second time ({:?})",
             adapted.outcome

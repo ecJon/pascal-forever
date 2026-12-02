@@ -90,6 +90,9 @@ pub struct Replacement {
     /// The image's machine code that a GPU of the capability told loads, when the layer gave the
     /// program other code (`kernels::Elsewhere`): for a lookup that fails.
     pub elsewhere: Option<kernels::Elsewhere>,
+    /// Capture metadata for dev-time `VF_CAPTURE_SM61=DIR` when this image was lifted from machine
+    /// code; always `None` when `VF_CAPTURE_SM61` is unset.
+    pub(crate) lifted_capture: Option<crate::capture::CaptureSource>,
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -129,6 +132,7 @@ impl Replacement {
             paired: Vec::new(),
             identity: OnceLock::new(),
             elsewhere: None,
+            lifted_capture: None,
         }
     }
 
@@ -181,6 +185,7 @@ impl Replacement {
         next.program = self.program.clone();
         next.paired = self.paired.clone();
         next.elsewhere = self.elsewhere.clone();
+        next.lifted_capture = self.lifted_capture.clone();
         Some((next, retry.functions))
     }
 
@@ -286,6 +291,7 @@ impl Replacement {
         loaded.program = self.program;
         loaded.paired = self.paired;
         loaded.elsewhere = self.elsewhere;
+        loaded.lifted_capture = self.lifted_capture;
         loaded
     }
 
@@ -773,18 +779,24 @@ fn made_of(what: &str, outcome: &Outcome) -> Option<String> {
             Some(format!("{source} retargeted by the layer{tensor}"))
         }
         Outcome::Translated { from_sm, .. } => Some(format!("machine code for sm_{from_sm} translated by the layer")),
+        Outcome::Lifted { from_sm, .. } => Some(format!("machine code for sm_{from_sm} lifted to PTX by the layer")),
         _ => None,
     }
 }
 
-/// The architecture of the program's PTX that `outcome` retargeted, when it is a later one than this
-/// GPU's. The driver compiles the PTX that the layer gives it, for this GPU, and says that the code
-/// was compiled from PTX for this GPU (`CU_FUNC_ATTRIBUTE_PTX_VERSION`): a program that chooses among
-/// what it was built for by that answer (the algorithms of CUB and Thrust) finds nothing it was built
-/// for, where a GPU of the architecture it is told says what its PTX was for (`hooks::versions`).
+/// The architecture of the program's code that `outcome` turned into PTX for this GPU (either
+/// retargeted PTX or lifted machine code), when it is a later one than this GPU's. The driver
+/// compiles the PTX that the layer gives it, for this GPU, and says that the code was compiled
+/// from PTX for this GPU (`CU_FUNC_ATTRIBUTE_PTX_VERSION`): a program that chooses among what it
+/// was built for by that answer (the algorithms of CUB and Thrust) finds nothing it was built for,
+/// where a GPU of the architecture it is told says what its PTX was for (`hooks::versions`).
 fn retargeted_from(outcome: &Outcome) -> Option<u32> {
     match outcome {
-        Outcome::Retargeted { from_sm, .. } if *from_sm > config().policy.device_sm => Some(*from_sm),
+        Outcome::Retargeted { from_sm, .. } | Outcome::Lifted { from_sm, .. }
+            if *from_sm > config().policy.device_sm =>
+        {
+            Some(*from_sm)
+        }
         _ => None,
     }
 }
@@ -906,6 +918,34 @@ fn report(who: &dyn Display, what: &str, outcome: &Outcome) {
                 ));
             }
             report_stubs(who, stubs);
+        }
+        Outcome::Lifted {
+            entries,
+            from_sm,
+            functions,
+            refused,
+        } => {
+            let device = config().policy.device_sm;
+            let modules = if *entries == 1 {
+                String::new()
+            } else {
+                format!(" in {entries} modules")
+            };
+            log::info(format_args!(
+                "{who}: {what} without sm_{device} code: machine code for sm_{from_sm} lifted to PTX, \
+                 which the driver compiles ({} functions{modules})",
+                *functions + refused.len()
+            ));
+            if let Some(first) = refused.first() {
+                log::info(format_args!(
+                    "{who}: {} of these functions cannot be lifted (the first is {}: {}); their kernels are \
+                     refused if the program asks for them",
+                    refused.len(),
+                    first.kernel,
+                    first.reason
+                ));
+            }
+            report_stubs(who, &vf_adapt::Stubs::default());
         }
         Outcome::Translated {
             entries,
@@ -1147,7 +1187,7 @@ fn finish(
     let over_budget = matches!(adapted.outcome, Outcome::Translated { over_budget: true, .. });
     let origin = match &adapted.outcome {
         Outcome::Retargeted { .. } => Some(kernels::Origin::PtxRewritten),
-        Outcome::Translated { .. } => Some(kernels::Origin::MachineCodeTranslated),
+        Outcome::Translated { .. } | Outcome::Lifted { .. } => Some(kernels::Origin::MachineCodeTranslated),
         _ => None,
     };
     let how = made_of(what, &adapted.outcome);
@@ -1196,6 +1236,15 @@ fn finish(
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
+        }
+        Outcome::Lifted { from_sm, refused, .. } => {
+            replacement.refused = refused;
+            if crate::capture::enabled()
+                && let Some(orig) = original
+            {
+                let orig_kind = if fatbin::is_elf(orig) { "cubin" } else { "fatbin" };
+                replacement.lifted_capture = crate::capture::register_lifted_original(orig, orig_kind, from_sm);
+            }
         }
         _ => {}
     }
@@ -1267,7 +1316,7 @@ fn adapt_container(who: &dyn Display, bytes: &[u8], fat: &fatbin::FatBinary<'_>)
 /// later generation than the machine code that `outcome` translated for it: what a lookup that fails
 /// is said of (`kernels::not_given`). The image is named by its caller (`adapt`, `adapt_file`).
 fn elsewhere_of(fat: &fatbin::FatBinary<'_>, outcome: &Outcome) -> Option<kernels::Elsewhere> {
-    let Outcome::Translated { from_sm, .. } = outcome else {
+    let (Outcome::Translated { from_sm, .. } | Outcome::Lifted { from_sm, .. }) = outcome else {
         return None;
     };
     let policy = policy();
@@ -1655,7 +1704,13 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
             if let Some(linked) = unsafe { linked(who, bytes, len) } {
                 return Some(linked);
             }
-            return finish(who, "cubin", policy.adapt_cubin(header), None, false, None);
+            let replacement = policy.adapt_cubin(header);
+            // The outcomes whose image is PTX text (the lift, the retarget) go to the driver's
+            // load calls, which read text only to its terminating zero: without it the driver
+            // reads past the image and refuses the whole module (error 218). A cubin names its
+            // own length and needs none.
+            let text = matches!(replacement.outcome, Outcome::Retargeted { .. } | Outcome::Lifted { .. });
+            return finish(who, "cubin", replacement, None, text, None);
         }
         // To be translated, all of it: how far it reaches is in its tables, which the driver would
         // read as well.
@@ -1671,7 +1726,11 @@ unsafe fn adapt_unguarded(who: &dyn Display, ptr: *const c_void, len: Option<usi
         };
         let cubin = unsafe { std::slice::from_raw_parts(bytes, length) };
         let replacement = adapted(who, cubin, || policy.adapt_cubin(cubin));
-        let text = matches!(replacement.outcome, Outcome::Retargeted { .. });
+        // The outcomes whose image is PTX text (the lift, the retarget) must carry the
+        // terminating zero the driver's load calls read text to; a cubin names its own length
+        // and needs none. Lifted missed this: the driver read past the image and refused the
+        // whole module (error 218).
+        let text = matches!(replacement.outcome, Outcome::Retargeted { .. } | Outcome::Lifted { .. });
         return finish(who, "cubin", replacement, None, text, Some(cubin));
     }
     log::trace(format_args!(
@@ -2150,6 +2209,15 @@ mod tests {
         let translated = unsafe { adapt("cuModuleLoadData", cubin.as_ptr().cast(), Some(cubin.len())) }.unwrap();
         assert_eq!(translated.origin, Some(kernels::Origin::MachineCodeTranslated));
         assert_eq!(translated.retargeted_from, None);
+        // Lifted machine code is compiled by the driver from PTX targeted to this GPU, so its
+        // source architecture must be remembered for CU_FUNC_ATTRIBUTE_PTX_VERSION (CUB/Thrust).
+        let lifted = Outcome::Lifted {
+            entries: 1,
+            from_sm: 75,
+            functions: 1,
+            refused: Vec::new(),
+        };
+        assert_eq!(retargeted_from(&lifted), Some(75));
     }
 
     #[test]

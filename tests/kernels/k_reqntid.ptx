@@ -1,0 +1,14 @@
+// A kernel that asks for its block dimensions, the way Triton's PTX does: the cubin built from
+// this file carries EIATTR_REQNTID, which no CUDA C compiler writes.
+.version 8.0
+.target sm_75
+.visible .entry reqntid128(.param .u64 p)
+.reqntid 128
+{
+	.reg .b64 %rd<2>;
+	.reg .b32 %r<2>;
+	ld.param.u64 %rd1, [p];
+	mov.u32 %r1, %tid.x;
+	st.global.b32 [%rd1], %r1;
+	ret;
+}

@@ -7,11 +7,12 @@
 // handle created through either API is known to both (a cublasHandle_t may be used as a
 // cublasLtHandle_t).
 //
-// A bf16 product with fp32 accumulation that passes every check below is served by one of two
+// A bf16 product with fp32 accumulation that passes every check below is served by one of three
 // paths; any other call is forwarded to CUDA 12.9 with its arguments unchanged.
 // - The skinny path (VF_CUBLAS_BF16_SKINNY=1, or with VF_CUBLAS_BF16_TC=1 unless SKINNY=0): one
-//   kernel, one fp32 fused multiply-add chain per element in increasing k from +0, no workspace.
-// - The tensor-core path (VF_CUBLAS_BF16_TC=1), for TN products (op(A) = A^T, op(B) = B: the layout of
+//   kernel, one fp32 fused multiply-add chain per element in increasing k from +0, no workspace
+//   (measured on a V100, sm_70, where it gives 12.9's bits).
+// - The tensor-core path (VF_CUBLAS_BF16_TC=1, sm_70), for TN products (op(A) = A^T, op(B) = B: the layout of
 //   linear layers) that are not captured in a graph, but for the classes of shapes that its rules of speed leave to
 //   cuBLAS 12.9 (below: a class is served when layers of real models were measured in it, and over every layer and
 //   n measured its median speed is 1.10 times 12.9's or more and its slowest 0.90 or more, and no model measured has
@@ -23,6 +24,13 @@
 //   chain like the skinny path's. Its workspace is allocated on the call's stream; in a capture that
 //   would be an allocation node in the program's graph, which changes what the program can do with
 //   the graph (tests/gpu/forward/bf16-graphs.c), so a captured call goes to 12.9 instead.
+// - The fp32 SGEMM path (VF_BF16_FP32_GEMM, default 1 on Pascal sm_61, 0 elsewhere; measured on
+//   Pascal, sm_61, where no GPU has tensor cores and cuBLAS 12.9's bf16 kernels are slow): the operands
+//   exactly widened to fp32, CUDA 12.9's cublasSgemm_v2 on a cuBLAS handle of this runtime's own, then
+//   alpha, beta * C, a bias and the rounding to bf16 by one kernel per chunk of columns. Its rule of
+//   speed leaves the small and the shallow products to 12.9 (fp32_bounds, below); its scratch is
+//   capped, and a call whose copies do not fit, one in a graph capture, or one whose allocation fails
+//   goes to 12.9.
 // docs/emulations.md ("cuBLAS bf16 paths") states the arithmetic; docs/architecture.md the design.
 //
 // Built against decls.h (this project's declarations of the CUDA, cuBLAS and cuBLASLt it uses), so
@@ -129,15 +137,29 @@ extern const unsigned char vf_bf16_fatbin[] __attribute__((visibility("hidden"))
 #define VF_FB_NARROW_CTAS_PER_SM 2
 #define VF_EPI_ROWS 128
 #define VF_EPI_COLS 8
+/* Pascal (sm_61) fp32 SGEMM path: widens bf16 operands to fp32 (exact), runs CUDA 12.9's fp32 SGEMM
+ * (cublasSgemm_v2 on an internal handle), and applies alpha, beta * C, optional bias and fp32->bf16
+ * rounding in one epilogue kernel. Gated to shapes where SGEMM's compute gain exceeds the conversion
+ * bandwidth cost (measured on a GTX 1070: m, n, k >= 256 and harmonic intensity >= 200). */
+#define VF_FP32_MIN_DIM 256
+#define VF_FP32_MIN_H 200.0
+#define VF_FP32_CHUNK_BYTES ((96u << 20) + 4096u)
+#define VF_FP32_CHUNK_BYTES_LOW ((48u << 20) + 4096u)
+#define VF_FP32_POOL_KEEP (96ull << 20)
+#define VF_F32_EPI_ROWS 128
+#define VF_F32_EPI_COLS 8
 
 #define FWD ((cublasStatus_t)-1) /* "forward this call" */
 
 /* ---- switches, messages ---------------------------------------------------------------- */
 
 static struct {
-    int tc, skinny, level;
-    int safe;           /* VF_SAFE=1: the layer's conservative setting; the tensor-core path serves nothing */
+    int tc, skinny, fp32, level;
+    int fp32_explicit;  /* VF_BF16_FP32_GEMM was set in the environment (not defaulted on sm_61) */
+    int fp32_safe_say;  /* VF_SAFE=1 turned off default-on fp32: report once on the first sm_61 context */
+    int safe;           /* VF_SAFE=1: the layer's conservative setting; the tensor-core and fp32 paths serve nothing */
     int tc_safe;        /* VF_CUBLAS_BF16_TC=1 turned off by VF_SAFE=1: its calls are counted for safe mode */
+    int fp32_safe;      /* fp32 path turned off by VF_SAFE=1: its calls are counted for safe mode */
     int measured_build; /* the cuBLAS the skinny path's rule was measured on */
     int tc_min_k;       /* VF_TC_MIN_K (test builds: VF_BF16_TC_MIN_K, for the controls that move it) */
     int verify;         /* VF_CUBLAS_BF16_VERIFY=1: every call a path serves also computed by 12.9, compared */
@@ -212,6 +234,7 @@ static struct {
     FN(cublasSetWorkspace_v2) SetWorkspace;
     FN(cublasGetPointerMode_v2) GetPointerMode;
     FN(cublasGetMathMode) GetMathMode;
+    FN(cublasSgemm_v2) Sgemm;
     FN(cublasGemmEx) GemmEx;
     FN(cublasGemmEx_64) GemmEx64;
     FN(cublasGemmStridedBatchedEx) GemmSB;
@@ -282,7 +305,8 @@ static int bind_libraries(void)
              BIND(b, cb.Create, "cublasCreate_v2") && BIND(b, cb.Destroy, "cublasDestroy_v2") &&
              BIND(b, cb.GetStream, "cublasGetStream_v2") && BIND(b, cb.SetStream, "cublasSetStream_v2") &&
              BIND(b, cb.SetWorkspace, "cublasSetWorkspace_v2") && BIND(b, cb.GetPointerMode, "cublasGetPointerMode_v2") &&
-             BIND(b, cb.GetMathMode, "cublasGetMathMode") && BIND(b, cb.GemmEx, "cublasGemmEx") &&
+             BIND(b, cb.GetMathMode, "cublasGetMathMode") && BIND(b, cb.Sgemm, "cublasSgemm_v2") &&
+             BIND(b, cb.GemmEx, "cublasGemmEx") &&
              BIND(b, cb.GemmEx64, "cublasGemmEx_64") && BIND(b, cb.GemmSB, "cublasGemmStridedBatchedEx") &&
              BIND(b, cb.GemmSB64, "cublasGemmStridedBatchedEx_64") && BIND(l, cb.LtCreate, "cublasLtCreate") &&
              BIND(l, cb.LtDestroy, "cublasLtDestroy") && BIND(l, cb.LtMatmul, "cublasLtMatmul") &&
@@ -381,7 +405,7 @@ enum {
     R_ALIAS,   /* the output overlaps an input */
     R_LTATTR,  /* a cuBLASLt attribute outside the supported set */
     R_PLAN,    /* no chunking fits the workspace limit */
-    R_CAPTURED, /* a tensor-core call in a graph capture (its allocation would be a node of the graph) */
+    R_CAPTURED, /* a tensor-core or fp32 call in a graph capture (its allocation would be a node of the graph) */
     R_ALLOC,   /* the workspace allocation failed */
     R_LAUNCH,  /* a launch or the internal GEMM failed before the output was written */
     R_N
@@ -398,7 +422,7 @@ static const char *const reason_name[R_N] = {
     "unknown handle",
     "context", "math mode", "pointer mode", "alpha = 0", "aliasing", "cuBLASLt attribute",
     "no chunking", "tensor-core call in a graph capture", "allocation failed", "launch failed"};
-static atomic_ullong st_calls[API_N], st_bf16[API_N], st_skinny[API_N], st_tc[API_N], st_failed[API_N];
+static atomic_ullong st_calls[API_N], st_bf16[API_N], st_skinny[API_N], st_tc[API_N], st_fp32[API_N], st_failed[API_N];
 static atomic_ullong st_fwd[API_N][R_N];
 static atomic_ullong st_tc_captured[API_N];
 static atomic_ullong st_tc_elems; /* the elements (m * n) of the calls the tensor-core path served, every entry point */
@@ -448,7 +472,13 @@ static void host_lines(Text *out)
         text_u64(&l, atomic_load(&st_tc[a]));
         text_str(&l, " (");
         text_u64(&l, atomic_load(&st_tc_captured[a]));
-        text_str(&l, " in graph captures), failed after writing ");
+        text_str(&l, " in graph captures)");
+        const unsigned long long fp32 = atomic_load(&st_fp32[a]);
+        if (fp32) {
+            text_str(&l, ", fp32 path ");
+            text_u64(&l, fp32);
+        }
+        text_str(&l, ", failed after writing ");
         text_u64(&l, atomic_load(&st_failed[a]));
         text_str(&l, "; forwarded:");
         for (int r = 0; r < R_N; ++r) {
@@ -607,10 +637,13 @@ static void init(void)
 #endif
     cfg.tc = switch_value("VF_CUBLAS_BF16_TC", 0);
     cfg.skinny = switch_value("VF_CUBLAS_BF16_SKINNY", cfg.tc);
+    const char *fp32_env = getenv("VF_BF16_FP32_GEMM");
+    cfg.fp32_explicit = fp32_env && *fp32_env;
+    cfg.fp32 = switch_value("VF_BF16_FP32_GEMM", 1); /* default on for sm_61; non-sm_61 contexts ignore it */
     cfg.verify = switch_value("VF_CUBLAS_BF16_VERIFY", 0);
-    /* VF_SAFE=1 keeps the conservative paths: the tensor-core path, whose results differ from 12.9's,
-     * serves nothing whatever VF_CUBLAS_BF16_TC says; the skinny path, which gives 12.9's bits, stays. Only
-     * the exact value 1 turns safe mode on; any other value (empty, 0, true, yes, " 1", ...) leaves it off. */
+    /* VF_SAFE=1 keeps the conservative paths: the tensor-core and fp32 paths, whose results differ from 12.9's,
+     * serve nothing whatever VF_CUBLAS_BF16_TC or VF_BF16_FP32_GEMM says; the skinny path, which gives 12.9's bits,
+     * stays. Only the exact value 1 turns safe mode on; any other value (empty, 0, true, yes, " 1", ...) leaves it off. */
     const char *safe = getenv("VF_SAFE");
     cfg.safe = safe && (!strcmp(safe, "1") || (CONTROL("safe-lenient") && *safe && strcmp(safe, "0") != 0)) &&
                !CONTROL("safe-ignored");
@@ -621,8 +654,16 @@ static void init(void)
         cfg.tc = 0;
         cfg.tc_safe = !CONTROL("safe-domain"); /* control: counted as outside the paths' domains, as before */
     }
-    if (cfg.verify && !cfg.tc && !cfg.skinny) say("VF_CUBLAS_BF16_VERIFY=1 with both paths off: nothing to verify");
-    if (!cfg.tc && !cfg.skinny) return;
+    if (cfg.safe && cfg.fp32) {
+        if (cfg.fp32_explicit)
+            say("VF_SAFE=1: the fp32 path serves nothing, whatever VF_BF16_FP32_GEMM says");
+        else
+            cfg.fp32_safe_say = 1;
+        cfg.fp32 = 0;
+        cfg.fp32_safe = !CONTROL("safe-domain");
+    }
+    if (cfg.verify && !cfg.tc && !cfg.skinny && !cfg.fp32) say("VF_CUBLAS_BF16_VERIFY=1 with all paths off: nothing to verify");
+    if (!cfg.tc && !cfg.skinny && !cfg.fp32 && !cfg.tc_safe && !cfg.fp32_safe) return;
     if (!bind_libraries()) {
         say("every call is forwarded");
         return;
@@ -665,13 +706,19 @@ typedef struct Ctx {
     struct Ctx *next;
     unsigned long long id;
     CUcontext ctx;
-    atomic_int kernels; /* the module and its functions, on a V100: 0 not tried yet, 1 there, -1 not */
-    atomic_int tc;      /* the tensor-core path's memory pool and cuBLASLt handle: 0, 1 or -1 likewise */
-    int ordinal, sms;
+    atomic_int kernels; /* the module and its functions, on sm_61 or sm_70: 0 not tried yet, 1 there, -1 not */
+    atomic_int tc;      /* the tensor-core path's memory pool and cuBLASLt handle (sm_70): 0, 1 or -1 */
+    atomic_int fp32;    /* the fp32 SGEMM path's memory pool and cuBLAS handle (sm_61): 0, 1 or -1 */
+    int ordinal, sms, sm;
     CUmodule mod;
-    CUfunction scale, epilogue, fb_wide, fb_narrow, fb_tn, skinny[2][SK_N]; /* skinny[fast][shape] */
+    CUfunction scale, epilogue, fb_wide, fb_narrow, fb_tn, skinny[2][SK_N]; /* sm_70: skinny[fast][shape] */
+    CUfunction to_f32, f32_epi;                                             /* sm_61: fp32 SGEMM path */
     CUmemoryPool pool;
-    cublasLtHandle_t lt; /* the internal fp16 GEMM's, never the caller's */
+    cublasLtHandle_t lt; /* sm_70: internal fp16 GEMM's, never the caller's */
+    cublasHandle_t cb;   /* sm_61: internal fp32 SGEMM's, never the caller's */
+    CUstream cb_stream;
+    int cb_stream_set;
+    pthread_mutex_t cb_mu; /* serializes SetStream + Sgemm on x->cb across threads */
     atomic_int stats_made;  /* the fallback's counters (abi.h, VfFbArgs.stats): 0 not made yet, 1 there, -1 not */
     CUdeviceptr stats;
     CUfunction copy, compare; /* verify mode's */
@@ -681,7 +728,7 @@ typedef struct Ctx {
     struct VScratch *vscr;    /* each stream's scratch buffer: added under g_setup_mu, read without it (vstream) */
 } Ctx;
 
-static Ctx g_no_ctx = {.kernels = -1, .tc = -1}; /* a handle whose context has no state: every call forwarded */
+static Ctx g_no_ctx = {.kernels = -1, .tc = -1, .fp32 = -1}; /* a handle whose context has no state: every call forwarded */
 static Ctx *g_ctxs;          /* list, appended under g_ctx_mu */
 static pthread_mutex_t g_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_setup_mu = PTHREAD_MUTEX_INITIALIZER; /* what ready() makes, once per context */
@@ -722,10 +769,12 @@ static void setup_kernels(Ctx *x)
         cu.DeviceGetAttribute(&max_smem, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, d) != CUDA_SUCCESS)
         goto fail;
     x->ordinal = (int)d;
-    if (major != 7 || minor != 0) {
+    const int sm = major * 10 + minor;
+    if (sm != 70 && sm != 61) {
         SAY(2, "device %d has compute capability %d.%d: its calls are forwarded", x->ordinal, major, minor);
         goto fail;
     }
+    x->sm = sm;
     const void *image = vf_bf16_fatbin;
 #ifdef VF_BF16_TEST
     /* Test builds: VF_BF16_FATBIN names a fat binary built from kernels.cu with a control. */
@@ -754,28 +803,46 @@ static void setup_kernels(Ctx *x)
 #ifdef VF_BF16_TEST
     atomic_fetch_add(&test_modules, 1);
 #endif
-    if (!load_function(x, &x->scale, "vf_bf16_scale", 256, 0, max_smem) ||
-        !load_function(x, &x->epilogue, "vf_bf16_epilogue", VF_EPI_ROWS, 0, max_smem) ||
-        !load_function(x, &x->fb_wide, "vf_bf16_fallback_wide", 256, 0, max_smem) ||
-        !load_function(x, &x->fb_narrow, "vf_bf16_fallback_narrow", 256, 0, max_smem) ||
-        !load_function(x, &x->fb_tn, "vf_bf16_fallback_tn", 256, VF_BF16_FB_TN_SMEM, max_smem) ||
-        /* verify mode's kernels, only with it on */
+    if (sm == 70) {
+        if (!load_function(x, &x->scale, "vf_bf16_scale", 256, 0, max_smem) ||
+            !load_function(x, &x->epilogue, "vf_bf16_epilogue", VF_EPI_ROWS, 0, max_smem) ||
+            !load_function(x, &x->fb_wide, "vf_bf16_fallback_wide", 256, 0, max_smem) ||
+            !load_function(x, &x->fb_narrow, "vf_bf16_fallback_narrow", 256, 0, max_smem) ||
+            !load_function(x, &x->fb_tn, "vf_bf16_fallback_tn", 256, VF_BF16_FB_TN_SMEM, max_smem) ||
+            /* verify mode's kernels, only with it on */
+            (cfg.verify && (!load_function(x, &x->copy, "vf_bf16_copy", 256, 0, max_smem) ||
+                            !load_function(x, &x->compare, "vf_bf16_compare", 256, 0, max_smem))))
+            goto fail;
+        for (int i = 0; i < SK_N; ++i)
+            for (int fast = 0; fast < 2; ++fast) {
+                char name[48];
+                snprintf(name, sizeof name, fast ? "vf_bf16_skinny_%s" : "vf_bf16_skinny_g_%s", sk_name[i]);
+                if (!load_function(x, &x->skinny[fast][i], name, sk_ncp[i] * sk_rb[i], 0, max_smem)) goto fail;
+            }
+        atomic_store_explicit(&x->fp32, -1, memory_order_release);
+        atomic_store_explicit(&x->kernels, 1, memory_order_release);
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "bf16 products served by the skinny path %s, by the tensor-core path %s (TN, outside graph captures)",
+                cfg.skinny ? "on" : "off", cfg.tc ? "on" : "off");
+        return;
+    }
+    /* sm_61 (Pascal): load the fp32 SGEMM widening and epilogue kernels. */
+    if (!load_function(x, &x->to_f32, "vf_bf16_to_f32", 256, 0, max_smem) ||
+        !load_function(x, &x->f32_epi, "vf_bf16_f32_epi", VF_F32_EPI_ROWS, 0, max_smem) ||
         (cfg.verify && (!load_function(x, &x->copy, "vf_bf16_copy", 256, 0, max_smem) ||
                         !load_function(x, &x->compare, "vf_bf16_compare", 256, 0, max_smem))))
         goto fail;
-    for (int i = 0; i < SK_N; ++i)
-        for (int fast = 0; fast < 2; ++fast) {
-            char name[48];
-            snprintf(name, sizeof name, fast ? "vf_bf16_skinny_%s" : "vf_bf16_skinny_g_%s", sk_name[i]);
-            if (!load_function(x, &x->skinny[fast][i], name, sk_ncp[i] * sk_rb[i], 0, max_smem)) goto fail;
-        }
+    atomic_store_explicit(&x->tc, -1, memory_order_release);
     atomic_store_explicit(&x->kernels, 1, memory_order_release);
-    static atomic_int said;
-    if (!atomic_exchange(&said, 1))
-        SAY(1, "bf16 products served by the skinny path %s, by the tensor-core path %s (TN, outside graph captures)",
-            cfg.skinny ? "on" : "off", cfg.tc ? "on" : "off");
+    static atomic_int said_fp32;
+    if (!atomic_exchange(&said_fp32, 1))
+        SAY(1, "bf16 products served by the fp32 SGEMM path %s (sm_61, outside graph captures)",
+            cfg.fp32 ? "on" : "off");
     return;
 fail:
+    atomic_store_explicit(&x->tc, -1, memory_order_release);
+    atomic_store_explicit(&x->fp32, -1, memory_order_release);
     atomic_store_explicit(&x->kernels, -1, memory_order_release);
 }
 
@@ -825,29 +892,72 @@ static void setup_tc(Ctx *x)
     atomic_store_explicit(&x->tc, 1, memory_order_release);
 }
 
+/* The Pascal fp32 SGEMM path's memory pool and internal cuBLAS handle; fp32 set to 1 or -1. */
+static void setup_fp32(Ctx *x)
+{
+    if (x->sm != 61) {
+        atomic_store_explicit(&x->fp32, -1, memory_order_release);
+        return;
+    }
+    CUmemPoolProps props;
+    memset(&props, 0, sizeof props);
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.handleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = x->ordinal;
+    cuuint64_t keep = VF_FP32_POOL_KEEP;
+    CUresult r = cu.MemPoolCreate(&x->pool, &props);
+#ifdef VF_BF16_TEST
+    if (r == CUDA_SUCCESS) atomic_fetch_add(&test_pools, 1);
+#endif
+    if (r == CUDA_SUCCESS) r = cu.MemPoolSetAttribute(x->pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &keep);
+    if (r != CUDA_SUCCESS) {
+        SAY(1, "device %d: no memory pool (%s); fp32 SGEMM calls in this context are forwarded", x->ordinal,
+            cu_error(r));
+        atomic_store_explicit(&x->fp32, -1, memory_order_release);
+        return;
+    }
+    const cublasStatus_t st = cb.Create(&x->cb);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        SAY(1, "device %d: cublasCreate returned %d; fp32 SGEMM calls in this context are forwarded", x->ordinal,
+            (int)st);
+        atomic_store_explicit(&x->fp32, -1, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&x->fp32, 1, memory_order_release);
+}
+
+enum { READY_SKINNY = 0, READY_TC = 1, READY_FP32 = 2 };
+
 /* What a path needs in the call's context, made at the first call that path would serve there (the
- * context is current: context_check said so): the module for both paths, and for the tensor-core path
- * its memory pool and cuBLASLt handle. That call may come inside a graph capture, this thread's or
+ * context is current: context_check said so): the module for all paths, and for the tensor-core / fp32
+ * paths their memory pool and internal handle. That call may come inside a graph capture, this thread's or
  * another thread's in global mode, where loading a module or creating a pool or a handle would be an
  * unsafe call: all of it is done in relaxed capture mode for this thread, and the thread's mode given
  * back. 1 when what the path needs is there. */
-static int ready(Ctx *x, int tc)
+static int ready(Ctx *x, int kind)
 {
     const int k = atomic_load_explicit(&x->kernels, memory_order_acquire);
-    const int t = tc ? atomic_load_explicit(&x->tc, memory_order_acquire) : 1;
-    if (k > 0 && t > 0) return 1;
-    if (k < 0 || t < 0) return 0;
+    const int sub = kind == READY_TC ? atomic_load_explicit(&x->tc, memory_order_acquire)
+                  : kind == READY_FP32 ? atomic_load_explicit(&x->fp32, memory_order_acquire)
+                                       : 1;
+    if (k > 0 && sub > 0) return kind == READY_FP32 ? x->sm == 61 : x->sm == 70;
+    if (k < 0 || sub < 0) return 0;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     const int relaxed = !CONTROL("setup-not-relaxed") && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
     pthread_mutex_lock(&g_setup_mu);
     if (atomic_load_explicit(&x->kernels, memory_order_acquire) == 0) setup_kernels(x);
-    if (tc && atomic_load_explicit(&x->kernels, memory_order_acquire) > 0 &&
-        atomic_load_explicit(&x->tc, memory_order_acquire) == 0)
-        setup_tc(x);
+    if (atomic_load_explicit(&x->kernels, memory_order_acquire) > 0) {
+        if (kind == READY_TC && x->sm == 70 && atomic_load_explicit(&x->tc, memory_order_acquire) == 0) setup_tc(x);
+        if (kind == READY_FP32 && x->sm == 61 && atomic_load_explicit(&x->fp32, memory_order_acquire) == 0)
+            setup_fp32(x);
+    }
     pthread_mutex_unlock(&g_setup_mu);
     if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode); /* the thread's mode given back */
-    return atomic_load_explicit(&x->kernels, memory_order_acquire) > 0 &&
-           (!tc || atomic_load_explicit(&x->tc, memory_order_acquire) > 0);
+    if (atomic_load_explicit(&x->kernels, memory_order_acquire) <= 0) return 0;
+    if (kind == READY_TC) return x->sm == 70 && atomic_load_explicit(&x->tc, memory_order_acquire) > 0;
+    if (kind == READY_FP32) return x->sm == 61 && atomic_load_explicit(&x->fp32, memory_order_acquire) > 0;
+    return x->sm == 70;
 }
 
 /* The state of the current context, made if it is new. */
@@ -864,11 +974,25 @@ static Ctx *current_context(void)
     if (!x && (x = calloc(1, sizeof *x))) {
         x->id = id;
         x->ctx = c;
+        pthread_mutex_init(&x->cb_mu, NULL);
+        CUdevice d;
+        int major = 0, minor = 0;
+        if (cu.CtxGetDevice(&d) == CUDA_SUCCESS &&
+            cu.DeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d) == CUDA_SUCCESS &&
+            cu.DeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d) == CUDA_SUCCESS) {
+            x->ordinal = (int)d;
+            x->sm = major * 10 + minor;
+        }
         x->next = g_ctxs;
         g_ctxs = x;
     }
     pthread_mutex_unlock(&g_ctx_mu);
-    if (x && CONTROL("eager-setup")) ready(x, 1); /* control: everything made with the handle, as before */
+    if (x && x->sm == 61 && cfg.fp32_safe_say) {
+        static atomic_int said_fp32_safe;
+        if (!atomic_exchange(&said_fp32_safe, 1))
+            say("VF_SAFE=1: the fp32 path serves nothing, whatever VF_BF16_FP32_GEMM says");
+    }
+    if (x && CONTROL("eager-setup")) ready(x, READY_TC); /* control: everything made with the handle, as before */
     return x ? x : &g_no_ctx;
 }
 
@@ -1099,7 +1223,7 @@ typedef struct {
     const struct VRef *ref; /* verify mode: the call as it came, to make 12.9's (NULL when verify mode is off) */
 } Call;
 
-enum { PATH_NONE, PATH_SKINNY, PATH_TC };
+enum { PATH_NONE, PATH_SKINNY, PATH_TC, PATH_FP32 };
 
 /* What decides a path, from the call alone. */
 typedef struct {
@@ -1141,48 +1265,62 @@ static int sequential_kernel_129(const Shape *s)
     return s->m >= 8 && s->m <= 9728 && s->k >= 896 && s->k <= 16384;              /* NN */
 }
 
-static int choose_path(const Shape *s, int *reason)
+/* The fp32 SGEMM path's rule of speed, measured on a GTX 1070 (sm_61) over the layers of
+ * Qwen-Image-2.1 and boundary sweeps (tests/gpu/forward/bf16-fp32.c, docs/performance.md): every
+ * dimension at least 256, and the harmonic intensity of the product at least 200 (the three exact
+ * conversions cost about 6 (m n + n k + m k) bytes of memory traffic; below the bound they cost more
+ * than the fp32 GEMM saves over 12.9's bf16 kernel). */
+static int fp32_bounds(const Shape *s)
+{
+    if (CONTROL("fp32-any")) return 1;
+    const double m = (double)s->m, n = (double)s->n, k = (double)s->k;
+    return m >= VF_FP32_MIN_DIM && n >= VF_FP32_MIN_DIM && k >= VF_FP32_MIN_DIM &&
+           m * n * k >= VF_FP32_MIN_H * (m * n + n * k + m * k);
+}
+
+static int choose_path(const Shape *s, int sm, int *reason)
 {
     int not_sequential = 0;
-    if (cfg.skinny && skinny_bounds(s)) {
-        if (cfg.measured_build && sequential_kernel_129(s)) return PATH_SKINNY;
-        not_sequential = cfg.measured_build ? 1 : 2;
+    if (sm != 61) {
+        if (cfg.skinny && skinny_bounds(s)) {
+            if (cfg.measured_build && sequential_kernel_129(s)) return PATH_SKINNY;
+            not_sequential = cfg.measured_build ? 1 : 2;
+        }
+        const long long m = s->m, n = s->n, k = s->k;
+        if ((cfg.tc || cfg.tc_safe) && (m * k >= VF_TC_GATE_MK || n >= VF_TC_GATE_N)) {
+            if (k > VF_TC_MAX_K && !CONTROL("tc-k")) {
+                *reason = R_K;
+                return PATH_NONE;
+            }
+            if ((s->ta != VF_TC_TRANS_A || s->tb != VF_TC_TRANS_B) && !CONTROL("tc-layouts")) {
+                *reason = R_LAYOUT;
+                return PATH_NONE;
+            }
+            if (((m >= VF_TC_TALL_M && n <= VF_TC_TALL_MAX_N) ||
+                 (m >= VF_TC_TALL_LONG_M && k > VF_TC_TALL_MAX_K)) &&
+                !CONTROL("tc-tall")) {
+                *reason = R_TALL;
+                return PATH_NONE;
+            }
+            if (k > VF_TC_WIDE_K && n > VF_TC_WIDE_MAX_N && !CONTROL("tc-wide")) {
+                *reason = R_WIDE;
+                return PATH_NONE;
+            }
+            if (k >= cfg.tc_min_k) {
+                if (cfg.tc) return PATH_TC;
+                *reason = R_SAFE; /* VF_SAFE=1 turned the path off: the call it would serve goes to 12.9 */
+                return PATH_NONE;
+            }
+            *reason = R_SHORT_K;
+            return PATH_NONE;
+        }
     }
-    /* The tensor-core path (n >= 2, checked before): a large product, or a wide one, in the TN layout, not tall
-     * and narrow, with k from VF_TC_MIN_K to VF_TC_MAX_K. The layout and the tall shape are decided before the
-     * shortest k, so that such calls are 12.9's whatever VF_TC_MIN_K is. Its gate depends on n, so one element's
-     * bits can depend on the batch:
-     * 12.9's (forwarded, or the skinny path) for a narrow product, the tensor-core path's for a wide one
-     * (LIMITS.md). n = 1 is never served: 12.9 computes it faster. Were the tensor-core path to take it,
-     * its internal fp16 GEMM would give column 0 other bits than at n >= 2 (measured on 15 shapes, where
-     * n = 2 to 512 agreed): giving that GEMM a zero second column is the expected remedy (not run on a
-     * GPU). */
-    const long long m = s->m, n = s->n, k = s->k;
-    if ((cfg.tc || cfg.tc_safe) && (m * k >= VF_TC_GATE_MK || n >= VF_TC_GATE_N)) {
-        if (k > VF_TC_MAX_K && !CONTROL("tc-k")) {
-            *reason = R_K;
+    if ((sm == 61 || (sm == 0 && cfg.fp32_explicit)) && (cfg.fp32 || cfg.fp32_safe)) {
+        if (fp32_bounds(s)) {
+            if (cfg.fp32) return PATH_FP32;
+            *reason = R_SAFE;
             return PATH_NONE;
         }
-        if ((s->ta != VF_TC_TRANS_A || s->tb != VF_TC_TRANS_B) && !CONTROL("tc-layouts")) {
-            *reason = R_LAYOUT;
-            return PATH_NONE;
-        }
-        if (((m >= VF_TC_TALL_M && n <= VF_TC_TALL_MAX_N) || (m >= VF_TC_TALL_LONG_M && k > VF_TC_TALL_MAX_K)) &&
-            !CONTROL("tc-tall")) {
-            *reason = R_TALL;
-            return PATH_NONE;
-        }
-        if (k > VF_TC_WIDE_K && n > VF_TC_WIDE_MAX_N && !CONTROL("tc-wide")) {
-            *reason = R_WIDE;
-            return PATH_NONE;
-        }
-        if (k >= cfg.tc_min_k) {
-            if (cfg.tc) return PATH_TC;
-            *reason = R_SAFE; /* VF_SAFE=1 turned the path off: the call it would serve goes to 12.9 */
-            return PATH_NONE;
-        }
-        *reason = R_SHORT_K;
-        return PATH_NONE;
     }
     *reason = not_sequential == 2 ? R_BUILD : not_sequential ? R_SEQ : R_DOMAIN;
     return PATH_NONE;
@@ -1242,7 +1380,8 @@ typedef struct VScratch {
 static struct {
     char *what[VF_VERIFY_SLOTS]; /* what the report says of each signature: enough to make the call again */
     unsigned long long hash[VF_VERIFY_SLOTS];
-    int tc[VF_VERIFY_SLOTS];     /* 1: the tensor-core path's fallback elements; 0: the skinny path's call */
+    int kind[VF_VERIFY_SLOTS];   /* 0: the skinny path's call, 1: the tensor-core path's fallback elements,
+                                  * 2: the fp32 path's call */
     int m[VF_VERIFY_SLOTS], dtype[VF_VERIFY_SLOTS];
     int full; /* a signature found no slot: the last counts the others */
 } g_vsig;
@@ -1277,7 +1416,7 @@ static unsigned mod256(const void *p) { return (unsigned)((uintptr_t)p % 256); }
 
 /* What the report says of a call: the entry point, operations, sizes, leading dimensions, types, the addresses
  * modulo 256, the scalars and their pointer mode, the algorithm, the epilogue and the workspace. */
-static void vsig_text(const Call *c, int tc, char *out, size_t n)
+static void vsig_text(const Call *c, int kind, char *out, size_t n)
 {
     const VRef *r = c->ref;
     char al[64], be[64], tail[512];
@@ -1332,7 +1471,8 @@ static void vsig_text(const Call *c, int tc, char *out, size_t n)
     snprintf(out, n,
              "%s %s: transa %c transb %c, m %d n %d k %d, A bf16 lda %lld at %u, B bf16 ldb %lld at %u, C %s ldc %lld at "
              "%u, D %s ldd %lld at %u%s (addresses mod 256), compute 32F, alpha %s, beta %s (%s pointer mode), %s",
-             tc ? "the tensor-core path's fallback elements of" : "the skinny path's", api_name[r->api],
+             kind == 1 ? "the tensor-core path's fallback elements of" : kind == 2 ? "the fp32 path's" : "the skinny path's",
+             api_name[r->api],
              c->opA ? 'T' : 'N', c->opB ? 'T' : 'N', c->m, c->n, c->k, c->lda, mod256(c->A), c->ldb, mod256(c->B), dt,
              c->o.ldc, mod256(c->o.C), dt, c->o.ldd, mod256(c->o.D), c->o.C == c->o.D ? ", C is D" : "", al, be,
              c->o.beta_mode == 2 ? "device" : "host", tail);
@@ -1343,10 +1483,10 @@ static atomic_ullong st_ver_texts; /* test builds: the signatures' texts made (v
 #endif
 
 /* The signature's slot: its text, looked up (or added) in the table. */
-static int vsig_slot_text(const Call *c, int tc)
+static int vsig_slot_text(const Call *c, int kind)
 {
     char text[1536];
-    vsig_text(c, tc, text, sizeof text);
+    vsig_text(c, kind, text, sizeof text);
 #ifdef VF_BF16_TEST
     atomic_fetch_add(&st_ver_texts, 1);
 #endif
@@ -1359,7 +1499,7 @@ static int vsig_slot_text(const Call *c, int tc)
         if (!g_vsig.what[slot]) {
             if (!(g_vsig.what[slot] = strdup(text))) break;
             g_vsig.hash[slot] = h;
-            g_vsig.tc[slot] = tc;
+            g_vsig.kind[slot] = kind;
             g_vsig.m[slot] = c->m;
             g_vsig.dtype[slot] = c->o.dtype;
             found = slot;
@@ -1379,11 +1519,11 @@ typedef struct {
     uint64_t algo[8]; /* cuBLASLt: the algorithm's bytes, when the call gives one */
 } VKey;
 
-static void vsig_key(const Call *c, int tc, VKey *k)
+static void vsig_key(const Call *c, int kind, VKey *k)
 {
     const VRef *r = c->ref;
     memset(k, 0, sizeof *k);
-    k->w[0] = (unsigned long long)r->api | (unsigned long long)tc << 8 | (unsigned long long)c->opA << 9 |
+    k->w[0] = (unsigned long long)r->api | (unsigned long long)kind << 8 | (unsigned long long)c->opA << 9 |
               (unsigned long long)c->opB << 10 | (unsigned long long)c->o.dtype << 11 |
               (unsigned long long)c->o.beta_mode << 12 | (unsigned long long)(c->o.C == c->o.D) << 14 |
               (unsigned long long)(c->o.btype >= 0) << 15 | (unsigned long long)(r->lalgo != NULL) << 16;
@@ -1426,11 +1566,11 @@ static struct {
 
 /* The call's signature's slot: from its values when they were seen before (no lock, no text), else from its text
  * (vsig_slot_text), and its values then added (under g_vsig_mu). The control verify-text-each: the text every time. */
-static int vsig_slot(const Call *c, int tc)
+static int vsig_slot(const Call *c, int kind)
 {
-    if (CONTROL("verify-text-each")) return vsig_slot_text(c, tc);
+    if (CONTROL("verify-text-each")) return vsig_slot_text(c, kind);
     VKey k;
-    vsig_key(c, tc, &k);
+    vsig_key(c, kind, &k);
     unsigned long long h = 1469598103934665603ull;
     for (size_t i = 0; i < sizeof k; ++i) h = (h ^ ((const unsigned char *)&k)[i]) * 1099511628211ull;
     unsigned i = (unsigned)(h % VF_VERIFY_KEYS);
@@ -1438,7 +1578,7 @@ static int vsig_slot(const Call *c, int tc)
         if (!atomic_load_explicit(&g_vkey[i].ready, memory_order_acquire)) break;
         if (g_vkey[i].h == h && !memcmp(&g_vkey[i].k, &k, sizeof k)) return g_vkey[i].slot;
     }
-    const int slot = vsig_slot_text(c, tc);
+    const int slot = vsig_slot_text(c, kind);
     pthread_mutex_lock(&g_vsig_mu);
     i = (unsigned)(h % VF_VERIFY_KEYS);
     for (int probe = 0; probe < VF_VERIFY_KEYS; ++probe, i = (i + 1) % VF_VERIFY_KEYS) {
@@ -1553,7 +1693,7 @@ static void verify_end(VCall *v)
 /* Before the path writes D: the stream's lock (held to verify_post, or verify_end), its scratch buffer, and C copied
  * there when the call reads it (beta != 0, or scalars on the device), since D may be C. The launches go on the call's
  * stream: in a graph capture they are nodes. On return, v->on says whether the call is verified (the lock held). */
-static void verify_pre(const Call *c, int tc, VCall *v)
+static void verify_pre(const Call *c, int kind, VCall *v)
 {
     v->on = 0;
     v->held = NULL;
@@ -1581,7 +1721,7 @@ static void verify_pre(const Call *c, int tc, VCall *v)
         atomic_fetch_add(&st_ver_skip[0], 1);
         return;
     }
-    v->slot = vsig_slot(c, tc);
+    v->slot = vsig_slot(c, kind);
     v->Ds = ((v->base + 511) & ~(CUdeviceptr)255) + (uintptr_t)c->o.D % 256;
     v->Cs = !c->o.C ? 0 : same ? v->Ds : ((v->Ds + (CUdeviceptr)spanD + 255) & ~(CUdeviceptr)255) + (uintptr_t)c->o.C % 256;
     if (c->o.C && c->o.beta_mode != 0) {
@@ -1680,15 +1820,16 @@ static void report_verify(void)
 {
     static unsigned long long v[VF_VERIFY_SLOTS][VF_VERIFY_WORDS];
     const int ok = read_verify(v);
-    unsigned long long calls[2] = {0, 0}, diff[2] = {0, 0}, elems[2] = {0, 0};
-    int sigs[2] = {0, 0};
+    unsigned long long calls[3] = {0, 0, 0}, diff[3] = {0, 0, 0}, elems[3] = {0, 0, 0};
+    int sigs[3] = {0, 0, 0};
     for (int s = 0; s < VF_VERIFY_SLOTS; ++s) {
         if (!v[s][0] || !vslot_used(s)) continue;
-        const int t = g_vsig.tc[s];
+        const int t = g_vsig.kind[s];
         calls[t] += v[s][0], diff[t] += v[s][1], elems[t] += v[s][2], ++sigs[t];
     }
-    static const char *const kind[2] = {"the skinny path's calls", "the tensor-core path's fallback elements"};
-    for (int t = 0; t < 2; ++t)
+    static const char *const kind[3] = {"the skinny path's calls", "the tensor-core path's fallback elements",
+                                        "the fp32 path's calls"};
+    for (int t = 0; t < 3; ++t)
         if (calls[t] || t == 0)
             say("verify: %s against cuBLAS 12.9's, bit for bit: %llu calls verified (eager calls and graph replays), in "
                 "%d call signatures; %llu differed, in %llu elements", kind[t], calls[t], sigs[t], diff[t], elems[t]);
@@ -2187,6 +2328,335 @@ fail:
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
+/* ---- the Pascal (sm_61) fp32 SGEMM path -------------------------------------------------- */
+
+/* The scratch of one call: one 3D chunk's fp32 copies of op(A) (MS x KS) and op(B) (KS x NS),
+ * and the chunk's fp32 output (MS x NS). Leading dimensions are multiples of 8 floats (32-byte
+ * aligned) and regions are 256-byte aligned. */
+typedef struct {
+    int MS, NS, KS;
+    int mch, nch, kch;
+    int ldA32, ldB32, ldc32;
+    size_t off_A32, off_B32, off_D32, total;
+} F32Plan;
+
+static size_t f32_layout(F32Plan *p, long long MS, long long NS, long long KS, int ta, int tb)
+{
+    const long long ar = ta ? KS : MS, ac = ta ? MS : KS;
+    const long long br = tb ? NS : KS, bc = tb ? KS : NS;
+    p->MS = (int)MS;
+    p->NS = (int)NS;
+    p->KS = (int)KS;
+    p->ldA32 = (int)rup(ar, 8);
+    p->ldB32 = (int)rup(br, 8);
+    p->ldc32 = (int)rup(MS, 8);
+    size_t off = 0;
+    p->off_A32 = off;
+    off += (size_t)rup(4LL * (long long)p->ldA32 * ac, 256);
+    p->off_B32 = off;
+    off += (size_t)rup(4LL * (long long)p->ldB32 * bc, 256);
+    p->off_D32 = off;
+    off += (size_t)rup(4LL * (long long)p->ldc32 * NS, 256);
+    p->total = off;
+    return off;
+}
+
+static long long f32_max_dim(long long dim, long long other1, long long other2, int axis, int ta, int tb, size_t cap)
+{
+    F32Plan tmp;
+    long long lo = dim < 128 ? dim : 128, hi = dim;
+    long long MS = axis == 0 ? lo : other1, NS = axis == 1 ? lo : (axis == 0 ? other1 : other2),
+              KS = axis == 2 ? lo : other2;
+    if (f32_layout(&tmp, MS, NS, KS, ta, tb) > cap) return 0;
+    while (lo < hi) {
+        const long long mid = (lo + hi + 1) / 2;
+        MS = axis == 0 ? mid : other1;
+        NS = axis == 1 ? mid : (axis == 0 ? other1 : other2);
+        KS = axis == 2 ? mid : other2;
+        if (f32_layout(&tmp, MS, NS, KS, ta, tb) <= cap)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    if (lo < dim) lo = (lo / 128) * 128;
+    return lo > 0 ? lo : 0;
+}
+
+static int make_f32_plan(const Call *c, size_t cap, F32Plan *p)
+{
+    const long long m = c->m, n = c->n, k = c->k;
+    const int ta = c->opA, tb = c->opB;
+    const long long max_ns = 65535LL * VF_F32_EPI_COLS;
+    /* 1. Whole call fits in one chunk (zero re-conversion, one SGEMM). */
+    if (n <= max_ns && f32_layout(p, m, n, k, ta, tb) <= cap) {
+        p->mch = p->nch = p->kch = 1;
+        return 0;
+    }
+    /* 2. Single-axis split (M, N, or K): keeps the other two axes whole so every element of A and B
+     * is widened at most once. Pick the split with the fewest chunks. */
+    long long best_ch = -1, bMS = 0, bNS = 0, bKS = 0;
+    if (n <= max_ns) {
+        const long long ms_max = f32_max_dim(m, n, k, 0, ta, tb, cap);
+        if (ms_max >= 256 || ms_max == m) {
+            const long long mch = (m + ms_max - 1) / ms_max;
+            long long MS = rup((m + mch - 1) / mch, 128);
+            if (MS > ms_max) MS = ms_max;
+            if (MS > m) MS = m;
+            if (f32_layout(p, MS, n, k, ta, tb) <= cap && (best_ch < 0 || mch < best_ch)) {
+                best_ch = mch;
+                bMS = MS;
+                bNS = n;
+                bKS = k;
+            }
+        }
+    }
+    {
+        long long ns_max = f32_max_dim(n, m, k, 1, ta, tb, cap);
+        if (ns_max > max_ns) ns_max = (max_ns / 128) * 128;
+        if (ns_max >= 256 || ns_max == n) {
+            const long long nch = (n + ns_max - 1) / ns_max;
+            long long NS = rup((n + nch - 1) / nch, 128);
+            if (NS > ns_max) NS = ns_max;
+            if (NS > n) NS = n;
+            if (f32_layout(p, m, NS, k, ta, tb) <= cap && (best_ch < 0 || nch < best_ch)) {
+                best_ch = nch;
+                bMS = m;
+                bNS = NS;
+                bKS = k;
+            }
+        }
+    }
+    if (n <= max_ns) {
+        const long long ks_max = f32_max_dim(k, m, n, 2, ta, tb, cap);
+        if (ks_max >= 256 || ks_max == k) {
+            const long long kch = (k + ks_max - 1) / ks_max;
+            long long KS = rup((k + kch - 1) / kch, 128);
+            if (KS > ks_max) KS = ks_max;
+            if (KS > k) KS = k;
+            if (f32_layout(p, m, n, KS, ta, tb) <= cap && (best_ch < 0 || kch < best_ch)) {
+                best_ch = kch;
+                bMS = m;
+                bNS = n;
+                bKS = KS;
+            }
+        }
+    }
+    if (best_ch > 0) {
+        f32_layout(p, bMS, bNS, bKS, ta, tb);
+        p->mch = (int)((m + bMS - 1) / bMS);
+        p->nch = (int)((n + bNS - 1) / bNS);
+        p->kch = (int)((k + bKS - 1) / bKS);
+        return 0;
+    }
+    /* 3. Multi-axis tile (e.g. 8192 x 8192 x 8192): start near SGEMM's 2048 x 2048 x 4096 sweet
+     * spot and shrink the largest axis until the scratch fits. */
+    long long MS = m < 2048 ? m : 2048;
+    long long NS = n < 2048 ? n : 2048;
+    long long KS = k < 4096 ? k : 4096;
+    if (NS > max_ns) NS = (max_ns / 128) * 128;
+    while (f32_layout(p, MS, NS, KS, ta, tb) > cap) {
+        if (KS >= MS && KS >= NS && KS > 128)
+            KS = rup(KS / 2, 128);
+        else if (MS >= NS && MS > 128)
+            MS = rup(MS / 2, 128);
+        else if (NS > 128)
+            NS = rup(NS / 2, 128);
+        else
+            return -1;
+    }
+    const long long mch = (m + MS - 1) / MS, nch = (n + NS - 1) / NS, kch = (k + KS - 1) / KS;
+    long long bM = rup((m + mch - 1) / mch, 128), bN = rup((n + nch - 1) / nch, 128), bK = rup((k + kch - 1) / kch, 128);
+    if (bM > MS) bM = MS;
+    if (bN > NS) bN = NS;
+    if (bK > KS) bK = KS;
+    if (bM > m) bM = m;
+    if (bN > n) bN = n;
+    if (bK > k) bK = k;
+    if (f32_layout(p, bM, bN, bK, ta, tb) > cap) return -1;
+    p->mch = (int)((m + bM - 1) / bM);
+    p->nch = (int)((n + bN - 1) / bN);
+    p->kch = (int)((k + bK - 1) / bK);
+    return 0;
+}
+
+static int cvt_blocks(int rows, int cols, int vec, int sms)
+{
+    const long long elems = vec ? (long long)cols * ((rows + 7) >> 3) : (long long)cols * rows;
+    long long blk = (elems + 255) / 256;
+    const long long cap = (long long)(sms > 0 ? sms : 16) * 8;
+    if (blk < 1) blk = 1;
+    if (blk > cap) blk = cap;
+    return (int)blk;
+}
+
+/* The Pascal fp32 SGEMM path (VF_BF16_FP32_GEMM=1): op(A) and op(B) widened to fp32 (exact), CUDA
+ * 12.9's cublasSgemm_v2 on this runtime's own handle of the context (host scalars, alpha = 1,
+ * beta = 0 on the first k-chunk and 1 on subsequent k-chunks), then alpha, beta * C, optional bias
+ * and rounding to D in one epilogue kernel per output tile. Outside graph captures. */
+static cublasStatus_t run_fp32(const Call *c, int *reason)
+{
+    F32Plan p;
+    if (make_f32_plan(c, VF_FP32_CHUNK_BYTES, &p)) {
+        *reason = R_PLAN;
+        return FWD;
+    }
+    Ctx *x = c->x;
+    unsigned long long capture = 0;
+    CUgraph graph = NULL;
+    const int capturing = capture_of(c->stream, &capture, &graph);
+    if (capturing < 0) {
+        *reason = R_ARGS;
+        return FWD;
+    }
+    if (capturing) {
+        *reason = R_CAPTURED;
+        return FWD;
+    }
+    /* The first call the path would serve in this context makes its module, pool and cuBLAS handle. */
+    if (!ready(x, READY_FP32)) {
+        *reason = R_CONTEXT;
+        return FWD;
+    }
+    CUdeviceptr base = 0;
+    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+    const int relaxed = !CONTROL("no-relaxed") && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
+    CUresult r = INJECT("alloc") ? CUDA_ERROR_OUT_OF_MEMORY : cu.MemAllocFromPoolAsync(&base, p.total, x->pool, c->stream);
+    if ((r != CUDA_SUCCESS || !base) && !INJECT("alloc") && p.total > VF_FP32_CHUNK_BYTES_LOW) {
+        F32Plan low;
+        if (!make_f32_plan(c, VF_FP32_CHUNK_BYTES_LOW, &low)) {
+            r = cu.MemAllocFromPoolAsync(&base, low.total, x->pool, c->stream);
+            if (r == CUDA_SUCCESS && base) p = low;
+        }
+    }
+    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode); /* the thread's mode given back, whatever happened */
+    if (r != CUDA_SUCCESS || !base) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "a workspace of %zu bytes could not be allocated (%s): such calls are forwarded", p.total,
+                cu_error(r));
+        *reason = R_ALLOC;
+        return FWD;
+    }
+    const CUdeviceptr A32 = base + p.off_A32, B32 = base + p.off_B32, D32 = base + p.off_D32;
+    const size_t es = c->o.dtype ? 2 : 4;
+    const cublasOperation_t oa = c->opA ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const cublasOperation_t ob = c->opB ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int written = 0; /* the output may have been changed */
+    VCall v = {0};   /* verify mode: nothing held until verify_pre */
+    verify_pre(c, 2, &v); /* verify mode: C copied before the epilogue writes D */
+    static const float one = 1.0f;
+    for (int jc = 0; jc < p.nch; ++jc) {
+        const int j0 = jc * p.NS;
+        const int nc = (c->n - j0) < p.NS ? (c->n - j0) : p.NS;
+        for (int ic = 0; ic < p.mch; ++ic) {
+            const int i0 = ic * p.MS;
+            const int mc = (c->m - i0) < p.MS ? (c->m - i0) : p.MS;
+            for (int kc_idx = 0; kc_idx < p.kch; ++kc_idx) {
+                const int k0 = kc_idx * p.KS;
+                const int kc = (c->k - k0) < p.KS ? (c->k - k0) : p.KS;
+                const int need_a = !(p.kch == 1 && p.mch == 1 && jc > 0);
+                const int need_b = !(p.kch == 1 && ic > 0);
+                /* 1. widen op(A) and/or op(B) tile(s) to fp32 in one launch */
+                if (need_a || need_b) {
+                    VfCvtArgs ca;
+                    memset(&ca, 0, sizeof ca);
+                    if (need_a) {
+                        VfCvtSeg *s0 = &ca.seg[0];
+                        s0->src = c->A + (c->opA ? (long long)k0 + (long long)i0 * c->lda
+                                                 : (long long)i0 + (long long)k0 * c->lda);
+                        s0->dst = (float *)(uintptr_t)A32;
+                        s0->ld_src = c->lda;
+                        s0->ld_dst = p.ldA32;
+                        s0->rows = c->opA ? kc : mc;
+                        s0->cols = c->opA ? mc : kc;
+                        s0->vec = aligned16(s0->src) && c->lda % 8 == 0;
+                        s0->nblocks = cvt_blocks(s0->rows, s0->cols, s0->vec, x->sms);
+                    }
+                    if (need_b) {
+                        VfCvtSeg *s1 = &ca.seg[1];
+                        s1->src = c->B + (c->opB ? (long long)j0 + (long long)k0 * c->ldb
+                                                 : (long long)k0 + (long long)j0 * c->ldb);
+                        s1->dst = (float *)(uintptr_t)B32;
+                        s1->ld_src = c->ldb;
+                        s1->ld_dst = p.ldB32;
+                        s1->rows = c->opB ? nc : kc;
+                        s1->cols = c->opB ? kc : nc;
+                        s1->vec = aligned16(s1->src) && c->ldb % 8 == 0;
+                        s1->nblocks = cvt_blocks(s1->rows, s1->cols, s1->vec, x->sms);
+                    }
+                    r = INJECT("cvtf32")
+                            ? CUDA_ERROR_LAUNCH_FAILED
+                            : launch(x, x->to_f32, (unsigned)(ca.seg[0].nblocks + ca.seg[1].nblocks), 1, 256, 0,
+                                     c->stream, &ca);
+                    if (r != CUDA_SUCCESS) goto fail;
+                }
+                /* 2. fp32 SGEMM on the context's internal cuBLAS handle */
+                const float beta_sg = kc_idx == 0 ? 0.0f : 1.0f;
+                pthread_mutex_lock(&x->cb_mu);
+                cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+                if (!x->cb_stream_set || x->cb_stream != c->stream) {
+                    st = cb.SetStream(x->cb, (cudaStream_t)c->stream);
+                    if (st == CUBLAS_STATUS_SUCCESS) {
+                        x->cb_stream = c->stream;
+                        x->cb_stream_set = 1;
+                    }
+                }
+                if (st == CUBLAS_STATUS_SUCCESS)
+                    st = INJECT("f32gemm")
+                             ? CUBLAS_STATUS_EXECUTION_FAILED
+                             : cb.Sgemm(x->cb, oa, ob, mc, nc, kc, &one, (const float *)(uintptr_t)A32, p.ldA32,
+                                        (const float *)(uintptr_t)B32, p.ldB32, &beta_sg, (float *)(uintptr_t)D32,
+                                        p.ldc32);
+                pthread_mutex_unlock(&x->cb_mu);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    SAY(2, "the internal fp32 GEMM returned %d", (int)st);
+                    r = CUDA_ERROR_LAUNCH_FAILED;
+                    goto fail;
+                }
+            }
+            /* 3. epilogue: alpha, beta * C, optional bias, and rounding to D (once per output tile) */
+            VfOut o = c->o;
+            o.C = o.C ? (const char *)o.C + es * ((size_t)i0 + (size_t)j0 * (size_t)o.ldc) : NULL;
+            o.D = (char *)o.D + es * ((size_t)i0 + (size_t)j0 * (size_t)o.ldd);
+            if (o.btype >= 0) o.bias = (const char *)o.bias + (o.btype == 1 ? 2 : 4) * (size_t)i0;
+            VfF32EpiArgs ea;
+            memset(&ea, 0, sizeof ea);
+            ea.src = (const float *)(uintptr_t)D32;
+            ea.lds = p.ldc32;
+            ea.mc = mc;
+            ea.n = nc;
+            ea.o = o;
+            const int row_groups = (mc + 3) / 4;
+            r = INJECT("f32epi")
+                    ? CUDA_ERROR_LAUNCH_FAILED
+                    : launch(x, x->f32_epi, (unsigned)((row_groups + VF_F32_EPI_ROWS - 1) / VF_F32_EPI_ROWS),
+                             (unsigned)((nc + VF_F32_EPI_COLS - 1) / VF_F32_EPI_COLS), VF_F32_EPI_ROWS, 0, c->stream,
+                             &ea);
+            if (r != CUDA_SUCCESS) goto fail;
+            written = 1;
+        }
+    }
+    verify_post(c, &v, 0, 0); /* verify mode: all elements, before the workspace is freed */
+    free_workspace(base, c->stream, 0);
+    return CUBLAS_STATUS_SUCCESS;
+fail:
+    verify_end(&v); /* verify mode: the call is not verified, the stream's lock given back */
+    free_workspace(base, c->stream, 0);
+    {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "a launch failed (%s) %s", cu_error(r),
+                written ? "after the output was written: the call returns CUBLAS_STATUS_EXECUTION_FAILED"
+                        : "before the output was written: the call is forwarded");
+    }
+    if (!written) {
+        *reason = R_LAUNCH;
+        return FWD;
+    }
+    atomic_fetch_add(&st_failed[c->api], 1);
+    return CUBLAS_STATUS_EXECUTION_FAILED;
+}
+
 /* ---- checks shared by both APIs --------------------------------------------------------- */
 
 static int op_ok(int op) { return op == CUBLAS_OP_N || op == CUBLAS_OP_T || op == CUBLAS_OP_C; }
@@ -2219,9 +2689,27 @@ static int context_check(const void *handle, CUstream stream, int api, Ctx **out
 
 static cublasStatus_t serve(Call *c, int path, int *reason)
 {
-    const cublasStatus_t s = path == PATH_SKINNY ? run_skinny(c, reason) : run_tc(c, reason);
-    if (s != FWD) atomic_fetch_add(path == PATH_SKINNY ? &st_skinny[c->api] : &st_tc[c->api], 1);
-    if (s != FWD && path != PATH_SKINNY) atomic_fetch_add(&st_tc_elems, (unsigned long long)c->m * (unsigned long long)c->n);
+    cublasStatus_t s;
+    if (path == PATH_SKINNY)
+        s = run_skinny(c, reason);
+    else if (path == PATH_TC)
+        s = run_tc(c, reason);
+    else
+        s = run_fp32(c, reason);
+    /* First call on sm_61 when both Volta and Pascal switches are set: ready() above just learned sm == 61. */
+    if (s == FWD && path != PATH_FP32 && c->x->sm == 61 && cfg.fp32) {
+        const Shape sh = {c->opA, c->opB, c->m, c->n, c->k, 0, 0};
+        if (fp32_bounds(&sh)) {
+            path = PATH_FP32;
+            s = run_fp32(c, reason);
+        }
+    }
+    if (s != FWD)
+        atomic_fetch_add(path == PATH_SKINNY ? &st_skinny[c->api]
+                                             : path == PATH_TC ? &st_tc[c->api] : &st_fp32[c->api],
+                         1);
+    if (s != FWD && path == PATH_TC)
+        atomic_fetch_add(&st_tc_elems, (unsigned long long)c->m * (unsigned long long)c->n);
     return s;
 }
 
@@ -2258,7 +2746,7 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
     const Shape shape = {ta, tb, m, n, k,
                          aligned16(A) && aligned16(B) && aligned16(C) && lda % 8 == 0 && ldb % 8 == 0 && ldc % 8 == 0,
                          atomic_load_explicit(&hs->workspace_ok, memory_order_relaxed)};
-    path = choose_path(&shape, &reason);
+    path = choose_path(&shape, hs->ctx->sm, &reason);
     if (path == PATH_NONE) goto forward;
     cudaStream_t stream = NULL;
     Ctx *x = hs->ctx;
@@ -2601,9 +3089,13 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     if (m > INT_MAX || n > INT_MAX) goto forward;
     reason = R_SHAPE;
     if (m < 1 || n < 2) goto forward;
-    reason = R_DOMAIN; /* n >= 32: wider than the skinny path's widest, and the tensor-core path is off (with
-                        * VF_SAFE=1 the call goes on, to be counted under safe mode's reason, as in the legacy entry) */
-    if (!cfg.tc && !cfg.tc_safe && n >= 32) goto forward;
+    HState *hs_lt = handle_state(handle);
+    const int sm_lt = hs_lt ? hs_lt->ctx->sm : 0;
+    const int fp32_on = (sm_lt == 61 || (sm_lt == 0 && cfg.fp32_explicit)) && (cfg.fp32 || cfg.fp32_safe);
+    reason = R_DOMAIN; /* n >= 32: wider than the skinny path's widest, and neither the tensor-core nor the fp32
+                        * path is on (with VF_SAFE=1 the call goes on, to be counted under safe mode's reason, as
+                        * in the legacy entry) */
+    if (!cfg.tc && !cfg.tc_safe && !fp32_on && n >= 32) goto forward;
     int32_t transa = 0, transb = 0, pmode = 0, btype = -1;
     uint32_t epilogue = 0;
     const void *bias = NULL;
@@ -2622,7 +3114,7 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     if (k < VF_MIN_K) goto forward;
     /* The decision at its best case (every operand aligned: the alignment can only take a path away). */
     const Shape best = {ta, tb, (long long)m, (long long)n, (long long)k, 1, workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE};
-    if (choose_path(&best, &reason) == PATH_NONE) goto forward;
+    if (choose_path(&best, sm_lt, &reason) == PATH_NONE) goto forward;
     /* The rest of what decides a path. */
     reason = R_ARGS;
     if (!layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_LD, sizeof la.ld, &la.ld) ||
@@ -2653,7 +3145,7 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
                          aligned16(A) && aligned16(B) && aligned16(D) && (!C || aligned16(C)) && la.ld % 8 == 0 &&
                              lb.ld % 8 == 0 && lc.ld % 8 == 0 && ld.ld % 8 == 0,
                          workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE};
-    path = choose_path(&shape, &reason);
+    path = choose_path(&shape, sm_lt, &reason);
     if (path == PATH_NONE) goto forward;
     /* A path would take the call: every other attribute must be at its default (the allowlist). */
     layout_rest(Adesc, &la);
@@ -2846,6 +3338,8 @@ EXPORT int vf_bf16_test_counters(int api, unsigned long long *out, int n)
     if (n < 6 + R_N) return 4 + R_N;
     out[4 + R_N] = atomic_load(&st_bf16[api]);
     out[5 + R_N] = atomic_load(&st_tc_captured[api]);
-    return 6 + R_N;
+    if (n < 7 + R_N) return 6 + R_N;
+    out[6 + R_N] = atomic_load(&st_fp32[api]);
+    return 7 + R_N;
 }
 #endif

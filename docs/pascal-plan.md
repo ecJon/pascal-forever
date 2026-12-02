@@ -328,6 +328,258 @@ G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISION
 - **波次二(五个代理并行,共用 1070,flock 互斥)**:`dblmod`(dbl 的 mod 项)、`halfdot`(half_dot 的值)、`ph129`(129 语料 mathk 的 imad_wide 寄存器形 218 + sinf 的 Payne-Hanek 路径)、`g3census`(torch 2.14.1+cu130 的 23,693 个 sm_75 kernel 过 sm_61 翻译的覆盖率普查,纯主机侧)、`g3site`(torch 站点 + 1070 上的首次实跑)。
 - **G3 的裁决性前提**(轮子盘点):torch 轮子里没有一行 PTX,G3 只能走 SASS 路线;覆盖率数字决定后续修复轮的排序。
 
+### 2026-11-30:提升路线落地(`lift` 分支,crates/vf-lift)
+
+**路线**:sm_75 机器码 → 提升 PTX → 驱动 JIT 编 sm_61。轮子盘点(DECISIONS-413 与
+pascal-g3-wheel-notes)裁定 torch 全部只有 sm_75 SASS,层的自动提升是它到 1070 的路。
+词级逐词翻译路线保留,`VF_TRANSLATE=sass` 时使用(其验证战役照旧)。
+
+**已通(1070 实测)**:
+- k_basic 的 CUDA 13 sm_75 cubin 经层自动提升,7/7 kernel 与原生 sm_61 构建逐位一致
+  (dbl 的 CALL 慢路径按调用点复制、mathk 的 sqrt 慢路径在内)。
+- 源孪生阶梯 17 kernel(IMAD.HI 积和、RCP64H/RSQ64H 高字对、LEA.HI、除法/取余魔数、
+  双精度倒数与 sqrt 的 Newton 链、F2I/F2F/FRND、SHF 各形)17/17 逐位一致。
+- 提升出的 saxpy SASS 与原生逐字相同(ptxas 12.9 离线验证;其它 kernel 是同语义异调度)。
+- torch 2.14.1+cu130 `libtorch_cuda.so`:8829 kernel 中 1346 个可提升(15.2%),全部 475
+  cubin 的提升共 8 秒(离线)。
+
+**逐词证据的语义(写进发射器注释,测试钉住)**:IMAD.HI 是积和的上半,加数是 Rc 处的
+64 位寄存器对(t_imad_wide_add 的 256 输入全对);MUFU.RCP64H/RSQ64H 的源与结果是按
+高字打印的 64 位对(读错一个字 Newton 链就不收敛);LEA.HI 是 `(Ra >> (32-scale)) + b + c`
+(除法魔数只有这个读法成立);ISETP 的混合形第二操作数是 URb(`isetp__RUR_RUR`);
+LDC 静态小字读经包含字移位,动态读走 bank 的 `.global` 镜像(PTX 无 .const 动态索引;
+ptxas 也不收符号地址初始化器,bank4 因此按函数拒绝);bank0 = 参数(ld.param,驱动写)+
+间隙与其后(`.nv.constant0` 镜像为权威,驱动不写这些字节)。
+
+**剩余(按 kernel 数)**:bank4 设备端启动状态(1957——LEPC+函数表+R0=0 的
+cudaLaunchDevice 内联形,PTX 无对应物,按函数诚实拒绝;若证实可绕开是下一轮的事)、
+RZ 绝对地址装载(298)、PLOP3 双输出(362)、128 位装载/存储(~300)、constant0 之外的
+读(~480,需采样)。模块级:cub 排序库的 .nv.info 变体(3)、无参 kernel(已修)。
+
+**工具与接线**:`vf-lift` 离线工具(-o/--report);层内 `Outcome::Lifted`(proxy、
+nvJitLink 适配器、vf-translate 各自如实报"lifted to PTX");refused 走普通 218 路径;
+8 个主机测试钉词;`cargo test --workspace` 全绿。提升结果未缓存(每次装载重新提升,
+单 cubin 毫秒级;torch 整库如需缓存再接)。
+
+### 2026-11-30(续):G3 操作集首次实测——torch 2.14.1+cu130 在 1070 上出结果
+
+真实轮子站点(仓库外 /tmp/lift-work/site):torch 主轮 + cudnn 轮解包,cudart/nvrtc/
+cufile 取自本地 CUDA 13.5/12.9.2 树,nccl/cusparselt/nvshmem/cupti 轮下载(种子库外的
+四个组件轮)。libtorch_cuda 的 475 个 fatbin 经层全部走提升路线(日志如实报
+"lifted to PTX, which the driver compiles")。
+
+**G3 操作集(43 用例,harness 修了三个从未跑过的 bug:Popen 少 pass_fds 导致 worker
+秒死、os.read 收文件对象、管道不可继承;审计映射文件在启动器模式下缺位,补全量映射
+文件)首次实测,逐用例与 CPU 参照比**:
+
+| 组 | 结果 |
+|---|---|
+| matmul | **10 ok**,1 refused(mm f32/f64/f16、tb/bt/tt、bmm、addmm、mv、einsum 全过;linear 走的 kernel 在拒库) |
+| conv | 3 refused,6 CRASH(conv2d 系走 cudnn 9.24——其图 API/heuristic 在层下卡死,300s 超时;独立问题) |
+| layout | 1 ok,10 refused(copy/elementwise 变体的 kernel 落在拒库) |
+| softmax | 9 refused(同上) |
+| model | 2 refused,1 CRASH |
+
+10 ok 的判定:与同轮子 CPU 计算逐项一致(rtol/atol 按组)。**CUDA 13 的 torch 由此在
+1070 上第一次算出了正确结果——路线本身的端到端成立**;剩下的 refused 是覆盖问题
+(bank4 设备端启动状态为首项,G3 拒绝摘要按原因给出逐个坐标),CRASH 是 cudnn 的
+独立问题。未验证:性能(未测);11 个 ok 之外的路径。
+
+**下一轮坐标(按 G3 摘要)**:① c[0x0][0xc] 系统值(softmax 系的第一个拒绝,一处补法
+解多个 case);② fadd/fmul 的 RRC_RC 形;③ stl(本地存储)族;④ 0x1a0/0x1bc 越过
+constant0 镜像的读(需采样决定语义);⑤ cudnn 卡死单独定位。
+
+### 2026-11-30(续二):已知问题轮——覆盖率 82.6%
+
+已知问题清单逐项落地(每项带锚定证据):
+- **系统区 0xc/0x10/0x14 = gridDim.x/y/z**:此前猜的 0x10/0x14/0x18 错位一字——torch 的
+  bf16-to-float kernel 的 grid-stride 循环(`R2=blockDim.x; R2 = R2*c[0x0][0xc] + idx`)是
+  锚。0x18 不再映射。
+- **子字常量读直读**:`ld.const.u8/.s8/.u16/.s16` 直接落在镜像偏移上(包含字读在
+  字节打包尾部越过镜像:AveragePool 的 ULDC.S8 c[0x0][0x1bc])。
+- **STL/LDL 本地存储**:每 kernel 的 `.local` 仓库按 EIATTR_FRAME_SIZE(0x11 记录:符号
+  序号+字节数,按 entry 符号解析)声明,访问落 `[仓库+偏移]`(基寄存器=栈指针=提升后 0)。
+- **bank4/LEPC/间接调用 → reported trap**:走 Volta 线 multimem 的既定语义——kernel 照给,
+  到达该路径时 loudly 停(CUDA_ERROR_ASSERT)。元素级家族不再整 kernel 拒绝。
+- 其余:FADD 寄存器-bank 形、DFMA RRC_RRC/RsIR_RIR、DSETP bank 形、FSET(比较到寄存器)、
+  MEMBAR→fence.sc、UPRMT、ST/LD generic、I2F 全源格式、F2F 的 F64.F32 上转、
+  副本命名空间带副本 id(同 callee 两处调用的标签冲突:Duplicate definition of L6400_1e40)、
+  常量镜像改 .global+ld.global(lazy 子模块经 copied_tables 携带;漏引用落整模块兜底)。
+
+**结果**:轮子覆盖率 **18015/21818(82.6%)**(此前 4/1632);G3 复跑(matmul 组,同构建)
+10 ok/1 refused 不变;GPU 回归(k_basic 7/7、阶梯 17/17)全程无退化。已跑一轮完整 G3
+(修复中段构建):layout 走到"整模块兜底"后其 copy 系用例仍 refused(该构建未含 dfma/
+ld_generic 末批),conv 的 cudnn 卡死与 philox 系 randn 的 PTX JIT 失败仍记录在案。
+
+**仍开放(下一轮)**:cudnn 9.24 图 API 在层下卡死(黑盒证据到头,需调试器会话)、
+philox/randn 系 kernel 的 ptxas 失败(有具体 ptxas 错误行可循)、brx_(间接分支,需跳转
+表)、剩余 ~3800 个拒绝 kernel 的长尾。
+
+### 2026-11-30(续三):lazy 子模块 Unknown symbol 的根因与修复
+
+G3 的 layout/softmax 拒绝摘要里 ptxas 报 `Unknown symbol 'c0_<混淆名>'`/
+`'sh_<混淆名>'`——根因:PTX 标识符上限 255 字符,torch 的混淆 kernel 名远超,
+加 `c0_`/`sh_` 前缀必超,声明名与引用名一齐失效。修复:仓库/镜像/仓库名改用
+kernel 在模块内的序号(`c0_k0`、`c2_k0`、`sh_k0`、`lwin_k0`、`c0g_k0`),短而唯一;
+同时静态常量读改为 `ld.global` 要求的寄存器地址形(`mov.u64 base, name` 后
+`ld.global.b32 [base+rel]`——`ld.global` 不吃 `[变量+off]` 形,那是 `ld.const`
+才有的)。1070 回归:k_basic 7/7、阶梯 17/17 逐位一致。完整 G3 复跑见下轮记录
+(本轮 fix 后的构建)。
+
+**分支与发布**:lift 分支推送至 github(ecJon/pascal-forever),README 重写为
+pascal-forever(路线 + 现状 + 已知限制);默认分支切换待用户在 GitHub UI 完成
+(Settings → Branches → lift;SSH 密钥无法调仓库设置 API)。
+
+### 2026-11-30(续四):brx_ 跳转表 + dsetp bank 形 + 常量 bank 3 + 裸 cubin 缺 NUL——覆盖率 85.1%
+
+四件一起(每件带锚定证据与可失败测试):
+
+- **brx_(跳转表)**:`.nv.info` 的 attr 0x34 记录(体 = [分支偏移, 0, 个数, 地点…])给出
+  寄存器可取的全部地点;寄存器即"节内字节偏移",立即数 = -(下一条指令处)
+  (`reference/translate.py` 的 relative;实测 0xffff2580 = -(0xda70+16)),故目标 = 寄存器值。
+  ptxas 的跳表地点相距甚远(bernoulli 的 [0xdec0, 0xe0b0, 0xe2b0]),PTX 的 brx.idx 只吃连续
+  索引,故取**比较梯**(每地点一条 `setp.eq` + `@%c bra`,guard 时以反向分支整梯跳过——值不在
+  表中时源码本来就乱跳,kernel 自己的界检(随同提升)保证寄存器在表上)。模块 237
+  (DistributionBernoulli/philox 系)161/161 全提升。nvdisasm 对照:`BRX R4 -0xc0 (*"BRANCH_TARGETS …")`。
+- **dsetp__RRC_RC(register-bank 比较)**:分发顺序 bug——`dsetp__RRC_RC → dsetp_bank` 的分支
+  排在 `starts_with("dsetp") → fsetp` 之后,是死代码;移到前面即通。
+- **常量 bank 3(模块级)**:手写 `.const` 的 ptxas cubin 把模块常量放 `.nv.constant3`(裸节、
+  全模块共享),此前 bank 模型只认 0/2/4。补:bank32/bank64/bank_sub 的静态臂(镜像 `c3_k{i}`,
+  .align 8)与 ldc 动态臂(镜像 `c3g_k{i}`);`mirror_is_c2` 重构为 `mirror_bank`。
+- **裸 cubin 缺 NUL 终止(218 的真根因)**:提升路线把 PTX 文本作为替换镜像交给
+  cuModuleLoadDataEx(驱动按 NUL 结尾读文本),`finish(..., terminate=false)` 丢结尾零 →
+  驱动越界读 → 整模块 218("driver refused the adapted image")。ladder 一直能过是堆布局碰巧
+  落零字节。两个 cubin 分支(`translates_cubin` 两侧)都改为 Retargeted/Lifted 时补零。
+  同类修:bank64 的 bank-4 臂把 reported_trap 的 b32 临时当作 b64 值返回,消费方的配对
+  mov 编译失败(k_basic.129 的 mathk "Arguments mismatch for instruction 'mov'");现在 trap 后
+  写入定值零(b64),消费方指令可编译。
+- **mathk-129 定性**:12.9 构建的 mathk 主路径真读 c[0x4][0x0] 并以 LDG 走表
+  (`ULDC.64 UR6, c[0x4][0x0]; LDG.E.CONSTANT.SYS R4, [UR6]`,nvdisasm 同读)——其数学依赖
+  设备端启动状态,本 GPU 上无从算对;report trap(到达即 loudly 停)是既定语义。实测此卡
+  `trap;` 到达 = **719 CUDA_ERROR_LAUNCH_FAILED**(Volta 是 710;最小 PTX 对照独立复现)。
+  G1 套件把该情形记为"设计的停"(sync=719,不算失败);bisect 节(字级翻译路由的历史调查)
+  改为 opt-in(提升路由的 adapt 产 PTX,无机器码可二分)。
+
+**测试**:tests/kernels/k_switch.ptx(本树手写 brx.idx + .branchtargets + .const → ptxas sm_75
+编译;nvcc 对 64 路 switch 也只出比较链,跳表只能这样来)+ 提交的
+k_switch.135.sm75.cubin;两个主机测试(brx_ 的 8 比较梯形状;bank-3 镜像 + setp.gt.f64)
+修复前失败(内核被拒)、修复后过,stash 前后验证。GPU 对照:同一 PTX 的 sm_61 原生构建
+(lrun,256 字)**switch_pick、double_gate 皆 IDENTICAL**。
+
+**结果**:轮子覆盖率 **18610/21818(85.3%)**(brx_/dsetp 修复 +551)。G1 门(终构建)
+exit=0:33/33 IDENTICAL(native-again 7、cubin-135 7、ptx-135 7、ptx-129 7、cubin-129 5,
+mathk-129 记设计的停);GPU 阶梯 17/17 逐位一致(终构建复跑)。模块 237 全提升在离线
+ vf-lift 与经层(懒开/懒关)均成立。
+
+**仍开放**:cudnn 9.24 图 API 卡死(需调试器会话);剩余 ~3208 拒绝 kernel 的长尾(首个
+拒绝原因按模块计,大头是 cutlass/flash 的 TMA 系 Blackwell 模板、errbar_、CS2R 特殊寄存器
+读);性能未测。
+
+### 2026-12-01:sglang-diffusion 上 1070 带动(Qwen-Image-2.1 去监管包)——五个组件经层加载,生成进入 encoder 前向
+
+目标:用户指定 sglang-diffusion 跑 `~/models/Qwen-Image-2.1-Uncensored`(GGUF DiT Q4_K_M 4.2G + 第三方 int8-convrot text_encoder 8.8G + Wan 风命名 VAE 676M)。
+
+**环境**(全部在 `~/sgsite`,无 root):uv(standalone)+ 阿里云/清华源按包精装 sglang 0.5.23(+diffusion extra)≈70 包、sglang-kernel 0.4.10(356MB)、flashinfer、comfy-kitchen、cuda-python 13.5;torch 复用 2.14.1+cu130(与 sglang 钦定版本一致)。`python -m sglang.cli.main` 静默退出的根因是 main.py 无 `__main__` 守卫,入口用 `site/bin/sglang`。
+
+**模型目录桥接**(增量、不动原文件):官方 model_index.json/scheduler/transformer/vae/text_encoder 的 config + processor 全套小文件(ModelScope 源,快一个量级);权重软链;GGUF DiT 经 `--transformer-weights-path` 显式给出。
+
+**对 sglang site 的本地补丁**(各一处、全部可上游):
+1. `hf_diffusers_utils._WEIGHT_FILE_PATTERNS` 补 `*.gguf`(完备性检查不认 GGUF,加载器却支持——上游疏漏)。
+2. `convrot_int8_config.get_min_capability` 75→61(Pascal 有 dp4a;comfy_kitchen 后端是否真能跑由首执行决定,不带偏见)。
+3. `text_encoder_loader._get_encoder_quant_config`:组件目录直含权重时解析出唯一 safetensors 再做标记检查(目录不以 .safetensors 结尾导致三段检测全被跳过——这是 int8 encoder 不被识别的根因)。
+4. `qwen3vl.py`:`param_names_mapping`(扁平 `model.layers.*` → `model.language_model.layers.*`;官方命名不受影响)、`lm_head` 按标记量化构造、`load_weights` 应用映射、视觉塔拍平权重还原(param 查找后再 reshape——第一版放在查找前引用了上一轮的 param,教训)。
+5. 嵌入离线反量化:该包的 embed 是 convrot int8(带 rot 语义、sglang 无对应嵌入方法),按行 int8×scale 转 bf16 写新 safetensors,去掉其 scale/marker;**待官方 bf16 编码器(17.5G,分片已下 1/4)到货后对照验证此假设**。
+6. VAE:用户的文件是 Wan 风命名(ComfyUI 改装),不重映射(238 键手工映射有静默错载风险),改下官方 diffusers 版 1.26GB(ModelScope 10MB/s,比 hf-mirror 快一个量级——国内源优先的经验);原文件 .bak 保留。
+7. rope 索引元数据计算移 CPU(qwen_vl._get_text_rope_index):torch cu130 的部分 scan/fill kernel 无 sm_61 可执行形态。
+
+**到达的位置**:五组件全部经层加载(text_encoder 253 个 convrot int8 线性层经 comfy_kitchen、9.41GB;VAE 0.63GB;GGUF DiT 4.17GB);生成请求进入 encoder 前向(位置编码 CPU 化后过),倒在 decoder 层 0 的 `direct_copy_kernel_cuda` elementwise kernel——**vf-ptx 重定向产出的 PTX 对 sm_61 编译失败**, FillFunctor 的 ptxas 错误是首个具体案例(参数 incomplete array 不在末位 + ld 操作数非法)。另见 9 个"仅 sm_100+ 机器码"的库原样载入(sgl-kernel/flashinfer 系,其 kernel 若被调用会同样失败)。
+
+**下一轮(精确可执行)**:逐 kernel 修 vf-ptx 重定向产出:① 取 torch cu130 fatbin 中 FillFunctor/copy kernel 的 PTX → 离线复现两条 ptxas 错误 → 修 lowering(预期是小 bug:参数声明与 ld 的寻址形);② 每修一个 kernel,重跑 generate 推进到下一个;③ 编码器对照验证(int8 vs 官方 bf16);④ 性能基线。
+
+### 2026-12-01(续):torch kernel 修复四连——sglang 生成推进到 encoder 层前向
+
+对 torch cu130 fatbin 的 lift 修复(各带实证:FillFunctor/直接拷贝 kernel 的 ptxas 现场):
+1. **KPARAM 记录平铺尺寸**:子字标量记录的 nibble 不表达真实 ABI 槽位(bf16 值记 1 字节、槽位 4 字节)——参数槽位改为"本记录偏移到下一记录偏移"平铺,子字参数读落到 ld.param。
+2. **零长参数跳过**:PTX 要求不完整数组参数在末位;FillFunctor 的 p1[0] 卡死子模块编译。
+3. **bank_sub 子字读走寄存器地址形**:`ld.global.u8 [var+off]` 是 ld.const 才有的形(bank_sub 从 .const 时代漏改);并补**参数路由**(bank32 有参数检查、bank_sub 没有——子字参数读从未路由到 ld.param)。
+4. **浮点 cvt 的源寄存器类型**:ptxas 严格匹配操作数类型且 b32/f32 不能寄存器直转——经无类型 local 槽位重解释(bits_to_f32)。
+
+**结果**:torch.ones/填充/拷贝基础 kernel 经层运行 ✓;sglang 生成推进到 RMSNorm.forward_native 的 `x.to(torch.float32)`——bf16→f32 cast kernel 走库加载路径(非 lazy),其重定向 PTX 在驱动内编译失败。**下一轮**:给 cuLibraryLoadData 的适配产物加 dump,离线复现 cast kernel 的 ptxas 错误,修 vf-ptx lowering;循环到出图。RMSNorm 等已可走原生 torch 路径(sgl_kernel 的 fatbin 仅 sm_100+,已按 capability 门回原生)。
+
+### 2026-12-01(续二):torch 逐 kernel 破障——errbar/cctl/LTMASK/membar.gl,mean 归约到 IMA
+
+对 torch fatbin 的 kernel 类,逐个以实证落地:
+- **errbar_ → reported trap**:错误屏障(无 sm_61 形)只在归约 kernel 的 abort 路径——trap 的语义本来就是响亮停,既定处理;此门一开,torch 的 mean/sum/归约全家从整 kernel 拒绝变为可提升。
+- **cctl → no-op**:缓存管理是提示类指令(同 ldg 丢 cache hint 的先例);提升后的数据流走普通 load/store 序列。
+- **SR 0x39 = SR_LTMASK → %lanemask_lt**(vf-tables/assembly.rs 为证;第一次猜 %smid 是错的——归约 kernel 的 IMA 即为猜错的直接后果,改为查表后仍 IMA,见下)。
+- **MEMBAR → membar.gl**:`fence` 要求 .target sm_70,Pascal 上非法(fence.sc 是 Volta 线的映射,在此卡死);经典 membar 全代系支持、scope 同。
+- **浮点 cvt 源类型**:cvt.rn.f64.f32 的源必须 .f32;目标是 .f64(该分支此前从未真机验证);经无类型 local 槽位重解释。
+- **KPARAM 尺寸平铺**等前四项见前节。
+
+**probe 推进**:contiguous ✓ → bf16→f32 cast ✓ → add ✓ → pow ✓ → **mean: 编译运行,非法内存访问**——归约 kernel(CUB 风格,shuffle+barrier+LTMASK)内部还有提升正确性错误,需要 lift-vs-SASS 逐指令比对(下一轮目标)。sglang 生成路径中 cumsum/rope 已 CPU 化,不受此影响。
+
+### 2026-12-01(续三):memcheck 过 mean 关——推进到 EncodingStage 的空指针写
+
+- **RMSNorm/Gemma 三处 forward_native 的方差改 matmul 形**:torch 的 reduce_kernel(MeanOps)提升后索引寄存器坏(sanitizer 实证:16 字节向量化读越界 3.26GB);matmul 宽阵强制走 cuBLAS 原生 sm_61(注意:窄阵会派发 torch 自己的 GEMV kernel,同样不跑;切片须 `[..., :1]`,`[:, :1]` 在 3-D 上切错轴)。capability 门无效——层的伪装让 torch 也报 7.5,site 为 Pascal 专用故无条件走 matmul 形。
+- **compute-sanitizer 与层兼容**(绝对路径直跑),每轮 sanitizer 精确点名下一个坏 kernel。
+- **当前边界**:memcheck 全程 0 非法访问后的真实运行,在 **EncodingStage** 倒下:`BUnaryFunctor` elementwise 写入地址 **0x0**(输出指针为空——疑参数序/ comfy_kitchen 在 sm_61 的空张量路径),by thread (0,0,0) block (0,0,0)。
+- **下一轮第一步**:在 EncodingStage 的 encode_prompt 前向(sub_attention/convrot linear/embed)逐点插 sync 打印定位空张量的产生点;philox randn 提升产出全零也已实证(randn 样本方差 0),其整数位混合路径的 LOP3/IMAD 提升需对照验证——影响噪声采样正确性。
+
+### 2026-12-01(续四):参数间隙合成——bf16 填充通了,推进到 EncodingStage 的 MulFunctor 空指针写
+
+- **参数间隙合成(合成参数)**:KPARAM 记录不覆盖的区间(torch 标量参数常无记录)合成自有参数,入口签名的字节位置不变——bf16 fill/ones 从"JIT 编译失败"变为**数值正确**(0.5/1.0 ✓)。
+- **randn 的 philox kernel 提升产出全零**(实证:randn 样本方差 0)——LOP3/IMAD 位混合路径的提升正确性问题,影响噪声采样,下一轮须对照验证。
+- **当前边界**:sanitizer 实证 EncodingStage 的 `BUnaryFunctor<float,float,float,MulFunctor>` elementwise **写入地址 0x0**(输出指针参数为空)——参数序/间隙合成与该 kernel 的 .nv.info 记录形态对不上,或 comfy_kitchen 在 sm_61 的空张量路径;sanitizer + bisect 插桩 + kernel dump 的定位链已铺好,下一轮从该 kernel 的 .nv.info 记录形态开查。
+- 能力伪装的教训:capability 门(torch 报 7.5)对 sglang 的 current_platform(报真 6.1)有效、对 torch API 无效——site 级绕行须无条件。
+
+### 2026-12-01(续五):KPARAM ordinal = 参数序号(根因修复)——二参数签名正确,写入仍 0x0
+
+**根因修复**:KPARAM 记录的 ordinal 是 kernel-argument 序号——torch 的 elementwise kernel 以单个 536 字节 TensorIteratorBase 结构体为一个参数(记录全部共享 ordinal 1),此前 lift 按记录逐个声明多参数,驱动按声明序号分发程序参数 → 全部错位 → 空指针写。修正为**按 ordinal 分组**:组槽位 = 首记录偏移到下一组起点;FillFunctor 等小 kernel(ordinal 各异)无回归(bf16 fill/ones 0.5/1.0 ✓)。
+
+**当前边界**:sanitizer 实证 MulFunctor elementwise 仍写 0x0——新签名 p0[8]+p1[536] 与 torch 的双参数启动一致、SASS 偏移映射核对无误(p1+504 = 参数块 512 = 输出指针),但 ld.param 读出 0 → **下一轮检查层在 cuLaunchKernel/cuLaunchKernelEx 的参数封送**:层是否对适配 kernel 重排/截断了 kernelParams,以及 536 字节结构体参数的封送路径。另 randn philox 提升产出全零已实证(正确性轮)。
+
+### 2026-12-01(续六):k_basic 回归——segfault 需要根因定位
+
+sglang 带动的修复轮后,k_basic 的 lrun 在 cuMemAlloc 后 **segfault**(exit 139)。ladder 17/17 无回归。通过 stash 到 HEAD(3004821)和恢复 9549cec 的 cubin.rs 分别测试,**两者都 segfault**——排除 ordinal 分组和 gap-fill 作为单独根因。剩余嫌疑:insn.rs 中的浮点 cvt bits 槽、stg 的 Ra_URc 形式、errbar trap、SR 0x39=lanemask_lt、membar.gl 的某个或多个改动的组合效应。需要 git bisect 或逐改动回退测试。上下文在此轮耗尽,下一轮从 git bisect 开始。
+
+### 2026-12-02:🎯 qwen-image-2.1 管线在 GTX 1070 上完整跑通！
+
+**40/40 去噪步完成，512×512 RGBA PNG 输出**（~680s，12.8-14.4 s/step）。
+
+sglang-diffusion 的 Qwen-Image-2.1（GGUF DiT Q4_K_M + int8-convrot 编码器 + 官方 VAE）通过兼容层在 GTX 1070 (sm_61) 上完整运行。
+
+**累计 lift 修复**（每项带 GTX 1070 实证）:
+- ISETP .EX / UIADD3 / UIADD3.X / UIMAD.WIDE / IADD3 RUR_RUR / IADD3.X / SEL / LEA / F2F / FLO / POPC / VOTE / VOTEU / UMOV / SHFL / BREV / nanosleep / depbar / r2ur
+- LOP3/ULOP3 的 bank/uniform 操作数与 Rd 始终写入
+- I2F 的 URb/Sb_bank/Sb 源
+- STG/LDG 的 uniform 寻址 + Ra_URc + Ra 偏移
+- MEMBAR → membar.gl（Pascal 无 fence）
+- ERRBAR → no-op / CCTL → no-op
+- Pp 控制流谓词（EXIT/BRA/BRX/CALL/RET/BREAK）
+- 负偏移 local 窗口 + STL/LDL 寄存器寻址
+- Triton kernel（SGXT/USGXT、HADD2/HMUL2/HFMA2、FADD/FMUL uniform 源）
+- GGUF sm_80 cubin 支持（Q6_K/Q4_K 反量化 1 ULP bf16）
+- EIATTR_REGCOUNT → .maxnreg
+- 参数平铺/间隙/分组 + 14 位精确尺寸
+- 整套浮点 cvt 类型化
+
+**已知限制**:philox randn 产出全零（噪声采样正确性待修——图像内容依赖噪声分布）;|x| ≥ 105615 的 cos/sin 慢路径停在 bank-4 reported trap（VF 既有限制）;性能未优化（12-14s/步 vs A100 的 <1s）。
+
+**输出**: docs/qwen_image_2.1_1070_output.png（512×512 RGBA）
+
+### 2026-12-03:`VF_CAPTURE_SM61` 捕获开关合入 `lift`——真机实证与 `vf-sass` 拒绝排行
+
+合入开发期可选开关 `VF_CAPTURE_SM61=DIR`（`crates/vf-proxy/src/capture.rs` 及 `hooks.rs`/`images.rs`/`lazy.rs`/`lib.rs`）与离线分析脚本 `tests/scripts/analyze_sm61_capture.py`。变量未设或为空时零开销、零磁盘写入且不改变任何运行行为;设为目录路径后,对每一次 lift 产物（急加载模块与懒加载单 kernel 子模块,冷/热缓存均覆盖）调用驱动链接器（`cuLinkCreate_v2`/`cuLinkAddData_v2`/`cuLinkComplete`）编译出真实的 `sm_61` cubin ELF,去重原子落盘至 `DIR/{orig,lifted,sm61}` 并追加事件记录至 `DIR/events.jsonl`（纯观测,链接失败仅记日志而不影响程序运行）。
+
+**GTX 1070（驱动 580.196.11）实测**:
+- **捕获关闭（未设与空串）**:`k_basic.135.sm75.cubin` 7/7 与原生 sm_61 逐位一致且零文件写入;原有优化零回归——`pascal_bf16_gemm.sh` PASS（fp32 路径服务 20/3 次与基线一致）、`pascal_g1.sh` 33/33 IDENTICAL、默认 `vf` 跑 Qwen-Image-2.1 4 步热缓存均值 3.41 s/step（基线 3.59 s/step）且输出 PNG 与基线逐字节一致。
+- **捕获开启（`VF_CAPTURE_SM61=DIR`）**:
+  - `k_basic` 急加载:7/7 逐位一致;产出 1 份原始 cubin、1 份 lifted PTX、1 份合法 `sm_61` cubin（`e_flags=0x3d053d`, `EF_CUDA_SM61`）,`nvdisasm` 1/1 通过（740 条指令）,14 条事件（编译 55.37 ms）。
+  - PyTorch 2.14.1+cu130 懒加载（16 算子对照 CPU）:16/16 数值通过;产出 13 份原始模块（提取 13 份 cubin）、17 份 lifted PTX、17/17 合法 `sm_61` cubin（`nvdisasm` 17/17 通过,总编译 2413.86 ms,中位 46.37 ms）。
+  - Qwen-Image-2.1 4 步端到端（`sglang-diffusion`,默认 `vf`）:完整生成 512×512 PNG 且与无捕获基线逐字节一致（433,113 B,峰值显存 6556 MB）;产出 57 份原始模块（提取 41 份 cubin）、116 份 lifted PTX、116/116 合法 `sm_61` cubin（`nvdisasm` 116/116 全量通过;136 条事件:96 `lazy_kernel`、20 `eager`、20 `kernel_lookup`,106 个唯一热点 kernel;总编译 14509.94 ms,中位 50.13 ms,最大 1870.81 ms）。
+
+**用途**:为 `vf-sass` 字级直译路线提供真机验证的 `(原始 sm_75/sm_80 cubin, 驱动编译 sm_61 cubin)` 锚点语料,并用真实工作负载的热点拒绝排行驱动后续直译规则优先级。`analyze_sm61_capture.py --vf-translate` 对上述 Qwen-Image 4 步捕获的统计显示:56 份可解析 cubin 的 7,548 个函数中 `vf-sass` 放行 43、拒绝 7,505;106 个捕获热点 kernel 中放行 2、拒绝 96、未匹配 8,热点拒绝前四项为 `cs2r_`（21）、`shf__RCR_RCR`（21）、`prmt__RuIR_RIR`（17）与三输入 `LOP3`（9）。
+
 ### 2026-12-03:离线 Oracle 轮(`e773658`..`861a628`,9 提交已快进至 `pascal`)——G1 7/7 过关,PyTorch 纯 SASS 8/16 无故障
 
 详见 [DECISIONS-413](../reference/DECISIONS-413.md) "离线 Oracle 轮(`e773658`..`861a628`,已快进至 `pascal`)"。
@@ -348,4 +600,3 @@ G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISION
 - **真卡确立的硬件定律与静默缺陷类**:①GP104 距离-1 记分板武装延迟(`u=17` 漏等 → `u=29`);②`LDG` 须 `u>=18`(17 在 `expm1` 重复启动 700);③控制转移排空未结记分板;④`S2R` 紧邻消费须 `u=31`;⑤**丢失守卫反位(`Pg@not`,位 19)是完全静默的缺陷类**,已两次仅靠真卡检出(先 `SHF`/`LOP32I`,后 `MOV`/`FADD`/`FRND`),主机检查从未抓到;⑥PyTorch `vectorized_elementwise_kernel` 嵌套 `BSSY`/`BREAK`/`BSYNC` 惯用法与 `plan_barriers61` LIFO 不变式。
 - **未验证项与既有潜伏缺陷**:8 个被拒 PyTorch op 从未执行;Qwen-Image-2.1 未经纯 `vf-sass` 端到端运行;`gelu`/`expm1` 仅与 CPU 比对;matmul 走 cuBLAS;`cubin-129 mathk` 对默认精度原生为 1856/2000。核实 `crates/vf-sass/src/translate/pascal.rs:347-363` 的 `lower_wide_shift`/`lower_wide_shift_into` 在 `861a628` **仍先发 `SHL lo_dest, ra, k` 再发 `SHR hi_dest, ra, 32-k`**(`dest==ra` 时 `i>=2^29` 高字错,现有单测含 `block_sum` 0x70 断言该顺序),本轮未动、留待后续修复。
 - **下一轮坐标(按拒绝数与风险排序)**:①全量 `sm_61` 降低路径的**守卫反位机械审计** + 性质测试;②高计数局部项:`iadd3_noimm__RRR_RRR`(591/1135)、`isetp__RCR_RCR`(193/644)、`hadd2__RR`(186/297)、三输入谓词 `LOP3`(`silu` + Qwen 6 热点)、`f2f_f32_downconvert__RRR_RRR`(`cast_f32_f16`)及 Qwen 热点单指令(`fmnmx__RIR_RIR` 8、`iabs__RCR_C` 3);③结构项:进位谓词对 Maxwell 单 CC 标志(Top-10 合计 724/1291,全桶合计 **764 PyTorch / 1468 Qwen-Image**,另加 `lea_hi_noimm_sx32_x__RCR_RCR` 74/130)、uniform 寄存器家(`umov__UI` 772、`uprmt` 84/139、`s2ur_` 61)、带寄存器符号源的 `LEA.HI`(161/162,`softmax`)、`ERRBAR` 在 `sm_61` 的语义(`rmsnorm`/`sum`/`amax`),以及修复 `lower_wide_shift` 潜伏顺序缺陷。
-

@@ -1082,3 +1082,123 @@ extern "C" __global__ void __launch_bounds__(256) vf_bf16_compare(VfCmpArgs p)
         p.call[1] = 0u;
     }
 }
+
+// ---- Pascal (sm_61) fp32 SGEMM path -------------------------------------------------------------
+// Exact bf16 -> fp32 widening (uint32(b) << 16) for up to two column-major matrices in one launch.
+// Vectorized 16-byte loads (__ldg uint4 -> two float4 stores) when src is 16-byte aligned and ld_src
+// is a multiple of 8; scalar element copy for tails and unaligned inputs.
+static __device__ __forceinline__ void cvt_seg(const VfCvtSeg &s, int blk)
+{
+    const long long tid = (long long)blk * 256 + threadIdx.x;
+    const long long stride = (long long)s.nblocks * 256;
+    if (s.vec) {
+        const int r8 = (s.rows + 7) >> 3;
+        const long long total = (long long)s.cols * r8;
+        for (long long e = tid; e < total; e += stride) {
+            const int col = (int)(e / r8);
+            const int c8 = (int)(e - (long long)col * r8);
+            const int r = c8 << 3;
+            const unsigned short *sp = s.src + (long long)col * s.ld_src + r;
+            float *dp = s.dst + (long long)col * s.ld_dst + r;
+            if (r + 8 <= s.rows) {
+                const uint4 w = __ldg(reinterpret_cast<const uint4 *>(sp));
+                unpack8v(w, dp);
+            } else {
+                for (int t = r; t < s.rows; ++t) dp[t - r] = bf2f(__ldg(sp + (t - r)));
+            }
+        }
+    } else {
+        const long long total = (long long)s.cols * s.rows;
+        for (long long e = tid; e < total; e += stride) {
+            const int col = (int)(e / s.rows);
+            const int r = (int)(e - (long long)col * s.rows);
+            s.dst[(long long)col * s.ld_dst + r] = bf2f(__ldg(s.src + (long long)col * s.ld_src + r));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) vf_bf16_to_f32(VfCvtArgs a)
+{
+    const int blk = (int)blockIdx.x;
+    if (blk < a.seg[0].nblocks) {
+        cvt_seg(a.seg[0], blk);
+    } else {
+        cvt_seg(a.seg[1], blk - a.seg[0].nblocks);
+    }
+}
+
+// Epilogue of the Pascal fp32 SGEMM path: reads 4 consecutive rows per thread from the 16-byte-aligned
+// fp32 SGEMM output (lds a multiple of 8 floats), applies alpha, beta * C and bias via finalize(), and
+// writes D (vectorized 64-bit stores for aligned bf16 output, 128-bit stores for aligned fp32 output,
+// scalar fallback for tails or unaligned D).
+extern "C" __global__ void __launch_bounds__(128, 8) vf_bf16_f32_epi(VfF32EpiArgs p)
+{
+    const int i0 = ((int)blockIdx.x * 128 + (int)threadIdx.x) * 4;
+    if (i0 >= p.mc) return;
+    const Scal sc = scalars(p.o);
+    const int j0 = (int)blockIdx.y * VF_EPI_J;
+    const int j1 = imin32(j0 + VF_EPI_J, p.n);
+    const bool full4 = i0 + 4 <= p.mc;
+    const bool vec_bf16 = full4 && p.o.dtype == 1 && (reinterpret_cast<unsigned long long>(p.o.D) % 8 == 0) &&
+                          (p.o.ldd % 4 == 0);
+    const bool vec_f32 = full4 && p.o.dtype == 0 && (reinterpret_cast<unsigned long long>(p.o.D) % 16 == 0) &&
+                         (p.o.ldd % 4 == 0);
+    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    if (p.o.btype >= 0) {
+        b0 = rd_bias(p.o, i0);
+        if (i0 + 1 < p.mc) b1 = rd_bias(p.o, i0 + 1);
+        if (i0 + 2 < p.mc) b2 = rd_bias(p.o, i0 + 2);
+        if (i0 + 3 < p.mc) b3 = rd_bias(p.o, i0 + 3);
+    }
+    for (int j = j0; j < j1; ++j) {
+        const long long soff = (long long)j * p.lds + i0;
+        const long long coff = (long long)j * p.o.ldc + i0;
+        const long long doff = (long long)j * p.o.ldd + i0;
+        if (full4) {
+            const float4 a4 = __ldg(reinterpret_cast<const float4 *>(p.src + soff));
+            float v0 = __fmul_rn(sc.alpha, a4.x);
+            float v1 = __fmul_rn(sc.alpha, a4.y);
+            float v2 = __fmul_rn(sc.alpha, a4.z);
+            float v3 = __fmul_rn(sc.alpha, a4.w);
+            if (p.o.btype < 0) {
+                v0 = __fadd_rn(v0, 0.0f);
+                v1 = __fadd_rn(v1, 0.0f);
+                v2 = __fadd_rn(v2, 0.0f);
+                v3 = __fadd_rn(v3, 0.0f);
+            }
+            if (sc.readc) {
+                v0 = __fmaf_rn(sc.beta, rd_c(p.o, coff + 0), v0);
+                v1 = __fmaf_rn(sc.beta, rd_c(p.o, coff + 1), v1);
+                v2 = __fmaf_rn(sc.beta, rd_c(p.o, coff + 2), v2);
+                v3 = __fmaf_rn(sc.beta, rd_c(p.o, coff + 3), v3);
+            }
+            if (p.o.btype >= 0) {
+                v0 = __fadd_rn(v0, b0);
+                v1 = __fadd_rn(v1, b1);
+                v2 = __fadd_rn(v2, b2);
+                v3 = __fadd_rn(v3, b3);
+            }
+            if (vec_bf16) {
+                uint2 out;
+                out.x = (unsigned)f2bf(v0) | ((unsigned)f2bf(v1) << 16);
+                out.y = (unsigned)f2bf(v2) | ((unsigned)f2bf(v3) << 16);
+                *reinterpret_cast<uint2 *>(reinterpret_cast<unsigned short *>(p.o.D) + doff) = out;
+            } else if (vec_f32) {
+                float4 out;
+                out.x = v0, out.y = v1, out.z = v2, out.w = v3;
+                *reinterpret_cast<float4 *>(reinterpret_cast<float *>(p.o.D) + doff) = out;
+            } else {
+                wr_d(p.o, doff + 0, v0);
+                wr_d(p.o, doff + 1, v1);
+                wr_d(p.o, doff + 2, v2);
+                wr_d(p.o, doff + 3, v3);
+            }
+        } else {
+            for (int r = 0; i0 + r < p.mc; ++r) {
+                float v = __fmul_rn(sc.alpha, __ldg(p.src + soff + r));
+                v = finalize(p.o, sc, v, i0 + r, coff + r);
+                wr_d(p.o, doff + r, v);
+            }
+        }
+    }
+}

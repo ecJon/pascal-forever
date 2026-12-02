@@ -39,9 +39,10 @@
 #   VF_JIT_LINEINFO=1
 #                  run-time CUDA compilers keep the PTX of what they build (setup_jit): for a
 #                  program told 8.0 or later (VF_CAPABILITY) that compiles kernels while it runs
-#   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+#   VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1, VF_BF16_FP32_GEMM=1
 #                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
-#                  forward/bf16tc (bf16_select); refused when they are not installed
+#                  forward/bf16tc (bf16_select); refused when they are not installed (for
+#                  VF_BF16_FP32_GEMM, unset defaults to 1 on sm_61 and 0 elsewhere)
 #   VF_SAFE=1      (exactly 1) safe mode: the layer and the bf16 cuBLAS variants keep their
 #                  conservative paths, and VF_TRITON_TC is off; decided here by safe_mode
 #   VF_TRITON_TC=1 (or a list: f16,bf16,i8)
@@ -284,30 +285,34 @@ find_cuda12() {
 
 # --- the bf16 cuBLAS variants ------------------------------------------------------
 # forward/bf16tc holds variants of the forwarding libraries of cuBLAS, with the same names, and
-# their runtime library. VF_CUBLAS_BF16_TC and VF_CUBLAS_BF16_SKINNY, which that runtime
-# reads, are each 0 or 1 (unset: 0). When either is 1, the two CUDA 13 names
-# libcublas.so.13 and libcublasLt.so.13 go to the variants in place of the forwarding libraries
-# of forward/, both or neither, never one: in the map (build_map) and on the library path, where
-# forward/bf16tc comes before forward/. The CUDA 12 entries stay as they are. The launcher
-# refuses to run, with a line that names what is missing, when one of the three files is not
-# there, when the variants would not be in the map (their CUDA 12.9.2 cuBLAS is not in the
-# directory that was found), or when an entry that comes before the launcher's gives one of the
-# two names another file: the program would run with other libraries than the ones asked for,
-# and nothing would say so. Another value is refused too. Both variables reach the program as
-# they are.
+# their runtime library. VF_CUBLAS_BF16_TC, VF_CUBLAS_BF16_SKINNY and VF_BF16_FP32_GEMM, which that
+# runtime reads, are each 0 or 1 (VF_BF16_FP32_GEMM unset: 1 on sm_61, 0 elsewhere; others unset:
+# 0). When any of them is 1 (or VF_BF16_FP32_GEMM is unset on sm_61 with the variants and CUDA
+# 12.9.2 cuBLAS present), the two CUDA 13 names libcublas.so.13 and libcublasLt.so.13 go to the
+# variants in place of the forwarding libraries of forward/, both or neither, never one: in the map
+# (build_map) and on the library path, where forward/bf16tc comes before forward/. The CUDA 12
+# entries stay as they are. When an explicit switch is 1, the launcher refuses to run, with a line
+# that names what is missing, when one of the three files is not there, when the variants would not
+# be in the map (their CUDA 12.9.2 cuBLAS is not in the directory that was found), or when an entry
+# that comes before the launcher's gives one of the two names another file: the program would run
+# with other libraries than the ones asked for, and nothing would say so. Another value is refused
+# too. All three variables reach the program as they are. (The fp32 switch is the Pascal path's: the
+# runtime serves it on sm_61, and forwards on a V100; the other two serve a V100 and forward on
+# Pascal.)
 
 bf16_dir=$fwd_dir/bf16tc
 bf16_files="libcublas.so.13 libcublasLt.so.13 libvf_cublas_bf16.so"
 
 # Before build_map. Sets $_bf16_said (the switches that are set, as NAME=VALUE, for vf doctor),
 # $_bf16_on (those that are 1) and $_bf16_sel (the verb after them in the messages: selects, or
-# select after two), $_bf16_absent and $_bf16_absent_n (the files of the variants that
-# are not there, and how many), $_bf16_use (1: the map takes the variants) and, when the launcher
-# refuses, $_bf16_refusal and $_bf16_doctor (what it says, and what vf doctor says).
+# select after two), $_bf16_fp32_default (1: VF_BF16_FP32_GEMM unset on sm_61 selected the
+# variants by default), $_bf16_absent and $_bf16_absent_n (the files of the variants that are not
+# there, and how many), $_bf16_use (1: the map takes the variants) and, when the launcher refuses,
+# $_bf16_refusal and $_bf16_doctor (what it says, and what vf doctor says).
 bf16_select() {
-    _bf16_said= _bf16_on= _bf16_absent= _bf16_absent_n=0 _bf16_use=0 _bf16_refusal= _bf16_doctor=
+    _bf16_said= _bf16_on= _bf16_absent= _bf16_absent_n=0 _bf16_use=0 _bf16_fp32_default=0 _bf16_refusal= _bf16_doctor=
     _bf16_sel=selects
-    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_BF16_FP32_GEMM; do
         eval "_isset=\${$_var+set} _val=\${$_var-}"
         [ "$_isset" = set ] || continue
         _bf16_said="${_bf16_said:+$_bf16_said and }$_var=$_val"
@@ -330,7 +335,19 @@ bf16_select() {
             _bf16_absent_n=$((_bf16_absent_n + 1))
         fi
     done
-    if [ -n "$_bf16_refusal" ] || [ -z "$_bf16_on" ]; then
+    if [ -n "$_bf16_refusal" ]; then
+        return 0
+    fi
+    if [ -z "$_bf16_on" ]; then
+        # On Pascal (sm_61), VF_BF16_FP32_GEMM defaults to 1 when unset: route cuBLAS to
+        # forward/bf16tc whenever all three files and CUDA 12.9.2 cuBLAS are present (safe mode
+        # still maps them so the runtime logs that VF_SAFE=1 turned the fp32 path off and counts
+        # those calls, matching explicit VF_BF16_FP32_GEMM=1 and VF_CUBLAS_BF16_TC=1).
+        if [ "${_target_sm:-70}" = 61 ] && [ -z "${VF_BF16_FP32_GEMM+set}" ] && [ "$_bf16_absent_n" = 0 ] \
+            && { [ -z "$_cuda12" ] || { [ -f "$_cuda12/libcublas.so.12" ] && [ -f "$_cuda12/libcublasLt.so.12" ]; }; }; then
+            _bf16_fp32_default=1
+            _bf16_use=1
+        fi
         return 0
     fi
     if [ -n "$_bf16_absent" ]; then
@@ -357,6 +374,8 @@ bf16_check() {
     done
     if [ -z "$_lack" ]; then
         _bf16_mapped=1
+    elif [ -z "$_bf16_on" ]; then
+        return 0
     elif [ -n "$_bf16_unserved" ]; then
         _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, and the CUDA 12.9.2 cuBLAS that they forward to is not there: missing$_bf16_unserved (vf fetch downloads it)"
         _bf16_doctor="MISSING the CUDA 12.9.2 cuBLAS that the bf16 variants forward to:$_bf16_unserved; the launcher refuses to run with $_bf16_on (vf fetch downloads it)"
@@ -389,6 +408,9 @@ bf16_first() {
     for _name in libcublas.so.13 libcublasLt.so.13; do
         first_entry "$_name" "$_full_map"
         if [ "$_first" != "$_name=$bf16_dir/$_name" ]; then
+            if [ -z "$_bf16_on" ]; then
+                return 0
+            fi
             _bf16_refusal="$_bf16_on $_bf16_sel the bf16 cuBLAS variants, and an entry that comes before the launcher's gives $_name another file: $_first (from VF_AUDIT_MAP or --map; eval \"\$(vf env)\" without the switch leaves its entries in VF_AUDIT_MAP)"
             _bf16_doctor="MISSING the bf16 variant of $_name in the map: an entry of VF_AUDIT_MAP comes before the launcher's, $_first; the launcher refuses to run with $_bf16_on"
             return 0
@@ -524,6 +546,10 @@ path_prepend() {
 setup_env() {
     find_cuda12
     setup_device
+    _target_sm=70
+    if [ "${VF_DEVICE_SM-}" = 61 ] || [ "${_device_sm-}" = 61 ]; then
+        _target_sm=61
+    fi
     # A tree into which vf fetch is putting a component, file by file, or was stopped while it
     # did, has its journal (scripts/fetch-redist.py): its files may be of two versions until the
     # next vf fetch completes it. Refused, in the tree of the CUDA 12.9.2 directory and in the
@@ -705,7 +731,7 @@ cmd_env() {
     # above have the variants: a program run in a shell that reads these lines gets those
     # libraries with the switches that their runtime reads.
     if [ "$_bf16_mapped" = 1 ]; then
-        for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY; do
+        for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_BF16_FP32_GEMM; do
             eval "_isset=\${$_var+set} _val=\${$_var-}"
             if [ "$_isset" = set ]; then
                 printf 'export %s=%s\n' "$_var" "$(quoted "$_val")"
@@ -1106,19 +1132,19 @@ cmd_doctor() {
     # runs, and the report says so instead of ok.)
     if [ "$_bf16_absent_n" = 0 ]; then
         if [ "$_doctor_target" = 61 ]; then
-            echo "NOTICE bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100)"
+            echo "NOTICE bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; their kernels are sm_61 and sm_70 machine code; VF_BF16_FP32_GEMM is on by default on sm_61 and serves the Pascal fp32 path, VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100)"
         else
-            echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)"
+            echo "ok    bf16 cuBLAS variants in $bf16_dir (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; the kernels of the variants are sm_61 and sm_70 machine code)"
         fi
     elif [ "$_bf16_absent_n" = 3 ]; then
-        echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused"
+        echo "NOTICE no bf16 cuBLAS variants in $bf16_dir: VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1 and VF_BF16_FP32_GEMM=1 are refused"
     else
         echo "NOTICE bf16 cuBLAS variants incomplete in $bf16_dir, missing:$_bf16_absent (VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 are refused)"
     fi
     if [ -n "$_bf16_doctor" ]; then
         echo "$_bf16_doctor"
         _ok=0
-    elif [ -n "$_bf16_said" ]; then
+    elif [ -n "$_bf16_said" ] || [ "$_bf16_fp32_default" = 1 ]; then
         _used=
         for _name in libcublas.so.13 libcublasLt.so.13; do
             first_entry "$_name" "$_full_map"
@@ -1132,7 +1158,11 @@ cmd_doctor() {
         if [ "$_bf16_mapped" = 1 ]; then
             _used="$_used, with $bf16_dir/libvf_cublas_bf16.so"
         fi
-        echo "ok    $_bf16_said: $_used"
+        _bf16_label=$_bf16_said
+        if [ "$_bf16_fp32_default" = 1 ]; then
+            _bf16_label="${_bf16_label:+$_bf16_label and }VF_BF16_FP32_GEMM (default on sm_61)"
+        fi
+        echo "ok    $_bf16_label: $_used"
     fi
 
     # The layer's cache: VF_PROXY_CACHE, else its default. The layer turns it off, and says so once
@@ -1194,13 +1224,18 @@ cmd_doctor() {
     [ -n "${VF_TRITON_TC+set}" ] || _py_how="VF_TRITON_TC unset, by default $_py_doc"
     if safe_mode; then
         _safe_off=
-        for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC; do
-            eval "_val=\${$_var-}"
+        for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC \
+            VF_BF16_FP32_GEMM; do
+            eval "_isset=\${$_var+set} _val=\${$_var-}"
             case $_var=$_val in
                 VF_PAIRS=0) ;;
                 VF_PAIRS=*) _safe_off="${_safe_off:+$_safe_off, }VF_PAIRS in machine code" ;;
+                VF_BF16_FP32_GEMM=)
+                    if [ "$_isset" != set ] && [ "$_doctor_target" = 61 ]; then
+                        _safe_off="${_safe_off:+$_safe_off, }VF_BF16_FP32_GEMM unset, by default 1"
+                    fi ;;
                 VF_BF16_TC_GROUPS=1 | VF_BF16_TC_TILES=1 | VF_BF16_COLUMN=tree | VF_BF16_ROW=tree | \
-                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1)
+                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1 | VF_BF16_FP32_GEMM=1)
                     _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
             esac
         done
@@ -1410,9 +1445,10 @@ Environment:
                  -lineinfo, CuTe DSL CUTE_DSL_LINEINFO=1), which the layer compiles for
                  the GPU it targets: for a program told 8.0 or later (VF_CAPABILITY) that
                  compiles kernels while it runs. Not for a build with -G (see INSTALL.md)
-  VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1
+  VF_CUBLAS_BF16_TC=1, VF_CUBLAS_BF16_SKINNY=1, VF_BF16_FP32_GEMM=1
                  libcublas.so.13 and libcublasLt.so.13 are the bf16 cuBLAS variants of
-                 forward/bf16tc; refused when they are not installed (0 or 1; unset: 0)
+                 forward/bf16tc; refused when they are not installed (0 or 1;
+                 VF_BF16_FP32_GEMM unset: 1 on sm_61, 0 elsewhere; others unset: 0)
   VF_SAFE=1      safe mode (exactly 1): the layer and the bf16 cuBLAS variants keep their
                  conservative paths, whose results are bit-identical to their default's
                  with each product of translated machine code by itself, and VF_TRITON_TC

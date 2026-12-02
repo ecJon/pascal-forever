@@ -15,6 +15,7 @@ vf-ptx = { path = "crates/vf-ptx" }
 vf-adapt = { path = "crates/vf-adapt" }
 vf-sass = { path = "crates/vf-sass" }
 vf-tables = { path = "crates/vf-tables" }
+vf-lift = { path = "crates/vf-lift" }
 libc = "0.2"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-decode"] }
 ruzstd = "0.9"

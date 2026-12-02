@@ -1567,6 +1567,140 @@ int main(int argc, char **argv)
         summary_mode();
     } else if (!strcmp(mode, "summary-refused")) { /* VF_CUBLAS_BF16_TC=1; the stand-in layer, STUB_LAYER_ADD=CODE */
         summary_refused_mode();
+    } else if (!strcmp(mode, "fp32")) { /* VF_BF16_FP32_GEMM=1 or default on sm_61: Pascal fp32 SGEMM path, and sm_70 forwarding */
+        /* On sm_70 (device 0 default), fp32 path does not run: forwarded with R_DOMAIN, no module loaded. */
+        G g70 = gemm(1, 0, 4096, 1024, 4096);
+        expect_forwarded("fp32 on sm_70: forwarded", &g70, R_DOMAIN);
+        CHECK(stub_module_loads() == 0, "fp32 on sm_70: module should not be loaded");
+        /* Switch device 1 to sm_61 (Pascal) and context 1 (on device 1). */
+        stub_set_device(1, 6, 1);
+        stub_set_context(1);
+        cublasHandle_t h61 = NULL;
+        cublasLtHandle_t lt61 = NULL;
+        v.Create(&h61);
+        v.SetStream(h61, S1);
+        v.LtCreate(&lt61);
+        cublasHandle_t prev_h = H;
+        H = h61;
+        /* Below gate: forwarded with R_DOMAIN. */
+        G small1 = gemm(1, 0, 256, 256, 256);   /* H = 85 < 200 */
+        G small2 = gemm(1, 0, 512, 512, 512);   /* H = 171 < 200 */
+        G small3 = gemm(1, 0, 4096, 192, 4096); /* n < 256 */
+        expect_forwarded("fp32 below gate 256^3", &small1, R_DOMAIN);
+        expect_forwarded("fp32 below gate 512^3", &small2, R_DOMAIN);
+        expect_forwarded("fp32 below gate n=192", &small3, R_DOMAIN);
+        /* Single chunk (4096 x 1024 x 4096, fits in 96 MiB): 1 cvt + 1 sgemm + 1 epi. */
+        unsigned long long c0[7 + R_N] = {0}, c1[7 + R_N] = {0};
+        if (rt_counters) rt_counters(API_GEMMEX, c0, 7 + R_N);
+        G g1 = gemm(1, 0, 4096, 1024, 4096);
+        take();
+        cublasStatus_t st = call(&g1);
+        take();
+        if (rt_counters) rt_counters(API_GEMMEX, c1, 7 + R_N);
+        CHECK(st == 0 && count("gemmex ") == 0 && count("launch vf_bf16_to_f32") == 1 && count("sgemm ") == 1 &&
+                  count("launch vf_bf16_f32_epi") == 1 && count("free ") == 1,
+              "fp32 1-chunk TN 4096x1024x4096: unexpected events:\n%s", ev);
+        CHECK(!rt_counters || c1[6 + R_N] - c0[6 + R_N] == 1, "fp32 1-chunk: st_fp32 did not increment");
+        /* M-split (12288 x 1024 x 4096): 3 chunks, 3 sgemm, 3 epi, 1 alloc + 1 free; B converted once (grid 1280 then 640). */
+        G gm = gemm(1, 0, 12288, 1024, 4096);
+        take();
+        st = call(&gm);
+        take();
+        CHECK(st == 0 && count("gemmex ") == 0 && count("sgemm ") == 3 && count("launch vf_bf16_f32_epi") == 3 &&
+                  count("launch vf_bf16_to_f32") == 3 && count("free ") == 1 && !strstr(ev, "beta=1.0"),
+              "fp32 M-split 12288x1024x4096: unexpected events:\n%s", ev);
+        /* K-split (4096 x 1024 x 12288): 3 K-chunks (beta=0 on first, beta=1 on 2nd and 3rd), 1 epi. */
+        G gk = gemm(1, 0, 4096, 1024, 12288);
+        take();
+        st = call(&gk);
+        take();
+        const char *sg0 = where("sgemm ", 0), *sg1 = where("sgemm ", 1), *sg2 = where("sgemm ", 2);
+        CHECK(st == 0 && count("gemmex ") == 0 && count("sgemm ") == 3 && count("launch vf_bf16_f32_epi") == 1 &&
+                  count("free ") == 1 && sg0 && strstr(sg0, "beta=0.0") && sg1 && strstr(sg1, "beta=1.0") && sg2 &&
+                  strstr(sg2, "beta=1.0"),
+              "fp32 K-split 4096x1024x12288: unexpected events:\n%s", ev);
+        /* All other layouts (NN, NT, TT) are served too. */
+        for (int ta = 0; ta <= 1; ++ta)
+            for (int tb = 0; tb <= 1; ++tb) {
+                G gl = gemm(ta, tb, 1024, 512, 1024);
+                take();
+                st = call(&gl);
+                take();
+                CHECK(st == 0 && count("gemmex ") == 0 && count("sgemm ") == 1 && count("launch vf_bf16_f32_epi") == 1,
+                      "fp32 layout ta=%d tb=%d not served:\n%s", ta, tb, ev);
+            }
+        /* cublasLtMatmul with bias epilogue on sm_61. */
+        cublasLtMatmulDesc_t d = NULL;
+        cublasLtMatrixLayout_t la = NULL, lb = NULL, lc = NULL;
+        v.DescCreate(&d, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+        int32_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N, epi = CUBLASLT_EPILOGUE_BIAS;
+        void *bias = DEV(9);
+        v.DescSet(d, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof opT);
+        v.DescSet(d, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof opN);
+        v.DescSet(d, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof epi);
+        v.DescSet(d, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias);
+        v.LayoutCreate(&la, CUDA_R_16BF, 4096, 4096, 4096);
+        v.LayoutCreate(&lb, CUDA_R_16BF, 4096, 1024, 4096);
+        v.LayoutCreate(&lc, CUDA_R_16BF, 4096, 1024, 4096);
+        const float one = 1.0f, zero = 0.0f;
+        take();
+        st = v.LtMatmul(lt61, d, &one, DEV(1), la, DEV(2), lb, &zero, DEV(3), lc, DEV(3), lc, NULL, NULL, 0, S1);
+        take();
+        CHECK(st == 0 && count("ltmatmul ") == 0 && count("sgemm ") == 1 && count("launch vf_bf16_f32_epi") == 1,
+              "fp32 LtMatmul+bias not served:\n%s", ev);
+        v.LayoutDestroy(la);
+        v.LayoutDestroy(lb);
+        v.LayoutDestroy(lc);
+        v.DescDestroy(d);
+        /* Graph capture: forwarded with R_CAPTURED. */
+        stub_set_stream(S1, 1, 1, (CUgraph)1);
+        expect_forwarded("fp32 in graph capture", &g1, R_CAPTURED);
+        stub_set_stream(S1, 1, 0, NULL);
+        /* OOM allocation failure (both 96 MiB and 48 MiB retry): forwarded to 12.9 and counted as R_ALLOC. */
+        const Counts co0 = counts(API_GEMMEX);
+        stub_fail("cuMemAllocFromPoolAsync", 2);
+        take();
+        st = call(&g1);
+        take();
+        const Counts co1 = counts(API_GEMMEX);
+        CHECK(st == 0 && count("gemmex ") == 1 && count("launch") == 0 && count("sgemm ") == 0 &&
+                  (!rt_counters || co1.v[4 + R_ALLOC] - co0.v[4 + R_ALLOC] == 1),
+              "fp32 OOM fallback: unexpected events:\n%s", ev);
+        H = prev_h;
+        v.Destroy(h61);
+        stub_set_context(0);
+    } else if (!strcmp(mode, "fp32-off")) { /* VF_DEVICE_SM=61 with VF_BF16_FP32_GEMM=0: runtime not loaded, forwarded */
+        stub_set_device(1, 6, 1);
+        stub_set_context(1);
+        cublasHandle_t h61 = NULL;
+        v.Create(&h61);
+        v.SetStream(h61, S1);
+        cublasHandle_t prev_h = H;
+        H = h61;
+        G g1 = gemm(1, 0, 4096, 1024, 4096);
+        take();
+        call(&g1);
+        take();
+        CHECK(count("gemmex ") == 1 && count("launch") == 0 && count("sgemm ") == 0,
+              "fp32-off: call on sm_61 not forwarded");
+        CHECK(!dlopen("libvf_cublas_bf16.so", RTLD_NOW | RTLD_NOLOAD) && stub_module_loads() == 0,
+              "fp32-off: runtime was loaded when VF_BF16_FP32_GEMM=0");
+        H = prev_h;
+        v.Destroy(h61);
+        stub_set_context(0);
+    } else if (!strcmp(mode, "fp32-safe")) { /* VF_SAFE=1 with VF_BF16_FP32_GEMM=1 or default on sm_61 */
+        stub_set_device(1, 6, 1);
+        stub_set_context(1);
+        cublasHandle_t h61 = NULL;
+        v.Create(&h61);
+        v.SetStream(h61, S1);
+        cublasHandle_t prev_h = H;
+        H = h61;
+        G g1 = gemm(1, 0, 4096, 1024, 4096);
+        expect_forwarded("fp32-safe: forwarded under VF_SAFE=1", &g1, R_SAFE);
+        H = prev_h;
+        v.Destroy(h61);
+        stub_set_context(0);
     } else if (!strcmp(mode, "noruntime")) {
         G g = gemm(0, 1, 1536, 8, 1920);
         take();

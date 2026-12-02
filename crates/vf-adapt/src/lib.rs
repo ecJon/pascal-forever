@@ -192,6 +192,9 @@ pub enum Translate {
     /// Translate sm_75 machine code even when sm_70 code is available: to isolate the effect of the
     /// translation from the effect of the compiler target. The sm_70 entries are removed.
     Force,
+    /// On a Pascal target, word-translate the machine code and do not lift it to PTX
+    /// (`VF_TRANSLATE=sass`): the word route of the pascal branch, for its own validation.
+    Sass,
 }
 
 /// A compute capability written `<major>.<minor>`, as an SM architecture number (8.6 is sm_86).
@@ -348,6 +351,16 @@ pub enum Outcome {
         /// The functions whose translation computes tensor-core products two at a time on whole
         /// rows (`docs/pairs.md`; with `VF_PAIRS=0` or `VF_SAFE=1`, each is computed by itself).
         paired: Vec<String>,
+    },
+    /// Machine code for architecture `from_sm` was lifted to PTX for the device's compiler
+    /// (`entries` fat-binary entries, or 1 for a cubin), `functions` functions in all: the
+    /// driver compiles the PTX for the device itself. The `refused` kernels are not in the
+    /// PTX: their lookups are refused (`CUDA_ERROR_INVALID_PTX`).
+    Lifted {
+        entries: usize,
+        from_sm: u32,
+        functions: usize,
+        refused: Vec<Refused>,
     },
     /// Machine code for `from_sm` that the translator could not read: left as is.
     NotTranslated { from_sm: u32, reason: String },
@@ -565,9 +578,10 @@ impl Policy {
         match self.translate {
             Translate::First => turned_off.push("VF_TRANSLATE=first"),
             Translate::Force => turned_off.push("VF_TRANSLATE=force"),
+            Translate::Sass => turned_off.push("VF_TRANSLATE=sass"),
             Translate::Never | Translate::WithoutPtx => {}
         }
-        if matches!(self.translate, Translate::First | Translate::Force) {
+        if matches!(self.translate, Translate::First | Translate::Force | Translate::Sass) {
             self.translate = Translate::WithoutPtx;
         }
         if self.pairs {
@@ -584,6 +598,7 @@ impl Policy {
             Ok("0") => self.translate = Translate::Never,
             Ok("first") => self.translate = Translate::First,
             Ok("force") => self.translate = Translate::Force,
+            Ok("sass") => self.translate = Translate::Sass,
             _ => {}
         }
         if let Ok(value) = std::env::var("VF_ALIGNED_ROWS") {
@@ -736,7 +751,106 @@ impl Policy {
     }
 
     fn translatable(&self, sm: u32) -> bool {
-        self.translate != Translate::Never && matches!(self.device_sm, 70 | 61) && matches!(sm, 75 | 80)
+        self.translate != Translate::Never
+            && self.translate != Translate::Sass
+            && matches!(self.device_sm, 70 | 61)
+            && matches!(sm, 75 | 80)
+    }
+
+    /// Whether machine code for `sm` goes through the lift (the Pascal route): sm_75 code on a
+    /// device the word route of the stock translator does not serve, while the lift does, and the
+    /// mode does not ask for the word route. What decides the per-function coverage is the lift
+    /// itself; a kernel it cannot lift is refused (`218`), not translated by the other route,
+    /// whose result is not validated to run right (`docs/pascal-plan.md`, G1).
+    fn lifts(&self, sm: u32) -> bool {
+        self.device_sm == 61
+            && matches!(sm, 75 | 80)
+            && matches!(self.translate, Translate::WithoutPtx | Translate::First)
+    }
+
+    /// Lift a cubin's machine code to PTX for the device's compiler. `None` when the route does
+    /// not apply or the module is not one the lift reads (the caller falls back to the word
+    /// translator, which refuses honestly). A function the lift does not know refuses its kernel:
+    /// the kernel is left out of the PTX, named in the outcome, and refused at its lookup.
+    fn lift_cubin(&self, cubin: &[u8]) -> Option<Adapted> {
+        let sm = fatbin::cubin_sm(cubin)?;
+        if !self.lifts(sm) {
+            return None;
+        }
+        let result = vf_lift::lift(cubin, &vf_lift::Options::default()).ok()?;
+        let mut refused = Vec::new();
+        let mut functions = 0;
+        for f in &result.functions {
+            if let Some(why) = &f.refused {
+                if f.entry {
+                    refused.push(Refused {
+                        kernel: f.name.clone(),
+                        function: f.name.clone(),
+                        reason: format!("its machine code cannot be lifted to PTX: {why}"),
+                    });
+                }
+            } else {
+                functions += 1;
+            }
+        }
+        Some(Adapted {
+            outcome: Outcome::Lifted {
+                entries: 1,
+                from_sm: sm,
+                functions,
+                refused,
+            },
+            image: Some(result.ptx.into_bytes()),
+        })
+    }
+
+    /// Lift the sm_75 machine code of a fat binary, one cubin entry to one PTX entry. `Ok(None)`
+    /// when the route does not apply or any cubin is not one the lift reads: the caller falls
+    /// back to the word translator for the whole image, as `retarget_fatbin` does for its
+    /// all-or-nothing rewrite.
+    fn lift_fatbin(&self, fat: &FatBinary<'_>) -> Result<Option<Adapted>, fatbin::Error> {
+        let Some(source) = self.machine_source(fat).filter(|&sm| self.lifts(sm)) else {
+            return Ok(None);
+        };
+        let mut entries = Vec::with_capacity(fat.entries.len());
+        let (mut lifted, mut functions, mut refused) = (0, 0, Vec::new());
+        for entry in &fat.entries {
+            if entry.kind() != KIND_ELF || entry.sm() != source {
+                entries.push(NewEntry::copy_of(entry));
+                continue;
+            }
+            let payload = entry.payload()?;
+            let Some(adapted) = self.lift_cubin(&payload) else {
+                return Ok(None);
+            };
+            let Outcome::Lifted {
+                functions: count,
+                refused: kernels,
+                ..
+            } = adapted.outcome
+            else {
+                return Ok(None);
+            };
+            lifted += 1;
+            functions += count;
+            refused.extend(kernels);
+            let text = adapted.image.unwrap_or_default();
+            entries.push(NewEntry::from_ptx(
+                text,
+                self.device_sm,
+                vf_lift::Options::default().version_tuple(),
+                entry,
+            ));
+        }
+        Ok(Some(Adapted {
+            outcome: Outcome::Lifted {
+                entries: lifted,
+                from_sm: source,
+                functions,
+                refused,
+            },
+            image: Some(fatbin::build(&entries)),
+        }))
     }
 
     /// Translate one image of the selected architecture into machine code for the device.
@@ -809,32 +923,37 @@ impl Policy {
             {
                 self.adapt_ptx(&text)
             }
-            Some(sm) if self.translatable(sm) => match self.translate_cubin(cubin, sm) {
-                Ok(translation)
-                    if sm == 75
-                        && self.translate == Translate::WithoutPtx
-                        && translation.all_entries_refused(cubin)
-                        && let Some(recovered) = embedded_ptx(cubin, sm)
-                            .map(|(text, _)| self.adapt_ptx(&text))
-                            .filter(Adapted::complete_ptx) =>
-                {
-                    recovered
+            Some(sm) if self.translatable(sm) => {
+                if let Some(adapted) = self.lift_cubin(cubin) {
+                    return adapted;
                 }
-                Ok(translation) => Adapted {
-                    outcome: Outcome::Translated {
-                        entries: 1,
-                        from_sm: sm,
-                        functions: translation.functions,
-                        refused: translation.refused,
-                        emulated: translation.emulated,
-                        over_budget: translation.over_budget,
-                        stubs: translation.stubs,
-                        paired: translation.paired,
+                match self.translate_cubin(cubin, sm) {
+                    Ok(translation)
+                        if sm == 75
+                            && self.translate == Translate::WithoutPtx
+                            && translation.all_entries_refused(cubin)
+                            && let Some(recovered) = embedded_ptx(cubin, sm)
+                                .map(|(text, _)| self.adapt_ptx(&text))
+                                .filter(Adapted::complete_ptx) =>
+                    {
+                        recovered
+                    }
+                    Ok(translation) => Adapted {
+                        outcome: Outcome::Translated {
+                            entries: 1,
+                            from_sm: sm,
+                            functions: translation.functions,
+                            refused: translation.refused,
+                            emulated: translation.emulated,
+                            over_budget: translation.over_budget,
+                            stubs: translation.stubs,
+                            paired: translation.paired,
+                        },
+                        image: Some(translation.cubin),
                     },
-                    image: Some(translation.cubin),
-                },
-                Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
-            },
+                    Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
+                }
+            }
             Some(sm) if self.retargetable(sm) => embedded_ptx(cubin, sm)
                 .map(|(text, _)| self.adapt_ptx(&text))
                 .unwrap_or_else(|| Adapted::unchanged(Outcome::NeedsTranslation { lowest_sm: sm })),
@@ -939,6 +1058,9 @@ impl Policy {
         let Some(source) = self.machine_source(fat) else {
             return Ok(None);
         };
+        if let Some(adapted) = self.lift_fatbin(fat)? {
+            return Ok(Some(adapted));
+        }
         if self.translate == Translate::WithoutPtx
             && let Some(sm) = self.source_of(fat, KIND_ELF).filter(|&sm| sm >= 80)
         {

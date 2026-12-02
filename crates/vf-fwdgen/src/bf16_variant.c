@@ -1,8 +1,9 @@
 
 // The bf16 variant of this library (forward/bf16tc/): the functions of vf_icpt_names go to the
-// runtime beside the library (libvf_cublas_bf16.so) when VF_CUBLAS_BF16_TC or VF_CUBLAS_BF16_SKINNY
-// is set and the runtime loads; otherwise, like every other function, to CUDA 12.9 as in the
-// default library. A runtime that cannot be loaded is said once, and everything is forwarded.
+// runtime beside the library (libvf_cublas_bf16.so) when VF_CUBLAS_BF16_TC, VF_CUBLAS_BF16_SKINNY
+// or VF_BF16_FP32_GEMM is enabled (VF_BF16_FP32_GEMM defaults to on when VF_DEVICE_SM=61) and the
+// runtime loads; otherwise, like every other function, to CUDA 12.9 as in the default library. A
+// runtime that cannot be loaded is said once, and everything is forwarded.
 HIDDEN void *vf_icpt[VF_NICPT + 1];
 extern const char *const vf_icpt_names[];
 extern const unsigned vf_icpt_slots[];
@@ -15,6 +16,22 @@ static int switch_set(const char *name) {
     return v && *v && strcmp(v, "0") != 0;
 }
 
+static int device_sm_is_61(void) {
+    const char *sm = getenv("VF_DEVICE_SM");
+    if (!sm) return 0;
+    while (*sm == ' ' || *sm == '\t') ++sm;
+    if (sm[0] != '6' || sm[1] != '1') return 0;
+    sm += 2;
+    while (*sm == ' ' || *sm == '\t') ++sm;
+    return *sm == '\0';
+}
+
+static int fp32_enabled(void) {
+    const char *v = getenv("VF_BF16_FP32_GEMM");
+    if (v && *v) return strcmp(v, "0") != 0;
+    return device_sm_is_61();
+}
+
 static int runtime_open(void) {
     int s = __atomic_load_n(&runtime_state, __ATOMIC_ACQUIRE);
     if (s) return s;
@@ -23,7 +40,8 @@ static int runtime_open(void) {
         s = 2;
         Dl_info info;
         char path[4096];
-        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY")) {
+        if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY") &&
+            !fp32_enabled()) {
             // No switch: nothing to load.
         } else if (!dladdr((void *)&runtime_open, &info) || !info.dli_fname) {
             fprintf(stderr, "[volta-forever] %s: cannot find its own file; every function is forwarded to CUDA 12.9\n",

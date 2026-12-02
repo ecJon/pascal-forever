@@ -102,6 +102,16 @@ EXPORT cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t m)
                     "compute=%d algo=%d stream=%p pmode=%d",                                                  \
                __VA_ARGS__)
 
+EXPORT cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
+                                     const float *alpha, const float *A, int lda, const float *B, int ldb,
+                                     const float *beta, float *C, int ldc)
+{
+    stub_event("sgemm handle=%p ta=%d tb=%d m=%d n=%d k=%d lda=%d ldb=%d ldc=%d alpha=%.1f beta=%.1f stream=%p",
+               (void *)h, ta, tb, m, n, k, lda, ldb, ldc, alpha ? (double)*alpha : -1.0, beta ? (double)*beta : -1.0,
+               (void *)((Handle *)h)->stream);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
 EXPORT cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                                    const void *alpha, const void *A, cudaDataType at, int lda, const void *B,
                                    cudaDataType bt, int ldb, const void *beta, void *C, cudaDataType ct, int ldc,
