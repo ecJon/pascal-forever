@@ -339,11 +339,12 @@ pub fn wide_shift_amount(c: u32, signed: bool) -> Option<u32> {
 }
 
 /// The native strength reduction of a constant power-of-two wide multiply: the two shift
-/// words, `SHL dest, ra, k` for the low word and `SHR dest+1, ra, 32-k` for the high one,
+/// words, `SHR dest+1, ra, 32-k` for the high word and `SHL dest, ra, k` for the low one,
 /// the high shift arithmetic (`IsSigned[48]`) exactly when the source fmt is signed -
-/// the widx461 anchor words with the registers patched. `hi32(i << k) == i >> (32-k)`
-/// for every 32-bit i, which the word-level check below asserts past 2^30 where the
-/// GPU's small-n runs see nothing.
+/// the widx461 anchor words with the registers patched. Emitting `SHR` before `SHL` matches
+/// `ptxas -arch=sm_61` (`SHR R3, R0, 0x1e` before the low-word shift) and keeps `ra` intact
+/// when `lo_dest == ra`; when `hi_dest == ra` (and `ra != RZ`), `SHL` goes first instead so
+/// both alias directions read the original `ra`.
 pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Result<Vec<u64>, Refused> {
     lower_wide_shift_into(dest, dest.wrapping_add(1), ra, pg, k, signed)
 }
@@ -357,9 +358,18 @@ pub fn lower_wide_shift_into(
     k: u32,
     signed: bool,
 ) -> Result<Vec<u64>, Refused> {
+    if lo_dest == hi_dest && lo_dest != 255 {
+        return Err(Refused(format!(
+            "wide shift pair destination lo and hi alias the same register R{lo_dest}"
+        )));
+    }
     let lo = lower_shift_imm(lo_dest, ra, pg, 0, false, k)?;
     let hi = lower_shift_imm(hi_dest, ra, pg, 1, signed, 32 - k)?;
-    Ok(vec![lo, hi])
+    if ra != 255 && hi_dest == ra {
+        Ok(vec![lo, hi])
+    } else {
+        Ok(vec![hi, lo])
+    }
 }
 
 /// The compile-time value of `reg` at the instruction `i`, when it was written by the
@@ -2154,17 +2164,25 @@ mod asm_tests {
     #[test]
     fn the_wide_shift_pair_is_the_native_strength_reduction() {
         use super::{lower_wide_shift, wide_shift_amount};
+        // Non-aliasing and lo_dest == ra emit [SHR hi, SHL lo] (matching ptxas -arch=sm_61).
         assert_eq!(
             lower_wide_shift(2, 0, 7, 2, true).unwrap(),
-            [0x3848000000270002, 0x3829000001e70003]
+            [0x3829000001e70003, 0x3848000000270002]
         );
         assert_eq!(
             lower_wide_shift(2, 0, 7, 2, false).unwrap(),
-            [0x3848000000270002, 0x3828000001e70003]
+            [0x3828000001e70003, 0x3848000000270002]
         );
-        // the x16 pair's high word is the widx4 anchor `SHR R0, R4, 0x1c` with its Rd at
-        // the pair's own dest+1 (the anchor's low half ran in the ISCADD, not an SHL)
-        assert_eq!(lower_wide_shift(3, 4, 7, 4, true).unwrap()[1], 0x3829000001c70404);
+        // When lo_dest == ra (e.g. R2 <- R2 << 2, R3 <- R2 >> 30), SHR runs before SHL.
+        assert_eq!(
+            lower_wide_shift(2, 2, 7, 2, true).unwrap(),
+            [0x3829000001e70203, 0x3848000000270202]
+        );
+        // When hi_dest == ra (dest=3, hi=4, ra=4), SHL runs before SHR so R4 stays intact for SHL.
+        assert_eq!(
+            lower_wide_shift(3, 4, 7, 4, true).unwrap(),
+            [0x3848000000470403, 0x3829000001c70404]
+        );
         assert_eq!(wide_shift_amount(1, true), None);
         assert_eq!(wide_shift_amount(4, true), Some(2));
         assert_eq!(wide_shift_amount(4, false), Some(2));
@@ -2175,6 +2193,80 @@ mod asm_tests {
         );
         assert_eq!(wide_shift_amount(0x8000_0000, false), Some(31));
         assert_eq!(wide_shift_amount(12, false), None, "no power of two, no pair");
+    }
+
+    #[test]
+    fn the_wide_shift_pair_preserves_source_when_aliased_with_lo_or_hi() {
+        use super::lower_wide_shift_into;
+        let mut dec = crate::decode::Decoder::new(61);
+        let mut run_pair = |words: &[u64], ra: u32, init: u32, lo_dest: u32, hi_dest: u32| -> (u32, u32) {
+            let mut regs = [0xdead_beefu32; 256];
+            regs[ra as usize] = init;
+            regs[255] = 0;
+            for &w in words {
+                let d = dec.decode(w as u128).expect("valid sm_61 shift word");
+                let dst = (w & 0xff) as usize;
+                let src_reg = ((w >> 8) & 0xff) as usize;
+                let sh = ((w >> 20) & 0x3f) as u32;
+                let val = if src_reg == 255 { 0 } else { regs[src_reg] };
+                let out = match d.mnemonic {
+                    "SHL" => val.wrapping_shl(sh),
+                    "SHR" => {
+                        let is_signed = (w >> 48) & 1 != 0;
+                        if is_signed {
+                            ((val as i32).wrapping_shr(sh)) as u32
+                        } else {
+                            val.wrapping_shr(sh)
+                        }
+                    }
+                    other => panic!("unexpected opcode in wide shift pair: {other}"),
+                };
+                if dst != 255 {
+                    regs[dst] = out;
+                }
+            }
+            (regs[lo_dest as usize], regs[hi_dest as usize])
+        };
+        let inputs = [
+            0u32,
+            1,
+            0x1fff_ffff,
+            0x2000_0000, // 2^29: SHL by 2 produces 0x8000_0000, corrupting SHR if SHL ran first
+            0x3fff_ffff,
+            0x4000_0001,
+            0x7fff_ffff,
+            0x8000_0000,
+            0x8000_0001,
+            0xc000_0005,
+            0xffff_ffff,
+        ];
+        for (lo_dest, hi_dest, ra) in [
+            (2u32, 3u32, 0u32), // disjoint
+            (2, 3, 2),          // lo_dest == ra (block_sum 0x70, saxpy 0x80)
+            (4, 5, 4),          // lo_dest == ra
+            (2, 3, 3),          // hi_dest == ra
+            (3, 4, 4),          // hi_dest == ra
+        ] {
+            for signed in [false, true] {
+                for k in [1u32, 2, 3, 4, 15, 30] {
+                    let words = lower_wide_shift_into(lo_dest, hi_dest, ra, 7, k, signed).unwrap();
+                    assert_eq!(words.len(), 2);
+                    for &x in &inputs {
+                        let (got_lo, got_hi) = run_pair(&words, ra, x, lo_dest, hi_dest);
+                        let expected: u64 = if signed {
+                            ((x as i32 as i64) << k) as u64
+                        } else {
+                            (u64::from(x)) << k
+                        };
+                        assert_eq!(
+                            (got_lo, got_hi),
+                            (expected as u32, (expected >> 32) as u32),
+                            "lo={lo_dest} hi={hi_dest} ra={ra} signed={signed} k={k} x=0x{x:08x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The FRND lowers to the native powf's own F2F.F32.F32.ROUND word (mathk61 0x958)

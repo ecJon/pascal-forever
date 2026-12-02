@@ -2701,20 +2701,21 @@ fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
         assert_eq!(
             got.len(),
             4,
-            "SHL + SHR + the two pointer fold words at 0x{at:x}: {got:#018x?}"
+            "SHR + SHL + the two pointer fold words at 0x{at:x}: {got:#018x?}"
+        );
+        // SHR runs before SHL so lo_dest == Ra (saxpy 0x80: dest=4, Ra=4) does not clobber Ra.
+        // widx4s 0x70 `SHR R3, R0, 0x1e` = 0x3829000001e70003 - 30, the arithmetic bit set.
+        assert_eq!(
+            got[0].1,
+            0x3829000001e70000 | hi_dest | (4 << 8) | (7 << 16),
+            "the high word is SHR dest+1, Ra, 0x1e (arithmetic): 0x{:016x}",
+            got[0].1
         );
         // widx4s 0x68 `SHL R2, R0, 0x2` = 0x3848000000270002 with this word's registers.
         assert_eq!(
-            got[0].1,
+            got[1].1,
             0x3848000000000000 | dest | (4 << 8) | (7 << 16) | (2 << 20),
             "the low word is SHL dest, Ra, 0x2: 0x{:016x}",
-            got[0].1
-        );
-        // widx4s 0x70 `SHR R3, R0, 0x1e` = 0x3829000001e70003 - 30, the arithmetic bit set.
-        assert_eq!(
-            got[1].1,
-            0x3829000001e70000 | hi_dest | (4 << 8) | (7 << 16),
-            "the high word is SHR dest+1, Ra, 0x1e (arithmetic): 0x{:016x}",
             got[1].1
         );
         // the pointer folds, the same words the chain path emitted (u64add61 shapes)
@@ -2728,12 +2729,12 @@ fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
     let got = became(&result, "block_sum", 0x70);
     assert_eq!(got.len(), 4, "the guarded wide's shift pair and folds: {got:#018x?}");
     assert_eq!(
-        got[0].1, 0x3848000000280202,
-        "SHL R2, R2, 0x2 under @!P0 (Pg 0, the inversion kept)"
+        got[0].1, 0x3829000001e80203,
+        "SHR R3, R2, 0x1e under @!P0 runs first so R2 is intact"
     );
     assert_eq!(
-        got[1].1, 0x3829000001e80203,
-        "SHR R3, R2, 0x1e under @!P0, the high word arithmetic"
+        got[1].1, 0x3848000000280202,
+        "SHL R2, R2, 0x2 under @!P0 runs second (Pg 0, the inversion kept)"
     );
     // warp_sum and histo lower the same shape (each one wide through a MOV R?, 0x4).
     for kernel in ["warp_sum", "histo"] {
@@ -2745,7 +2746,8 @@ fn the_constant_wide_multiply_lowers_to_the_native_shift_pair() {
         4,
         "histo's wide is the shift pair and folds too: {got:#018x?}"
     );
-    assert_eq!(got[1].1, 0x3829000001e70203, "SHR R3, R2, 0x1e (the high word)");
+    assert_eq!(got[0].1, 0x3829000001e70203, "SHR R3, R2, 0x1e (the high word)");
+    assert_eq!(got[1].1, 0x3848000000270202, "SHL R2, R2, 0x2 (the low word)");
     // The pair's own semantics at and beyond 2^30, where the GPU runs' small n says
     // nothing: hi32(i * 4) = i >>a 30 for every i, the words above compute exactly that.
     for i in [
@@ -3200,15 +3202,16 @@ fn the_wide_const_beyond_the_tight_window_takes_the_native_shift_pair() {
         all.len(),
         all.iter().map(|w| w.1).collect::<Vec<_>>()
     );
-    // the anchor words themselves, registers already the kernel's
-    assert_eq!(all[0].1, 0x3848000000270002, "SHL R2, R0, 0x2: {:016x}", all[0].1);
-    assert_eq!(all[1].1, 0x3829000001e70003, "SHR R3, R0, 0x1e: {:016x}", all[1].1);
+    // the anchor words themselves, registers already the kernel's (SHR before SHL)
+    assert_eq!(all[0].1, 0x3829000001e70003, "SHR R3, R0, 0x1e: {:016x}", all[0].1);
+    assert_eq!(all[1].1, 0x3848000000270002, "SHL R2, R0, 0x2: {:016x}", all[1].1);
     assert_eq!(decode(all[2].1).name, "Const_IADD", "the low addend");
     assert_eq!(decode(all[3].1).name, "Const_IADD", "the high addend (IADD.X)");
     // and the loads' own wides keep their shift pairs: the two tight shapes still pass.
     let lo = became(&result, "half_dot", 0x70);
     assert_eq!(lo.len(), 4, "the load's wide stays the shift pair and its addends");
-    assert_eq!(lo[0].1, 0x3848000000170002, "SHL R2, R0, 0x1: {:016x}", lo[0].1);
+    assert_eq!(lo[0].1, 0x3829000001f70003, "SHR R3, R0, 0x1f: {:016x}", lo[0].1);
+    assert_eq!(lo[1].1, 0x3848000000170002, "SHL R2, R0, 0x1: {:016x}", lo[1].1);
 }
 
 /// The window walk refuses when a path can enter it and skip the move: a branch aimed
@@ -3224,7 +3227,7 @@ fn the_wide_const_window_refuses_an_entry_inside_it() {
     let result = pascal(&bytes);
     let all = became(&result, "half_dot", 0x130);
     assert!(
-        all.len() != 4 || decode(all[0].1).name != "SHL",
+        all.len() != 4 || !matches!(decode(all[0].1).mnemonic, "SHR" | "SHL"),
         "the wide at 0x130 took the shift pair although an entry lands inside its window: {:016x?}",
         all.iter().map(|w| w.1).collect::<Vec<_>>()
     );
