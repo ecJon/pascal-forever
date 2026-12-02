@@ -6,15 +6,17 @@ pascal-forever brings it back — the goal is all of Pascal, and the runs so
 far are on a GTX 1070.
 
 Run CUDA 13 programs on a GTX 1070 (Pascal, sm_61) with a two-letter command
-prefix: `vf`. Torch 2.14.1+cu130 imports, sees the GPU, and computes through
-it today.
+prefix: `vf`. Torch 2.14.1+cu130 imports, sees the GPU, and runs real workloads
+through it today — including **Qwen-Image-2.1** end-to-end via
+`sglang-diffusion` (512×512, 40 steps, verified against a native RTX 3060
+reference at 36.72 dB PSNR).
 
 > **A young project, on a young route.** The route below is new: the results
 > quoted here are from this tree's own runs on one GTX 1070 (driver
-> 580.196.11), and the op set that works is what the route's coverage reaches
-> today (matmul fully; layout/softmax/model mostly refused —
-> [the known limits](#status-what-holds-the-rest) name what holds them).
-> Nothing of NVIDIA's is in the repository; the route works by giving the
+> 580.196.11). While Qwen-Image-2.1 now runs end-to-end with verified output,
+> general op coverage is still partial —
+> [the known limits](#status-what-holds-the-rest) name what still refuses or
+> hangs. Nothing of NVIDIA's is in the repository; the route works by giving the
 > driver what it compiles itself.
 
 ## Which Pascal cards
@@ -93,11 +95,34 @@ toolchains for the builds:
 | torch 2.14.1+cu130 (the real wheel) through the layer | imports; its CUDA 13 kernels lifted and computed; the G3 op set gives **11 of 43 cases ok** — matmul 10/11 (mm f32/f64/f16, tb/bt/tt, bmm, addmm, mv, einsum) plus one layout cast — each case compared against the same wheel's CPU computation |
 | The wheel's own kernels (libtorch_cuda.so) | **18,610 of 21,818 lift (85.3%)**; the rest refuse by function with the reason |
 | The jump-table twin (a BRX switch) and the module-constant twin (a bank-3 compare), from a cubin ptxas 13.5 builds of [k_switch.ptx](tests/kernels/k_switch.ptx), through the layer | **bit-identical** to the same PTX's native sm_61 build (256 words, each kernel) |
+| **Qwen-Image-2.1** end-to-end via `sglang-diffusion` (GGUF Q4_K_M DiT + ConvRot INT8 Qwen3-VL-8B text encoder + VAE, 512×512, 40 steps, seed 42) | **verified vs native RTX 3060**: PSNR **36.72 dB**, RGB correlation **0.99884**, MAE 2.04/255; **5.13 s/step** (210.3 s denoise, 25.1 s VAE decode, 6556 MB peak VRAM); all 5 fused fast paths pass bit-exact self-checks |
 
 The GPU regression (the corpus, the ladder) is re-run after every change and
 has never regressed: bit-identical means bit-identical, every time.
 
-Performance is not measured yet: nothing here is a speed claim.
+General performance is not systematically benchmarked yet: the Qwen-Image-2.1
+timing below is measured on one GTX 1070 for that workload, not a general speed
+claim.
+
+## End-to-end result: Qwen-Image-2.1 on GTX 1070
+
+Generated on a **GTX 1070 (8 GB, sm_61)** running CUDA 13.5 + PyTorch
+2.14.1+cu130 through `vf` (`sglang-diffusion`, prompt `"a red apple on a wooden
+table"`, 512×512, 40 steps, seed 42):
+
+![Qwen-Image-2.1 generated on GTX 1070 via pascal-forever](docs/qwen_image_2.1_1070_output.png)
+
+| Check | Measured on GTX 1070 (`vf`) | Reference (native RTX 3060) |
+|---|---|---|
+| Image quality (512×512, 40 steps, seed 42) | PSNR **36.72 dB**, RGB corr **0.99884**, MAE 2.04 / 255 | Native CUDA (same seed, prompt, checkpoint) |
+| Text encoder (`"The capital of France is"`) | Top-1 `" Paris"` (logit 23.125), logits cosine **0.9977**, prompt hidden states cosine **0.9939** | Top-1 `" Paris"` (logit 23.5) |
+| Fused fast paths (LayerNorm modulation, complex RoPE, Q/K RMSNorm+RoPE+KV packing, SiLU-mul) | **5/5 pass** sglang's bit-exactness self-checks | 5/5 pass |
+| Throughput & VRAM | **5.13 s/step** (210.3 s denoising, 25.1 s VAE decode, 238.3 s total pixel pipeline), peak **6556 MB** | — |
+
+Notes on this run:
+- Components: GGUF Q4_K_M DiT (sm_80 dequant cubins lifted to sm_61), ConvRot INT8 Qwen3-VL-8B text encoder (with native `comfy_kitchen.dequantize_int8_embedding` support in `sglang`), and official Qwen-Image VAE.
+- Also uses a matmul-form RMSNorm variance adaptation in `sglang`'s `layernorm.py` (verified against original `mean` on RTX 3060 at PSNR 43.65 dB, MAE 0.85/255).
+- Known limitation carried by the lift: `cos`/`sin` slow path for `|x| >= 105615` stops at the bank-4 reported trap.
 
 ## Status: what holds the rest
 
