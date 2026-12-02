@@ -751,10 +751,7 @@ impl Policy {
     }
 
     fn translatable(&self, sm: u32) -> bool {
-        self.translate != Translate::Never
-            && self.translate != Translate::Sass
-            && matches!(self.device_sm, 70 | 61)
-            && matches!(sm, 75 | 80)
+        self.translate != Translate::Never && matches!(self.device_sm, 70 | 61) && matches!(sm, 75 | 80)
     }
 
     /// Whether machine code for `sm` goes through the lift (the Pascal route): sm_75 code on a
@@ -1172,7 +1169,7 @@ impl Policy {
         // The default Turing translation is the established path for multi-target libraries,
         // including PyTorch. Ampere's supported instruction set is currently narrower. A program
         // whose code is taken from there is told 7.5, whatever the user chose (`told_limit`).
-        if self.translate == Translate::WithoutPtx {
+        if matches!(self.translate, Translate::WithoutPtx | Translate::Sass) {
             targets.min()
         } else {
             self.preferred_sm(targets)
@@ -1939,6 +1936,93 @@ mod tests {
             other => unreachable!("no translation for sm_{other}"),
         };
         assert_eq!(target, 61);
+    }
+
+    /// On Pascal (`device_sm == 61`), the default policy lifts `sm_75` machine code to PTX, while
+    /// `Translate::Sass` (`VF_TRANSLATE=sass`) selects the word-level `vf-sass` translator for
+    /// both raw cubins and cubin-only fat binaries (and picks `sm_75` over `sm_80`, like
+    /// `WithoutPtx`, even when told a later capability).
+    #[test]
+    fn pascal_sass_route_word_translates_cubin_and_fatbin() {
+        let fat = fatbin::parse(ELF75_PTX75).unwrap();
+        let cubin = fat.entries[0].payload().unwrap();
+        let only_elf = fatbin::build(&[NewEntry::copy_of(&fat.entries[0])]);
+        let only_elf_fat = fatbin::parse(&only_elf).unwrap();
+
+        let lift_policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        assert!(lift_policy.translatable(75));
+        assert!(lift_policy.lifts(75));
+        assert!(matches!(
+            lift_policy.adapt_cubin(&cubin).outcome,
+            Outcome::Lifted {
+                entries: 1,
+                from_sm: 75,
+                ..
+            }
+        ));
+
+        let sass_policy = Policy {
+            device_sm: 61,
+            translate: Translate::Sass,
+            ..Policy::default()
+        };
+        assert!(sass_policy.translatable(75));
+        assert!(!sass_policy.lifts(75));
+        assert!(sass_policy.translates_cubin(&cubin[..0x40]));
+
+        let adapted_cubin = sass_policy.adapt_cubin(&cubin);
+        assert!(
+            matches!(
+                adapted_cubin.outcome,
+                Outcome::Translated {
+                    entries: 1,
+                    from_sm: 75,
+                    ..
+                }
+            ),
+            "expected Outcome::Translated for VF_TRANSLATE=sass cubin, got {:?}",
+            adapted_cubin.outcome
+        );
+        let translated_cubin = adapted_cubin.image.expect("translated cubin image");
+        assert_eq!(fatbin::cubin_sm(&translated_cubin), Some(61));
+        assert_eq!(sass_policy.adapt_cubin(&translated_cubin).outcome, Outcome::Native);
+
+        let adapted_fat = sass_policy.adapt_fatbin(&only_elf_fat).unwrap();
+        assert!(
+            matches!(
+                adapted_fat.outcome,
+                Outcome::Translated {
+                    entries: 1,
+                    from_sm: 75,
+                    ..
+                }
+            ),
+            "expected Outcome::Translated for VF_TRANSLATE=sass fatbin, got {:?}",
+            adapted_fat.outcome
+        );
+        let out_fat_bytes = adapted_fat.image.expect("translated fatbin image");
+        let out_fat = fatbin::parse(&out_fat_bytes).unwrap();
+        assert_eq!(out_fat.entries.len(), 1);
+        assert_eq!((out_fat.entries[0].kind(), out_fat.entries[0].sm()), (KIND_ELF, 61));
+        assert_eq!(fatbin::cubin_sm(&out_fat.entries[0].payload().unwrap()), Some(61));
+
+        // With both sm_75 and sm_80 entries and told_sm=80, VF_TRANSLATE=sass still picks sm_75,
+        // matching WithoutPtx (the established Turing path on Pascal).
+        let multi = fatbin::build(&[
+            NewEntry::copy_of(&fat.entries[0]),
+            NewEntry::replace(&fat.entries[0], cubin.to_vec(), 80, fat.entries[0].content_version()),
+        ]);
+        let multi_fat = fatbin::parse(&multi).unwrap();
+        let sass_told80 = Policy {
+            device_sm: 61,
+            translate: Translate::Sass,
+            told_sm: Some(80),
+            ..Policy::default()
+        };
+        assert_eq!(sass_told80.machine_source(&multi_fat), Some(75));
     }
 
     #[test]

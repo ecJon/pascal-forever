@@ -793,7 +793,7 @@ def selftest():
         fail('native reference missing: %s' % native)
     with tempfile.TemporaryDirectory(prefix='difftab61-selftest-') as tmp:
         adapted = os.path.join(tmp, 'k_basic.135.policy.sm61.cubin')
-        env = dict(os.environ, VF_DEVICE_SM='61')
+        env = dict(os.environ, VF_DEVICE_SM='61', VF_TRANSLATE='sass')
         run_ = subprocess.run([dist, 'adapt', corpus, adapted], capture_output=True, text=True, env=env)
         if run_.returncode or not os.path.exists(adapted):
             fail('vf-translate adapt failed: %s%s' % (run_.stdout, run_.stderr))

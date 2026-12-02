@@ -108,9 +108,14 @@ def default_vf_lift():
 
 
 def default_vf_translate():
-    return os.environ.get('VF_TRANSLATE') or os.path.join(
-        REPO_ROOT, 'dist', 'bin', 'vf-translate'
-    )
+    env_bin = os.environ.get('VF_TRANSLATE_BIN')
+    if env_bin:
+        return env_bin
+    # Legacy env fallback: ignore layer-mode values like "sass"/"0"/"first"/"force".
+    env_val = os.environ.get('VF_TRANSLATE', '')
+    if env_val and (os.path.sep in env_val or os.path.isfile(env_val)):
+        return env_val
+    return os.path.join(REPO_ROOT, 'dist', 'bin', 'vf-translate')
 
 
 def require_exe(path, label):
@@ -377,7 +382,7 @@ def cmd_cubin(args):
         if args.difftab or args.show_translated:
             require_exe(vf_translate, 'vf-translate')
             trans_cubin = os.path.join(out_dir, f'{base}.translated.sm61.cubin')
-            env = dict(os.environ, VF_DEVICE_SM='61')
+            env = dict(os.environ, VF_DEVICE_SM='61', VF_TRANSLATE='sass')
             res = subprocess.run(
                 [vf_translate, 'adapt', args.cubin, trans_cubin],
                 capture_output=True,
