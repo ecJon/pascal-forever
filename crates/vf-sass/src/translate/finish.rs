@@ -464,7 +464,13 @@ fn control_u61(d: &Decoded) -> Option<u32> {
         "MEMBAR" => 21,
         "S2R" => 17,
         "SHFL" => 31,
-        "LDG" | "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" => 17,
+        // LDG: 18 (stall 2, no-yield), not 17. On GP104, `LDG` with `u = 17` (1-cycle
+        // no-yield) faults with CUDA_ERROR_ILLEGAL_ADDRESS (700) on repeated launches of
+        // PyTorch's vectorized `expm1` tail path (all 8 tested sizes with `N % 1024 >= 256`);
+        // raising `LDG` to `u = 18` (matching `ptxas -arch=sm_61`'s `u >= 18` floor across
+        // the 17 PyTorch oracle cubins) passes 400/400 launches across all 8 sizes.
+        "LDG" => 18,
+        "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" => 17,
         // MUFU: 29, the code the native EX2 pairing and the RCP anchor carry in the
         // layout the emitter produces (`t_expf` of the twin ladder: MUFU.EX2 u=29 with
         // its FMUL consumer in the next slot; `mufu61` MUFU.RCP u=29). With the floor's
@@ -2363,5 +2369,24 @@ mod emit61_tests {
             1 << 5,
             "BRA after outstanding LDG.E.128 must wait board 5"
         );
+    }
+
+    /// `LDG` must carry `u = 18` (stall 2, no-yield), not `17` (1-cycle no-yield).
+    /// On GP104, `LDG` with `u = 17` faults (700) on repeated launches of PyTorch's
+    /// vectorized `expm1` tail path; `u = 18` matches `ptxas -arch=sm_61`'s `u >= 18`
+    /// floor and passes 400/400 launches across all 8 faulting sizes.
+    #[test]
+    fn ldg_carries_u_18_not_17() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "w", true);
+            item.d = Some(dec61.decode(word).expect("sm_61 word decodes"));
+            item
+        };
+        let ldg = 0xeed42000000e0c09u128; // @!P6 LDG.E R9, [R12]
+        let mov = 0x5c98078000170002u128; // MOV R2, R1 (unrelated)
+        let mut items = vec![one(ldg, &mut dec61), one(mov, &mut dec61)];
+        let prepared = prepare61(&mut items, &[], &mut dec61).expect("ldg+mov prepares");
+        assert_eq!(prepared[0].u, 18, "LDG must carry u=18 (not 17)");
     }
 }
