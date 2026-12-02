@@ -296,6 +296,65 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     }) {
                         fd.pool_need = fd.pool_need.max(1);
                     }
+                    // Float/integer select pool needs: fsel__RRR_RRR needs 1 temp per modified
+                    // source (up to 2), fsel__RCR_RCR needs 2 when Ra is modified or 1 when
+                    // loading the constant to a temp, fsel__RIR_RIR / sel__RuIR_RIR need 1,
+                    // and shf__RCR_RCR loads its shift amount into 1 temp.
+                    for d in &fd.src {
+                        match d.name {
+                            "fsel__RRR_RRR" => {
+                                let need =
+                                    (u32::from(((d.word >> 72) & 3) != 0)) + (u32::from(((d.word >> 62) & 3) != 0));
+                                fd.pool_need = fd.pool_need.max(need);
+                            }
+                            "fsel__RCR_RCR" => {
+                                let ra_mod = ((d.word >> 72) & 3) != 0;
+                                let need_mov = ((d.word >> 90) & 1) != 0 || ((d.word >> 62) & 3) != 0;
+                                if ra_mod {
+                                    fd.pool_need = fd.pool_need.max(2);
+                                } else if need_mov {
+                                    fd.pool_need = fd.pool_need.max(1);
+                                }
+                            }
+                            "fsel__RIR_RIR" | "sel__RuIR_RIR" | "shf__RCR_RCR" | "lop3_lut__RuIR_RIR" => {
+                                fd.pool_need = fd.pool_need.max(1);
+                            }
+                            "p2r__RsIR_RIR" => {
+                                if d.op_or(crate::generated::fields::OP_SB, 0) > 0x7_ffff {
+                                    fd.pool_need = fd.pool_need.max(1);
+                                }
+                            }
+                            "imad_hi__RCR_RCR" | "imad_hi__RsIR_RIR" => {
+                                let need = if d.op_or(crate::generated::fields::OP_RC, 255) != 255 {
+                                    super::pascal::WIDE_CHAIN_POOL
+                                } else {
+                                    4
+                                };
+                                fd.pool_need = fd.pool_need.max(need);
+                            }
+                            "imad_hi__RRR_RRR" | "imad_hi__RUR_RUR" => {
+                                let need = if d.op_or(crate::generated::fields::OP_RC, 255) != 255 {
+                                    super::pascal::WIDE_CHAIN_TEMPS
+                                } else {
+                                    3
+                                };
+                                fd.pool_need = fd.pool_need.max(need);
+                            }
+                            "ldg_zd_uniform__Ra32"
+                            | "ldg_zd_uniform__Ra64"
+                            | "ld_zd_uniform__Ra32"
+                            | "ld_zd_uniform__Ra64" => {
+                                fd.pool_need = fd.pool_need.max(2);
+                            }
+                            "lea_lo_imm__RuIR_RIR" => {
+                                let imm = d.op_or(crate::generated::fields::OP_SB, 0) as i32;
+                                if !(-0x8_0000..=0x7_ffff).contains(&imm) {
+                                    fd.pool_need = fd.pool_need.max(1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 functions.insert(si, fd);
                 report.push((name, None));
