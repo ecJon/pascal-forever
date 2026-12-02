@@ -404,18 +404,17 @@ fn the_const_bank_wide_multiply_add_computes_both_words() {
     assert_eq!(rows.len(), 4, "the shift pair plus the const-bank fold");
     let word =
         |r: &(String, u64, u64, String)| u64::from_le_bytes(data[r.1 as usize..r.1 as usize + 8].try_into().unwrap());
-    let shl = word(rows[0]);
-    let shr = word(rows[1]);
+    let shr = word(rows[0]);
+    let shl = word(rows[1]);
     let cc = word(rows[rows.len() - 2]);
     let x = word(rows[rows.len() - 1]);
     let mut d61 = Decoder::new(61);
-    assert_eq!(d61.decode(shl as u128).unwrap().name, "Imm_SHL");
     assert_eq!(d61.decode(shr as u128).unwrap().name, "Imm_SHR");
+    assert_eq!(d61.decode(shl as u128).unwrap().name, "Imm_SHL");
     // the widx4s anchor pair with histo's own registers (dest R2, index R2, guard PT):
-    // `SHL R2, R0, 0x2` = 0x3848000000270002, `SHR R3, R0, 0x1e` = 0x3829000001e70003 -
-    // the high word shifts by 30, where the old chain's sign word shifted by 31
-    assert_eq!(shl, 0x3848000000270202, "the low word SHL i, 2");
-    assert_eq!(shr, 0x3829000001e70203, "the high word SHR i, 30, arithmetic");
+    // SHR runs before SHL because lo_dest == Ra == R2, so R2 is intact when SHR reads it.
+    assert_eq!(shr, 0x3829000001e70203, "the high word SHR i, 30, arithmetic (first)");
+    assert_eq!(shl, 0x3848000000270202, "the low word SHL i, 2 (second)");
     assert_eq!(d61.decode(cc as u128).unwrap().name, "Const_IADD");
     assert_eq!(d61.decode(x as u128).unwrap().name, "Const_IADD");
     assert_eq!((cc >> 47) & 1, 1, "the low fold writes the carry");

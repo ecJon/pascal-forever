@@ -482,6 +482,9 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
     // 256-FFMA accumulate chain over the gathered bases (the math-confirmed warp form,
     // 64 slots x 4 k) - the SM61 FFMA template assembly replaces the Volta HMMA.884 the
     // stock step below assembles. The accumulators borrow the pool.
+    if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
+        return Err(Refused(format!("HMMA.1688 under a predicate at 0x{:x}", 16 * i)));
+    }
     if ctx.target_sm == 61 {
         let a_g = ctx.take(4, Some("pascal gathered A"))?;
         let b_g = ctx.take(4, Some("pascal gathered B"))?;
@@ -558,9 +561,6 @@ pub(super) fn translate_matrix_product(ctx: &mut Ctx, i: usize, d: &Decoded, wai
     use assemble::OpVal::Int;
     let w = d.word;
     let asm = assemble::assemble;
-    if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
-        return Err(Refused(format!("HMMA.1688 under a predicate at 0x{:x}", 16 * i)));
-    }
     if d.op_or(OP_RA_AT_NEGATE, 0) != 0
         || d.op_or(OP_RB_AT_NEGATE, 0) != 0
         || d.op_or(OP_SATFINITE, 0) != 0
