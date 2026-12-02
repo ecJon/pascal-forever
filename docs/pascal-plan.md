@@ -561,3 +561,16 @@ sglang-diffusion 的 Qwen-Image-2.1（GGUF DiT Q4_K_M + int8-convrot 编码器 +
 **已知限制**:philox randn 产出全零（噪声采样正确性待修——图像内容依赖噪声分布）;|x| ≥ 105615 的 cos/sin 慢路径停在 bank-4 reported trap（VF 既有限制）;性能未优化（12-14s/步 vs A100 的 <1s）。
 
 **输出**: docs/qwen_image_2.1_1070_output.png（512×512 RGBA）
+
+### 2026-12-03:`VF_CAPTURE_SM61` 捕获开关合入 `lift`——真机实证与 `vf-sass` 拒绝排行
+
+合入开发期可选开关 `VF_CAPTURE_SM61=DIR`（`crates/vf-proxy/src/capture.rs` 及 `hooks.rs`/`images.rs`/`lazy.rs`/`lib.rs`）与离线分析脚本 `tests/scripts/analyze_sm61_capture.py`。变量未设或为空时零开销、零磁盘写入且不改变任何运行行为;设为目录路径后,对每一次 lift 产物（急加载模块与懒加载单 kernel 子模块,冷/热缓存均覆盖）调用驱动链接器（`cuLinkCreate_v2`/`cuLinkAddData_v2`/`cuLinkComplete`）编译出真实的 `sm_61` cubin ELF,去重原子落盘至 `DIR/{orig,lifted,sm61}` 并追加事件记录至 `DIR/events.jsonl`（纯观测,链接失败仅记日志而不影响程序运行）。
+
+**GTX 1070（驱动 580.196.11）实测**:
+- **捕获关闭（未设与空串）**:`k_basic.135.sm75.cubin` 7/7 与原生 sm_61 逐位一致且零文件写入;原有优化零回归——`pascal_bf16_gemm.sh` PASS（fp32 路径服务 20/3 次与基线一致）、`pascal_g1.sh` 33/33 IDENTICAL、默认 `vf` 跑 Qwen-Image-2.1 4 步热缓存均值 3.41 s/step（基线 3.59 s/step）且输出 PNG 与基线逐字节一致。
+- **捕获开启（`VF_CAPTURE_SM61=DIR`）**:
+  - `k_basic` 急加载:7/7 逐位一致;产出 1 份原始 cubin、1 份 lifted PTX、1 份合法 `sm_61` cubin（`e_flags=0x3d053d`, `EF_CUDA_SM61`）,`nvdisasm` 1/1 通过（740 条指令）,14 条事件（编译 55.37 ms）。
+  - PyTorch 2.14.1+cu130 懒加载（16 算子对照 CPU）:16/16 数值通过;产出 13 份原始模块（提取 13 份 cubin）、17 份 lifted PTX、17/17 合法 `sm_61` cubin（`nvdisasm` 17/17 通过,总编译 2413.86 ms,中位 46.37 ms）。
+  - Qwen-Image-2.1 4 步端到端（`sglang-diffusion`,默认 `vf`）:完整生成 512×512 PNG 且与无捕获基线逐字节一致（433,113 B,峰值显存 6556 MB）;产出 57 份原始模块（提取 41 份 cubin）、116 份 lifted PTX、116/116 合法 `sm_61` cubin（`nvdisasm` 116/116 全量通过;136 条事件:96 `lazy_kernel`、20 `eager`、20 `kernel_lookup`,106 个唯一热点 kernel;总编译 14509.94 ms,中位 50.13 ms,最大 1870.81 ms）。
+
+**用途**:为 `vf-sass` 字级直译路线提供真机验证的 `(原始 sm_75/sm_80 cubin, 驱动编译 sm_61 cubin)` 锚点语料,并用真实工作负载的热点拒绝排行驱动后续直译规则优先级。`analyze_sm61_capture.py --vf-translate` 对上述 Qwen-Image 4 步捕获的统计显示:56 份可解析 cubin 的 7,548 个函数中 `vf-sass` 放行 43、拒绝 7,505;106 个捕获热点 kernel 中放行 2、拒绝 96、未匹配 8,热点拒绝前四项为 `cs2r_`（21）、`shf__RCR_RCR`（21）、`prmt__RuIR_RIR`（17）与三输入 `LOP3`（9）。
