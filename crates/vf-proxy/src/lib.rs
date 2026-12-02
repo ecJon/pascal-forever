@@ -62,6 +62,9 @@
 //!   (`vf_adapt::Policy::make_safe`), said once at level 1;
 //! - `VF_SUMMARY=FILE`: the report at exit also written to `FILE.PID`, and rewritten while the
 //!   process runs, with the lines that other libraries give (`summary`: `vf_summary_add`).
+//! - `VF_CAPTURE_SM61=DIR`: dev-time capture of lifted machine code (`capture`): compiles lifted
+//!   PTX through NVIDIA's real `cuLink*` API into `sm_61` cubin ELFs and writes `(orig, lifted,
+//!   sm61, events.jsonl)` into `DIR`; off when unset or empty.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -74,6 +77,7 @@ mod generated {
 }
 mod cache;
 mod callers;
+mod capture;
 mod contexts;
 mod fault;
 pub mod fit;

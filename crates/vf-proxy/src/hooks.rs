@@ -11,7 +11,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use crate::guard;
 use crate::images::{CUDA_ERROR_INVALID_PTX, Replacement};
 use crate::{
-    COUNTS, REALS, callers, config, contexts, fault, fit, idx, images, kernels, lazy, log, own_entry, profile, told,
+    COUNTS, REALS, callers, capture, config, contexts, fault, fit, idx, images, kernels, lazy, log, own_entry, profile,
+    told,
 };
 
 type CUresult = c_int;
@@ -439,8 +440,12 @@ unsafe fn load_adapted(
 ) -> Result<(), CUresult> {
     let result = call(replacement.as_ptr());
     if result == CUDA_SUCCESS {
-        if !handle.is_null() {
-            images::keep(unsafe { *handle } as usize, replacement);
+        let mod_handle = (!handle.is_null()).then(|| unsafe { *handle } as usize);
+        if let Some(ref source) = replacement.lifted_capture {
+            capture::on_eager_loaded(mod_handle, source, who, replacement.data_bytes());
+        }
+        if let Some(mod_handle) = mod_handle {
+            images::keep(mod_handle, replacement);
         }
         return Ok(());
     }
@@ -453,7 +458,11 @@ unsafe fn load_adapted(
     for _ in 0..images::REFUSAL_ROUNDS {
         let (again, messages) = logged(replacement.data_ptr());
         if again == CUDA_SUCCESS {
-            images::keep(unsafe { *handle } as usize, replacement);
+            let mod_handle = unsafe { *handle } as usize;
+            if let Some(ref source) = replacement.lifted_capture {
+                capture::on_eager_loaded(Some(mod_handle), source, who, replacement.data_bytes());
+            }
+            images::keep(mod_handle, replacement);
             return Ok(());
         }
         if again != CUDA_ERROR_INVALID_PTX {
@@ -844,6 +853,9 @@ pub unsafe extern "C" fn cuModuleGetFunction(
         let func_handle = unsafe { *function } as usize;
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         fit::register_kernel(func_handle, module as usize, &name_str, false);
+        if capture::enabled() {
+            capture::on_kernel_lookup(module as usize, "cuModuleGetFunction", &name_str);
+        }
     }
     result
 }
@@ -866,6 +878,7 @@ unsafe fn module_unload(module: *mut c_void) -> (CUresult, Option<told::Taken>) 
     // What is kept for the module is forgotten before the driver unloads it: from then on, the
     // driver may give its handle to a load in another thread, whose records are not to be dropped.
     fit::unload(module as usize);
+    capture::on_unload(module as usize);
     let released = images::release(module as usize);
     let taken = told::take(module as usize);
     let result = unsafe { real(module) };
@@ -1217,6 +1230,7 @@ unsafe extern "C" fn library_load_data(
                 library_values,
                 library_count,
                 cache_key,
+                replacement.lifted_capture.clone(),
             )
         } {
             // Associate the adaptation metadata with the stand-in handle.
@@ -1288,6 +1302,9 @@ unsafe fn load_library(
         return Err(1);
     }
     unsafe { *library = handle as *mut c_void };
+    if let Some(ref source) = replacement.lifted_capture {
+        capture::on_eager_loaded(Some(handle), source, "cuLibraryLoadData", &image);
+    }
     images::keep(handle, replacement.loaded_as(image, refused));
     Ok(())
 }
@@ -1395,6 +1412,7 @@ unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>
     // (Forgotten before the driver's unload: see `cuModuleUnload`.)
     if lazy::is_lazy(library as usize) {
         fit::unload(library as usize);
+        capture::on_unload(library as usize);
         let _kept = images::release(library as usize);
         if let Some(result) = lazy::unload(library as usize) {
             return (result, None);
@@ -1402,6 +1420,7 @@ unsafe fn library_unload(library: *mut c_void) -> (CUresult, Option<told::Taken>
     }
     let real = real!(cuLibraryUnload: unsafe extern "C" fn(*mut c_void) -> CUresult);
     fit::unload(library as usize);
+    capture::on_unload(library as usize);
     let released = images::release(library as usize);
     let taken = told::take(library as usize);
     let result = unsafe { real(library) };
@@ -1436,6 +1455,9 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
         let kernel_handle = unsafe { *kernel } as usize;
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         fit::register_kernel(kernel_handle, handle, &name_str, true);
+        if capture::enabled() {
+            capture::on_kernel_lookup(handle, "cuLibraryGetKernel", &name_str);
+        }
     }
     result
 }
@@ -2006,6 +2028,9 @@ unsafe fn link_add_replacement(
     };
     let result = add_data(kind, replacement.as_ptr() as *mut c_void, replacement.len());
     if result == CUDA_SUCCESS {
+        if let Some(ref source) = replacement.lifted_capture {
+            capture::on_eager_loaded(None, source, who, replacement.data_bytes());
+        }
         images::link_input(state as usize, &replacement);
         return result;
     }
