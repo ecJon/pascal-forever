@@ -3575,8 +3575,8 @@ mod bmov_tests {
 /// predicated BSSY refuses (the Maxwell SSY carries no guard). The target goes out as
 /// `item.target`: the finish pass rewrites the SSY's sImm (found through the SM61 tables'
 /// RSImm type) with the new offset.
-pub fn lower_bssy(pg: u32, sa: u32) -> Result<(u64, u64), Refused> {
-    if pg != 7 {
+pub fn lower_bssy(pg: u32, pg_not: u32, sa: u32) -> Result<(u64, u64), Refused> {
+    if pg != 7 || pg_not != 0 {
         return Err(Refused("the predicated BSSY: the Maxwell SSY carries no guard".into()));
     }
     Ok((0xe290000000000000u64, u64::from(sa) * 4))
@@ -3589,10 +3589,11 @@ mod bssy_tests {
     #[test]
     fn the_bssy_lowering_carries_the_target() {
         // BSSY B0, (.L_x_9): Sa = 36 words = 144 bytes (the warp_sum word's target)
-        let (w, target) = lower_bssy(7, 36).unwrap();
+        let (w, target) = lower_bssy(7, 0, 36).unwrap();
         assert_eq!(w, 0xe290000000000000);
         assert_eq!(target, 144);
-        assert!(lower_bssy(2, 36).is_err());
+        assert!(lower_bssy(2, 0, 36).is_err());
+        assert!(lower_bssy(7, 1, 36).is_err());
     }
 }
 

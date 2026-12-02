@@ -4499,3 +4499,679 @@ fn negated_guard_preserved_on_mov_const_fadd_imm_and_frnd() {
         .expect_err("an inverted uniform guard on UMOV must refuse");
     assert!(format!("{err:?}").contains("inverts its uniform guard"), "{err:?}");
 }
+
+/// Helper for the guard-inversion audit: decode every emitted 64-bit sm_61 word with
+/// `Decoder::new(61)` and assert that every word carrying a decoded `Pg` / `Pg@not`
+/// operand has `Pg == want_pg` and `Pg@not == want_pg_not`.
+fn assert_decoded_guard61(words: &[u64], want_pg: u32, want_pg_not: u32, label: &str) {
+    use vf_tables::pascal::SM61_OP_NAMES;
+    assert!(!words.is_empty(), "{label}: no emitted words");
+    let mut dec61 = Decoder::new(61);
+    for (idx, &w) in words.iter().enumerate() {
+        let d = dec61
+            .decode(u128::from(w))
+            .unwrap_or_else(|| panic!("{label}: word[{idx}] 0x{w:016x} did not decode as sm_61"));
+        let pg = d
+            .ops
+            .iter()
+            .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "Pg")
+            .map(|&(_, v)| v);
+        let pg_not = d
+            .ops
+            .iter()
+            .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "Pg@not")
+            .map(|&(_, v)| v);
+        if let Some(got_pg) = pg {
+            assert_eq!(
+                got_pg, want_pg,
+                "{label}: word[{idx}] ({}) 0x{w:016x} decoded Pg={got_pg}, want {want_pg}",
+                d.name
+            );
+        }
+        if let Some(got_not) = pg_not {
+            assert_eq!(
+                got_not, want_pg_not,
+                "{label}: word[{idx}] ({}) 0x{w:016x} decoded Pg@not={got_not}, want {want_pg_not}",
+                d.name
+            );
+        }
+    }
+}
+
+/// Find the first sm_75 instruction word of class `class_name` across a list of cubins.
+fn find_sm75_class(cubins: &[&[u8]], class_name: &str) -> u128 {
+    let mut dec = Decoder::new(75);
+    for &cubin in cubins {
+        let elf = Elf::parse(cubin).unwrap();
+        for s in &elf.sections {
+            if s.name.starts_with(".text.") && s.stype == 1 {
+                for &chunk in s.data.as_chunks::<16>().0 {
+                    let w = u128::from_le_bytes(chunk);
+                    if let Some(d) = dec.decode(w)
+                        && d.name == class_name
+                    {
+                        return w;
+                    }
+                }
+            }
+        }
+    }
+    panic!("class {class_name} not found in test cubins");
+}
+
+/// Guard-inversion audit part 1: mechanically drive ALL 208 pre-computed sm_61 rules in
+/// `SM61_RULES` with `Pg = 2, Pg@not = 1` (bit 15 set) and `Pg = 2, Pg@not = 0` (bit 15 clear),
+/// verifying that every rule transfers bit 15 -> bit 19 (and decoded `Pg@not` == 1 whenever the
+/// synthesized input forms a legal sm_61 word).
+#[test]
+fn guard_inversion_audit_every_sm61_rule() {
+    use vf_tables::classes::SM75_CLASSES;
+    use vf_tables::pascal::{SM61_OP_NAMES, SM61_RULE_ALLOWED, SM61_RULE_ALLOWED_VALUES, SM61_RULES};
+    let mut dec61 = Decoder::new(61);
+    let mut checked = 0usize;
+    let mut decoded_count = 0usize;
+    for (rule_idx, r) in SM61_RULES.iter().enumerate() {
+        let base_word: u128 = SM75_CLASSES
+            .iter()
+            .find(|c| c.0 == r.0)
+            .map(|c| (u128::from(c.4) << 64) | u128::from(c.3))
+            .unwrap_or(0);
+        let mut word = base_word;
+        let allowed = &SM61_RULE_ALLOWED[r.6 as usize..(r.6 + r.7) as usize];
+        for &(fid, values_offset) in allowed {
+            let v = SM61_RULE_ALLOWED_VALUES[values_offset as usize];
+            if v != 0xFFFF_FFFF {
+                word = crate::field::put61(fid, word, u64::from(v));
+            }
+        }
+        let pos_word = (word & !(0xfu128 << 12)) | (2u128 << 12);
+        let neg_word = pos_word | (1u128 << 15);
+        let out_pos = match crate::rule::apply_61(rule_idx, pos_word, &|u| Some(16 + u), &|q| Some((q + 1) % 7)) {
+            crate::rule::Applied::Word(w) => w as u64,
+            other => panic!("SM61_RULES[{rule_idx}] {} -> {} pos failed: {other:?}", r.0, r.1),
+        };
+        let out_neg = match crate::rule::apply_61(rule_idx, neg_word, &|u| Some(16 + u), &|q| Some((q + 1) % 7)) {
+            crate::rule::Applied::Word(w) => w as u64,
+            other => panic!("SM61_RULES[{rule_idx}] {} -> {} neg failed: {other:?}", r.0, r.1),
+        };
+        assert_eq!(
+            out_pos ^ out_neg,
+            1u64 << 19,
+            "SM61_RULES[{rule_idx}] {} -> {}: flipping bit 15 must flip bit 19 alone (pos=0x{out_pos:016x}, neg=0x{out_neg:016x})",
+            r.0,
+            r.1
+        );
+        assert_eq!(
+            (out_neg >> 19) & 1,
+            1,
+            "SM61_RULES[{rule_idx}] {} -> {}: bit 19 must be 1",
+            r.0,
+            r.1
+        );
+        if let Some(d) = dec61.decode(u128::from(out_neg)) {
+            let pg_not = d
+                .ops
+                .iter()
+                .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "Pg@not")
+                .map(|&(_, v)| v);
+            assert_eq!(
+                pg_not,
+                Some(1),
+                "SM61_RULES[{rule_idx}] {} -> {}: decoded Pg@not={pg_not:?} (word 0x{out_neg:016x})",
+                r.0,
+                r.1
+            );
+            decoded_count += 1;
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, SM61_RULES.len(), "every SM61 rule must be audited");
+    assert!(
+        decoded_count > 180,
+        "expected most rules to decode cleanly, got {decoded_count}"
+    );
+}
+
+/// Same as `translate_sm75_seq_61`, with explicit `(UPn -> Pn)` uniform-predicate stand-ins
+/// populated across all instructions so `@[!]UPn` lowerings can be tested cleanly.
+fn translate_sm75_seq_61_with_upreds(
+    words: &[u128],
+    uniform_homes: &[(u32, u32)],
+    upreds: &[(u32, u32)],
+    pool: Option<(u32, u32)>,
+) -> Result<(Vec<u64>, Vec<u8>), super::Refused> {
+    use std::collections::HashMap;
+    let mut bytes = Vec::with_capacity(words.len() * 16);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec61 = Decoder::new(61);
+    let fd = super::parse::parse_function(&mut dec75, "synth_audit", &bytes, 32, vec![])?;
+    let mut predicates = super::context::stand_ins(&fd)?;
+    for &(up, p) in upreds {
+        for idx in 0..words.len() {
+            predicates.stand.insert((up, idx), p);
+        }
+    }
+    let place: HashMap<u32, u32> = uniform_homes.iter().copied().collect();
+    let hold_at: HashMap<u32, u32> = HashMap::new();
+    let res = super::function::translate_function(
+        61,
+        &mut dec61,
+        &fd,
+        &predicates,
+        &place,
+        pool,
+        None,
+        None,
+        None,
+        None,
+        None,
+        32,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &hold_at,
+        None,
+    )?;
+    let code = res.code;
+    let mut out = Vec::new();
+    for b in 0..code.len() / 32 {
+        let ctrl = u64::from_le_bytes(code[b * 32..b * 32 + 8].try_into().unwrap());
+        for k in 0..3 {
+            let w = u64::from_le_bytes(code[b * 32 + 8 * (k + 1)..b * 32 + 8 * (k + 2)].try_into().unwrap());
+            let u = (ctrl >> (21 * k)) & 31;
+            if w == 0x50b0_0000_0007_0f00 && u == 0 {
+                continue;
+            }
+            out.push(w);
+        }
+    }
+    Ok((out, code))
+}
+
+/// Guard-inversion audit part 2: fail-first tests for all findings uncovered by the
+/// mechanical audit across `instruction.rs`, `pascal.rs`, and `matrix.rs`.
+#[test]
+fn guard_inversion_audit_findings() {
+    use vf_tables::pascal::SM61_OP_NAMES;
+    const TENSOR_135: &[u8] = include_bytes!("../../../../tests/kernels/k_tensor.135.sm75.cubin");
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let set_guard = |w: u128, pg: u32, pg_not: u32| -> u128 {
+        (w & !(0xfu128 << 12)) | ((u128::from(pg) & 7) << 12) | ((u128::from(pg_not) & 1) << 15)
+    };
+    let mut failures: Vec<String> = Vec::new();
+    let mut check_guard = |words: &[u64], want_pg: u32, want_pg_not: u32, label: &str| {
+        let mut dec61 = Decoder::new(61);
+        for (idx, &w) in words.iter().enumerate() {
+            let Some(d) = dec61.decode(u128::from(w)) else {
+                failures.push(format!("{label}: word[{idx}] 0x{w:016x} did not decode"));
+                continue;
+            };
+            let pg = d
+                .ops
+                .iter()
+                .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "Pg")
+                .map(|&(_, v)| v);
+            let pg_not = d
+                .ops
+                .iter()
+                .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "Pg@not")
+                .map(|&(_, v)| v);
+            if pg != Some(want_pg) || pg_not != Some(want_pg_not) {
+                failures.push(format!(
+                    "{label}: word[{idx}] ({}) 0x{w:016x} got Pg={pg:?} Pg@not={pg_not:?}, want ({want_pg}, {want_pg_not})",
+                    d.name
+                ));
+            }
+        }
+    };
+
+    // Finding 1: `red_uniform__RaRZ` dropped Pg@not on both IADD3 address copies.
+    let red_u = find_sm75_class(&[CORPUS_135], "red_uniform__RaRZ");
+    let (out, _) = translate_sm75_seq_61(&[set_guard(red_u, 1, 1), exit_75], &[(4, 10), (5, 11)], Some((20, 2)))
+        .expect("red_uniform__RaRZ under @!P1 must lower");
+    check_guard(&out[..3], 1, 1, "Finding 1 (red_uniform__RaRZ @!P1)");
+
+    // Finding 2: `bar__SYNC_II_optionalCount_II` OR'd `guard` onto 0xef98_0000_0007_0000,
+    // turning MEMBAR.CTA's guard into @!PT (Pg=7, Pg@not=1) instead of @!P1.
+    let bar_sync = find_sm75_class(&[CORPUS_135], "bar__SYNC_II_optionalCount_II");
+    let (out, _) =
+        translate_sm75_seq_61(&[set_guard(bar_sync, 1, 1), exit_75], &[], None).expect("bar.sync under @!P1 lowers");
+    check_guard(&out[..2], 1, 1, "Finding 2 (bar__SYNC @!P1)");
+
+    // Finding 3: `uiadd3__URsIUR_RIR` (non-carry) dropped UPg@not AND failed to map UPg via ctx.p.
+    // Map UP0 -> P1 so both inversion and mapping are checked simultaneously.
+    let uiadd3_plain = find_sm75_class(&[CORPUS_129], "uiadd3__URsIUR_RIR");
+    let uiadd3_np = set_guard((uiadd3_plain & !(7u128 << 81)) | (7u128 << 81), 0, 1);
+    let (out, _) = translate_sm75_seq_61_with_upreds(
+        &[uiadd3_np, exit_75],
+        &[(0, 6), (1, 7), (4, 8), (5, 9), (6, 10), (7, 11)],
+        &[(0, 1)],
+        None,
+    )
+    .expect("uiadd3__URsIUR_RIR under @!UP0 must lower");
+    check_guard(&out[..1], 1, 1, "Finding 3 (uiadd3__URsIUR_RIR @!UP0 -> P1)");
+
+    // Finding 4a/4b: `uiadd3` carry producer + `uiadd3_x` carry consumer passed raw UPg instead of ctx.p.
+    let uiadd3_cc = find_sm75_class(&[CORPUS_129], "uiadd3__URsIUR_RIR");
+    let uiadd3_x = find_sm75_class(&[CORPUS_129], "uiadd3_x__URURUR_URURUR");
+    let uiadd3_cc_g = set_guard((uiadd3_cc & !(7u128 << 81)) | (1u128 << 81), 0, 1);
+    let uiadd3_x_g = set_guard((uiadd3_x & !(7u128 << 87)) | (1u128 << 87), 0, 1);
+    let (out_c, _) = translate_sm75_seq_61_with_upreds(
+        &[uiadd3_cc_g, uiadd3_x_g, exit_75],
+        &[(0, 6), (1, 7), (4, 8), (5, 9), (6, 10), (7, 11)],
+        &[(0, 1)],
+        None,
+    )
+    .expect("uiadd3/uiadd3_x carry pair under @!UP0 must lower");
+    check_guard(&out_c[..2], 1, 1, "Finding 4a/4b (uiadd3+uiadd3_x carry @!UP0 -> P1)");
+
+    // Finding 4c: `umov__UR` with positive `@UP0` (UP0 mapped to P1).
+    let umov_u: u128 = 0x000f_e200_0800_0000_0000_003f_0004_7c82;
+    let umov_p0 = set_guard(umov_u, 0, 0);
+    let (out_u, _) = translate_sm75_seq_61_with_upreds(
+        &[umov_p0, exit_75],
+        &[(0, 6), (1, 7), (4, 8), (5, 9), (6, 10), (7, 11)],
+        &[(0, 1)],
+        None,
+    )
+    .expect("umov__UR under @UP0 must lower");
+    check_guard(&out_u[..1], 1, 0, "Finding 4c (umov__UR @UP0 -> P1)");
+
+    // Finding 7: `bmov_clear__Rd` under `@!P1` preserves guard on its emitted NOP.
+    let bmov = find_sm75_class(&[CORPUS_135], "bmov_clear__Rd");
+    let (out_b, _) =
+        translate_sm75_seq_61(&[set_guard(bmov, 1, 1), exit_75], &[], None).expect("bmov_clear under @!P1 lowers");
+    check_guard(&out_b[..1], 1, 1, "Finding 7 (bmov_clear__Rd @!P1)");
+
+    // Finding 5: unreachable `@!PT BSSY` and unreachable `@!P1 BSYNC` must refuse.
+    let dead_bssy = set_guard(sm75_bssy(0, 1, 2), 7, 1);
+    if translate_sm75_seq_61(&[exit_75, dead_bssy, exit_75], &[], None).is_ok() {
+        failures.push("Finding 5a: unreachable @!PT BSSY unexpectedly succeeded".into());
+    }
+    let dead_bsync = set_guard(sm75_bsync(0), 1, 1);
+    if translate_sm75_seq_61(&[exit_75, dead_bsync, exit_75], &[], None).is_ok() {
+        failures.push("Finding 5b: unreachable @!P1 BSYNC unexpectedly succeeded".into());
+    }
+
+    // Finding 6: predicated `@!P1 HMMA` on target_sm == 61 must refuse with "under a predicate".
+    let hmma = find_sm75_class(&[TENSOR_135], "hmma_x8_");
+    match translate_sm75_seq_61(&[set_guard(hmma, 1, 1), exit_75], &[], Some((20, 64))) {
+        Err(e) if e.0.contains("under a predicate") => {}
+        other => failures.push(format!(
+            "Finding 6: predicated @!P1 HMMA on sm_61 expected 'under a predicate' refusal, got {other:?}"
+        )),
+    }
+
+    assert!(
+        failures.is_empty(),
+        "guard-inversion audit findings failed ({}):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+}
+
+/// Guard-inversion audit part 3: mechanically drive every remaining hand-written sm_61
+/// lowering path across `instruction.rs`, `pascal.rs`, and `finish.rs` with an inverted
+/// guard (`@!P1` or `@!UP0 -> P1`) and assert decoded `Pg` and `Pg@not == 1` on every
+/// emitted sm_61 word carrying a predicate field (or clean refusal where the Maxwell word
+/// cannot carry an inverted guard).
+#[test]
+fn guard_inversion_audit_every_hand_lowering() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let nop_75: u128 = 0x0000_0000_0000_7918u128 | (0x000f_c000_0000_0000u128 << 64);
+    let set_guard = |w: u128, pg: u32, pg_not: u32| -> u128 {
+        (w & !(0xfu128 << 12)) | ((u128::from(pg) & 7) << 12) | ((u128::from(pg_not) & 1) << 15)
+    };
+    let np1 = |w: u128| set_guard(w, 1, 1);
+
+    // 1. MUFU (plain RCP) & MUFU.EX2 (RRO.EX2 + MUFU.EX2)
+    let mufu_rcp = find_sm75_class(&[CORPUS_135], "mufu__RRR_RR");
+    let mufu_rcp = (mufu_rcp & !(0xfu128 << 74)) | (4u128 << 74); // mufuop=4 (RCP)
+    let (out, _) = translate_sm75_seq_61(&[np1(mufu_rcp), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "MUFU.RCP @!P1");
+    let mufu_ex2 = (mufu_rcp & !(0xfu128 << 74)) | (2u128 << 74); // mufuop=2 (EX2)
+    let (out, _) = translate_sm75_seq_61(&[np1(mufu_ex2), exit_75], &[], None).unwrap();
+    assert_eq!(out.len(), 3, "RRO.EX2 + MUFU.EX2 + EXIT");
+    assert_decoded_guard61(&out[..2], 1, 1, "MUFU.EX2 (RRO+MUFU) @!P1");
+
+    // 2. imad_wide__RRC_RRC (both shift-pair branch via MOV R5, 4 and XMAD chain branch)
+    let mov_r5_4 = records(CORPUS_135, "saxpy")[0x60 / 16];
+    let wide_rrc = records(CORPUS_135, "saxpy")[0x70 / 16];
+    let (out, _) = translate_sm75_seq_61(&[mov_r5_4, np1(wide_rrc), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[1..out.len() - 1], 1, 1, "imad_wide__RRC_RRC shift-pair @!P1");
+    let (out, _) = translate_sm75_seq_61(&[np1(wide_rrc), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad_wide__RRC_RRC XMAD-chain @!P1");
+
+    // 3. Carry producers & consumers (IADD3 RCR/RRR/imm, LEA lo RCR/RRR/imm small+big, LEA hi RRR/RCR,
+    //    IMAD.X RRC/RRsI/RRR, IADD3.X RRR/RUR/RCR/imm, LEA.HI.X RCR/RRR/SX32)
+    let prod_rrc_iadd = find_sm75_class(&[CORPUS_135], "iadd3_noimm__RCR_RCR") & !(7u128 << 81); // Pu=P0
+    let cons_imad_rrc = find_sm75_class(&[CORPUS_135], "imad_x__RRC_RRC") & !(7u128 << 87); // Pp=P0
+    let (out, _) = translate_sm75_seq_61(&[np1(prod_rrc_iadd), np1(cons_imad_rrc), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "carry iadd3_noimm__RCR_RCR + imad_x__RRC_RRC @!P1");
+
+    let prod_rrr: u128 = 0x8000_000d_0009_7210u128 | (0x000f_ca00_07f1_e0ffu128 << 64);
+    let cons_imad_imm: u128 = 0xffff_ffff_ff06_7424u128 | (0x000f_e200_000e_06ffu128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(prod_rrr), np1(cons_imad_imm), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "carry iadd3_noimm__RRR_RRR + imad_x__RRsI_RRI @!P1");
+
+    let neg_prod: u128 = 0x0000_0004_0d09_7810u128 | (0x040f_e400_07f1_e1ffu128 << 64);
+    let cons_imm: u128 = 0xffff_ffff_ff08_7810u128 | (0x000f_e400_007f_e4ffu128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(neg_prod), np1(cons_imm), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "carry iadd3_imm__RsIR_RIR + iadd3_x_imm__RIR_RIR @!P1");
+
+    let lea_lo_cc: u128 = 0x0000_0004_0908_7211u128 | (0x000f_c800_0780_10ffu128 << 64);
+    let lea_hi_x: u128 = 0x0000_0005_0909_7211u128 | (0x000f_e200_000f_1406u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(lea_lo_cc), np1(lea_hi_x), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(
+        &out[..2],
+        1,
+        1,
+        "carry lea_lo_noimm__RRR_RRR + lea_hi_noimm_x__RRR_RRR @!P1",
+    );
+
+    let prod_p1: u128 = (prod_rrr & !(7u128 << 81)) | (1u128 << 81);
+    let ln_iadd3_x: u128 = 0x0000_5b00_1f0d_7a10u128 | (0x000f_e200_00ff_e4ffu128 << 64);
+    let (out, _) = translate_sm75_seq_61(
+        &[set_guard(prod_p1, 2, 1), set_guard(ln_iadd3_x, 2, 1), exit_75],
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_decoded_guard61(&out[..2], 2, 1, "carry iadd3_x_noimm__RCR_RCR @!P2");
+
+    let lea_lo_rcr = find_sm75_class(&[CORPUS_135], "lea_lo_noimm__RCR_RCR") & !(7u128 << 81);
+    let lea_hi_x_rcr = find_sm75_class(&[CORPUS_135], "lea_hi_noimm_x__RCR_RCR") & !(7u128 << 87);
+    let (out, _) = translate_sm75_seq_61(&[np1(lea_lo_rcr), np1(lea_hi_x_rcr), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(
+        &out[..2],
+        1,
+        1,
+        "carry lea_lo_noimm__RCR_RCR + lea_hi_noimm_x__RCR_RCR @!P1",
+    );
+
+    // `lower_lea_lo_imm` carry-producing form (`write_cc = 1`) directly:
+    let lea_lo_imm_cc_w = super::pascal::lower_lea_lo_imm(9, 11, 1, 1, 3, 2, 0, 1);
+    assert_decoded_guard61(&[lea_lo_imm_cc_w], 1, 1, "lower_lea_lo_imm write_cc=1 @!P1");
+
+    let lea_hi_rcr_cc = (0x0000_5800_0000_7a11u128 | (0x000f_e200_078f_10ffu128 << 64)) & !(7u128 << 81);
+    let (out, _) = translate_sm75_seq_61(&[np1(lea_hi_rcr_cc), np1(cons_imm), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "carry lea_hi_noimm__RCR_RCR @!P1");
+
+    let sx32_x = find_sm75_class(&[CORPUS_135], "lea_hi_noimm_sx32_x__RRR_RRR") & !(7u128 << 87);
+    let (out, _) = translate_sm75_seq_61(&[np1(prod_rrr), np1(sx32_x), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..3], 1, 1, "carry lea_hi_noimm_sx32_x__RRR_RRR @!P1");
+
+    let iadd3_x_rrr = find_sm75_class(&[CORPUS_135], "iadd3_x_noimm__RRR_RRR") & !(7u128 << 87);
+    let (out, _) = translate_sm75_seq_61(&[np1(prod_rrr), np1(iadd3_x_rrr), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "carry iadd3_x_noimm__RRR_RRR @!P1");
+
+    // 4. mov__RC, mov__RI
+    let mov_rc: u128 = 0x000f_e400_0000_0f00_0000_0a00_0001_7a02;
+    let mov_ri = records(CORPUS_135, "saxpy")[0x60 / 16];
+    let (out, _) = translate_sm75_seq_61(&[np1(mov_rc), np1(mov_ri), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "mov__RC + mov__RI @!P1");
+
+    // 5. imad__RRR_RRR (copy, neg-copy, XMAD rd!=ra, XMAD rd==ra), imad__RCR_RCR, imad__RRC_RRC,
+    //    imad__RRsI_RRI, imad__RsIR_RIR (small/wide, rd==ra/plain)
+    let imad_copy = find_sm75_class(&[CORPUS_135], "imad__RRR_RRR");
+    let (out, _) = translate_sm75_seq_61(&[np1(imad_copy), exit_75], &[], Some((20, 4))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad__RRR_RRR copy @!P1");
+    let imad_mul = records(IMAD_129, "imad_regs")[0xc0 / 16];
+    let (out, _) = translate_sm75_seq_61(&[np1(imad_mul), exit_75], &[(4, 10)], Some((20, 4))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad__RUR_RUR mul @!P1");
+    let mul_imad_rcr: u128 = 0x0000_5b00_0404_7a24u128 | (0x000f_c800_078e_0203u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(mul_imad_rcr), exit_75], &[], Some((20, 4))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad__RCR_RCR (rd==ra) @!P1");
+    let imad_rrsi = find_sm75_class(&[CORPUS_135], "imad__RRsI_RRI");
+    let (out, _) = translate_sm75_seq_61(&[np1(imad_rrsi), exit_75], &[], Some((20, 4))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad__RRsI_RRI @!P1");
+    let imad_rsir = find_sm75_class(&[CORPUS_135, CORPUS_129, IMAD_129], "imad__RsIR_RIR");
+    let (out, _) = translate_sm75_seq_61(&[np1(imad_rsir), exit_75], &[], Some((20, 4))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad__RsIR_RIR @!P1");
+
+    // 6. shf__RRR_RRR, shf__RCR_RCR, shf__RuIR_RIR, ushf__URuIUR_URIR
+    let shf_rrr = find_sm75_class(&[CORPUS_135], "shf__RRR_RRR");
+    let (out, _) = translate_sm75_seq_61(&[np1(shf_rrr), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "shf__RRR_RRR @!P1");
+    let shf_rcr: u128 = 0x0000_5d00_ff07_7a19u128 | (0x000f_c800_0001_1606u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(shf_rcr), exit_75], &[], Some((20, 1))).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "shf__RCR_RCR @!P1");
+    let shf_imm: u128 = 0x000fe20000011603_00000010ff048819;
+    let (out, _) = translate_sm75_seq_61(&[np1(shf_imm), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "shf__RuIR_RIR @!P1");
+    let ushf = find_sm75_class(&[CORPUS_135], "ushf__URuIUR_URIR");
+    let (out, _) = translate_sm75_seq_61_with_upreds(
+        &[set_guard(ushf, 0, 1), exit_75],
+        &[(0, 6), (4, 8), (5, 9), (6, 10)],
+        &[(0, 1)],
+        None,
+    )
+    .unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "ushf__URuIUR_URIR @!UP0 -> P1");
+
+    // 7. cs2r_ SRZ (32-bit and 64-bit) & prmt__RuIR_RIR
+    let cs2r_32: u128 = 0x0000_0000_0004_7805u128 | (0x000f_e200_0000_ff00u128 << 64);
+    let cs2r_64 = cs2r_32 | (1u128 << 80);
+    let (out, _) = translate_sm75_seq_61(&[np1(cs2r_32), np1(cs2r_64), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..3], 1, 1, "cs2r_ SRZ 32/64 @!P1");
+    let prmt_imm: u128 = 0x0000_5410_0204_7816u128 | (0x000f_e200_0000_0003u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(prmt_imm), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "prmt__RuIR_RIR @!P1");
+
+    // 8. lop3_lut__RuIR_RIR (pred small, pred wide, 2-in LOP32I, 3-in MOV32I+LOP3),
+    //    lop3_lut__RRR_RRR (0x33), p2r__RsIR_RIR (small & wide)
+    let lop3_pred_small = find_sm75_class(&[CORPUS_135], "lop3_lut__RuIR_RIR");
+    // Make it pred-write (Pu=P2) with Rd=RZ, imm=0x1f
+    let lop3_ps = (lop3_pred_small & !(7u128 << 81) & !(0xffu128 << 16) & !(0xffff_ffffu128 << 32))
+        | (2u128 << 81)
+        | (255u128 << 16)
+        | (0x1fu128 << 32);
+    let lop3_pw = (lop3_ps & !(0xffff_ffffu128 << 32)) | (0x8000_0000u128 << 32);
+    let (out, _) = translate_sm75_seq_61(&[np1(lop3_ps), exit_75], &[], Some((20, 2))).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "lop3 pred-write small @!P1");
+    let (out, _) = translate_sm75_seq_61(&[np1(lop3_pw), exit_75], &[], Some((20, 2))).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "lop3 pred-write wide @!P1");
+    let lop3_2in: u128 = 0x000fe200078ec0ff_0000000104048812;
+    let (out, _) = translate_sm75_seq_61(&[np1(lop3_2in), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "lop3 2-in LOP32I @!P1");
+    let lop3_3in: u128 = 0x8000_0000_0c0e_1812u128 | (0x000f_e200_078e_b813u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(lop3_3in), exit_75], &[], Some((20, 2))).unwrap();
+    assert_decoded_guard61(&out[..2], 1, 1, "lop3 3-in MOV32I+LOP3 @!P1");
+    let lop3_not = find_sm75_class(&[CORPUS_129], "lop3_lut__RRR_RRR");
+    let lop3_not = (lop3_not & !(0xffu128 << 72) & !(7u128 << 81) & !(7u128 << 87))
+        | (0x33u128 << 72)
+        | (7u128 << 81)
+        | (7u128 << 87);
+    let (out, _) = translate_sm75_seq_61(&[np1(lop3_not), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "lop3_lut__RRR_RRR 0x33 @!P1");
+    let p2r_s: u128 = 0x0000_0010_ff0d_7803u128 | (0x000f_e400_0000_0000u128 << 64);
+    let p2r_w: u128 = 0x0010_0010_ff0d_7803u128 | (0x000f_e400_0000_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(p2r_s), np1(p2r_w), exit_75], &[], Some((20, 2))).unwrap();
+    assert_decoded_guard61(&out[..3], 1, 1, "p2r__RsIR_RIR small+wide @!P1");
+
+    // 9. membar_, unscaled LDS.64, scaled STS.64, iadd3_imm (2-in & 3-in), imad_wide RsIR/RCR, imad_hi
+    let sum_membar: u128 = 0x0000_0000_0000_7992u128 | (0x000f_ea00_0000_2000u128 << 64);
+    let ln_lds64: u128 = 0x0000_0000_ff04_7984u128 | (0x000e_6400_0000_1a00u128 << 64);
+    let ln_sts_x8: u128 = 0x0000_0004_0900_9388u128 | (0x000f_e800_0000_8a00u128 << 64);
+    let (out, _) = translate_sm75_seq_61(
+        &[np1(sum_membar), np1(ln_lds64), np1(ln_sts_x8), exit_75],
+        &[],
+        Some((20, 2)),
+    )
+    .unwrap();
+    assert_decoded_guard61(&out[..4], 1, 1, "membar_ + unscaled LDS.64 + scaled STS.64 @!P1");
+
+    let iadd3_2in = find_sm75_class(&[CORPUS_135], "iadd3_imm__RsIR_RIR");
+    let iadd3_2in = (iadd3_2in & !(7u128 << 81)) | (7u128 << 81); // Pu=PT
+    let iadd3_3in = (iadd3_2in & !(0xffu128 << 64)) | (4u128 << 64); // Rc=R4
+    let (out, _) = translate_sm75_seq_61(&[np1(iadd3_2in), np1(iadd3_3in), exit_75], &[], Some((20, 2))).unwrap();
+    assert_decoded_guard61(&out[..3], 1, 1, "iadd3_imm 2-in + 3-in @!P1");
+
+    let wide_rsir = find_sm75_class(&[CORPUS_135], "imad_wide__RsIR_RIR");
+    let (out, _) = translate_sm75_seq_61(&[np1(wide_rsir), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad_wide__RsIR_RIR @!P1");
+
+    let ln_wide_rcr: u128 = 0x0000_5800_0402_7a25u128 | (0x002f_c600_078e_00ffu128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(ln_wide_rcr), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad_wide__RCR_RCR @!P1");
+
+    let mul_hi_rz: u128 = 0x0000_5c00_0306_7a27u128 | (0x000f_e200_078e_00ffu128 << 64);
+    let mul_hi_rc: u128 = 0x0000_5c00_0306_7a27u128 | (0x000f_e200_078e_0002u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(mul_hi_rz), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad_hi Rc=RZ @!P1");
+    let (out, _) = translate_sm75_seq_61(&[np1(mul_hi_rc), exit_75], &[], Some((16, 10))).unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "imad_hi Rc!=RZ @!P1");
+
+    // 10. isetp .EX, isetp__RsIR_RIR refusal, f2i, frnd, ldg/stg 128/U8, uniform ldg Ra32
+    let sum_isetp_ex: u128 = 0x0001_5300_ff00_7a0cu128 | (0x000f_e400_03f0_5300u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(sum_isetp_ex), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "isetp.EX @!P1");
+    let isetp_imm = find_sm75_class(&[CORPUS_135], "isetp__RsIR_RIR");
+    assert!(
+        translate_sm75_seq_61(&[np1(isetp_imm), exit_75], &[], Some((20, 2))).is_err(),
+        "isetp__RsIR_RIR must refuse inverted guard"
+    );
+
+    let ln_f2i: u128 = 0x0000_0005_0005_7305u128 | (0x000e_2400_0021_f000u128 << 64);
+    let frnd_r0: u128 = 0x000e_6400_0020_1000_0000_0000_0000_7307;
+    let ldg_128: u128 = 0x0000_0000_0804_7381u128 | (0x000e_a200_001e_6d00u128 << 64);
+    let ldg_u32: u128 = 0x0000_0004_0404_7981u128 | (0x000e_a800_081e_e900u128 << 64);
+    let (out, _) = translate_sm75_seq_61(
+        &[np1(ln_f2i), np1(frnd_r0), np1(ldg_128), np1(ldg_u32), exit_75],
+        &[(4, 10), (5, 11)],
+        Some((20, 2)),
+    )
+    .unwrap();
+    assert_decoded_guard61(&out[..6], 1, 1, "f2i + frnd + ldg128 + ldg_uniform__Ra32 @!P1");
+
+    // 11. fadd__RRI_RI (Imm_FADD & FADD32I), fmul__RIR_RI (Imm_FMUL, FMUL32I, abs),
+    //     fmul__RRR_RR (mod), ffma__RIR_RIR, ffma__RRI_RRI, ffma__RRR_RRR (mod)
+    let fadd_20: u128 = 0x000f_e400_0000_0000_bf80_0000_0d0d_9421; // -1.0 -> Imm_FADD
+    let fadd_32: u128 = 0x000f_e400_0000_0000_3f80_0001_0d0d_9421; // non-zero low 12 -> FADD32I
+    let fmul_imm = find_sm75_class(&[CORPUS_135], "fmul__RIR_RI");
+    let fmul_abs = fmul_imm | (1u128 << 73);
+    let fmul_rrr_ftz = find_sm75_class(&[CORPUS_135], "fmul__RRR_RR") | (1u128 << 80);
+    let ffma_rir = find_sm75_class(&[CORPUS_135], "ffma__RIR_RIR");
+    let ffma_rri = find_sm75_class(&[CORPUS_135], "ffma__RRI_RRI");
+    let ffma_rrr_abs = find_sm75_class(&[CORPUS_135], "ffma__RRR_RRR") | (1u128 << 73);
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            np1(fadd_20),
+            np1(fadd_32),
+            np1(fmul_imm),
+            np1(fmul_abs),
+            np1(fmul_rrr_ftz),
+            np1(ffma_rir),
+            np1(ffma_rri),
+            np1(ffma_rrr_abs),
+            exit_75,
+        ],
+        &[],
+        Some((18, 4)),
+    )
+    .unwrap();
+    assert_decoded_guard61(
+        &out[..out.len() - 1],
+        1,
+        1,
+        "fadd/fmul/ffma immediate & modified forms @!P1",
+    );
+
+    // 12. dfma__RsIR_RIR, dfma__RRsI_RRI, dmul__RsIR_RI, dsetp__RRsI_RI
+    let dfma_rrsi = find_sm75_class(&[CORPUS_135], "dfma__RRsI_RRI");
+    let dmul_imm = find_sm75_class(&[CORPUS_135], "dmul__RsIR_RI");
+    let dsetp_imm = find_sm75_class(&[CORPUS_135], "dsetp__RRsI_RI");
+    let (out, _) = translate_sm75_seq_61(
+        &[np1(dfma_rrsi), np1(dmul_imm), np1(dsetp_imm), exit_75],
+        &[],
+        Some((18, 4)),
+    )
+    .unwrap();
+    assert_decoded_guard61(&out[..out.len() - 1], 1, 1, "dfma/dmul/dsetp immediate forms @!P1");
+
+    // 13. fsel (RIR, RRR, RCR plain+mod), sel__RuIR_RIR, fsetp wide, lea_hi_const, lea_lo_imm, lea neg
+    let gelu_fsel: u128 = 0x0000_000c_130c_7208u128 | (0x000f_e400_0080_0200u128 << 64);
+    let imm_fsel: u128 = 0x3f80_0000_0e0e_7808u128 | (0x000f_e400_0080_0200u128 << 64);
+    let sel_imm = find_sm75_class(&[CORPUS_135], "sel__RuIR_RIR");
+    let fsetp_wide = find_sm75_class(&[CORPUS_135], "fsetp__RIR_RIR") | (1u128 << 32);
+    let ln_lea_hi: u128 = 0x0000_5800_0000_7a11u128 | (0x000f_e200_078f_10ffu128 << 64);
+    let sum_lea_imm: u128 = 0x0000_0003_0b09_7811u128 | (0x000f_e200_078e_10ffu128 << 64);
+    let big_lea_imm: u128 = 0x0012_3456_0b09_7811u128 | (0x000f_e200_078e_10ffu128 << 64);
+    let lea_neg = find_sm75_class(&[CORPUS_135], "lea_lo_noimm__RRR_RRR") | (1u128 << 63);
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            np1(gelu_fsel),
+            np1(imm_fsel),
+            np1(sel_imm),
+            np1(fsetp_wide),
+            np1(ln_lea_hi),
+            np1(sum_lea_imm),
+            np1(big_lea_imm),
+            np1(lea_neg),
+            exit_75,
+        ],
+        &[],
+        Some((18, 4)),
+    )
+    .unwrap();
+    assert_decoded_guard61(
+        &out[..out.len() - 1],
+        1,
+        1,
+        "fsel/sel/fsetp-wide/lea_hi_const/lea_lo_imm/lea-neg @!P1",
+    );
+
+    // 14. plop3_lut_2out_, bra_ (BRA.U and two-predicate), ret__REL, call_rel refusal,
+    //     BREAK -> BRK under @!P1, and finish.rs `guarded61` u=29 on @!P1 BRA/EXIT/RET.
+    let rsqrt_plop3: u128 = 0x0000_0000_0000_781cu128 | (0x000f_e400_03f6_f070u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[np1(rsqrt_plop3), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "plop3_lut_2out_ @!P1");
+
+    let bra_u: u128 = 0x0000_0011_0000_7947u128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, code) = translate_sm75_seq_61(&[np1(bra_u), nop_75, exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "bra_ BRA.U @!P1");
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    assert_eq!(ctrl0 & 31, 29, "finish.rs guarded61 must give u=29 to @!P1 BRA.U");
+
+    let bra_2p: u128 = 0x0000_0010_0000_0947u128 | (0x000f_ea00_0080_0000u128 << 64); // @P0 BRA P1 -> @!P1 BRA P2
+    let bra_2p = (set_guard(bra_2p, 1, 1) & !(7u128 << 87)) | (2u128 << 87);
+    let (out, _) = translate_sm75_seq_61(&[bra_2p, nop_75, exit_75], &[], None).unwrap();
+    assert_eq!(decode(out[0]).name, "ISET");
+    assert_decoded_guard61(&out[1..2], 1, 1, "bra_ two-predicate BRA word @!P1");
+
+    let ret_rel = find_sm75_class(&[CORPUS_135], "ret__REL");
+    let (out, code) = translate_sm75_seq_61(&[np1(ret_rel), exit_75], &[], None).unwrap();
+    assert_decoded_guard61(&out[..1], 1, 1, "ret__REL @!P1");
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    assert_eq!(ctrl0 & 31, 29, "finish.rs guarded61 must give u=29 to @!P1 RET");
+
+    let call_rel = find_sm75_class(&[CORPUS_135], "call_rel__RIR");
+    assert!(
+        translate_sm75_seq_61(&[np1(call_rel), exit_75], &[], None).is_err(),
+        "call_rel__RIR under @!P1 must refuse"
+    );
+
+    // BREAK under @!P1 inside a valid LIFO nested BSSY/BREAK/BSYNC structure
+    let brk_seq = [
+        sm75_bssy(0, 0, 7),
+        sm75_bssy(1, 1, 5),
+        sm75_break(1, 1, 1),
+        sm75_bra(1, 1, 3, 6),
+        sm75_bsync(1),
+        nop_75,
+        sm75_bsync(0),
+        exit_75,
+    ];
+    let (out, _) = translate_sm75_seq_61(&brk_seq, &[], None).unwrap();
+    let brk_word = out
+        .iter()
+        .copied()
+        .find(|&w| decode(w).name == "BRK" && ((w >> 16) & 7) != 7)
+        .expect("must emit predicated BRK");
+    assert_decoded_guard61(&[brk_word], 1, 1, "break_inst_ -> BRK @!P1");
+}

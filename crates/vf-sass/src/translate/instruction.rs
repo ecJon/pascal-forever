@@ -57,8 +57,15 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
     if ctx.target_sm == 61
         && d.name.contains("uniform")
         && let Some(pu) = d.op(crate::generated::fields::OP_PU)
-        && super::pascal::needs_wrap(pu)
+        && (super::pascal::needs_wrap(pu) || d.op_or_name("Pu@not", 0) != 0)
     {
+        if d.op_or_name("Pu@not", 0) != 0 {
+            return Err(Refused(format!(
+                "{} at 0x{:x} inverts its uniform gate Pu - wrap_predicated has no inverted form",
+                d.name,
+                16 * i
+            )));
+        }
         // the wrap path: the body is the uniform variant's own rule translation (the
         // rules-sm61.tsv row, applied without the Pu operand), wrapped by the
         // bra pair the prototype's contract carries.
@@ -362,10 +369,12 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     }
                     ctx.r(d.op_or(OP_URD, 63))?;
                     let r = ctx.r(d.op_or(OP_URA, 63))?;
+                    let upg = d.op_or(OP_UPG, 7);
+                    let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
                     let w = 0x1c00_0000_0000_0000u64
                         | r as u64
                         | (r as u64) << 8
-                        | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                        | (((pg as u64) & 7) << 16)
                         | (((d.op_or(OP_UPG_AT_NOT, 0) as u64) & 1) << 19)
                         | ((d.op_or(OP_SB, 0) as u64) << 20)
                         | (1 << 52);
@@ -684,10 +693,12 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     } else {
                         (ra, rb)
                     };
+                    let upg = d.op_or(OP_UPG, 7);
+                    let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
                     let w = 0x5c10_0000_0000_0000u64
                         | rd as u64
                         | (value as u64) << 8
-                        | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                        | (((pg as u64) & 7) << 16)
                         | (((d.op_or(OP_UPG_AT_NOT, 0) as u64) & 1) << 19)
                         | (other as u64) << 20
                         | (1 << 43);
@@ -1184,7 +1195,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         if let Some(action) = ctx.barriers61.actions.get(&i).copied() {
             match action {
                 super::pascal::BarrierAction61::Ssy => {
-                    let (w, target) = super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_SA, 0))?;
+                    let (w, target) =
+                        super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0), d.op_or(OP_SA, 0))?;
                     let mut item = Item::new(w as u128, i, "bssy->SSY", true);
                     item.target = Some(target);
                     return Ok(vec![item]);
@@ -1197,6 +1209,12 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     return Ok(vec![item]);
                 }
                 super::pascal::BarrierAction61::Sync => {
+                    if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
+                        return Err(Refused(format!(
+                            "predicated BSYNC at 0x{:x} is not lowered on sm_61",
+                            16 * i
+                        )));
+                    }
                     let w = super::pascal::lower_bsync();
                     return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
                 }
@@ -1215,12 +1233,19 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
         // Fallback for BSSY/BSYNC in unreachable code without BREAK (already checked in plan_barriers61).
         if name == "bssy_" {
-            let (w, target) = super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_SA, 0))?;
+            let (w, target) =
+                super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0), d.op_or(OP_SA, 0))?;
             let mut item = Item::new(w as u128, i, "bssy->SSY", true);
             item.target = Some(target);
             return Ok(vec![item]);
         }
         if name == "bsync_" {
+            if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
+                return Err(Refused(format!(
+                    "predicated BSYNC at 0x{:x} is not lowered on sm_61",
+                    16 * i
+                )));
+            }
             let w = super::pascal::lower_bsync();
             return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
         }
@@ -1249,14 +1274,17 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let r_lo = ctx.r(urc)?;
             let r_hi = ctx.r(urc + 1)?;
             let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or(OP_PG_AT_NOT, 0);
             let pair = ctx.pool(2)?;
             // the address pair copies: IADD3 pair, r_lo, RZ, RZ (the register IADD3 the
-            // iadd_test native word verified: base 0x5cc, Pg at [16-18], Rb [20-27], Rc [39-46])
+            // iadd_test native word verified: base 0x5cc, Pg at [16-18], Pg@not at [19],
+            // Rb [20-27], Rc [39-46])
             let iadd3 = |rd: u32, ra: u32| -> u64 {
                 0x5cc0000000000000u64
                     | rd as u64
                     | (ra as u64) << 8
                     | ((pg as u64 & 7) << 16)
+                    | ((pg_not as u64 & 1) << 19)
                     | (255 << 20)
                     | (255 << 39)
             };
@@ -1286,8 +1314,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // The Turing barrier-state clear before the strong atomics: the native Maxwell
         // build of the same source emits only the RED - the lower is the corpus NOP.
         if name == "bmov_clear__Rd" {
-            let w = super::pascal::lower_bmov_clear(d.op_or(OP_RD, 255))?;
-            return Ok(vec![Item::new(w as u128, i, "bmov->NOP", true)]);
+            let mut words = vec![super::pascal::lower_bmov_clear(d.op_or(OP_RD, 255))?];
+            super::pascal::carry_the_guard(&mut words, d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
+            return Ok(vec![Item::new(words[0] as u128, i, "bmov->NOP", true)]);
         }
         // The wide-immediate LOP3: the LUT folds into the LOP32I op (the even-bit map of
         // lower_lop32i); a three-input LOP3 or a table beyond AND/OR/XOR/PASS_B refuses.
@@ -1405,7 +1434,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let guard = ((d.op_or(OP_PG, 7) as u64) & 7) << 16 | ((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19;
-            let words = vec![0xf0a8_1b80_0000_0000u64 | guard, 0xef98_0000_0007_0000u64 | guard];
+            let words = vec![0xf0a8_1b80_0000_0000u64 | guard, 0xef98_0000_0000_0000u64 | guard];
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "bar.sync->BAR+MEMBAR", true))
@@ -2398,10 +2427,14 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             // the source's), then both fields carry the source's home
             ctx.r(d.op_or(OP_URD, 63))?;
             let r = ctx.r(d.op_or(OP_URA, 63))?;
+            let upg = d.op_or(OP_UPG, 7);
+            let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
+            let pg_not = d.op_or(OP_UPG_AT_NOT, 0);
             let w = 0x1c00_0000_0000_0000u64
                 | r as u64
                 | (r as u64) << 8
-                | (((d.op_or(OP_UPG, 7) as u64) & 7) << 16)
+                | (((pg as u64) & 7) << 16)
+                | (((pg_not as u64) & 1) << 19)
                 | ((d.op_or(OP_SB, 0) as u64) << 20);
             return Ok(vec![Item::new(w as u128, i, "uiadd3->IADD32I", true)]);
         }
@@ -2460,7 +2493,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     16 * i
                 )));
             }
-            let w = super::pascal::lower_mov32i(r, d.op_or(OP_UPG, 7), 0, 0);
+            let upg = d.op_or(OP_UPG, 7);
+            let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
+            let w = super::pascal::lower_mov32i(r, pg, 0, 0);
             return Ok(vec![Item::new(w as u128, i, "umov->MOV32I 0", true)]);
         }
         // The immediate float add (`FADD Rd, Ra, F32Imm`): the Maxwell pairing picks
