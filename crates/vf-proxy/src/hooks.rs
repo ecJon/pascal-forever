@@ -442,6 +442,7 @@ unsafe fn load_adapted(
     if result == CUDA_SUCCESS {
         let mod_handle = (!handle.is_null()).then(|| unsafe { *handle } as usize);
         let hybrid_plan = replacement.hybrid.take();
+        let hybrid_cache_key = replacement.cache_key;
         let lifted_capture = if hybrid_plan.is_some() {
             replacement.lifted_capture.take()
         } else {
@@ -463,7 +464,7 @@ unsafe fn load_adapted(
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
-                    None,
+                    hybrid_cache_key,
                     lifted_capture,
                 );
             }
@@ -1272,6 +1273,9 @@ unsafe extern "C" fn library_load_data(
     // primary SASS cubin eagerly and defers only its lifted fallback kernels inside `hybrid`).
     if lazy::enabled() && replacement.hybrid.is_none() {
         let adapted_data = replacement.data_bytes().to_vec();
+        let is_lifted = replacement
+            .machine_route
+            .is_some_and(|(route, _)| route == hybrid::Route::Lifted);
         if unsafe {
             lazy::setup(
                 library,
@@ -1281,6 +1285,7 @@ unsafe extern "C" fn library_load_data(
                 replacement.reported(),
                 replacement.trap_only(),
                 replacement.retargeted_from,
+                is_lifted,
                 jit_options,
                 jit_values,
                 jit_count,
@@ -1363,6 +1368,7 @@ unsafe fn load_library(
     }
     unsafe { *library = handle as *mut c_void };
     let hybrid_plan = replacement.hybrid.take();
+    let hybrid_cache_key = cache_key.or(replacement.cache_key);
     let lifted_capture = if hybrid_plan.is_some() {
         replacement.lifted_capture.take()
     } else {
@@ -1386,7 +1392,7 @@ unsafe fn load_library(
             jit_vals,
             lib_opts,
             lib_vals,
-            cache_key,
+            hybrid_cache_key,
             lifted_capture,
         );
     }

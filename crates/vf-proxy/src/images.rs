@@ -99,6 +99,9 @@ pub struct Replacement {
     /// For non-hybrid `sm_61` machine-code images (`Outcome::Translated` or `Outcome::Lifted`):
     /// `(route, from_sm)` used for per-kernel route logging and exit route accounting.
     pub(crate) machine_route: Option<(crate::hybrid::Route, u32)>,
+    /// Proxy cache key for the original image (so eager `cuModuleLoad*` hybrid modules can also
+    /// reuse per-kernel `.s*` sub-modules across runs).
+    pub(crate) cache_key: Option<crate::cache::CacheKey>,
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -141,6 +144,7 @@ impl Replacement {
             lifted_capture: None,
             hybrid: None,
             machine_route: None,
+            cache_key: None,
         }
     }
 
@@ -196,6 +200,7 @@ impl Replacement {
         next.lifted_capture = self.lifted_capture.clone();
         next.hybrid = self.hybrid.clone();
         next.machine_route = self.machine_route;
+        next.cache_key = self.cache_key;
         Some((next, retry.functions))
     }
 
@@ -304,6 +309,7 @@ impl Replacement {
         loaded.lifted_capture = self.lifted_capture;
         loaded.hybrid = self.hybrid;
         loaded.machine_route = self.machine_route;
+        loaded.cache_key = self.cache_key;
         loaded
     }
 
@@ -1352,6 +1358,11 @@ fn finish(
                 sass_kernels: sass_kernels.into_iter().collect(),
                 fallback: adapted.fallback,
             });
+            if crate::cache::enabled()
+                && let Some(orig) = original
+            {
+                replacement.cache_key = Some(crate::cache::key_for(orig));
+            }
             if crate::capture::enabled()
                 && let Some(orig) = original
             {
@@ -1378,9 +1389,23 @@ fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> 
             ));
             return kept;
         }
+        if let Some(kept) = crate::cache::load_hybrid(key) {
+            log::timing(format_args!(
+                "timing: {who}: hybrid adaptation from the cache {:.1} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            ));
+            return kept;
+        }
         if let Some(kept) = crate::cache::load_retargeted(key) {
             log::timing(format_args!(
                 "timing: {who}: retargeted from the cache {:.1} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            ));
+            return kept;
+        }
+        if let Some(kept) = crate::cache::load_lifted(key) {
+            log::timing(format_args!(
+                "timing: {who}: lifted from the cache {:.1} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             ));
             return kept;
@@ -1397,6 +1422,15 @@ fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> 
                 crate::cache::save_translation(key, &adapted);
             }
         }
+        Outcome::Hybrid { .. } => {
+            log::timing(format_args!(
+                "timing: {who}: machine code adapted (hybrid) in {:.1} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            ));
+            if let Some(key) = &key {
+                crate::cache::save_hybrid(key, &adapted);
+            }
+        }
         Outcome::Retargeted { .. } => {
             log::timing(format_args!(
                 "timing: {who}: PTX retargeted in {:.1} ms",
@@ -1404,6 +1438,15 @@ fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> 
             ));
             if let Some(key) = &key {
                 crate::cache::save_retargeted(key, &adapted);
+            }
+        }
+        Outcome::Lifted { .. } => {
+            log::timing(format_args!(
+                "timing: {who}: machine code lifted in {:.1} ms",
+                start.elapsed().as_secs_f64() * 1000.0
+            ));
+            if let Some(key) = &key {
+                crate::cache::save_lifted(key, &adapted);
             }
         }
         _ => {}

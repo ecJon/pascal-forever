@@ -289,6 +289,7 @@ pub unsafe fn setup(
     reported: &[vf_adapt::Reported],
     trap_only: &[String],
     retargeted_from: Option<u32>,
+    is_lifted: bool,
     jit_options: *mut c_int,
     jit_values: *mut *mut c_void,
     jit_count: c_uint,
@@ -348,7 +349,16 @@ pub unsafe fn setup(
 
     // Save the manifest to the proxy cache so that a subsequent run skips adaptation and analysis.
     if let Some(ref ck) = cache_key {
-        save_manifest_from_info(&info, refused, emulated, reported, trap_only, retargeted_from, ck);
+        save_manifest_from_info(
+            &info,
+            refused,
+            emulated,
+            reported,
+            trap_only,
+            retargeted_from,
+            is_lifted,
+            ck,
+        );
     }
 
     // SAFETY: options pointers are the originals from the caller, still valid.
@@ -374,6 +384,7 @@ pub unsafe fn setup(
 }
 
 /// Build and save a cache manifest from a fresh `ModuleInfo` and the adaptation's outcome.
+#[allow(clippy::too_many_arguments)]
 fn save_manifest_from_info(
     info: &ModuleInfo,
     refused: &[vf_adapt::Refused],
@@ -381,6 +392,7 @@ fn save_manifest_from_info(
     reported: &[vf_adapt::Reported],
     trap_only: &[String],
     retargeted_from: Option<u32>,
+    is_lifted: bool,
     ck: &crate::cache::CacheKey,
 ) {
     use crate::cache::{CachedManifest, ManifestEntry};
@@ -406,6 +418,7 @@ fn save_manifest_from_info(
         &CachedManifest {
             entries,
             retargeted_from,
+            is_lifted,
         },
     );
 }
@@ -527,9 +540,17 @@ pub unsafe fn setup_from_cache(
         kept.set_identity(identity);
         // What the program's kernels are said to be compiled for, as without the cache.
         kept.retargeted_from = manifest.retargeted_from;
-        // (Only PTX is compiled kernel by kernel.)
-        kept.how =
-            Some("PTX retargeted by the layer, set up from the layer's cache (an earlier run adapted it)".into());
+        if manifest.is_lifted {
+            let from_sm = manifest.retargeted_from.unwrap_or(vf_adapt::TRANSLATED_FROM);
+            kept.how = Some(format!(
+                "machine code for sm_{from_sm} lifted to PTX by the layer, set up from the layer's cache"
+            ));
+            kept.machine_route = Some((crate::hybrid::Route::Lifted, from_sm));
+        } else {
+            // (Only PTX is compiled kernel by kernel.)
+            kept.how =
+                Some("PTX retargeted by the layer, set up from the layer's cache (an earlier run adapted it)".into());
+        }
         crate::images::keep(lib_handle, kept);
         crate::kernels::describe(lib_handle, None, refused, emulated, true);
         let reported: Vec<vf_adapt::Reported> = manifest.entries.iter().filter_map(|e| e.reported.clone()).collect();
@@ -810,6 +831,12 @@ fn ensure_adapted(
             start.elapsed().as_secs_f64() * 1000.0
         ));
         kept.image?
+    } else if let Some(kept) = ck.as_ref().and_then(crate::cache::load_lifted) {
+        log::timing(format_args!(
+            "timing: lazy: lifted from the cache {:.1} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        ));
+        kept.image?
     } else {
         let out = if is_fatbin {
             let fat = fatbin::parse(original).ok()?;
@@ -817,14 +844,26 @@ fn ensure_adapted(
         } else {
             policy.adapt_ptx(key_bytes)
         };
-        if matches!(out.outcome, vf_adapt::Outcome::Retargeted { .. }) {
-            log::timing(format_args!(
-                "timing: lazy: PTX retargeted in {:.1} ms",
-                start.elapsed().as_secs_f64() * 1000.0
-            ));
-            if let Some(ref ck) = ck {
-                crate::cache::save_retargeted(ck, &out);
+        match out.outcome {
+            vf_adapt::Outcome::Retargeted { .. } => {
+                log::timing(format_args!(
+                    "timing: lazy: PTX retargeted in {:.1} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                ));
+                if let Some(ref ck) = ck {
+                    crate::cache::save_retargeted(ck, &out);
+                }
             }
+            vf_adapt::Outcome::Lifted { .. } => {
+                log::timing(format_args!(
+                    "timing: lazy: machine code lifted in {:.1} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                ));
+                if let Some(ref ck) = ck {
+                    crate::cache::save_lifted(ck, &out);
+                }
+            }
+            _ => {}
         }
         out.image?
     };

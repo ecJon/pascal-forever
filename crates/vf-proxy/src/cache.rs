@@ -61,7 +61,7 @@ use crate::{generated, log};
 /// Magic at the start of every cached file.
 const FILE_MAGIC: [u8; 4] = *b"S70C";
 /// Format version; bump to invalidate all entries when the on-disk layout changes.
-const FORMAT_VERSION: u32 = 9;
+const FORMAT_VERSION: u32 = 10;
 /// File header: magic(4) + format_version(4) + key(16) + content_len(4) + checksum(8) = 36.
 const HEADER_LEN: usize = 36;
 /// Default size limit for the whole cache directory.
@@ -472,9 +472,12 @@ fn maybe_enforce_limit(cs: &CacheState, written: u64) {
 #[derive(Clone)]
 pub struct CachedManifest {
     pub entries: Vec<ManifestEntry>,
-    /// The architecture of the program's PTX that was retargeted, when it was a later one than this
-    /// GPU's (`images::Replacement::retargeted_from`; format 8).
+    /// The architecture of the program's PTX that was retargeted or machine code that was lifted,
+    /// when it was a later one than this GPU's (`images::Replacement::retargeted_from`; format 8).
     pub retargeted_from: Option<u32>,
+    /// Whether this cached library was lifted from machine code (`Outcome::Lifted`) rather than
+    /// retargeted from PTX (`Outcome::Retargeted`; format 10).
+    pub is_lifted: bool,
 }
 
 /// One entry in the manifest.
@@ -501,6 +504,7 @@ fn encode_manifest(m: &CachedManifest) -> Vec<u8> {
     let mut buf = Vec::new();
     // (0: none.)
     buf.extend_from_slice(&m.retargeted_from.unwrap_or(0).to_le_bytes());
+    buf.push(u8::from(m.is_lifted));
     buf.extend_from_slice(&(m.entries.len() as u32).to_le_bytes());
     for e in &m.entries {
         // name
@@ -596,6 +600,11 @@ fn decode_manifest(data: &[u8]) -> Option<CachedManifest> {
         Some(s)
     };
     let retargeted_from = Some(read_u32(&mut pos)?).filter(|&sm| sm != 0);
+    if pos >= data.len() {
+        return None;
+    }
+    let is_lifted = data[pos] != 0;
+    pos += 1;
     let count = read_u32(&mut pos)? as usize;
     // (An entry takes 5 bytes at least: no more room than the data can fill.)
     let mut entries = Vec::with_capacity(count.min(data.len() / 5));
@@ -675,6 +684,7 @@ fn decode_manifest(data: &[u8]) -> Option<CachedManifest> {
     Some(CachedManifest {
         entries,
         retargeted_from,
+        is_lifted,
     })
 }
 
@@ -1052,6 +1062,204 @@ pub(crate) fn decode_retargeted(data: &[u8]) -> Option<vf_adapt::Adapted> {
     })
 }
 
+fn decompress_lz4_bounded(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() < 4 {
+        return None;
+    }
+    let raw_len = u32::from_le_bytes(payload[..4].try_into().ok()?) as usize;
+    if raw_len > MAX_RETARGETED_IMAGE_BYTES {
+        return None;
+    }
+    let mut image = Vec::new();
+    image.try_reserve_exact(raw_len).ok()?;
+    image.resize(raw_len, 0);
+    let written = lz4_flex::block::decompress_into(&payload[4..], &mut image).ok()?;
+    if written != raw_len {
+        return None;
+    }
+    Some(image)
+}
+
+/// Serialize a lifted machine-code-to-PTX adaptation outcome with LZ4-compressed PTX/fatbin bytes.
+pub(crate) fn encode_lifted(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
+    let vf_adapt::Outcome::Lifted {
+        entries,
+        from_sm,
+        functions,
+        refused,
+    } = &adapted.outcome
+    else {
+        return None;
+    };
+    let image = adapted.image.as_ref()?;
+    let compressed = lz4_flex::compress_prepend_size(image);
+    let mut buf = Vec::with_capacity(compressed.len() + 128);
+    put_usize(&mut buf, *entries);
+    put_usize(&mut buf, *from_sm as usize);
+    put_usize(&mut buf, *functions);
+    put_usize(&mut buf, refused.len());
+    for r in refused {
+        put_str(&mut buf, &r.kernel);
+        put_str(&mut buf, &r.function);
+        put_str(&mut buf, &r.reason);
+    }
+    buf.extend_from_slice(&compressed);
+    Some(buf)
+}
+
+pub(crate) fn decode_lifted(data: &[u8]) -> Option<vf_adapt::Adapted> {
+    let mut pos = 0;
+    let entries = take_usize(data, &mut pos)?;
+    let from_sm = take_usize(data, &mut pos)? as u32;
+    let functions = take_usize(data, &mut pos)?;
+    let refused_count = take_usize(data, &mut pos)?;
+    let mut refused = Vec::with_capacity(refused_count.min(data.len() / 12));
+    for _ in 0..refused_count {
+        refused.push(vf_adapt::Refused {
+            kernel: take_str(data, &mut pos)?,
+            function: take_str(data, &mut pos)?,
+            reason: take_str(data, &mut pos)?,
+        });
+    }
+    let image = decompress_lz4_bounded(data.get(pos..)?)?;
+    Some(vf_adapt::Adapted {
+        outcome: vf_adapt::Outcome::Lifted {
+            entries,
+            from_sm,
+            functions,
+            refused,
+        },
+        image: Some(image),
+        fallback: Vec::new(),
+    })
+}
+
+/// Serialize a hybrid (`Outcome::Hybrid`) adaptation: primary SASS image plus LZ4-compressed
+/// fallback PTX units and routing metadata.
+pub(crate) fn encode_hybrid(adapted: &vf_adapt::Adapted) -> Option<Vec<u8>> {
+    let vf_adapt::Outcome::Hybrid {
+        entries,
+        from_sm,
+        functions,
+        sass_kernels,
+        lifted_kernels,
+        refused,
+        emulated,
+        over_budget,
+        stubs,
+        paired,
+    } = &adapted.outcome
+    else {
+        return None;
+    };
+    let image = adapted.image.as_ref()?;
+    let mut buf = Vec::with_capacity(image.len() + 512);
+    put_usize(&mut buf, *entries);
+    put_usize(&mut buf, *from_sm as usize);
+    put_usize(&mut buf, *functions);
+    put_usize(&mut buf, *over_budget as usize);
+    put_outcome_lists(&mut buf, refused, emulated, stubs);
+    put_usize(&mut buf, paired.len());
+    for name in paired {
+        put_str(&mut buf, name);
+    }
+    put_usize(&mut buf, sass_kernels.len());
+    for name in sass_kernels {
+        put_str(&mut buf, name);
+    }
+    put_usize(&mut buf, lifted_kernels.len());
+    for name in lifted_kernels {
+        put_str(&mut buf, name);
+    }
+    put_usize(&mut buf, adapted.fallback.len());
+    for fb in &adapted.fallback {
+        put_usize(&mut buf, fb.kernels.len());
+        for k in &fb.kernels {
+            put_str(&mut buf, k);
+        }
+        put_usize(&mut buf, fb.const3_readers.len());
+        for k in &fb.const3_readers {
+            put_str(&mut buf, k);
+        }
+        put_usize(&mut buf, fb.sass_reasons.len());
+        for (k, r) in &fb.sass_reasons {
+            put_str(&mut buf, k);
+            put_str(&mut buf, r);
+        }
+        let compressed_ptx = lz4_flex::compress_prepend_size(&fb.ptx);
+        put_usize(&mut buf, compressed_ptx.len());
+        buf.extend_from_slice(&compressed_ptx);
+    }
+    buf.extend_from_slice(image);
+    Some(buf)
+}
+
+pub(crate) fn decode_hybrid(data: &[u8]) -> Option<vf_adapt::Adapted> {
+    let mut pos = 0;
+    let entries = take_usize(data, &mut pos)?;
+    let from_sm = take_usize(data, &mut pos)? as u32;
+    let functions = take_usize(data, &mut pos)?;
+    let over_budget = take_usize(data, &mut pos)? != 0;
+    let (refused, emulated, stubs) = take_outcome_lists(data, &mut pos)?;
+    let mut paired = Vec::new();
+    for _ in 0..take_usize(data, &mut pos)? {
+        paired.push(take_str(data, &mut pos)?);
+    }
+    let mut sass_kernels = Vec::new();
+    for _ in 0..take_usize(data, &mut pos)? {
+        sass_kernels.push(take_str(data, &mut pos)?);
+    }
+    let mut lifted_kernels = Vec::new();
+    for _ in 0..take_usize(data, &mut pos)? {
+        lifted_kernels.push(take_str(data, &mut pos)?);
+    }
+    let fb_count = take_usize(data, &mut pos)?;
+    let mut fallback = Vec::with_capacity(fb_count.min(64));
+    for _ in 0..fb_count {
+        let mut kernels = Vec::new();
+        for _ in 0..take_usize(data, &mut pos)? {
+            kernels.push(take_str(data, &mut pos)?);
+        }
+        let mut const3_readers = Vec::new();
+        for _ in 0..take_usize(data, &mut pos)? {
+            const3_readers.push(take_str(data, &mut pos)?);
+        }
+        let mut sass_reasons = Vec::new();
+        for _ in 0..take_usize(data, &mut pos)? {
+            let k = take_str(data, &mut pos)?;
+            let r = take_str(data, &mut pos)?;
+            sass_reasons.push((k, r));
+        }
+        let comp_len = take_usize(data, &mut pos)?;
+        let comp = data.get(pos..pos.checked_add(comp_len)?)?;
+        pos += comp_len;
+        let ptx = decompress_lz4_bounded(comp)?;
+        fallback.push(vf_adapt::FallbackUnit {
+            ptx,
+            kernels,
+            const3_readers,
+            sass_reasons,
+        });
+    }
+    let image = data.get(pos..)?.to_vec();
+    Some(vf_adapt::Adapted {
+        outcome: vf_adapt::Outcome::Hybrid {
+            entries,
+            from_sm,
+            functions,
+            sass_kernels,
+            lifted_kernels,
+            refused,
+            emulated,
+            over_budget,
+            stubs,
+            paired,
+        },
+        image: Some(image),
+        fallback,
+    })
+}
+
 /// File path for the translation of a module.
 fn translation_path(cs: &CacheState, key: u128) -> PathBuf {
     cs.dir.join(format!("{key:032x}.t"))
@@ -1060,6 +1268,16 @@ fn translation_path(cs: &CacheState, key: u128) -> PathBuf {
 /// File path for a retargeted PTX/fatbin image.
 fn retargeted_path(cs: &CacheState, key: u128) -> PathBuf {
     cs.dir.join(format!("{key:032x}.p"))
+}
+
+/// File path for a lifted machine-code-to-PTX image.
+fn lifted_path(cs: &CacheState, key: u128) -> PathBuf {
+    cs.dir.join(format!("{key:032x}.l"))
+}
+
+/// File path for a hybrid SASS + lifted-fallback image.
+fn hybrid_path(cs: &CacheState, key: u128) -> PathBuf {
+    cs.dir.join(format!("{key:032x}.h"))
 }
 
 /// The translation of the image of this key, if an earlier run kept it.
@@ -1072,6 +1290,18 @@ pub fn load_translation(ck: &CacheKey) -> Option<vf_adapt::Adapted> {
 pub fn load_retargeted(ck: &CacheKey) -> Option<vf_adapt::Adapted> {
     let cs = state()?;
     decode_retargeted(&checked_read(&retargeted_path(cs, ck.key), ck.key, cs.uid)?)
+}
+
+/// The lifted PTX/fatbin image of this key, if an earlier run kept it.
+pub fn load_lifted(ck: &CacheKey) -> Option<vf_adapt::Adapted> {
+    let cs = state()?;
+    decode_lifted(&checked_read(&lifted_path(cs, ck.key), ck.key, cs.uid)?)
+}
+
+/// The hybrid SASS + lifted-fallback image of this key, if an earlier run kept it.
+pub fn load_hybrid(ck: &CacheKey) -> Option<vf_adapt::Adapted> {
+    let cs = state()?;
+    decode_hybrid(&checked_read(&hybrid_path(cs, ck.key), ck.key, cs.uid)?)
 }
 
 fn save_encoded(path: PathBuf, ck: &CacheKey, cs: &CacheState, data: &[u8], kind: &str) {
@@ -1101,6 +1331,24 @@ pub fn save_retargeted(ck: &CacheKey, adapted: &vf_adapt::Adapted) {
         return;
     };
     save_encoded(retargeted_path(cs, ck.key), ck, cs, &data, "retargeted PTX");
+}
+
+/// Keep a lifted PTX/fatbin adaptation for later runs. Enforces the size limit afterwards.
+pub fn save_lifted(ck: &CacheKey, adapted: &vf_adapt::Adapted) {
+    let Some(cs) = state() else { return };
+    let Some(data) = encode_lifted(adapted) else {
+        return;
+    };
+    save_encoded(lifted_path(cs, ck.key), ck, cs, &data, "lifted PTX");
+}
+
+/// Keep a hybrid SASS + lifted-fallback adaptation for later runs. Enforces the size limit afterwards.
+pub fn save_hybrid(ck: &CacheKey, adapted: &vf_adapt::Adapted) {
+    let Some(cs) = state() else { return };
+    let Some(data) = encode_hybrid(adapted) else {
+        return;
+    };
+    save_encoded(hybrid_path(cs, ck.key), ck, cs, &data, "hybrid adaptation");
 }
 
 // ---- tests ---------------------------------------------------------------------------------------
@@ -1167,6 +1415,7 @@ mod tests {
                 },
             ],
             retargeted_from: Some(75),
+            is_lifted: false,
         }
     }
 
@@ -1198,10 +1447,18 @@ mod tests {
         // What a kernel is given with of reported traps, and only it (format 9).
         assert_eq!(decoded.entries[0].reported, manifest.entries[0].reported);
         assert!(decoded.entries[1].reported.is_none() && decoded.entries[2].reported.is_none());
-        // The architecture of the PTX retargeted, and none (format 8).
+        // The architecture of the PTX retargeted, and none (format 8), plus lifted flag (format 10).
         assert_eq!(decoded.retargeted_from, Some(75));
+        assert!(!decoded.is_lifted);
+        let lifted = CachedManifest {
+            retargeted_from: Some(75),
+            is_lifted: true,
+            ..manifest.clone()
+        };
+        assert!(decode_manifest(&encode_manifest(&lifted)).unwrap().is_lifted);
         let none = CachedManifest {
             retargeted_from: None,
+            is_lifted: false,
             ..manifest
         };
         assert_eq!(decode_manifest(&encode_manifest(&none)).unwrap().retargeted_from, None);
@@ -1706,6 +1963,134 @@ mod tests {
         p80.keep_sources = false;
         assert_ne!(key_for_policy(img, &p75), key_for_policy(img, &p80));
         assert_ne!(key_for_policy(img, &p75), key_for(img));
+    }
+
+    #[test]
+    fn lifted_round_trip_and_corruption_rejection() {
+        let adapted = vf_adapt::Adapted {
+            outcome: vf_adapt::Outcome::Lifted {
+                entries: 2,
+                from_sm: 75,
+                functions: 5,
+                refused: vec![vf_adapt::Refused {
+                    kernel: "t_mma_f16".into(),
+                    function: "t_mma_f16".into(),
+                    reason: "its machine code for sm_75 is not translated (no tc) and cannot be lifted to PTX (hmma)"
+                        .into(),
+                }],
+            },
+            image: Some(b".version 8.0\n.target sm_61\n.address_size 64\n.visible .entry k() { ret; }\n".to_vec()),
+            fallback: Vec::new(),
+        };
+        let encoded = encode_lifted(&adapted).expect("encode_lifted");
+        let decoded = decode_lifted(&encoded).expect("decode_lifted");
+        assert_eq!(decoded.outcome, adapted.outcome);
+        assert_eq!(decoded.image, adapted.image);
+        assert!(decoded.fallback.is_empty());
+
+        // Truncated or corrupted payloads must fail cleanly.
+        assert!(decode_lifted(&encoded[..encoded.len() - 1]).is_none());
+        let dir = test_dir("lifted");
+        let cs = CacheState::new(dir.clone(), DEFAULT_MAX_BYTES, unsafe { libc::geteuid() });
+        let path = lifted_path(&cs, 0xaaaa_bbbb_cccc_dddd);
+        atomic_write(&path, &encoded, 0xaaaa_bbbb_cccc_dddd).unwrap();
+        let raw = checked_read(&path, 0xaaaa_bbbb_cccc_dddd, cs.uid).unwrap();
+        assert_eq!(decode_lifted(&raw).unwrap().outcome, adapted.outcome);
+        let mut flipped = std::fs::read(&path).unwrap();
+        *flipped.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, flipped).unwrap();
+        assert!(checked_read(&path, 0xaaaa_bbbb_cccc_dddd, cs.uid).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_round_trip_and_corruption_rejection() {
+        let adapted = vf_adapt::Adapted {
+            outcome: vf_adapt::Outcome::Hybrid {
+                entries: 1,
+                from_sm: 75,
+                functions: 3,
+                sass_kernels: vec!["double_gate".into()],
+                lifted_kernels: vec!["switch_pick".into()],
+                refused: vec![vf_adapt::Refused {
+                    kernel: "both_bad".into(),
+                    function: "both_bad".into(),
+                    reason: "its machine code for sm_75 is not translated (op) and cannot be lifted to PTX (op)".into(),
+                }],
+                emulated: vec![vf_adapt::Emulated {
+                    kernel: "double_gate".into(),
+                    counts: vf_ptx::EmulatedCounts {
+                        machine_code: 4,
+                        ..Default::default()
+                    },
+                }],
+                over_budget: true,
+                stubs: vf_adapt::Stubs {
+                    trap_only: vec!["stub_trap".into()],
+                    empty: vec!["stub_empty".into()],
+                },
+                paired: vec!["double_gate".into()],
+            },
+            image: Some(vec![0x7f, b'E', b'L', b'F', 61, 0, 1, 2]),
+            fallback: vec![vf_adapt::FallbackUnit {
+                ptx: b".version 8.0\n.target sm_61\n.address_size 64\n.visible .entry switch_pick() { ret; }\n"
+                    .to_vec(),
+                kernels: vec!["switch_pick".into()],
+                const3_readers: vec!["switch_pick".into()],
+                sass_reasons: vec![("switch_pick".into(), "BRX in barrier region".into())],
+            }],
+        };
+        let encoded = encode_hybrid(&adapted).expect("encode_hybrid");
+        let decoded = decode_hybrid(&encoded).expect("decode_hybrid");
+        assert_eq!(decoded.outcome, adapted.outcome);
+        assert_eq!(decoded.image, adapted.image);
+        assert_eq!(decoded.fallback, adapted.fallback);
+
+        // Truncated anywhere before the tail image bytes must fail cleanly.
+        for cut in 0..encoded.len() - 8 {
+            assert!(decode_hybrid(&encoded[..cut]).is_none(), "cut={cut}");
+        }
+
+        // File-level header + checksum round-trip on .h file.
+        let dir = test_dir("hybrid");
+        let cs = CacheState::new(dir.clone(), DEFAULT_MAX_BYTES, unsafe { libc::geteuid() });
+        let path = hybrid_path(&cs, 0x1111_2222_3333_4444);
+        atomic_write(&path, &encoded, 0x1111_2222_3333_4444).unwrap();
+        let raw = checked_read(&path, 0x1111_2222_3333_4444, cs.uid).unwrap();
+        let back = decode_hybrid(&raw).unwrap();
+        assert_eq!(back.outcome, adapted.outcome);
+        assert_eq!(back.fallback, adapted.fallback);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_keys_for_default_hybrid_sass_lift_and_safe_on_sm61() {
+        let img = b"sm_75 cubin payload";
+        let hybrid = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        };
+        let sass = vf_adapt::Policy {
+            translate: vf_adapt::Translate::Sass,
+            ..hybrid
+        };
+        let lift = vf_adapt::Policy {
+            translate: vf_adapt::Translate::Lift,
+            ..hybrid
+        };
+        let mut safe = hybrid;
+        safe.make_safe();
+        let keys = [
+            key_for_policy(img, &hybrid),
+            key_for_policy(img, &sass),
+            key_for_policy(img, &lift),
+            key_for_policy(img, &safe),
+        ];
+        for i in 0..keys.len() {
+            for j in i + 1..keys.len() {
+                assert_ne!(keys[i], keys[j], "cache keys {i} and {j} must be distinct");
+            }
+        }
     }
 
     #[test]

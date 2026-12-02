@@ -1032,6 +1032,30 @@ cmd_doctor() {
         else
             echo "ok    capability told on the sm_61 target: VF_CAPABILITY=$VF_CAPABILITY is set (the layer says what it tells each caller at VF_LOG_LEVEL=2); unset, a program with no GPU code of its own and a CUDA 13 runtime are told 7.5, and a CUDA 12 runtime and a library with machine code for this GPU the real 6.1"
         fi
+        case ${VF_TRANSLATE-} in
+            '' | 1)
+                echo "ok    machine-code route on sm_61: SASS word translation first (vf-sass), lifted to PTX (vf-lift) per kernel for kernels SASS refuses (VF_TRANSLATE=lift for pure lift, VF_TRANSLATE=sass for pure SASS)" ;;
+            sass)
+                echo "ok    machine-code route on sm_61: VF_TRANSLATE=sass (SASS word translation only; kernels SASS refuses are refused, not lifted)" ;;
+            lift)
+                echo "ok    machine-code route on sm_61: VF_TRANSLATE=lift (lifted to PTX only via vf-lift, bypassing SASS word translation)" ;;
+            first)
+                echo "ok    machine-code route on sm_61: VF_TRANSLATE=first (SASS-first hybrid with lift fallback even where PTX exists)" ;;
+            force)
+                echo "ok    machine-code route on sm_61: VF_TRANSLATE=force (SASS-first hybrid with lift fallback even where native sm_61 code exists)" ;;
+            0)
+                echo "NOTICE machine-code route on sm_61: VF_TRANSLATE=0 (machine-code translation and lifting disabled)" ;;
+            *)
+                echo "NOTICE VF_TRANSLATE='$VF_TRANSLATE' is not recognised (accepted: 0, 1, first, force, sass, lift); using the default (SASS-first with lift fallback on sm_61)" ;;
+        esac
+    else
+        case ${VF_TRANSLATE-} in
+            '' | 0 | 1 | first | force | sass) ;;
+            lift)
+                echo "NOTICE VF_TRANSLATE=lift applies to sm_61 only; using the default route on sm_$_doctor_target" ;;
+            *)
+                echo "NOTICE VF_TRANSLATE='$VF_TRANSLATE' is not recognised (accepted: 0, 1, first, force, sass, lift); using the default" ;;
+        esac
     fi
 
     # Driver version: of nvidia-smi first, and of the kernel module when it does not answer. Two
@@ -1230,12 +1254,19 @@ cmd_doctor() {
             case $_var=$_val in
                 VF_PAIRS=0) ;;
                 VF_PAIRS=*) _safe_off="${_safe_off:+$_safe_off, }VF_PAIRS in machine code" ;;
+                VF_TRANSLATE=0 | VF_TRANSLATE=lift) ;;
+                VF_TRANSLATE=first | VF_TRANSLATE=force | VF_TRANSLATE=sass)
+                    _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
+                VF_TRANSLATE=*)
+                    if [ "$_doctor_target" = 61 ]; then
+                        _safe_off="${_safe_off:+$_safe_off, }VF_TRANSLATE (SASS word translation on sm_61, using lift)"
+                    fi ;;
                 VF_BF16_FP32_GEMM=)
                     if [ "$_isset" != set ] && [ "$_doctor_target" = 61 ]; then
                         _safe_off="${_safe_off:+$_safe_off, }VF_BF16_FP32_GEMM unset, by default 1"
                     fi ;;
                 VF_BF16_TC_GROUPS=1 | VF_BF16_TC_TILES=1 | VF_BF16_COLUMN=tree | VF_BF16_ROW=tree | \
-                    VF_TRANSLATE=first | VF_TRANSLATE=force | VF_CUBLAS_BF16_TC=1 | VF_BF16_FP32_GEMM=1)
+                    VF_CUBLAS_BF16_TC=1 | VF_BF16_FP32_GEMM=1)
                     _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
             esac
         done

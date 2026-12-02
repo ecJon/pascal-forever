@@ -913,11 +913,14 @@ chmod +x "$smi/nvidia-smi"
 # code of its own and the CUDA 13 runtime see 7.5, in one process).
 _told61="ok    capability told on the sm_61 target: a program with no GPU code of its own, and a CUDA 13 runtime (libcudart.so.13), are told 7.5, so that the program takes its code for sm_75, which the layer translates to sm_61; a CUDA 12 runtime (libcudart.so.12), and a library with machine code for this GPU (the CUDA 12.9.2 ones the forwarding libraries serve to), is told the real 6.1: two views in one process"
 
+_route61="ok    machine-code route on sm_61: SASS word translation first (vf-sass), lifted to PTX (vf-lift) per kernel for kernels SASS refuses (VF_TRANSLATE=lift for pure lift, VF_TRANSLATE=sass for pure SASS)"
+
 name="doctor-pascal"
-out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY -u VF_TRANSLATE PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
 if [ "$(printf '%s\n' "$out" | grep -c 'compute capability: 1 6.1')" = 1 ] \
     && printf '%s\n' "$out" | grep -qF "ok    target: sm_61 (Pascal), of the GPU(s) the launcher measured" \
     && printf '%s\n' "$out" | grep -qF "$_told61" \
+    && printf '%s\n' "$out" | grep -qF "$_route61" \
     && printf '%s\n' "$out" | grep -q "a Pascal GPU is there, which this branch targets" \
     && printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
     && printf '%s\n' "$out" | grep -q "their kernels are sm_61 and sm_70 machine code; VF_BF16_FP32_GEMM is on by default on sm_61 and serves the Pascal fp32 path, VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
@@ -933,14 +936,42 @@ fi
 # machine), the same two notices: the artifacts serve a V100, whatever the machine's own
 # GPUs would say.
 name="doctor-pascal-explicit"
-out=$(env -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_DEVICE_SM=61 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_CAPABILITY -u VF_TRANSLATE PATH="$smi:$PATH" VF_TRITON_TC=1 VF_DEVICE_SM=61 VF_TEST_GPU_CAPS=6.1 VF_TEST_GPU_NAME="NVIDIA GeForce GTX 1070" "$arch_ok/bin/vf" doctor 2>&1) || true
 if printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
     && printf '%s\n' "$out" | grep -q "VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
     && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves" \
-    && printf '%s\n' "$out" | grep -qF "$_told61"; then
+    && printf '%s\n' "$out" | grep -qF "$_told61" \
+    && printf '%s\n' "$out" | grep -qF "$_route61"; then
     pass "$name"
 else
     fail "$name" "got: $out"
+fi
+
+# Machine-code route reporting and VF_SAFE=1 on sm_61 across VF_TRANSLATE modes.
+name="doctor-pascal-translate-modes"
+_d61_sass=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=sass VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_lift=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=lift VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_first=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=first VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_force=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=force VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_zero=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=0 VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_bad=$(env -u VF_CAPABILITY -u VF_SAFE -u VF_PAIRS PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_TRANSLATE=bogus VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_safe_def=$(env -u VF_CAPABILITY -u VF_TRANSLATE -u VF_PAIRS -u VF_BF16_FP32_GEMM -u VF_TRITON_TC PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_SAFE=1 VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_safe_sass=$(env -u VF_CAPABILITY -u VF_PAIRS -u VF_BF16_FP32_GEMM -u VF_TRITON_TC PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_SAFE=1 VF_TRANSLATE=sass VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_safe_lift=$(env -u VF_CAPABILITY -u VF_TRITON_TC PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_SAFE=1 VF_TRANSLATE=lift VF_PAIRS=0 VF_BF16_FP32_GEMM=0 VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+_d61_safe_zero=$(env -u VF_CAPABILITY -u VF_TRITON_TC PATH="$smi:$PATH" VF_DEVICE_SM=61 VF_SAFE=1 VF_TRANSLATE=0 VF_PAIRS=0 VF_BF16_FP32_GEMM=0 VF_TEST_GPU_CAPS=6.1 "$arch_ok/bin/vf" doctor 2>&1) || true
+if printf '%s\n' "$_d61_sass" | grep -qF "ok    machine-code route on sm_61: VF_TRANSLATE=sass (SASS word translation only; kernels SASS refuses are refused, not lifted)" \
+    && printf '%s\n' "$_d61_lift" | grep -qF "ok    machine-code route on sm_61: VF_TRANSLATE=lift (lifted to PTX only via vf-lift, bypassing SASS word translation)" \
+    && printf '%s\n' "$_d61_first" | grep -qF "ok    machine-code route on sm_61: VF_TRANSLATE=first (SASS-first hybrid with lift fallback even where PTX exists)" \
+    && printf '%s\n' "$_d61_force" | grep -qF "ok    machine-code route on sm_61: VF_TRANSLATE=force (SASS-first hybrid with lift fallback even where native sm_61 code exists)" \
+    && printf '%s\n' "$_d61_zero" | grep -qF "NOTICE machine-code route on sm_61: VF_TRANSLATE=0 (machine-code translation and lifting disabled)" \
+    && printf '%s\n' "$_d61_bad" | grep -qF "NOTICE VF_TRANSLATE='bogus' is not recognised" \
+    && printf '%s\n' "$_d61_safe_def" | grep -qF "not used: VF_TRANSLATE (SASS word translation on sm_61, using lift), VF_PAIRS in machine code" \
+    && printf '%s\n' "$_d61_safe_sass" | grep -qF "not used: VF_TRANSLATE=sass, VF_PAIRS in machine code" \
+    && printf '%s\n' "$_d61_safe_lift" | grep -qF "(nothing that safe mode turns off is in use)" \
+    && printf '%s\n' "$_d61_safe_zero" | grep -qF "(nothing that safe mode turns off is in use)"; then
+    pass "$name"
+else
+    fail "$name" "sass=$_d61_sass | lift=$_d61_lift | bad=$_d61_bad | safe_def=$_d61_safe_def | safe_sass=$_d61_safe_sass | safe_lift=$_d61_safe_lift"
 fi
 
 # With VF_CAPABILITY set, doctor does not state the two views as if they held: it says that the
@@ -964,10 +995,11 @@ fi
 # On the V100 target the two lines keep their ok verdicts: the artifacts are the ones it serves;
 # and the line about what callers are told is the Pascal target's alone (it was measured there).
 name="doctor-volta-ok"
-out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
+out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY -u VF_TRANSLATE PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
 if printf '%s\n' "$out" | grep -qF "ok    bf16 cuBLAS variants in $arch_ok/forward/bf16tc (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; the kernels of the variants are sm_61 and sm_70 machine code)" \
     && printf '%s\n' "$out" | grep -q "ok    VF_TRITON_TC=1: a Python started through the launcher has Triton compile its products of these types for sm_80" \
-    && ! printf '%s\n' "$out" | grep -q "capability told on the sm_61 target"; then
+    && ! printf '%s\n' "$out" | grep -q "capability told on the sm_61 target" \
+    && ! printf '%s\n' "$out" | grep -q "machine-code route on sm_61"; then
     pass "$name"
 else
     fail "$name" "got: $out"
@@ -1575,7 +1607,7 @@ if [ "$(envvar "$e61_auto" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e61_auto"
     && [ "$r61_exp" = "$path1|$map1|61|unset" ] \
     && [ "$r61_off" = "$path0|$map0|61|0" ] \
     && printf '%s\n' "$d61_def" | grep -qF "ok    VF_BF16_FP32_GEMM (default on sm_61): libcublas.so.13 is $bB/libcublas.so.13" \
-    && printf '%s\n' "$d61_safe" | grep -qF "not used: VF_PAIRS in machine code, VF_BF16_FP32_GEMM unset, by default 1" \
+    && printf '%s\n' "$d61_safe" | grep -qF "not used: VF_TRANSLATE (SASS word translation on sm_61, using lift), VF_PAIRS in machine code, VF_BF16_FP32_GEMM unset, by default 1" \
     && ! printf '%s\n' "$d61_safe0" | grep '^ok    VF_SAFE=1:' | grep -q "VF_BF16_FP32_GEMM" \
     && [ "$d70_def" = "$path0|$map0|unset|unset" ] \
     && ! printf '%s\n' "$d70_safe" | grep '^ok    VF_SAFE=1:' | grep -q "VF_BF16_FP32_GEMM" \
