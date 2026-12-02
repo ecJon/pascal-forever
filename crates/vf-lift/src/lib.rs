@@ -17,6 +17,8 @@ pub mod insn;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+
 use cubin::Module;
 
 /// The PTX the lift writes: `.version` and `.target` as the driver's JIT of the 580 branch takes
@@ -53,6 +55,14 @@ pub struct FunctionReport {
     pub instructions: u32,
     /// Why it is not in the PTX, when it is not.
     pub refused: Option<String>,
+    /// Whether the kernel read constant bank 3 (`.nv.constant3`, copied into private `c3_k*` /
+    /// `c3g_k*` mirrors in the lifted PTX).
+    pub uses_const3: bool,
+    /// Whether the emitted kernel body directly references a module device global from
+    /// `.nv.global` / `.nv.global.init`. Currently always `false`: constant bank 4 reads lower to
+    /// reported traps and `.text.*` relocations are refused, so no lifted kernel reads or writes a
+    /// separate copy of a device global.
+    pub uses_device_global: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -61,10 +71,24 @@ pub struct LiftResult {
     pub functions: Vec<FunctionReport>,
 }
 
-/// Lifts every kernel of `data` (a cubin whose code is sm_75 machine code) to one PTX module.
-/// A module whose format or code this crate does not understand is an error; individual
+/// Lifts every kernel of `data` (a cubin whose code is sm_75 or sm_80 machine code) to one PTX
+/// module. A module whose format or code this crate does not understand is an error; individual
 /// functions that cannot be lifted are refused in the report and left out of the PTX.
 pub fn lift(data: &[u8], opts: &Options) -> Result<LiftResult, String> {
+    lift_selected(data, opts, None, true)
+}
+
+/// Lifts only the kernels named in `only` (or all kernels when `only` is `None`). When `only` is
+/// `Some`, constant-bank mirrors (`c0_k*`, `c2_k*`, `c3_k*`) are emitted only for the lifted
+/// kernels; when `emit_globals` is `false`, unused top-level `.nv.global`/`.nv.global.init`
+/// declarations are omitted (used for hybrid fallback PTX where the primary SASS cubin owns the
+/// module's real data sections).
+pub fn lift_selected(
+    data: &[u8],
+    opts: &Options,
+    only: Option<&HashSet<String>>,
+    emit_globals: bool,
+) -> Result<LiftResult, String> {
     let module = Module::parse(data)?;
-    emit::emit(&module, opts)
+    emit::emit_selected(&module, opts, only, emit_globals)
 }

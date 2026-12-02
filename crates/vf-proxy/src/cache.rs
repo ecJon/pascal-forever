@@ -934,6 +934,7 @@ fn decode_translation(data: &[u8]) -> Option<vf_adapt::Adapted> {
             paired,
         },
         image: Some(data.get(pos..)?.to_vec()),
+        fallback: Vec::new(),
     })
 }
 
@@ -1047,6 +1048,7 @@ pub(crate) fn decode_retargeted(data: &[u8]) -> Option<vf_adapt::Adapted> {
             stubs,
         },
         image: Some(image),
+        fallback: Vec::new(),
     })
 }
 
@@ -1232,6 +1234,7 @@ mod tests {
                 paired: vec!["block_sum".to_string()],
             },
             image: Some(vec![0x7f, b'E', b'L', b'F', 1, 2, 3]),
+            fallback: Vec::new(),
         };
         let data = encode_translation(&adapted).unwrap();
         let back = decode_translation(&data).unwrap();
@@ -1255,6 +1258,7 @@ mod tests {
         let native = vf_adapt::Adapted {
             outcome: vf_adapt::Outcome::Native,
             image: None,
+            fallback: Vec::new(),
         };
         assert!(encode_translation(&native).is_none());
     }
@@ -1611,6 +1615,7 @@ mod tests {
                 },
             },
             image: Some(b".version 8.0\n.target sm_70\n.address_size 64\n.entry k_emu() { ret; }\n".to_vec()),
+            fallback: Vec::new(),
         };
         let encoded = encode_retargeted(&adapted).expect("encode_retargeted");
         let decoded = decode_retargeted(&encoded).expect("decode_retargeted");
@@ -1656,6 +1661,7 @@ mod tests {
                 stubs: vf_adapt::Stubs::default(),
             },
             image: Some(b"abc".to_vec()),
+            fallback: Vec::new(),
         };
         let encoded = encode_retargeted(&adapted).expect("encode_retargeted");
         let stream_len = lz4_flex::compress_prepend_size(b"abc").len();
@@ -1682,6 +1688,7 @@ mod tests {
         let empty = vf_adapt::Adapted {
             outcome: adapted.outcome,
             image: Some(Vec::new()),
+            fallback: Vec::new(),
         };
         let empty_enc = encode_retargeted(&empty).expect("encode empty");
         let empty_dec = decode_retargeted(&empty_enc).expect("decode empty");

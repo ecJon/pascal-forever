@@ -217,6 +217,31 @@ fn adapt(input: &str, output: &str) -> Result<(), String> {
                 println!("  refused: {}: {}", kernel.kernel, kernel.reason);
             }
         }
+        Outcome::Hybrid {
+            entries,
+            from_sm,
+            functions,
+            sass_kernels,
+            lifted_kernels,
+            refused,
+            emulated,
+            stubs,
+            ..
+        } => {
+            println!(
+                "{input}: machine code for sm_{from_sm} adapted for sm_{} ({entries} modules, {functions} \
+                 functions: {} by SASS, {} lifted to PTX, {} refused, {} with instructions added)",
+                policy.device_sm,
+                sass_kernels.len(),
+                lifted_kernels.len(),
+                refused.len(),
+                emulated.len()
+            );
+            for kernel in refused {
+                println!("  refused: {}: {}", kernel.kernel, kernel.reason);
+            }
+            print_stubs(stubs);
+        }
         Outcome::NotTranslated { from_sm, reason } => {
             return Err(format!(
                 "{input}: machine code for sm_{from_sm} that could not be read: {reason}"

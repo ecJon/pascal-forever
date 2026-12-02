@@ -3960,6 +3960,7 @@ mod tests {
         // Lifted cubin carries PTX text even though origin is MachineCodeTranslated.
         let lifted = vf_adapt::Policy {
             device_sm: 61,
+            translate: vf_adapt::Translate::Lift,
             ..vf_adapt::Policy::default()
         }
         .adapt_cubin(cubin);
@@ -3969,6 +3970,16 @@ mod tests {
         lifted_rep.origin = Some(kernels::Origin::MachineCodeTranslated);
         assert_eq!(link_input_kind(INPUT_CUBIN, &lifted_rep), INPUT_PTX);
         assert_eq!(link_input_kind(INPUT_FATBINARY, &lifted_rep), INPUT_FATBINARY);
+
+        // Default sm_61 on all-SASS k_basic produces an ELF cubin and stays INPUT_CUBIN.
+        let sass61 = vf_adapt::Policy {
+            device_sm: 61,
+            ..vf_adapt::Policy::default()
+        }
+        .adapt_cubin(cubin);
+        let mut sass61_rep = images::Replacement::from_vec(sass61.image.expect("sm_61 cubin"));
+        sass61_rep.origin = Some(kernels::Origin::MachineCodeTranslated);
+        assert_eq!(link_input_kind(INPUT_CUBIN, &sass61_rep), INPUT_CUBIN);
 
         // Retargeted PTX (from embedded PTX recovery on a cubin).
         let mut retargeted_rep =

@@ -74,6 +74,9 @@ pub struct Emitter<'a> {
     range: (u64, u64),
     calls: Vec<CallCopy>,
     active: Vec<(u64, u64)>,
+    /// Whether this kernel read constant bank 3 (`.nv.constant3`, emitted as a private mirror
+    /// `c3_k*` / `c3g_k*`).
+    pub uses_const3: bool,
     /// Whether this kernel's body referenced shared memory (`LDS`/`STS`): when `shared_size == 0`,
     /// it uses launch-supplied dynamic shared memory and needs a module-scope `.extern .shared`
     /// declaration.
@@ -119,6 +122,7 @@ impl<'a> Emitter<'a> {
             range: (0, 0),
             calls: Vec::new(),
             active: Vec::new(),
+            uses_const3: false,
             uses_shared: false,
             lifted: 0,
         }
@@ -177,6 +181,9 @@ impl<'a> Emitter<'a> {
     /// generic window. PTX has no dynamic index into `.const`; the mirror is the same bytes.
     pub fn const_dynamic(&mut self, mirror: &str, ty: &str, index: &str, g: &str) -> Result<String, String> {
         self.needs_mirror = true;
+        if mirror == "c3g_" {
+            self.uses_const3 = true;
+        }
         let base = self.temp(Ty::B64);
         let addr = self.temp(Ty::B64);
         let full = format!("{mirror}k{}", self.index);
@@ -597,6 +604,7 @@ impl<'a> Emitter<'a> {
                         "a read of c[0x3][0x{off:x}] past the {len} bytes of .nv.constant3"
                     ));
                 }
+                self.uses_const3 = true;
                 return self.global_static_read(&self.const3_name(), "b32", off as i64, false, guard);
             }
             4 => {
@@ -708,6 +716,7 @@ impl<'a> Emitter<'a> {
                 let name = if bank == 2 {
                     self.const2_name()
                 } else {
+                    self.uses_const3 = true;
                     self.const3_name()
                 };
                 let k = match (size, signed) {
@@ -856,6 +865,7 @@ impl<'a> Emitter<'a> {
                         "a 64-bit read of c[0x3][0x{off:x}] past the {len} bytes of .nv.constant3"
                     ));
                 }
+                self.uses_const3 = true;
                 return self.global_static_read(&self.const3_name(), "b64", off as i64, true, guard);
             }
             4 => {
@@ -1444,8 +1454,44 @@ impl<'a> Emitter<'a> {
     }
 }
 
+/// Whether `body` mentions `ident` as a whole PTX identifier (not inside a comment or longer name).
+pub(crate) fn body_mentions_ident(body: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'%';
+    for line in body.lines() {
+        let code = line.split("//").next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut from = 0;
+        while let Some(pos) = code[from..].find(ident) {
+            let start = from + pos;
+            let end = start + ident.len();
+            let left_ok = start == 0 || !is_id(bytes[start - 1]);
+            let right_ok = end == bytes.len() || !is_id(bytes[end]);
+            if left_ok && right_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+    }
+    false
+}
+
 /// Emit the PTX of the whole module.
 pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
+    emit_selected(module, opts, None, true)
+}
+
+/// Emit PTX for only the kernels in `only` (or all kernels when `None`). When `only` is `Some`,
+/// constant-bank mirrors (`c0_k*`, `c2_k*`, `c3_k*`) are emitted only for kernels that succeeded;
+/// when `emit_globals` is `false`, top-level `module.globals.vars` declarations are omitted.
+pub fn emit_selected(
+    module: &Module,
+    opts: &Options,
+    only: Option<&HashSet<String>>,
+    emit_globals: bool,
+) -> Result<LiftResult, String> {
     let mut out = String::new();
     writeln!(out, "//").unwrap();
     writeln!(
@@ -1461,21 +1507,23 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     writeln!(out).unwrap();
 
     // The module's own variables (`__device__` objects, string literals).
-    for v in &module.globals.vars {
-        if v.init.is_empty() {
-            // Zero-initialized (a NOBITS section) or empty.
-            writeln!(out, ".global .align 1 .b8 {}[{}];", v.name, v.size).unwrap();
-        } else {
-            writeln!(out, ".global .align 1 .b8 {}[{}] = {{", v.name, v.init.len()).unwrap();
-            for (i, chunk) in v.init.chunks(16).enumerate() {
-                let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
-                let comma = if (i + 1) * 16 < v.init.len() { "," } else { "" };
-                writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+    if emit_globals {
+        for v in &module.globals.vars {
+            if v.init.is_empty() {
+                // Zero-initialized (a NOBITS section) or empty.
+                writeln!(out, ".global .align 1 .b8 {}[{}];", v.name, v.size).unwrap();
+            } else {
+                writeln!(out, ".global .align 1 .b8 {}[{}] = {{", v.name, v.init.len()).unwrap();
+                for (i, chunk) in v.init.chunks(16).enumerate() {
+                    let vals: Vec<String> = chunk.iter().map(|b| b.to_string()).collect();
+                    let comma = if (i + 1) * 16 < v.init.len() { "," } else { "" };
+                    writeln!(out, "\t{}{comma}", vals.join(", ")).unwrap();
+                }
+                writeln!(out, "}};").unwrap();
             }
-            writeln!(out, "}};").unwrap();
         }
+        writeln!(out).unwrap();
     }
-    writeln!(out).unwrap();
 
     // The kernels first (into strings): what they need of the data sections is known only after
     // they are lifted, and PTX wants the declarations before the code.
@@ -1483,7 +1531,13 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
     let mut entries: Vec<String> = Vec::new();
     let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, u32)> = Vec::new();
     let mut dyn_shared: Vec<String> = Vec::new();
+    let mut emitted_indices: HashSet<usize> = HashSet::new();
     for (ki, k) in module.kernels.iter().enumerate() {
+        if let Some(selected) = only
+            && !selected.contains(&k.name)
+        {
+            continue;
+        }
         if let Some(rel) = k.relocations.first() {
             functions.push(FunctionReport {
                 name: k.name.clone(),
@@ -1493,6 +1547,8 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                     "an unhandled code relocation (type 0x{:x} at 0x{:x} targeting {})",
                     rel.rtype, rel.offset, rel.target
                 )),
+                uses_const3: false,
+                uses_device_global: false,
             });
             continue;
         }
@@ -1502,12 +1558,21 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         let lifted = e.emit_range(0, end, String::new(), None);
         match lifted {
             Ok(()) => {
+                let uses_device_global = !module.globals.vars.is_empty()
+                    && module
+                        .globals
+                        .vars
+                        .iter()
+                        .any(|v| body_mentions_ident(&e.body, &v.name));
                 functions.push(FunctionReport {
                     name: k.name.clone(),
                     entry: true,
                     instructions: e.lifted,
                     refused: None,
+                    uses_const3: e.uses_const3,
+                    uses_device_global,
                 });
+                emitted_indices.insert(ki);
                 if e.uses_shared && k.shared_size == 0 {
                     dyn_shared.push(e.shared_name());
                 }
@@ -1534,6 +1599,8 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
                     entry: true,
                     instructions: e.lifted,
                     refused: Some(why),
+                    uses_const3: e.uses_const3,
+                    uses_device_global: false,
                 });
             }
         }
@@ -1559,6 +1626,9 @@ pub fn emit(module: &Module, opts: &Options) -> Result<LiftResult, String> {
         writeln!(out, "}};").unwrap();
     }
     for (ki, k) in module.kernels.iter().enumerate() {
+        if only.is_some() && !emitted_indices.contains(&ki) {
+            continue;
+        }
         let base = k.params_base as usize;
         if k.const0.len() > base {
             let bytes = &k.const0[base..];

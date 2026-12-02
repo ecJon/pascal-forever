@@ -310,6 +310,16 @@ extern "C" fn init() {
     if let Err(problem) = vf_adapt::requested_device_sm() {
         log::warn(format_args!("{problem}"));
     }
+    match vf_adapt::requested_translate() {
+        Err(problem) => log::warn(format_args!("{problem}")),
+        Ok(Some(vf_adapt::Translate::Lift)) if config.policy.device_sm != 61 => {
+            log::warn(format_args!(
+                "VF_TRANSLATE=lift applies to sm_61 only; using the default route on sm_{}",
+                config.policy.device_sm
+            ));
+        }
+        _ => {}
+    }
     if let Some(said) = &config.safe_said {
         log::warn(format_args!("{said}"));
     }

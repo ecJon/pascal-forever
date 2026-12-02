@@ -780,6 +780,9 @@ fn made_of(what: &str, outcome: &Outcome) -> Option<String> {
         }
         Outcome::Translated { from_sm, .. } => Some(format!("machine code for sm_{from_sm} translated by the layer")),
         Outcome::Lifted { from_sm, .. } => Some(format!("machine code for sm_{from_sm} lifted to PTX by the layer")),
+        Outcome::Hybrid { from_sm, .. } => Some(format!(
+            "machine code for sm_{from_sm} adapted (SASS + lift) by the layer"
+        )),
         _ => None,
     }
 }
@@ -972,6 +975,40 @@ fn report(who: &dyn Display, what: &str, outcome: &Outcome) {
                     refused.len(),
                     if refused.len() == 1 { "is" } else { "are" },
                     first.function,
+                    first.reason
+                ));
+            }
+            report_stubs(who, stubs);
+        }
+        Outcome::Hybrid {
+            entries,
+            from_sm,
+            functions,
+            sass_kernels,
+            lifted_kernels,
+            refused,
+            stubs,
+            ..
+        } => {
+            let device = config().policy.device_sm;
+            let modules = if *entries == 1 {
+                String::new()
+            } else {
+                format!(" in {entries} modules")
+            };
+            log::info(format_args!(
+                "{who}: {what} without sm_{device} code: machine code for sm_{from_sm} adapted \
+                 ({functions} functions{modules}: {} by SASS, {} lifted to PTX, {} refused)",
+                sass_kernels.len(),
+                lifted_kernels.len(),
+                refused.len()
+            ));
+            if let Some(first) = refused.first() {
+                log::info(format_args!(
+                    "{who}: {} of these functions cannot run on this GPU by either route (the first is {}: {}); \
+                     their kernels are refused if the program asks for them",
+                    refused.len(),
+                    first.kernel,
                     first.reason
                 ));
             }
@@ -1184,16 +1221,21 @@ fn finish(
     if config().profile && matches!(adapted.outcome, Outcome::Native) {
         IMAGE_WAS_NATIVE.set(true);
     }
-    let over_budget = matches!(adapted.outcome, Outcome::Translated { over_budget: true, .. });
+    let over_budget = matches!(
+        adapted.outcome,
+        Outcome::Translated { over_budget: true, .. } | Outcome::Hybrid { over_budget: true, .. }
+    );
     let origin = match &adapted.outcome {
         Outcome::Retargeted { .. } => Some(kernels::Origin::PtxRewritten),
-        Outcome::Translated { .. } | Outcome::Lifted { .. } => Some(kernels::Origin::MachineCodeTranslated),
+        Outcome::Translated { .. } | Outcome::Lifted { .. } | Outcome::Hybrid { .. } => {
+            Some(kernels::Origin::MachineCodeTranslated)
+        }
         _ => None,
     };
     let how = made_of(what, &adapted.outcome);
     let retargeted_from = retargeted_from(&adapted.outcome);
     let paired = match &adapted.outcome {
-        Outcome::Translated { paired, .. } => paired.clone(),
+        Outcome::Translated { paired, .. } | Outcome::Hybrid { paired, .. } => paired.clone(),
         _ => Vec::new(),
     };
     let mut image = adapted.image?;
@@ -1239,6 +1281,23 @@ fn finish(
         }
         Outcome::Lifted { from_sm, refused, .. } => {
             replacement.refused = refused;
+            if crate::capture::enabled()
+                && let Some(orig) = original
+            {
+                let orig_kind = if fatbin::is_elf(orig) { "cubin" } else { "fatbin" };
+                replacement.lifted_capture = crate::capture::register_lifted_original(orig, orig_kind, from_sm);
+            }
+        }
+        Outcome::Hybrid {
+            from_sm,
+            refused,
+            emulated,
+            stubs,
+            ..
+        } => {
+            replacement.refused = refused;
+            replacement.emulated = emulated;
+            replacement.trap_only = stubs.trap_only;
             if crate::capture::enabled()
                 && let Some(orig) = original
             {
@@ -1306,6 +1365,7 @@ fn adapt_container(who: &dyn Display, bytes: &[u8], fat: &fatbin::FatBinary<'_>)
             Adapted {
                 outcome: Outcome::Unknown,
                 image: None,
+                fallback: Vec::new(),
             }
         })
     });
@@ -1316,7 +1376,9 @@ fn adapt_container(who: &dyn Display, bytes: &[u8], fat: &fatbin::FatBinary<'_>)
 /// later generation than the machine code that `outcome` translated for it: what a lookup that fails
 /// is said of (`kernels::not_given`). The image is named by its caller (`adapt`, `adapt_file`).
 fn elsewhere_of(fat: &fatbin::FatBinary<'_>, outcome: &Outcome) -> Option<kernels::Elsewhere> {
-    let (Outcome::Translated { from_sm, .. } | Outcome::Lifted { from_sm, .. }) = outcome else {
+    let (Outcome::Translated { from_sm, .. } | Outcome::Lifted { from_sm, .. } | Outcome::Hybrid { from_sm, .. }) =
+        outcome
+    else {
         return None;
     };
     let policy = policy();

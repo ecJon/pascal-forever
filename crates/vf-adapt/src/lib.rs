@@ -123,6 +123,11 @@ pub struct Policy {
     /// are kept apart where the policy is a key (the proxy's cache hashes it), even where they would
     /// be the same bytes.
     pub safe: bool,
+    /// Linker inputs (`cuLinkAddData`, `nvJitLinkAddData`) accept only a single buffer and cannot
+    /// route lookups across two backing modules. When `true` on `sm_61`, an image that would
+    /// otherwise split into `Outcome::Hybrid` collapses to a single lifted PTX image (100% SASS
+    /// images still stay `Outcome::Translated`).
+    pub single_image: bool,
 }
 
 /// Safe mode, asked for with `VF_SAFE`: the layer keeps its conservative paths, those whose results
@@ -193,8 +198,38 @@ pub enum Translate {
     /// translation from the effect of the compiler target. The sm_70 entries are removed.
     Force,
     /// On a Pascal target, word-translate the machine code and do not lift it to PTX
-    /// (`VF_TRANSLATE=sass`): the word route of the pascal branch, for its own validation.
+    /// (`VF_TRANSLATE=sass`): pure SASS only, refusing kernels `vf-sass` cannot translate.
     Sass,
+    /// On a Pascal target, lift sm_75/sm_80 machine code to PTX for the driver's compiler
+    /// (`VF_TRANSLATE=lift`), bypassing word-level SASS translation (for bisection and reference
+    /// comparison; also selected by `VF_SAFE=1` on sm_61).
+    Lift,
+}
+
+/// Parse a `VF_TRANSLATE` value. `Ok(None)` for empty or `"1"` (default `WithoutPtx`), `Ok(Some(_))`
+/// for a recognised mode (`0`, `first`, `force`, `sass`, `lift`), `Err` with a diagnostic message
+/// for any other value.
+pub fn translate_from(value: &str) -> Result<Option<Translate>, String> {
+    match value.trim() {
+        "" | "1" => Ok(None),
+        "0" => Ok(Some(Translate::Never)),
+        "first" => Ok(Some(Translate::First)),
+        "force" => Ok(Some(Translate::Force)),
+        "sass" => Ok(Some(Translate::Sass)),
+        "lift" => Ok(Some(Translate::Lift)),
+        other => Err(format!(
+            "VF_TRANSLATE={other} is not recognised (accepted: 0, 1, first, force, sass, lift): using the default"
+        )),
+    }
+}
+
+/// `translate_from` the environment: `Ok(None)` when `VF_TRANSLATE` is not set.
+pub fn requested_translate() -> Result<Option<Translate>, String> {
+    match std::env::var("VF_TRANSLATE") {
+        Ok(value) => translate_from(&value),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("VF_TRANSLATE is not text: using the default".to_string()),
+    }
 }
 
 /// A compute capability written `<major>.<minor>`, as an SM architecture number (8.6 is sm_86).
@@ -300,8 +335,26 @@ impl Default for Policy {
             borrow: vf_sass::translate::BORROW_DEFAULT,
             keep_sources: false,
             safe: false,
+            single_image: false,
         }
     }
+}
+
+/// One lifted PTX fallback unit paired with a primary SASS-translated image in `Outcome::Hybrid`.
+/// Each `sm_75` cubin entry with at least one SASS-refused, liftable kernel produces one unit
+/// containing only those lifted kernels (disjoint from the primary image's SASS kernels).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackUnit {
+    /// Lifted PTX text (`sm_61`, without a trailing NUL byte) containing only `kernels`.
+    pub ptx: Vec<u8>,
+    /// Entry kernel names served by this unit (disjoint from `sass_kernels`).
+    pub kernels: Vec<String>,
+    /// Subset of `kernels` that read constant bank 3 (`.nv.constant3`, copied into `c3_k*` /
+    /// `c3g_k*` mirrors whose bytes would diverge if the host mutates `.nv.constant3`).
+    pub const3_readers: Vec<String>,
+    /// Original raw SASS refusal reason for each kernel in `kernels` (for level-2 route logging
+    /// and combined refusal reasons if the driver JIT later refuses its lifted PTX).
+    pub sass_reasons: Vec<(String, String)>,
 }
 
 /// What was found in an image and what was done about it.
@@ -362,6 +415,22 @@ pub enum Outcome {
         functions: usize,
         refused: Vec<Refused>,
     },
+    /// Machine code for architecture `from_sm` was adapted per kernel on `sm_61`: `sass_kernels`
+    /// run from the primary SASS-translated image (`Adapted::image`), while `lifted_kernels` fall
+    /// back to lifted PTX (`Adapted::fallback`) compiled by the driver. `refused` lists kernels
+    /// neither route accepts (naming both reasons) plus told-capability stubs.
+    Hybrid {
+        entries: usize,
+        from_sm: u32,
+        functions: usize,
+        sass_kernels: Vec<String>,
+        lifted_kernels: Vec<String>,
+        refused: Vec<Refused>,
+        emulated: Vec<Emulated>,
+        over_budget: bool,
+        stubs: Stubs,
+        paired: Vec<String>,
+    },
     /// Machine code for `from_sm` that the translator could not read: left as is.
     NotTranslated { from_sm: u32, reason: String },
     /// Only machine code for newer architectures that nothing translates; `lowest_sm` is the closest.
@@ -381,11 +450,13 @@ pub enum Embedded {
     Other { lowest_sm: u32 },
 }
 
-/// The result of adapting an image: `image` is the replacement, when there is one.
+/// The result of adapting an image: `image` is the replacement, when there is one; `fallback`
+/// carries lifted PTX units when `outcome` is `Outcome::Hybrid` (empty otherwise).
 #[derive(Debug)]
 pub struct Adapted {
     pub outcome: Outcome,
     pub image: Option<Vec<u8>>,
+    pub fallback: Vec<FallbackUnit>,
 }
 
 /// What to load after the driver's compiler refused functions of an adapted image.
@@ -400,7 +471,11 @@ pub struct Retry {
 
 impl Adapted {
     fn unchanged(outcome: Outcome) -> Adapted {
-        Adapted { outcome, image: None }
+        Adapted {
+            outcome,
+            image: None,
+            fallback: Vec::new(),
+        }
     }
 
     fn complete_ptx(&self) -> bool {
@@ -413,10 +488,32 @@ struct Translation {
     cubin: Vec<u8>,
     functions: usize,
     refused: Vec<Refused>,
+    /// Raw SASS refusal reasons (`(function_name, raw_reason)`) before the `"its machine code ..."`
+    /// prefix, used to build combined SASS+lift refusal messages and hybrid fallback metadata.
+    raw_refused: Vec<(String, String)>,
     emulated: Vec<Emulated>,
     over_budget: bool,
     stubs: Stubs,
     paired: Vec<String>,
+}
+
+/// Internal per-cubin outcome of `Policy::hybrid_cubin` before assembly into a cubin or fatbin.
+enum HybridCubin {
+    AllSass {
+        translation: Translation,
+        sass_kernels: Vec<String>,
+    },
+    AllLift {
+        ptx: Vec<u8>,
+        functions: usize,
+        refused: Vec<Refused>,
+    },
+    Mixed {
+        translation: Translation,
+        sass_kernels: Vec<String>,
+        fallback: FallbackUnit,
+    },
+    NotTranslated(String),
 }
 
 impl Translation {
@@ -575,14 +672,39 @@ impl Policy {
             self.lowering.bf16_row = Bf16Row::Off;
             turned_off.push("VF_BF16_ROW=tree");
         }
-        match self.translate {
-            Translate::First => turned_off.push("VF_TRANSLATE=first"),
-            Translate::Force => turned_off.push("VF_TRANSLATE=force"),
-            Translate::Sass => turned_off.push("VF_TRANSLATE=sass"),
-            Translate::Never | Translate::WithoutPtx => {}
-        }
-        if matches!(self.translate, Translate::First | Translate::Force | Translate::Sass) {
-            self.translate = Translate::WithoutPtx;
+        if self.device_sm == 61 {
+            // On Pascal (sm_61), the word-level SASS route has not earned bit-identity with the
+            // conservative reference; VF_SAFE=1 switches to pure lift (ptxas-compiled PTX), leaving
+            // VF_TRANSLATE=0 and VF_TRANSLATE=lift untouched.
+            match self.translate {
+                Translate::First => {
+                    turned_off.push("VF_TRANSLATE=first");
+                    self.translate = Translate::Lift;
+                }
+                Translate::Force => {
+                    turned_off.push("VF_TRANSLATE=force");
+                    self.translate = Translate::Lift;
+                }
+                Translate::Sass => {
+                    turned_off.push("VF_TRANSLATE=sass");
+                    self.translate = Translate::Lift;
+                }
+                Translate::WithoutPtx => {
+                    turned_off.push("VF_TRANSLATE (SASS word translation on sm_61, using lift)");
+                    self.translate = Translate::Lift;
+                }
+                Translate::Never | Translate::Lift => {}
+            }
+        } else {
+            match self.translate {
+                Translate::First => turned_off.push("VF_TRANSLATE=first"),
+                Translate::Force => turned_off.push("VF_TRANSLATE=force"),
+                Translate::Sass => turned_off.push("VF_TRANSLATE=sass"),
+                Translate::Never | Translate::WithoutPtx | Translate::Lift => {}
+            }
+            if matches!(self.translate, Translate::First | Translate::Force | Translate::Sass) {
+                self.translate = Translate::WithoutPtx;
+            }
         }
         if self.pairs {
             self.pairs = false;
@@ -594,12 +716,8 @@ impl Policy {
 
     /// This policy with the switches that the environment sets, safe mode apart.
     fn with_switches(mut self) -> Policy {
-        match std::env::var("VF_TRANSLATE").as_deref() {
-            Ok("0") => self.translate = Translate::Never,
-            Ok("first") => self.translate = Translate::First,
-            Ok("force") => self.translate = Translate::Force,
-            Ok("sass") => self.translate = Translate::Sass,
-            _ => {}
+        if let Ok(Some(mode)) = requested_translate() {
+            self.translate = mode;
         }
         if let Ok(value) = std::env::var("VF_ALIGNED_ROWS") {
             self.lowering.aligned_rows = value != "0";
@@ -631,6 +749,10 @@ impl Policy {
         }
         if let Ok(Some(sm)) = requested_device_sm() {
             self.device_sm = sm;
+        }
+        // `VF_TRANSLATE=lift` is Pascal-only; on Volta (`sm_70`) fall back to the default route.
+        if self.device_sm != 61 && self.translate == Translate::Lift {
+            self.translate = Translate::WithoutPtx;
         }
         if let Ok(value) = std::env::var("VF_PAIRS") {
             self.pairs = value != "0";
@@ -741,6 +863,7 @@ impl Policy {
         Adapted {
             outcome,
             image: Some(image),
+            fallback: Vec::new(),
         }
     }
 
@@ -754,26 +877,43 @@ impl Policy {
         self.translate != Translate::Never && matches!(self.device_sm, 70 | 61) && matches!(sm, 75 | 80)
     }
 
-    /// Whether machine code for `sm` goes through the lift (the Pascal route): sm_75 code on a
-    /// device the word route of the stock translator does not serve, while the lift does, and the
-    /// mode does not ask for the word route. What decides the per-function coverage is the lift
-    /// itself; a kernel it cannot lift is refused (`218`), not translated by the other route,
-    /// whose result is not validated to run right (`docs/pascal-plan.md`, G1).
-    fn lifts(&self, sm: u32) -> bool {
+    /// Whether machine code for `sm` bypasses word translation and goes straight to `vf-lift`:
+    /// - `VF_TRANSLATE=lift` on `sm_61` (for both `sm_75` and `sm_80`), or
+    /// - `sm_80` on `sm_61` under default/`first`/`force` (`vf-sass` has no `sm_80 -> sm_61` lowering).
+    fn pure_lift(&self, sm: u32) -> bool {
         self.device_sm == 61
             && matches!(sm, 75 | 80)
-            && matches!(self.translate, Translate::WithoutPtx | Translate::First)
+            && (self.translate == Translate::Lift
+                || (sm == 80
+                    && matches!(
+                        self.translate,
+                        Translate::WithoutPtx | Translate::First | Translate::Force
+                    )))
+    }
+
+    /// Whether `sm_75` machine code on `sm_61` uses the per-kernel SASS-first route with `vf-lift`
+    /// fallback for kernels `vf-sass` refuses.
+    fn hybrid_sm61(&self, sm: u32) -> bool {
+        self.device_sm == 61
+            && sm == 75
+            && matches!(
+                self.translate,
+                Translate::WithoutPtx | Translate::First | Translate::Force
+            )
     }
 
     /// Lift a cubin's machine code to PTX for the device's compiler. `None` when the route does
-    /// not apply or the module is not one the lift reads (the caller falls back to the word
-    /// translator, which refuses honestly). A function the lift does not know refuses its kernel:
-    /// the kernel is left out of the PTX, named in the outcome, and refused at its lookup.
+    /// not apply or the module is not one the lift reads. A function the lift does not know refuses
+    /// its kernel: the kernel is left out of the PTX, named in the outcome, and refused at lookup.
     fn lift_cubin(&self, cubin: &[u8]) -> Option<Adapted> {
         let sm = fatbin::cubin_sm(cubin)?;
-        if !self.lifts(sm) {
+        if !self.pure_lift(sm) {
             return None;
         }
+        self.lift_cubin_unconditional(cubin, sm, &[])
+    }
+
+    fn lift_cubin_unconditional(&self, cubin: &[u8], sm: u32, extra_stubs: &[Refused]) -> Option<Adapted> {
         let result = vf_lift::lift(cubin, &vf_lift::Options::default()).ok()?;
         let mut refused = Vec::new();
         let mut functions = 0;
@@ -790,6 +930,11 @@ impl Policy {
                 functions += 1;
             }
         }
+        for stub in extra_stubs {
+            if !refused.iter().any(|r| r.kernel == stub.kernel) {
+                refused.push(stub.clone());
+            }
+        }
         Some(Adapted {
             outcome: Outcome::Lifted {
                 entries: 1,
@@ -798,26 +943,32 @@ impl Policy {
                 refused,
             },
             image: Some(result.ptx.into_bytes()),
+            fallback: Vec::new(),
         })
     }
 
-    /// Lift the sm_75 machine code of a fat binary, one cubin entry to one PTX entry. `Ok(None)`
-    /// when the route does not apply or any cubin is not one the lift reads: the caller falls
-    /// back to the word translator for the whole image, as `retarget_fatbin` does for its
-    /// all-or-nothing rewrite.
+    /// Lift the machine code of a fat binary, one cubin entry to one PTX entry.
     fn lift_fatbin(&self, fat: &FatBinary<'_>) -> Result<Option<Adapted>, fatbin::Error> {
-        let Some(source) = self.machine_source(fat).filter(|&sm| self.lifts(sm)) else {
+        let Some(source) = self.machine_source(fat).filter(|&sm| self.pure_lift(sm)) else {
             return Ok(None);
         };
+        self.lift_fatbin_source(fat, source)
+    }
+
+    fn lift_fatbin_source(&self, fat: &FatBinary<'_>, source: u32) -> Result<Option<Adapted>, fatbin::Error> {
         let mut entries = Vec::with_capacity(fat.entries.len());
         let (mut lifted, mut functions, mut refused) = (0, 0, Vec::new());
         for entry in &fat.entries {
             if entry.kind() != KIND_ELF || entry.sm() != source {
+                if self.translate == Translate::Force && entry.kind() == KIND_ELF && self.runs(entry.sm()) {
+                    continue;
+                }
                 entries.push(NewEntry::copy_of(entry));
                 continue;
             }
             let payload = entry.payload()?;
-            let Some(adapted) = self.lift_cubin(&payload) else {
+            let extra_stubs = self.stubs_for_told(fat, source, &payload);
+            let Some(adapted) = self.lift_cubin_unconditional(&payload, source, &extra_stubs) else {
                 return Ok(None);
             };
             let Outcome::Lifted {
@@ -831,6 +982,9 @@ impl Policy {
             lifted += 1;
             functions += count;
             refused.extend(kernels);
+            if self.keep_sources {
+                entries.push(NewEntry::copy_of(entry));
+            }
             let text = adapted.image.unwrap_or_default();
             entries.push(NewEntry::from_ptx(
                 text,
@@ -847,6 +1001,7 @@ impl Policy {
                 refused,
             },
             image: Some(fatbin::build(&entries)),
+            fallback: Vec::new(),
         }))
     }
 
@@ -854,6 +1009,9 @@ impl Policy {
     fn translate_cubin(&self, cubin: &[u8], sm: u32) -> Result<Translation, String> {
         if fatbin::cubin_sm(cubin) != Some(sm) {
             return Err(format!("the cubin header does not match sm_{sm}"));
+        }
+        if self.device_sm == 61 && sm == 80 {
+            return Err("sm_80 machine code has no sm_61 SASS translation".into());
         }
         dump_cubin(cubin, sm);
         // The target of the translation is the device itself: 61 (Pascal, the SM61 tables)
@@ -872,14 +1030,17 @@ impl Policy {
             borrow: self.borrow,
         };
         let translated = vf_sass::translate::translate_with_options(cubin, false, &opts)?;
-        let (mut refused, mut emulated) = (Vec::new(), Vec::new());
+        let (mut refused, mut raw_refused, mut emulated) = (Vec::new(), Vec::new(), Vec::new());
         for function in &translated.report {
             match &function.refused {
-                Some(reason) => refused.push(Refused {
-                    kernel: function.name.clone(),
-                    function: function.name.clone(),
-                    reason: format!("its machine code for sm_{sm} is not translated ({reason})"),
-                }),
+                Some(reason) => {
+                    raw_refused.push((function.name.clone(), reason.clone()));
+                    refused.push(Refused {
+                        kernel: function.name.clone(),
+                        function: function.name.clone(),
+                        reason: format!("its machine code for sm_{sm} is not translated ({reason})"),
+                    });
+                }
                 None if function.after > function.before => emulated.push(Emulated {
                     kernel: function.name.clone(),
                     counts: EmulatedCounts {
@@ -902,9 +1063,242 @@ impl Policy {
             cubin: translated.bytes,
             functions: translated.report.len(),
             refused,
+            raw_refused,
             emulated,
             stubs,
         })
+    }
+
+    /// Per-kernel SASS-first adaptation with `vf-lift` fallback for a single `sm_75` cubin on
+    /// `sm_61`. Preserves `vf-sass` callee-closure refusals, refuses kernels rejected by both
+    /// routes with both reasons, refuses lifted kernels that would access a separate mutable device
+    /// global copy, and collapses to pure `AllSass` or `AllLift` when only one route serves kernels.
+    fn hybrid_cubin(&self, cubin: &[u8], sm: u32, extra_stubs: &[Refused]) -> HybridCubin {
+        use std::collections::{HashMap, HashSet};
+
+        let mut translation = match self.translate_cubin(cubin, sm) {
+            Ok(t) => t,
+            Err(sass_err) => {
+                // Whole cubin failed SASS parsing/translation: fall back to whole-cubin lift,
+                // preserving both reasons on any kernel lift also refuses.
+                match vf_lift::lift(cubin, &vf_lift::Options::default()) {
+                    Ok(lift_res) => {
+                        let mut refused = Vec::new();
+                        let mut functions = 0;
+                        for f in &lift_res.functions {
+                            if let Some(why) = &f.refused {
+                                if f.entry {
+                                    refused.push(Refused {
+                                        kernel: f.name.clone(),
+                                        function: f.name.clone(),
+                                        reason: format!(
+                                            "its machine code for sm_{sm} is not translated ({sass_err}) and cannot \
+                                             be lifted to PTX ({why})"
+                                        ),
+                                    });
+                                }
+                            } else {
+                                functions += 1;
+                            }
+                        }
+                        for stub in extra_stubs {
+                            if !refused.iter().any(|r| r.kernel == stub.kernel) {
+                                refused.push(stub.clone());
+                            }
+                        }
+                        return HybridCubin::AllLift {
+                            ptx: lift_res.ptx.into_bytes(),
+                            functions,
+                            refused,
+                        };
+                    }
+                    Err(lift_err) => {
+                        return HybridCubin::NotTranslated(format!("SASS: {sass_err}; lift: {lift_err}"));
+                    }
+                }
+            }
+        };
+
+        let entry_names: Vec<String> = fatbin::cubin_entries(cubin)
+            .map(|names| names.into_iter().map(str::to_string).collect())
+            .unwrap_or_default();
+        let entry_set: HashSet<&str> = entry_names.iter().map(String::as_str).collect();
+        let stub_set: HashSet<&str> = extra_stubs.iter().map(|s| s.kernel.as_str()).collect();
+
+        let mut sass_refused_entries: HashMap<String, String> = HashMap::new();
+        for (name, raw_reason) in &translation.raw_refused {
+            if entry_set.contains(name.as_str()) && !stub_set.contains(name.as_str()) {
+                sass_refused_entries.insert(name.clone(), raw_reason.clone());
+            }
+        }
+        let sass_taken: Vec<String> = entry_names
+            .iter()
+            .filter(|name| !sass_refused_entries.contains_key(*name) && !stub_set.contains(name.as_str()))
+            .cloned()
+            .collect();
+
+        // Fast path: every entry kernel translated by SASS (e.g. k_basic 7/7); skip vf-lift.
+        if sass_refused_entries.is_empty() {
+            for stub in extra_stubs {
+                if !translation.refused.iter().any(|r| r.kernel == stub.kernel) {
+                    translation.refused.push(stub.clone());
+                }
+            }
+            translation.stubs = translation.stubs.without(&translation.refused);
+            return HybridCubin::AllSass {
+                translation,
+                sass_kernels: sass_taken,
+            };
+        }
+
+        // Linker single-image path: cannot split across two backing modules.
+        if self.single_image {
+            if let Some(adapted) = self.lift_cubin_unconditional(cubin, sm, extra_stubs)
+                && let Outcome::Lifted { functions, refused, .. } = adapted.outcome
+            {
+                return HybridCubin::AllLift {
+                    ptx: adapted.image.unwrap_or_default(),
+                    functions,
+                    refused,
+                };
+            }
+            for stub in extra_stubs {
+                if !translation.refused.iter().any(|r| r.kernel == stub.kernel) {
+                    translation.refused.push(stub.clone());
+                }
+            }
+            translation.stubs = translation.stubs.without(&translation.refused);
+            return HybridCubin::AllSass {
+                translation,
+                sass_kernels: sass_taken,
+            };
+        }
+
+        let wanted: HashSet<String> = sass_refused_entries.keys().cloned().collect();
+        let emit_globals = sass_taken.is_empty();
+        let lift_res = match vf_lift::lift_selected(cubin, &vf_lift::Options::default(), Some(&wanted), emit_globals) {
+            Ok(res) => res,
+            Err(lift_err) => {
+                let mut combined = Vec::new();
+                for name in &entry_names {
+                    if let Some(raw_sass) = sass_refused_entries.get(name) {
+                        combined.push(Refused {
+                            kernel: name.clone(),
+                            function: name.clone(),
+                            reason: format!(
+                                "its machine code for sm_{sm} is not translated ({raw_sass}) and cannot be lifted to \
+                                 PTX ({lift_err})"
+                            ),
+                        });
+                    }
+                }
+                for stub in extra_stubs {
+                    if !combined.iter().any(|r| r.kernel == stub.kernel) {
+                        combined.push(stub.clone());
+                    }
+                }
+                translation.refused = combined;
+                translation.stubs = translation.stubs.without(&translation.refused);
+                return HybridCubin::AllSass {
+                    translation,
+                    sass_kernels: sass_taken,
+                };
+            }
+        };
+
+        let mut lifted_kernels = Vec::new();
+        let mut const3_readers = Vec::new();
+        let mut sass_reasons = Vec::new();
+        let mut both_refused = Vec::new();
+        let mut seen_lifted: HashSet<String> = HashSet::new();
+
+        for f in &lift_res.functions {
+            if !f.entry {
+                continue;
+            }
+            seen_lifted.insert(f.name.clone());
+            let raw_sass = sass_refused_entries
+                .get(&f.name)
+                .map(String::as_str)
+                .unwrap_or("not translated");
+            if let Some(lift_why) = &f.refused {
+                both_refused.push(Refused {
+                    kernel: f.name.clone(),
+                    function: f.name.clone(),
+                    reason: format!(
+                        "its machine code for sm_{sm} is not translated ({raw_sass}) and cannot be lifted to PTX \
+                         ({lift_why})"
+                    ),
+                });
+            } else if f.uses_device_global && !sass_taken.is_empty() {
+                // Refuse rather than risk diverged writable copies of module device globals
+                // between the SASS image and the lifted fallback.
+                both_refused.push(Refused {
+                    kernel: f.name.clone(),
+                    function: f.name.clone(),
+                    reason: format!(
+                        "its machine code for sm_{sm} is not translated ({raw_sass}) and its lifted PTX accesses a \
+                         module device global that cannot be shared with the SASS image"
+                    ),
+                });
+            } else {
+                lifted_kernels.push(f.name.clone());
+                sass_reasons.push((f.name.clone(), raw_sass.to_string()));
+                if f.uses_const3 {
+                    const3_readers.push(f.name.clone());
+                }
+            }
+        }
+        // Any SASS-refused entry absent from vf-lift's report stays refused with both reasons.
+        for name in &entry_names {
+            if let Some(raw_sass) = sass_refused_entries.get(name)
+                && !seen_lifted.contains(name)
+            {
+                both_refused.push(Refused {
+                    kernel: name.clone(),
+                    function: name.clone(),
+                    reason: format!(
+                        "its machine code for sm_{sm} is not translated ({raw_sass}) and cannot be lifted to PTX (not \
+                         found in lifted module)"
+                    ),
+                });
+            }
+        }
+        for stub in extra_stubs {
+            if !both_refused.iter().any(|r| r.kernel == stub.kernel) {
+                both_refused.push(stub.clone());
+            }
+        }
+
+        if lifted_kernels.is_empty() {
+            translation.refused = both_refused;
+            translation.stubs = translation.stubs.without(&translation.refused);
+            return HybridCubin::AllSass {
+                translation,
+                sass_kernels: sass_taken,
+            };
+        }
+
+        if sass_taken.is_empty() {
+            return HybridCubin::AllLift {
+                ptx: lift_res.ptx.into_bytes(),
+                functions: lifted_kernels.len(),
+                refused: both_refused,
+            };
+        }
+
+        translation.refused = both_refused;
+        translation.stubs = translation.stubs.without(&translation.refused);
+        HybridCubin::Mixed {
+            translation,
+            sass_kernels: sass_taken,
+            fallback: FallbackUnit {
+                ptx: lift_res.ptx.into_bytes(),
+                kernels: lifted_kernels,
+                const3_readers,
+                sass_reasons,
+            },
+        }
     }
 
     /// Adapt a cubin. Native images need only their header. Later executables can retain PTX or
@@ -923,6 +1317,61 @@ impl Policy {
             Some(sm) if self.translatable(sm) => {
                 if let Some(adapted) = self.lift_cubin(cubin) {
                     return adapted;
+                }
+                if self.hybrid_sm61(sm) {
+                    return match self.hybrid_cubin(cubin, sm, &[]) {
+                        HybridCubin::AllSass { translation, .. } => Adapted {
+                            outcome: Outcome::Translated {
+                                entries: 1,
+                                from_sm: sm,
+                                functions: translation.functions,
+                                refused: translation.refused,
+                                emulated: translation.emulated,
+                                over_budget: translation.over_budget,
+                                stubs: translation.stubs,
+                                paired: translation.paired,
+                            },
+                            image: Some(translation.cubin),
+                            fallback: Vec::new(),
+                        },
+                        HybridCubin::AllLift {
+                            ptx,
+                            functions,
+                            refused,
+                        } => Adapted {
+                            outcome: Outcome::Lifted {
+                                entries: 1,
+                                from_sm: sm,
+                                functions,
+                                refused,
+                            },
+                            image: Some(ptx),
+                            fallback: Vec::new(),
+                        },
+                        HybridCubin::Mixed {
+                            translation,
+                            sass_kernels,
+                            fallback,
+                        } => Adapted {
+                            outcome: Outcome::Hybrid {
+                                entries: 1,
+                                from_sm: sm,
+                                functions: translation.functions,
+                                sass_kernels,
+                                lifted_kernels: fallback.kernels.clone(),
+                                refused: translation.refused,
+                                emulated: translation.emulated,
+                                over_budget: translation.over_budget,
+                                stubs: translation.stubs,
+                                paired: translation.paired,
+                            },
+                            image: Some(translation.cubin),
+                            fallback: vec![fallback],
+                        },
+                        HybridCubin::NotTranslated(reason) => {
+                            Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason })
+                        }
+                    };
                 }
                 match self.translate_cubin(cubin, sm) {
                     Ok(translation)
@@ -947,6 +1396,7 @@ impl Policy {
                             paired: translation.paired,
                         },
                         image: Some(translation.cubin),
+                        fallback: Vec::new(),
                     },
                     Err(reason) => Adapted::unchanged(Outcome::NotTranslated { from_sm: sm, reason }),
                 }
@@ -1049,6 +1499,201 @@ impl Policy {
         }
     }
 
+    /// Per-kernel SASS-first fat-binary adaptation on `sm_61` with selective `vf-lift` fallback.
+    fn hybrid_fatbin(&self, fat: &FatBinary<'_>, source: u32) -> Result<Adapted, fatbin::Error> {
+        let mut sass_entries = Vec::with_capacity(fat.entries.len());
+        let mut lift_entries = Vec::with_capacity(fat.entries.len());
+        let mut matching_count = 0usize;
+        let mut functions = 0usize;
+        let mut lifted_functions = 0usize;
+        let mut sass_kernels = Vec::new();
+        let mut lifted_kernels = Vec::new();
+        let mut fallbacks = Vec::new();
+        let mut refused = Vec::new();
+        let mut emulated = Vec::new();
+        let mut over_budget = false;
+        let mut found = Stubs::default();
+        let mut paired = Vec::new();
+        let mut all_lifted_only = true;
+        let mut any_lifted = false;
+
+        for entry in &fat.entries {
+            if entry.kind() != KIND_ELF || entry.sm() != source {
+                if self.translate == Translate::Force && entry.kind() == KIND_ELF && self.runs(entry.sm()) {
+                    continue;
+                }
+                sass_entries.push(NewEntry::copy_of(entry));
+                lift_entries.push(NewEntry::copy_of(entry));
+                continue;
+            }
+            matching_count += 1;
+            let payload = entry.payload()?;
+            let extra_stubs = self.stubs_for_told(fat, source, &payload);
+            match self.hybrid_cubin(&payload, source, &extra_stubs) {
+                HybridCubin::AllSass {
+                    translation,
+                    sass_kernels: sk,
+                } => {
+                    all_lifted_only = false;
+                    if self.keep_sources {
+                        sass_entries.push(NewEntry::copy_of(entry));
+                    }
+                    sass_entries.push(NewEntry::replace(
+                        entry,
+                        translation.cubin,
+                        self.device_sm,
+                        entry.content_version(),
+                    ));
+                    functions += translation.functions;
+                    over_budget |= translation.over_budget;
+                    sass_kernels.extend(sk);
+                    refused.extend(translation.refused);
+                    emulated.extend(translation.emulated);
+                    found.extend(translation.stubs);
+                    paired.extend(translation.paired);
+                }
+                HybridCubin::AllLift {
+                    ptx,
+                    functions: count,
+                    refused: kernels,
+                } => {
+                    any_lifted = true;
+                    lifted_functions += count;
+                    functions += count + kernels.len();
+                    if self.keep_sources {
+                        sass_entries.push(NewEntry::copy_of(entry));
+                        lift_entries.push(NewEntry::copy_of(entry));
+                    }
+                    lift_entries.push(NewEntry::from_ptx(
+                        ptx.clone(),
+                        self.device_sm,
+                        vf_lift::Options::default().version_tuple(),
+                        entry,
+                    ));
+                    // If another cubin in this fatbin produced SASS kernels, this cubin's lifted
+                    // kernels become a FallbackUnit of the Hybrid outcome.
+                    let entry_names: Vec<String> = fatbin::cubin_entries(&payload)
+                        .map(|names| names.into_iter().map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let refused_set: std::collections::HashSet<&str> =
+                        kernels.iter().map(|r| r.kernel.as_str()).collect();
+                    let lifted_here: Vec<String> = entry_names
+                        .into_iter()
+                        .filter(|n| !refused_set.contains(n.as_str()))
+                        .collect();
+                    let sass_reasons = lifted_here
+                        .iter()
+                        .map(|n| (n.clone(), "cubin had no SASS-translated kernels".to_string()))
+                        .collect();
+                    let const3_readers = if vf_sass::elf::Elf::parse(&payload)
+                        .ok()
+                        .and_then(|e| e.section(".nv.constant3"))
+                        .is_some()
+                    {
+                        lifted_here.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    lifted_kernels.extend(lifted_here.clone());
+                    fallbacks.push(FallbackUnit {
+                        ptx,
+                        kernels: lifted_here,
+                        const3_readers,
+                        sass_reasons,
+                    });
+                    refused.extend(kernels);
+                }
+                HybridCubin::Mixed {
+                    translation,
+                    sass_kernels: sk,
+                    fallback,
+                } => {
+                    all_lifted_only = false;
+                    any_lifted = true;
+                    if self.keep_sources {
+                        sass_entries.push(NewEntry::copy_of(entry));
+                    }
+                    sass_entries.push(NewEntry::replace(
+                        entry,
+                        translation.cubin,
+                        self.device_sm,
+                        entry.content_version(),
+                    ));
+                    functions += translation.functions;
+                    over_budget |= translation.over_budget;
+                    sass_kernels.extend(sk);
+                    lifted_kernels.extend(fallback.kernels.clone());
+                    refused.extend(translation.refused);
+                    emulated.extend(translation.emulated);
+                    found.extend(translation.stubs);
+                    paired.extend(translation.paired);
+                    fallbacks.push(fallback);
+                }
+                HybridCubin::NotTranslated(reason) => {
+                    return Ok(Adapted::unchanged(Outcome::NotTranslated {
+                        from_sm: entry.sm(),
+                        reason,
+                    }));
+                }
+            }
+        }
+
+        // Single-image mode for linkers: if any cubin needed lifting, lift the whole fatbin.
+        if self.single_image
+            && any_lifted
+            && !all_lifted_only
+            && let Some(lifted) = self.lift_fatbin_source(fat, source)?
+        {
+            return Ok(lifted);
+        }
+
+        let stubs = found.without(&refused);
+        if !any_lifted {
+            return Ok(Adapted {
+                outcome: Outcome::Translated {
+                    entries: matching_count,
+                    from_sm: source,
+                    functions,
+                    refused,
+                    emulated,
+                    over_budget,
+                    stubs,
+                    paired,
+                },
+                image: Some(fatbin::build(&sass_entries)),
+                fallback: Vec::new(),
+            });
+        }
+        if all_lifted_only {
+            return Ok(Adapted {
+                outcome: Outcome::Lifted {
+                    entries: matching_count,
+                    from_sm: source,
+                    functions: lifted_functions,
+                    refused,
+                },
+                image: Some(fatbin::build(&lift_entries)),
+                fallback: Vec::new(),
+            });
+        }
+        Ok(Adapted {
+            outcome: Outcome::Hybrid {
+                entries: matching_count,
+                from_sm: source,
+                functions,
+                sass_kernels,
+                lifted_kernels,
+                refused,
+                emulated,
+                over_budget,
+                stubs,
+                paired,
+            },
+            image: Some(fatbin::build(&sass_entries)),
+            fallback: fallbacks,
+        })
+    }
+
     /// Translate the machine code for one target, keeping entries for other GPUs. With the
     /// default policy, use a later target's complete retained PTX when it is available.
     fn translate_fatbin(&self, fat: &FatBinary<'_>) -> Result<Option<Adapted>, fatbin::Error> {
@@ -1057,6 +1702,9 @@ impl Policy {
         };
         if let Some(adapted) = self.lift_fatbin(fat)? {
             return Ok(Some(adapted));
+        }
+        if self.hybrid_sm61(source) {
+            return Ok(Some(self.hybrid_fatbin(fat, source)?));
         }
         if self.translate == Translate::WithoutPtx
             && let Some(sm) = self.source_of(fat, KIND_ELF).filter(|&sm| sm >= 80)
@@ -1136,6 +1784,7 @@ impl Policy {
                 paired,
             },
             image: Some(fatbin::build(&entries)),
+            fallback: Vec::new(),
         }))
     }
 
@@ -1169,7 +1818,10 @@ impl Policy {
         // The default Turing translation is the established path for multi-target libraries,
         // including PyTorch. Ampere's supported instruction set is currently narrower. A program
         // whose code is taken from there is told 7.5, whatever the user chose (`told_limit`).
-        if matches!(self.translate, Translate::WithoutPtx | Translate::Sass) {
+        if matches!(
+            self.translate,
+            Translate::WithoutPtx | Translate::Sass | Translate::Lift
+        ) {
             targets.min()
         } else {
             self.preferred_sm(targets)
@@ -1404,6 +2056,7 @@ impl Policy {
                 stubs,
             },
             image: Some(fatbin::build(&entries)),
+            fallback: Vec::new(),
         })
     }
 
@@ -1938,10 +2591,10 @@ mod tests {
         assert_eq!(target, 61);
     }
 
-    /// On Pascal (`device_sm == 61`), the default policy lifts `sm_75` machine code to PTX, while
-    /// `Translate::Sass` (`VF_TRANSLATE=sass`) selects the word-level `vf-sass` translator for
-    /// both raw cubins and cubin-only fat binaries (and picks `sm_75` over `sm_80`, like
-    /// `WithoutPtx`, even when told a later capability).
+    /// On Pascal (`device_sm == 61`), `Translate::Lift` (`VF_TRANSLATE=lift`) lifts `sm_75` machine
+    /// code to PTX, while `Translate::Sass` (`VF_TRANSLATE=sass`) and the default hybrid route
+    /// word-translate `sm_75` kernels that `vf-sass` accepts for both raw cubins and cubin-only fat
+    /// binaries (and pick `sm_75` over `sm_80`, like `WithoutPtx`, even when told a later capability).
     #[test]
     fn pascal_sass_route_word_translates_cubin_and_fatbin() {
         let fat = fatbin::parse(ELF75_PTX75).unwrap();
@@ -1951,10 +2604,11 @@ mod tests {
 
         let lift_policy = Policy {
             device_sm: 61,
+            translate: Translate::Lift,
             ..Policy::default()
         };
         assert!(lift_policy.translatable(75));
-        assert!(lift_policy.lifts(75));
+        assert!(lift_policy.pure_lift(75));
         assert!(matches!(
             lift_policy.adapt_cubin(&cubin).outcome,
             Outcome::Lifted {
@@ -1970,7 +2624,7 @@ mod tests {
             ..Policy::default()
         };
         assert!(sass_policy.translatable(75));
-        assert!(!sass_policy.lifts(75));
+        assert!(!sass_policy.pure_lift(75));
         assert!(sass_policy.translates_cubin(&cubin[..0x40]));
 
         let adapted_cubin = sass_policy.adapt_cubin(&cubin);
@@ -3953,5 +4607,444 @@ mod tests {
         ));
         force.make_safe();
         assert_eq!(force.adapt_fatbin(&native).unwrap().outcome, Outcome::Native);
+    }
+
+    #[test]
+    fn translate_from_validates_known_and_unknown_values() {
+        assert_eq!(translate_from(""), Ok(None));
+        assert_eq!(translate_from("1"), Ok(None));
+        assert_eq!(translate_from("0"), Ok(Some(Translate::Never)));
+        assert_eq!(translate_from("first"), Ok(Some(Translate::First)));
+        assert_eq!(translate_from("force"), Ok(Some(Translate::Force)));
+        assert_eq!(translate_from("sass"), Ok(Some(Translate::Sass)));
+        assert_eq!(translate_from("lift"), Ok(Some(Translate::Lift)));
+        assert!(translate_from("bogus").is_err());
+    }
+
+    #[test]
+    fn pascal_default_takes_sass_when_all_kernels_translate() {
+        let cubin = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_cubin(cubin);
+        assert!(
+            matches!(
+                &adapted.outcome,
+                Outcome::Translated {
+                    entries: 1,
+                    from_sm: 75,
+                    functions: 7,
+                    refused,
+                    ..
+                } if refused.is_empty()
+            ),
+            "k_basic 7/7 must collapse to Outcome::Translated under sm_61 default, got {:?}",
+            adapted.outcome
+        );
+        assert!(adapted.fallback.is_empty());
+        assert_eq!(fatbin::cubin_sm(adapted.image.as_deref().unwrap()), Some(61));
+    }
+
+    #[test]
+    fn pascal_default_hybrid_splits_sass_and_lift_per_kernel() {
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+
+        // k_switch: double_gate translates by SASS; switch_pick (BRX inside barrier-tracked fn)
+        // is refused by SASS and falls back to vf-lift.
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let adapted = policy.adapt_cubin(sw);
+        match &adapted.outcome {
+            Outcome::Hybrid {
+                entries,
+                from_sm,
+                sass_kernels,
+                lifted_kernels,
+                refused,
+                ..
+            } => {
+                assert_eq!((*entries, *from_sm), (1, 75));
+                assert_eq!(sass_kernels, &vec!["double_gate".to_string()]);
+                assert_eq!(lifted_kernels, &vec!["switch_pick".to_string()]);
+                assert!(refused.is_empty(), "expected no doubly-refused kernels: {refused:?}");
+            }
+            other => panic!("expected Outcome::Hybrid for k_switch, got {other:?}"),
+        }
+        assert_eq!(fatbin::cubin_sm(adapted.image.as_deref().unwrap()), Some(61));
+        assert_eq!(adapted.fallback.len(), 1);
+        let fb = &adapted.fallback[0];
+        assert_eq!(fb.kernels, vec!["switch_pick".to_string()]);
+        assert!(fb.const3_readers.is_empty());
+        assert_eq!(fb.sass_reasons.len(), 1);
+        assert_eq!(fb.sass_reasons[0].0, "switch_pick");
+        let ptx = std::str::from_utf8(&fb.ptx).unwrap();
+        assert!(ptx.contains(".visible .entry switch_pick("));
+        assert!(!ptx.contains(".visible .entry double_gate("));
+
+        // k_fit_test: k_fit_simple translates by SASS; the other 4 fall back to lift, with no
+        // duplicate .nv.global copies emitted into the fallback PTX.
+        let fit = include_bytes!("../../../tests/kernels/k_fit_test.135.sm75.cubin");
+        let adapted_fit = policy.adapt_cubin(fit);
+        match &adapted_fit.outcome {
+            Outcome::Hybrid {
+                sass_kernels,
+                lifted_kernels,
+                refused,
+                ..
+            } => {
+                assert_eq!(sass_kernels, &vec!["k_fit_simple".to_string()]);
+                assert_eq!(lifted_kernels.len(), 4);
+                assert!(lifted_kernels.iter().all(|k| !sass_kernels.contains(k)));
+                assert!(refused.is_empty());
+            }
+            other => panic!("expected Outcome::Hybrid for k_fit_test, got {other:?}"),
+        }
+        let fit_ptx = std::str::from_utf8(&adapted_fit.fallback[0].ptx).unwrap();
+        assert!(!fit_ptx.contains("fit_scale") && !fit_ptx.contains("fit_seen"));
+    }
+
+    #[test]
+    fn pascal_hybrid_refuses_kernel_rejected_by_both_naming_both_reasons() {
+        let tensor = include_bytes!("../../../tests/kernels/k_tensor.135.sm75.cubin");
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_cubin(tensor);
+        let refused = match &adapted.outcome {
+            Outcome::Hybrid { refused, .. } | Outcome::Lifted { refused, .. } | Outcome::Translated { refused, .. } => {
+                refused
+            }
+            other => panic!("unexpected outcome for k_tensor: {other:?}"),
+        };
+        let mma = refused
+            .iter()
+            .find(|r| r.kernel == "t_mma_f16")
+            .expect("t_mma_f16 must be refused by both routes");
+        assert!(
+            mma.reason.contains("not translated (") && mma.reason.contains("cannot be lifted to PTX ("),
+            "doubly-refused reason must name BOTH SASS and lift reasons, got: {}",
+            mma.reason
+        );
+    }
+
+    #[test]
+    fn pascal_hybrid_collapses_to_lifted_when_zero_sass_kernels_translate() {
+        // k_switch with double_gate's entry patched to an unrecognised word or using a cubin where
+        // 0 kernels translate by SASS: test k_fit_test's non-simple cubin by cloning only
+        // switch_pick's behaviour via patching double_gate's first word in k_switch to an invalid
+        // encoding? Even simpler: k_pascal_wide_signed or k_kept — or synthesize an ELF with only
+        // switch_pick from k_switch! Here we take k_switch and rename double_gate's entry word to
+        // a valid sm_75 instruction SASS refuses (S2UR) that vf-lift lifts!
+        // Specifically, k_switch has only 2 kernels: double_gate (SASS) and switch_pick (lift).
+        // Replace double_gate's code with switch_pick's code? No, double_gate has different
+        // .nv.info. Instead, verify k_launch.135.sm75.cubin or build a 1-kernel sm_75 cubin:
+        // check k_switch with double_gate refused by both vs lifted.
+        // In k_fit_test, check if any fixture has 0 SASS kernels — k_tensor has 0 SASS? Let's test
+        // by checking a single-entry cubin constructed from k_switch where double_gate has an
+        // unhandled SHT_REL (refused by both) while switch_pick lifts!
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let mut elf = vf_sass::elf::Elf::parse(sw).unwrap();
+        let text_idx = elf.section(".text.double_gate").unwrap();
+        let symtab_idx = elf.sections.iter().position(|s| s.stype == 2).unwrap();
+        let shstr_idx = u16::from_le_bytes([elf.header[0x3e], elf.header[0x3f]]) as usize;
+        let name_offset = elf.sections[shstr_idx].data.len() as u32;
+        elf.sections[shstr_idx]
+            .data
+            .extend_from_slice(b".rel.text.double_gate\0");
+        // Code-to-code relocation pointing to .text.switch_pick refuses double_gate in BOTH SASS and lift.
+        let syms = elf.symbols().unwrap();
+        let sp_sym = syms.iter().position(|s| s.name == "switch_pick").unwrap() as u64;
+        let mut rel = Vec::with_capacity(16);
+        rel.extend_from_slice(&0u64.to_le_bytes());
+        rel.extend_from_slice(&((sp_sym << 32) | 0x2au64).to_le_bytes());
+        elf.sections.push(vf_sass::elf::Section {
+            name: ".rel.text.double_gate".into(),
+            name_offset,
+            stype: 9,
+            flags: 0,
+            addr: 0,
+            offset: 0,
+            size: 16,
+            link: symtab_idx as u32,
+            info: text_idx as u32,
+            align: 8,
+            entsize: 16,
+            data: rel,
+        });
+        let new_shnum = elf.sections.len() as u16;
+        elf.header[0x3c..0x3e].copy_from_slice(&new_shnum.to_le_bytes());
+        let modified = elf.write();
+
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_cubin(&modified);
+        match &adapted.outcome {
+            Outcome::Lifted {
+                entries,
+                from_sm,
+                functions,
+                refused,
+            } => {
+                assert_eq!((*entries, *from_sm, *functions), (1, 75, 1));
+                let dg = refused
+                    .iter()
+                    .find(|r| r.kernel == "double_gate")
+                    .expect("double_gate refused");
+                assert!(
+                    dg.reason.contains("not translated (") && dg.reason.contains("cannot be lifted to PTX ("),
+                    "collapsed Lifted must preserve both refusal reasons: {}",
+                    dg.reason
+                );
+            }
+            other => panic!("expected collapse to Outcome::Lifted when 0 SASS kernels succeed, got {other:?}"),
+        }
+        assert!(adapted.fallback.is_empty());
+        let ptx = std::str::from_utf8(adapted.image.as_deref().unwrap()).unwrap();
+        assert!(ptx.contains(".visible .entry switch_pick("));
+        assert!(!ptx.contains(".visible .entry double_gate("));
+    }
+
+    #[test]
+    fn pascal_hybrid_respects_sass_callee_closure() {
+        // In k_switch, tie double_gate to switch_pick via .nv.info.double_gate attr 0x0f (callee
+        // reference to switch_pick's symbol index). Because switch_pick is refused by SASS,
+        // vf-sass's union-find callee closure must refuse double_gate too, so double_gate MUST NOT
+        // stay in sass_kernels (it falls back to lift alongside switch_pick -> collapses to Lifted).
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let mut elf = vf_sass::elf::Elf::parse(sw).unwrap();
+        let syms = elf.symbols().unwrap();
+        let sp_sym = syms.iter().position(|s| s.name == "switch_pick").unwrap() as u32;
+        let info_idx = elf.section(".nv.info.double_gate").unwrap();
+        // Format 4, attr 0x0f (EIATTR_CALLEE_LIST / indirect call target), len 4, body = sp_sym.
+        elf.sections[info_idx].data.extend_from_slice(&[0x04, 0x0f, 0x04, 0x00]);
+        elf.sections[info_idx].data.extend_from_slice(&sp_sym.to_le_bytes());
+        let modified = elf.write();
+
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        // Control: unmodified k_switch translates double_gate via SASS and lifts switch_pick.
+        assert!(matches!(
+            policy.adapt_cubin(sw).outcome,
+            Outcome::Hybrid { ref sass_kernels, .. } if sass_kernels == &vec!["double_gate".to_string()]
+        ));
+        let adapted = policy.adapt_cubin(&modified);
+        // Neither kernel translates via SASS (callee closure pulled double_gate into R_sass), and
+        // both lift cleanly -> collapses to Outcome::Lifted with 2 functions and 0 sass_kernels!
+        assert!(
+            matches!(
+                adapted.outcome,
+                Outcome::Lifted {
+                    entries: 1,
+                    from_sm: 75,
+                    functions: 2,
+                    ..
+                }
+            ),
+            "callee closure must move double_gate out of sass_kernels, got {:?}",
+            adapted.outcome
+        );
+    }
+
+    #[test]
+    fn pascal_single_image_collapses_mixed_cubin_for_linkers() {
+        let link_policy = Policy {
+            device_sm: 61,
+            single_image: true,
+            ..Policy::default()
+        };
+        // All-SASS k_basic stays Translated (single ELF image).
+        let basic = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        assert!(matches!(
+            link_policy.adapt_cubin(basic).outcome,
+            Outcome::Translated { entries: 1, .. }
+        ));
+        // Mixed k_switch collapses to single-image Outcome::Lifted (single PTX buffer for linker).
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let adapted = link_policy.adapt_cubin(sw);
+        assert!(
+            matches!(
+                adapted.outcome,
+                Outcome::Lifted {
+                    entries: 1,
+                    functions: 2,
+                    ..
+                }
+            ),
+            "single_image on mixed cubin must collapse to Lifted, got {:?}",
+            adapted.outcome
+        );
+        assert!(adapted.fallback.is_empty());
+
+        // Same for a fat binary carrying a mixed sm_75 cubin.
+        let tpl = fatbin::parse(ELF75_PTX75).unwrap();
+        let entry0 = &tpl.entries[0];
+        let fat_bytes = fatbin::build(&[NewEntry::replace(entry0, sw.to_vec(), 75, entry0.content_version())]);
+        let fat_adapted = link_policy.adapt_fatbin(&fatbin::parse(&fat_bytes).unwrap()).unwrap();
+        assert!(
+            matches!(
+                fat_adapted.outcome,
+                Outcome::Lifted {
+                    entries: 1,
+                    functions: 2,
+                    ..
+                }
+            ),
+            "single_image on mixed fatbin must collapse to Lifted, got {:?}",
+            fat_adapted.outcome
+        );
+        assert!(fat_adapted.fallback.is_empty());
+    }
+
+    #[test]
+    fn pascal_translate_lift_and_safe_mode_force_pure_lift() {
+        let basic = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        let lift_policy = Policy {
+            device_sm: 61,
+            translate: Translate::Lift,
+            ..Policy::default()
+        };
+        assert!(matches!(
+            lift_policy.adapt_cubin(basic).outcome,
+            Outcome::Lifted {
+                entries: 1,
+                from_sm: 75,
+                functions: 7,
+                ..
+            }
+        ));
+
+        // VF_SAFE=1 on sm_61 forces Translate::Lift from default, first, force, and sass,
+        // while leaving Never and Lift untouched.
+        let mut p_default = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let off = p_default.make_safe();
+        assert_eq!(p_default.translate, Translate::Lift);
+        assert!(
+            off.iter().any(|s| s.contains("VF_TRANSLATE")),
+            "sm_61 make_safe must report turning off SASS word translation: {off:?}"
+        );
+
+        let mut p_never = Policy {
+            device_sm: 61,
+            translate: Translate::Never,
+            ..Policy::default()
+        };
+        p_never.make_safe();
+        assert_eq!(p_never.translate, Translate::Never);
+
+        let mut p_lift = Policy {
+            device_sm: 61,
+            translate: Translate::Lift,
+            ..Policy::default()
+        };
+        let off_lift = p_lift.make_safe();
+        assert_eq!(p_lift.translate, Translate::Lift);
+        assert!(
+            !off_lift.iter().any(|s| s.contains("VF_TRANSLATE")),
+            "already-lift must not report VF_TRANSLATE turned off: {off_lift:?}"
+        );
+
+        // Volta make_safe remains unchanged (WithoutPtx).
+        let mut volta = Policy::default();
+        volta.make_safe();
+        assert_eq!(volta.translate, Translate::WithoutPtx);
+    }
+
+    #[test]
+    fn pascal_sm80_cubin_routes_directly_to_lift_and_refuses_under_sass() {
+        let sm80 = include_bytes!("../../../tests/kernels/translate/k_guarded_copy.sm80.cubin");
+        let default61 = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        assert!(
+            matches!(
+                default61.adapt_cubin(sm80).outcome,
+                Outcome::Lifted {
+                    entries: 1,
+                    from_sm: 80,
+                    ..
+                }
+            ),
+            "sm_80 cubin on sm_61 default must go straight to vf-lift"
+        );
+        let sass61 = Policy {
+            device_sm: 61,
+            translate: Translate::Sass,
+            ..Policy::default()
+        };
+        assert!(
+            matches!(
+                sass61.adapt_cubin(sm80).outcome,
+                Outcome::NotTranslated { from_sm: 80, .. }
+            ),
+            "sm_80 cubin under VF_TRANSLATE=sass on sm_61 must be refused, not emitted as sm_70"
+        );
+    }
+
+    #[test]
+    fn pascal_hybrid_fatbin_keeps_sources_and_combines_entries() {
+        let basic = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        let sw = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let tpl = fatbin::parse(ELF75_PTX75).unwrap();
+        let entry0 = &tpl.entries[0];
+        let fat_bytes = fatbin::build(&[
+            NewEntry::replace(entry0, basic.to_vec(), 75, entry0.content_version()),
+            NewEntry::replace(entry0, sw.to_vec(), 75, entry0.content_version()),
+        ]);
+        let fat = fatbin::parse(&fat_bytes).unwrap();
+
+        let policy = Policy {
+            device_sm: 61,
+            keep_sources: true,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_fatbin(&fat).unwrap();
+        match &adapted.outcome {
+            Outcome::Hybrid {
+                entries,
+                from_sm,
+                sass_kernels,
+                lifted_kernels,
+                refused,
+                ..
+            } => {
+                assert_eq!((*entries, *from_sm), (2, 75));
+                assert_eq!(sass_kernels.len(), 8); // 7 from k_basic + double_gate
+                assert_eq!(lifted_kernels, &vec!["switch_pick".to_string()]);
+                assert!(refused.is_empty());
+            }
+            other => panic!("expected Outcome::Hybrid for multi-cubin fatbin, got {other:?}"),
+        }
+        assert_eq!(adapted.fallback.len(), 1);
+        let out_fat = fatbin::parse(adapted.image.as_deref().unwrap()).unwrap();
+        // keep_sources retains the original sm_75 entries beside the translated sm_61 entries.
+        assert_eq!(
+            out_fat
+                .entries
+                .iter()
+                .filter(|e| e.kind() == KIND_ELF && e.sm() == 75)
+                .count(),
+            2
+        );
+        assert_eq!(
+            out_fat
+                .entries
+                .iter()
+                .filter(|e| e.kind() == KIND_ELF && e.sm() == 61)
+                .count(),
+            2
+        );
     }
 }

@@ -204,7 +204,9 @@ fn real() -> Result<&'static RealLib, c_int> {
 /// The PTX adaptation policy for nvJitLink: ptx_max is (8,8) because ptxas/nvJitLink 12.9.2 only
 /// accepts up to PTX ISA 8.8 (the driver JIT accepts 9.0, but we are not using the driver JIT here).
 fn jitlink_policy() -> vf_adapt::Policy {
-    vf_adapt::Policy::cuda_12_9().with_environment()
+    let mut policy = vf_adapt::Policy::cuda_12_9().with_environment();
+    policy.single_image = true;
+    policy
 }
 
 // --- Option rewriting ---
@@ -529,6 +531,7 @@ fn adapt_ptx_data(data: &[u8]) -> Result<(Vec<u8>, Vec<vf_adapt::Refused>), c_in
         // Not of text.
         vf_adapt::Outcome::Translated { .. }
         | vf_adapt::Outcome::Lifted { .. }
+        | vf_adapt::Outcome::Hybrid { .. }
         | vf_adapt::Outcome::NotTranslated { .. } => {}
         vf_adapt::Outcome::Unknown => {
             log::error(format_args!("input has no recognisable PTX header"));
@@ -629,6 +632,29 @@ fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refu
                             return Err(NVJITLINK_ERROR_PTX_COMPILE);
                         }
                     }
+                    vf_adapt::Outcome::Hybrid {
+                        from_sm,
+                        functions,
+                        sass_kernels,
+                        lifted_kernels,
+                        refused,
+                        emulated,
+                        ..
+                    } => {
+                        // jitlink_policy sets single_image=true, so Hybrid is not normally produced
+                        // here; if encountered, refuse if any primary kernel fails checks.
+                        log::info(format_args!(
+                            "fatbin adapted: machine code for sm_{from_sm} hybrid ({functions} functions: {} by SASS, \
+                             {} lifted, {} refused)",
+                            sass_kernels.len(),
+                            lifted_kernels.len(),
+                            refused.len()
+                        ));
+                        let kernels = fatbin_kernels(image, vf_fatbin::KIND_ELF, policy.device_sm);
+                        if refuses_compilation(&kernels, refused, emulated, "fat binary's machine code") {
+                            return Err(NVJITLINK_ERROR_UNRECOGNIZED_INPUT);
+                        }
+                    }
                     vf_adapt::Outcome::NotTranslated { from_sm, reason } => {
                         log::error(format_args!(
                             "fatbin has only machine code for sm_{from_sm}, which could not be read ({reason})"
@@ -657,9 +683,10 @@ fn check_fatbin_data(data: &[u8]) -> Result<(Option<Vec<u8>>, Vec<vf_adapt::Refu
                     vf_adapt::Outcome::Unknown => {}
                 }
                 let refused = match adapted.outcome {
-                    vf_adapt::Outcome::Retargeted { refused, .. } | vf_adapt::Outcome::Translated { refused, .. } => {
-                        refused
-                    }
+                    vf_adapt::Outcome::Retargeted { refused, .. }
+                    | vf_adapt::Outcome::Translated { refused, .. }
+                    | vf_adapt::Outcome::Lifted { refused, .. }
+                    | vf_adapt::Outcome::Hybrid { refused, .. } => refused,
                     _ => Vec::new(),
                 };
                 return Ok((adapted.image, refused));
@@ -1431,6 +1458,11 @@ mod tests {
         let read = read_file(&CString::new(name).unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(read.unwrap(), b"the file asked for");
+    }
+
+    #[test]
+    fn jitlink_policy_requests_single_image() {
+        assert!(jitlink_policy().single_image);
     }
 
     #[test]

@@ -806,7 +806,10 @@ pub fn lifted_fatbin_source_sm(original: &[u8], policy: &vf_adapt::Policy) -> Op
     if policy.device_sm != 61
         || !matches!(
             policy.translate,
-            vf_adapt::Translate::WithoutPtx | vf_adapt::Translate::First
+            vf_adapt::Translate::WithoutPtx
+                | vf_adapt::Translate::First
+                | vf_adapt::Translate::Force
+                | vf_adapt::Translate::Lift
         )
     {
         return None;

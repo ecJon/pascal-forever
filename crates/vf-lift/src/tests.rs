@@ -2248,3 +2248,77 @@ fn lift_refuses_kernel_with_text_relocation_and_keeps_others() {
     );
     assert!(res.ptx.contains(".entry dbl("), "dbl must remain in emitted PTX");
 }
+
+#[test]
+fn lift_selected_emits_only_requested_kernels_and_prunes_unused_mirrors() {
+    let only: std::collections::HashSet<String> = ["saxpy".to_string(), "dbl".to_string()].into_iter().collect();
+    let res = crate::lift_selected(KBASIC, &Options::default(), Some(&only), false).expect("selective lift");
+    assert_eq!(res.functions.len(), 2);
+    assert!(res.functions.iter().all(|f| f.refused.is_none()));
+    assert!(res.ptx.contains(".visible .entry saxpy("));
+    assert!(res.ptx.contains(".visible .entry dbl("));
+    assert!(!res.ptx.contains(".visible .entry warp_sum("));
+    assert!(!res.ptx.contains(".visible .entry mathk("));
+    // Only mirrors for the 2 selected kernels are emitted (not all 7).
+    let mirror_count = res
+        .ptx
+        .lines()
+        .filter(|l| l.starts_with(".global .align 8 .b8 c0_k"))
+        .count();
+    assert!(
+        mirror_count <= 2,
+        "expected at most 2 c0_k* mirrors for 2 selected kernels, got {mirror_count}"
+    );
+}
+
+#[test]
+fn lift_reports_uses_const3_and_device_global_invariants() {
+    // k_switch: double_gate reads constant bank 3 (d_threshold); switch_pick does not.
+    let sw = lift(KSWITCH, &Options::default()).expect("k_switch lifts");
+    let dg = sw.functions.iter().find(|f| f.name == "double_gate").unwrap();
+    let sp = sw.functions.iter().find(|f| f.name == "switch_pick").unwrap();
+    assert!(dg.uses_const3, "double_gate reads bank 3");
+    assert!(!sp.uses_const3, "switch_pick does not read bank 3");
+    assert!(!dg.uses_device_global && !sp.uses_device_global);
+
+    // k_fit_test: fit_scale (.nv.global.init) and fit_seen (.nv.global, writable) are addressed
+    // via bank 4 in sm_75 SASS; vf-lift lowers bank-4 reads to reported traps and never emits
+    // references to fit_scale/fit_seen in kernel bodies, while emit_globals=false omits the dead
+    // private declarations altogether.
+    let fit = include_bytes!("../../../tests/kernels/k_fit_test.135.sm75.cubin");
+    let only: std::collections::HashSet<String> = ["k_fit_reads_global".to_string(), "k_fit_writes_global".to_string()]
+        .into_iter()
+        .collect();
+    let lifted = crate::lift_selected(fit, &Options::default(), Some(&only), false).expect("k_fit_test lifts");
+    assert_eq!(lifted.functions.len(), 2);
+    for f in &lifted.functions {
+        assert!(f.refused.is_none());
+        assert!(!f.uses_const3);
+        assert!(
+            !f.uses_device_global,
+            "{} must not directly reference device globals in lifted PTX",
+            f.name
+        );
+    }
+    assert!(
+        !lifted.ptx.contains("fit_scale") && !lifted.ptx.contains("fit_seen"),
+        "hybrid fallback PTX must not declare or reference unused .nv.global copies"
+    );
+    assert!(
+        lifted
+            .ptx
+            .contains("reported trap: a 64-bit read of the device-launch state in constant bank 4"),
+        "bank-4 global accesses must remain reported traps in lifted PTX"
+    );
+
+    // Verify the mechanical identifier scanner catches a real global reference while ignoring
+    // comments and substring collisions.
+    assert!(crate::emit::body_mentions_ident(
+        "\tmov.u64 %q1, fit_seen;\n",
+        "fit_seen"
+    ));
+    assert!(!crate::emit::body_mentions_ident(
+        "\t// comment mentioning fit_seen\n\tmov.u64 %q1, my_fit_seen_2;\n",
+        "fit_seen"
+    ));
+}
