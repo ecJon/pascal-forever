@@ -241,7 +241,12 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .map(|word| Item::new(word as u128, i, "imad.wide.rrc->XMAD chain+fold", true))
                 .collect());
         }
-        if name.starts_with("imad_wide") && name != "imad_wide__RsIR_RIR" && name != "imad_wide_x__RsIR_RIR" {
+        if name.starts_with("imad_wide")
+            && name != "imad_wide__RsIR_RIR"
+            && name != "imad_wide_x__RsIR_RIR"
+            && name != "imad_wide__RRR_RRR"
+            && name != "imad_wide_x__RRR_RRR"
+        {
             return Err(Refused(format!(
                 "{} at 0x{:x}: the sm_61 rule word is a 32-bit IMAD - the high word of the wide product is not computed",
                 d.name,
@@ -258,7 +263,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let guard = (((d.op_or(OP_PG, 7) as u64) & 7) << 16) | (((d.op_or_name("Pg@not", 0) as u64) & 1) << 19);
             match (&form, name) {
                 // The WIDE chain's own fold handles its producer's Pu and consumer's Pp.
-                (Carry::Producer(_), "imad_wide__RsIR_RIR") | (Carry::Consumer(_), "imad_wide_x__RsIR_RIR") => {}
+                (Carry::Producer(_), "imad_wide__RsIR_RIR" | "imad_wide__RRR_RRR")
+                | (Carry::Consumer(_), "imad_wide_x__RsIR_RIR" | "imad_wide_x__RRR_RRR") => {}
                 // `IADD3 Rd, Pq, Ra, c[0x0][off], RZ` -> `IADD Rd.CC, Ra, c[0x0][off]`
                 // (the u64add61 anchor 0x4c10800005270802).
                 (Carry::Producer(_), "iadd3_noimm__RCR_RCR") => {
@@ -724,13 +730,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else {
                 d.op_or(OP_RC, 255)
             };
-            if d.op_or_name("Rc@negate", 0) != 0 || d.op_or_name("URc@negate", 0) != 0 {
-                return Err(Refused(format!(
-                    "{} at 0x{:x} negates its source (the addend) - the Maxwell MOV and XMAD name no negate and no anchor word carries one",
-                    name,
-                    16 * i
-                )));
-            }
+            let neg_rc = d.op_or_name("Rc@negate", 0) != 0 || d.op_or_name("URc@negate", 0) != 0;
             let mov = |rd: u32, rb: u32| {
                 0x5c98000000000000u64
                     | (15u64 << 39)
@@ -740,7 +740,22 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     | (u64::from(rb) << 20)
             };
             if ra == 255 && rb == 255 {
+                if neg_rc {
+                    // `IMAD.MOV Rd, RZ, RZ, -Rc` -> `IADD Rd, -Rc, RZ`
+                    // (sm_61 oracle `neg.s32`: `IADD R7, -R0, RZ` = 0x5c1200000ff70007,
+                    // PSign[48..49]=2 negates Ra, Rb=RZ).
+                    let guard = ((pg as u64 & 7) << 16) | (((d.word >> 15) & 1) as u64) << 19;
+                    let w = 0x5c12_0000_0ff0_0000u64 | guard | u64::from(rd) | (u64::from(rc) << 8);
+                    return Ok(vec![Item::new(w as u128, i, "imad.mov.neg->IADD", true)]);
+                }
                 return Ok(vec![Item::new(mov(rd, rc) as u128, i, "imad->MOV", true)]);
+            }
+            if neg_rc {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} negates its source (the addend) - the Maxwell XMAD names no negate and no anchor word carries one",
+                    name,
+                    16 * i
+                )));
             }
             if ra == 255 || rb == 255 || rd == 255 {
                 return Err(Refused(format!(
@@ -1022,6 +1037,20 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             )?;
             return Ok(vec![Item::new(w as u128, i, "lop3->LOP32I", true)]);
         }
+        // `LOP3.LUT Rd, RZ, Rb, RZ, 0x33, !PT` (bitwise NOT of Rb; e.g. k_basic.129 mathk
+        // 0x730/0x740): the sm_61 rule pins Pp@not=0 so `!PT` refuses, while the sm_61 oracle
+        // lowers `@P0 not.b32` directly to `@P0 LOP.PASS_B Rd, RZ, ~Rb` (0x5c4707000060ff06).
+        if name == "lop3_lut__RRR_RRR"
+            && d.op_or(OP_PU, 7) == 7
+            && d.op_or(OP_PP, 7) == 7
+            && d.op_or(OP_IMM8, 0) == 0x33
+        {
+            let guard = ((d.op_or(OP_PG, 7) as u64 & 7) << 16) | ((d.op_or(OP_PG_AT_NOT, 0) as u64 & 1) << 19);
+            let rd = u64::from(d.op_or(OP_RD, 255));
+            let rb = u64::from(d.op_or(OP_RB, 255));
+            let w = 0x5c47_0700_0000_ff00u64 | guard | rd | (rb << 20);
+            return Ok(vec![Item::new(w as u128, i, "lop3.not->LOP.PASS_B", true)]);
+        }
         // The Turing __syncthreads (bar__SYNC): the native sm_61 build of the same source
         // emits BAR.SYNC 0x0 AND MEMBAR.CTA (the k_basic.sm61 block_sum words at 0xc8/
         // 0xd0 and 0x148/0x150). The barrier alone does not order the shared-memory
@@ -1147,12 +1176,59 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
         if name == "imad__RsIR_RIR" {
             let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or_name("Pg@not", 0);
             let rd = d.op_or(OP_RD, 255);
             let ra = d.op_or(OP_RA, 255);
             let rc = d.op_or(OP_RC, 255);
             let imm = d.op_or(OP_SB, 0);
+            let neg_rc = d.op_or_name("Rc@negate", 0) != 0;
+            let guard = ((pg as u64 & 7) << 16) | ((pg_not as u64 & 1) << 19);
+            let neg_iadd = |dst: u32, src: u32| -> u64 {
+                0x5c12_0000_0ff0_0000u64 | guard | u64::from(dst) | (u64::from(src) << 8)
+            };
             let mut words = if imm <= 0xffff {
-                super::pascal::lower_imad_xmad(rd, ra, rc, 0, pg, super::pascal::BSource::Immediate(imm))
+                if rd == ra || neg_rc {
+                    let dst = ctx.pool(1)?;
+                    let mut w = Vec::with_capacity(3);
+                    let addend = if neg_rc {
+                        w.push(neg_iadd(dst, rc));
+                        dst
+                    } else {
+                        rc
+                    };
+                    let mut chain =
+                        super::pascal::lower_imad_xmad(dst, ra, addend, 0, pg, super::pascal::BSource::Immediate(imm));
+                    // The final XMAD.PSL reads intact ra.H1 and writes rd directly.
+                    let last = chain.last_mut().unwrap();
+                    *last = (*last & !0xff) | u64::from(rd);
+                    w.extend(chain);
+                    w
+                } else {
+                    super::pascal::lower_imad_xmad(rd, ra, rc, 0, pg, super::pascal::BSource::Immediate(imm))
+                }
+            } else if rd == ra || neg_rc {
+                let t = ctx.pool(3)?;
+                let (imm_reg, mrg_tmp, dst) = (t, t + 1, t + 2);
+                let mut w = vec![super::pascal::lower_mov32i(imm_reg, pg, u64::from(pg_not), imm)];
+                let addend = if neg_rc {
+                    w.push(neg_iadd(dst, rc));
+                    dst
+                } else {
+                    rc
+                };
+                let mut chain = super::pascal::lower_imad_xmad(
+                    dst,
+                    ra,
+                    addend,
+                    mrg_tmp,
+                    pg,
+                    super::pascal::BSource::Register(imm_reg),
+                );
+                // The final XMAD.PSL.CBCC reads intact ra.H1 and writes rd directly.
+                let last = chain.last_mut().unwrap();
+                *last = (*last & !0xff) | u64::from(rd);
+                w.extend(chain);
+                w
             } else {
                 let pair = ctx.pool(2)?;
                 let mut words = vec![super::pascal::lower_mov32i(pair, pg, ((d.word >> 15) & 1) as u64, imm)];
@@ -1166,7 +1242,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ));
                 words
             };
-            super::pascal::carry_the_guard(&mut words, pg, d.op_or_name("Pg@not", 0));
+            super::pascal::carry_the_guard(&mut words, pg, pg_not);
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad->XMAD chain", true))
@@ -1206,19 +1282,44 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 )));
             }
             let signed = fmt == 1;
+            let addend = d.op_or(crate::generated::fields::OP_RC, 255);
+            if addend != 255 && addend + 1 == rd {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: unaligned addend pair R{}:R{} overlaps destination R{}",
+                    d.name,
+                    16 * i,
+                    addend,
+                    addend + 1,
+                    rd
+                )));
+            }
+            let addend_overlaps_dest = addend != 255 && (addend == rd || addend == rd + 1);
+            let pu_writes_cc = d.op_or(OP_PU, 7) != 7;
             // The constant power-of-two multiplier: the native pairing runs the wide
             // multiply as the shift pair (the widx461 anchors, `lower_wide_shift`) - the
             // immediate is the multiplier itself, no MOV32I and no chain. A general
             // constant keeps the register load and the chain (widx3's own shape, and the
             // wide_uns61/wide_imm61 anchors).
             if let Some(k) = super::pascal::wide_shift_amount(d.op_or(OP_SB, 0), signed) {
-                let mut words = super::pascal::lower_wide_shift(rd, ra, pg, k, signed)?;
+                let (lo_prod, hi_prod) = if addend_overlaps_dest {
+                    let t = ctx.pool(2)?;
+                    (t, t + 1)
+                } else {
+                    (rd, rd + 1)
+                };
+                let mut words = super::pascal::lower_wide_shift_into(lo_prod, hi_prod, ra, pg, k, signed)?;
                 super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
-                let addend = d.op_or(crate::generated::fields::OP_RC, 255);
-                let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7);
-                if wide_x || addend != 255 || write_cc {
+                if wide_x || addend != 255 || pu_writes_cc {
                     let guard = ((pg as u64) & 7) << 16 | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
-                    words.extend(super::pascal::wide_carry_fold(rd, addend, xcarry, write_cc, guard));
+                    words.extend(super::pascal::wide_carry_fold_from(
+                        rd,
+                        lo_prod,
+                        hi_prod,
+                        addend,
+                        wide_x,
+                        pu_writes_cc,
+                        guard,
+                    ));
                 }
                 return Ok(words
                     .into_iter()
@@ -1250,31 +1351,11 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ((d.word >> 15) & 1) as u64,
                 d.op_or(OP_SB, 0),
             )];
-            // The chain only; the fold's carry flag follows the Turing word's own Pu/Pp:
-            // the fold's first word writes the flag only when the word writes a carry (Pu)
-            // and reads it only when the word has the X carry-in (Pp) - the earlier
-            // unconditional write left the flag holding a carry the Turing code never
-            // wrote, and a later consumer read the wrong chain's carry. The fold runs
-            // whenever the word adds an addend, reads a carry, or writes one (the carry of
-            // product + RZ is 0: the flag must say so, not keep an older value).
-            let addend = d.op_or(crate::generated::fields::OP_RC, 255);
-            // When the addend rides the destination register (the compiled
-            // division/modulo chains' `IMAD.WIDE.U32 Rd, Ra, imm, Rd`), the chain's low
-            // product keeps off it (in `tc`, free after the PSL reads it) - the fold
-            // then reads product and addend from two registers, the native's own
-            // arrangement (native m_div: the chain into R7:R9, then `IADD R6.CC, R6,
-            // R7`, the addend surviving in R6). The earlier fold read `dest` after the
-            // chain had overwritten it and computed dest + dest: the GPU probe's
-            // `(i * 2654435761) % 1000` answered -38057995632 where the native twin on
-            // the same card answers 761 (2026-11-30).
-            let addend_is_dest = addend == rd && addend != 255;
-            // The fold's low add must publish its carry: the source's 64-bit
-            // IMAD.WIDE carries it internally (its high word includes the carry of
-            // product + addend), and our split's second word is exactly that carry read
-            // (IADD.X). Without the write the X adds whatever stale flag the stream
-            // held - the GPU probe's remainder carried correct low 16 bits with a
-            // garbage high word (2026-11-30, dbg.adapted61).
-            let (xcarry, write_cc) = (wide_x, d.op_or(OP_PU, 7) != 7 || addend != 255);
+            // The chain only; the fold runs whenever the word adds a 64-bit addend
+            // `Rc:Rc+1`, reads an incoming carry (`wide_x`), or writes a 64-bit carry-out
+            // (`pu_writes_cc`). When `Rc` overlaps `Rd:Rd+1`, `preserve_dest` keeps both
+            // product halves in `(temps9[1], temps9[2])` = `(tc, m)` until the fold reads
+            // both words of the intact addend.
             words.extend(super::pascal::lower_imad_wide(
                 rd,
                 ra,
@@ -1284,19 +1365,110 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 temps9,
                 255,
                 false,
-                addend_is_dest,
+                addend_overlaps_dest,
             )?);
             super::pascal::carry_the_guard(&mut words, pg, d.op_or(OP_PG_AT_NOT, 0));
-            if wide_x || addend != 255 || write_cc {
+            if wide_x || addend != 255 || pu_writes_cc {
                 let guard = ((pg as u64) & 7) << 16 | (((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19);
-                let low_prod = if addend_is_dest { temps9[1] } else { rd };
+                let low_prod = if addend_overlaps_dest { temps9[1] } else { rd };
+                let hi_prod = if addend_overlaps_dest { temps9[2] } else { rd + 1 };
                 words.extend(super::pascal::wide_carry_fold_from(
-                    rd, low_prod, addend, xcarry, write_cc, guard,
+                    rd,
+                    low_prod,
+                    hi_prod,
+                    addend,
+                    wide_x,
+                    pu_writes_cc,
+                    guard,
                 ));
             }
             return Ok(words
                 .into_iter()
                 .map(|word| Item::new(word as u128, i, "imad.wide->XMAD chain", true))
+                .collect());
+        }
+        // Register-register wide multiply-add (`IMAD.WIDE.U32[.X] Rd, [Pu,] Ra, Rb, Rc [, Pp]`):
+        // the unsigned form lowers directly to the 8-word XMAD + IADD3.RS chain verified against
+        // `ptxas 12.9.2 -arch=sm_61` (`sm61_oracle.py snippet --reg-inputs`). The signed register
+        // form requires `XMAD.S16.S16.CSFU` for signed Rb and stays refused until GPU-verified.
+        let wide_reg_x = name == "imad_wide_x__RRR_RRR";
+        if wide_reg_x || name == "imad_wide__RRR_RRR" {
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let rb = d.op_or(OP_RB, 255);
+            if ra == 255 || rb == 255 {
+                return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
+            }
+            if wide_reg_x && (d.op_or(OP_PP, 7) == 7 || d.op_or_name("Pp@not", 0) != 0) {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: unsupported X carry-in predicate (PT or negated)",
+                    d.name,
+                    16 * i
+                )));
+            }
+            if d.op_or_name("Rc@negate", 0) != 0 || d.op_or_name("Rc@invert", 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: negated/inverted Rc addend is not lowered",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let fmt = d.op_or(crate::generated::fields::OP_FMT, 0);
+            if fmt != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: signed/unknown fmt {} on register wide multiply has no verified sm_61 lowering",
+                    d.name,
+                    16 * i,
+                    fmt
+                )));
+            }
+            let addend = d.op_or(crate::generated::fields::OP_RC, 255);
+            if addend != 255 && addend + 1 == rd {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: unaligned addend pair R{}:R{} overlaps destination R{}",
+                    d.name,
+                    16 * i,
+                    addend,
+                    addend + 1,
+                    rd
+                )));
+            }
+            let addend_overlaps_dest = addend != 255 && (addend == rd || addend == rd + 1);
+            let pu_writes_cc = d.op_or(OP_PU, 7) != 7;
+            let temps_base = ctx.pool(super::pascal::WIDE_CHAIN_TEMPS)?;
+            let temps9 = [
+                temps_base,
+                temps_base + 1,
+                temps_base + 2,
+                temps_base + 3,
+                temps_base + 4,
+                temps_base + 5,
+                temps_base + 6,
+                temps_base + 7,
+                temps_base + 8,
+            ];
+            let mut words =
+                super::pascal::lower_imad_wide(rd, ra, rb, pg, false, temps9, 255, false, addend_overlaps_dest)?;
+            super::pascal::carry_the_guard(&mut words, pg, pg_not);
+            if wide_reg_x || addend != 255 || pu_writes_cc {
+                let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64 & 1) << 19);
+                let low_prod = if addend_overlaps_dest { temps9[1] } else { rd };
+                let hi_prod = if addend_overlaps_dest { temps9[2] } else { rd + 1 };
+                words.extend(super::pascal::wide_carry_fold_from(
+                    rd,
+                    low_prod,
+                    hi_prod,
+                    addend,
+                    wide_reg_x,
+                    pu_writes_cc,
+                    guard,
+                ));
+            }
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "imad.wide.rrr->XMAD chain", true))
                 .collect());
         }
         // The immediate compare (`ISETP.EQ.AND P4, PT, R12, 0x4, PT`, nvdisasm): the
@@ -1550,11 +1722,27 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // only), the rounding off [78..79].
         if name == "fmul__RIR_RI" {
             let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = ((d.word >> 15) & 1) as u64;
+            let ra = d.op_or(OP_RA, 255);
+            let ra_abs = ((d.word >> 73) & 1) as u64;
+            let mut words = Vec::with_capacity(2);
+            let mul_ra = if ra_abs != 0 {
+                // Imm_FMUL / FMUL32I carry no Ra@absolute field: clear the sign bit into a
+                // temporary with LOP32I.AND so subnormals are preserved (no FTZ side-effect).
+                let temp = ctx.pool(1)?;
+                let mut lop = vec![super::pascal::lower_lop32i(temp, ra, 255, pg, 0x7fff_ffff, 0xc0)?];
+                super::pascal::carry_the_guard(&mut lop, pg, pg_not as u32);
+                words.push(Item::new(lop[0] as u128, i, "fmul.abs->LOP32I.AND", true));
+                temp
+            } else {
+                ra
+            };
             let w = super::pascal::lower_fmul_imm(
                 d.op_or(OP_RD, 255),
-                d.op_or(OP_RA, 255),
-                d.op_or(OP_PG, 7),
-                ((d.word >> 15) & 1) as u64,
+                mul_ra,
+                pg,
+                pg_not,
                 d.op_or(OP_SB, 0),
                 fmz,
                 ((d.word >> 78) & 3) as u64,
@@ -1562,7 +1750,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 ((d.word >> 84) & 7) as u64,
                 ((d.word >> 72) & 1) as u64,
             )?;
-            return Ok(vec![Item::new(w as u128, i, "fmul->FMUL32I", true)]);
+            words.push(Item::new(w as u128, i, "fmul->FMUL32I", true));
+            return Ok(words);
         }
         // The register float multiply whose modifiers the pre-computed rule drops (the
         // fmz pin [0], the absolute and the negates attr0-pinned): the FTZ word, the
@@ -1813,18 +2002,27 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     ((d.word >> 73) & 1) as u64,
                     temp,
                 )?,
-                "fsel__RRR_RRR" => super::pascal::lower_fsel_reg(
-                    d.op_or(OP_RD, 255),
-                    d.op_or(OP_RA, 255),
-                    d.op_or(OP_RB, 255),
-                    d.op_or(OP_PG, 7),
-                    ((d.word >> 15) & 1) as u64,
-                    pa,
-                    pa_not,
-                    ((d.word >> 63) & 1) as u64,
-                    ((d.word >> 62) & 1) as u64,
-                    temp,
-                )?,
+                "fsel__RRR_RRR" => {
+                    if ((d.word >> 72) & 3) != 0 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: Ra sign/abs modifier on register FSEL is not lowered",
+                            d.name,
+                            16 * i
+                        )));
+                    }
+                    super::pascal::lower_fsel_reg(
+                        d.op_or(OP_RD, 255),
+                        d.op_or(OP_RA, 255),
+                        d.op_or(OP_RB, 255),
+                        d.op_or(OP_PG, 7),
+                        ((d.word >> 15) & 1) as u64,
+                        pa,
+                        pa_not,
+                        ((d.word >> 63) & 1) as u64,
+                        ((d.word >> 62) & 1) as u64,
+                        temp,
+                    )?
+                }
                 _ => super::pascal::lower_sel_imm(
                     d.op_or(OP_RD, 255),
                     d.op_or(OP_RA, 255),

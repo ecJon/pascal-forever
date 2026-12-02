@@ -287,17 +287,15 @@ pub fn lower_imad_wide(
     if signed {
         w.push(xm(0x5b300018_00070000, sign, sign, t5, t4)); // the sign fold
     }
-    // The low word lands in `dest` - or in `tc` when `preserve_dest`: the fold's addend
-    // then rides the destination register itself (the source `IMAD.WIDE.U32 Rd, Ra, imm,
-    // Rd`, the shape every compiled division/modulo magic chain carries: m_div's
-    // `IMAD.WIDE.U32 R6, P0, R4, 0x20c49ba5, R6`, m_neg/dbl's `IMAD.WIDE.U32 R4, R7,
-    // -0x3e8, R4`). Writing the product into `dest` destroyed the addend before the fold
-    // read it, and the fold computed dest*2 - the GPU run's `(i * 2654435761) % 1000`
-    // answered -38057995632 where the native twin on the same card answers 761 (the
-    // dbg.adapted61 probe, 2026-11-30). `tc` is free here: the PSL reads it as its own
-    // addend below and nothing reads it afterwards (the hi sum is t0 + t1 + t3), so the
-    // product can live in it while the fold runs.
+    // The low and high product words land in `dest:dest+1` - or in `(tc, m)` when
+    // `preserve_dest`: the fold's 64-bit addend then overlaps `dest:dest+1` (e.g.
+    // `IMAD.WIDE.U32 R4, R7, -0x3e8, R4` in dbl 0x300). Writing either product half into
+    // `dest` or `dest+1` before the fold destroyed the addend before the fold read it.
+    // Both `tc` and `m` are dead once the PSL below reads them (the hi sum reads only
+    // t0, t1, t3, and sign/mid), so `lo_prod` lives in `tc` and `hi_prod` lives in `m`
+    // while the fold runs.
     let lo_dest = if preserve_dest { tc } else { dest };
+    let hi_dest = if preserve_dest { m } else { dest + 1 };
     w.push(xm(0x5b300018_00070000, lo_dest, ra, m, tc)); // lo = psl(a.H1, m.H1) + tc
     if signed {
         // hi = (t0 + t1 + t3) + the sign fold: the native's IADD3.RS then IADD
@@ -305,29 +303,18 @@ pub fn lower_imad_wide(
         // the second register is Rb at [20-27] (the native `IADD.X R4, R12, R22` =
         // 0x5c10080001670c04); an earlier version shifted it into [16-23], over the
         // predicate field
-        w.push(0x5c100000_00070000 | (dest as u64 + 1) | (mid as u64) << 8 | (sign as u64) << 20);
+        w.push(0x5c100000_00070000 | hi_dest as u64 | (mid as u64) << 8 | (sign as u64) << 20);
     } else {
-        // hi = t0 + t1 + t3, straight into dest+1 (the native's IADD3.RS)
-        w.push(0x5cc00020_00070000 | (dest as u64 + 1) | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
+        // hi = t0 + t1 + t3, straight into hi_dest (the native's IADD3.RS)
+        w.push(0x5cc00020_00070000 | hi_dest as u64 | (t0 as u64) << 8 | (t1 as u64) << 20 | (t3 as u64) << 39);
     }
-    // The addend: the 64-bit product plus Rc - the IADD.CC carries the low add with the
-    // carry flag out (writeCC [47]), the IADD.X folds it into the high word (xmode [43]).
-    // The Maxwell carry model the iadd3_x lowering already relies on. The low product
-    // sits in `lo_dest` (`tc` when the addend rides `dest`): the fold reads it there.
+    // The 64-bit addend `Rc:Rc+1`: IADD.CC adds the low words and publishes the internal
+    // carry; IADD.X adds the high words with that carry.
     if addend != 255 {
-        // the X variant reads the incoming carry as well (xmode) and writes the fresh
-        // one for the next chain word
-        w.push(
-            0x5c10_0000_0007_0000u64
-                | dest as u64
-                | (lo_dest as u64) << 8
-                | (addend as u64) << 20
-                | (1 << 47)
-                | ((xcarry as u64) << 43),
-        );
-        // `IADD.X dest+1, dest+1, RZ`: the carry flag in (xmode [43]), Rb = RZ at [20-27]
-        // (the native `IADD.X R9, RZ, R9` = 0x5c1008000097ff09)
-        w.push(0x5c10_0000_0007_0000u64 | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43));
+        let guard = ((pg as u64) & 7) << 16;
+        w.extend(wide_carry_fold_from(
+            dest, lo_dest, hi_dest, addend, xcarry, false, guard,
+        ));
     }
     Ok(w)
 }
@@ -358,8 +345,20 @@ pub fn wide_shift_amount(c: u32, signed: bool) -> Option<u32> {
 /// for every 32-bit i, which the word-level check below asserts past 2^30 where the
 /// GPU's small-n runs see nothing.
 pub fn lower_wide_shift(dest: u32, ra: u32, pg: u32, k: u32, signed: bool) -> Result<Vec<u64>, Refused> {
-    let lo = lower_shift_imm(dest, ra, pg, 0, false, k)?;
-    let hi = lower_shift_imm(dest.wrapping_add(1), ra, pg, 1, signed, 32 - k)?;
+    lower_wide_shift_into(dest, dest.wrapping_add(1), ra, pg, k, signed)
+}
+
+/// Shift-pair lowering into explicit `(lo_dest, hi_dest)` registers.
+pub fn lower_wide_shift_into(
+    lo_dest: u32,
+    hi_dest: u32,
+    ra: u32,
+    pg: u32,
+    k: u32,
+    signed: bool,
+) -> Result<Vec<u64>, Refused> {
+    let lo = lower_shift_imm(lo_dest, ra, pg, 0, false, k)?;
+    let hi = lower_shift_imm(hi_dest, ra, pg, 1, signed, 32 - k)?;
     Ok(vec![lo, hi])
 }
 
@@ -1073,9 +1072,10 @@ pub fn lower_fsel_imm(
     Ok(words)
 }
 
-/// The register-register float select (`FSEL Rd, Ra, -Rb, !Pp`, the Turing fsel__RRR_RRR):
-/// the same sequence without the constant's move (the negate of the second source becomes
-/// the sign-bit XOR; the anchor `SEL R7, R7, R5, P0` = 0x5ca0000000570707).
+/// The register-register float select (`FSEL Rd, Ra, [-][|]Rb[|], [!]Pp`, the Turing
+/// `fsel__RRR_RRR`): sign/abs modifiers on `Rb` lower through `LOP32I` into `temp`
+/// (`|Rb|` = AND `0x7fffffff`, `-Rb` = XOR `0x80000000`, `-|Rb|` = OR `0x80000000`),
+/// followed by the anchored Maxwell `SEL` register form (`0x5ca0000000570707`).
 #[allow(clippy::too_many_arguments)]
 pub fn lower_fsel_reg(
     rd: u32,
@@ -1089,16 +1089,18 @@ pub fn lower_fsel_reg(
     rb_abs: u64,
     temp: u32,
 ) -> Result<Vec<u64>, Refused> {
-    if rb_abs != 0 {
-        return Err(Refused(
-            "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
-        ));
-    }
     let mut words = Vec::new();
     let mut rb = rb;
-    if neg != 0 {
-        let lop = lower_lop32i(temp, rb, 255, pg, 0x8000_0000, 0x96)?;
+    if rb_abs != 0 || neg != 0 {
+        let (imm, lut) = match (rb_abs != 0, neg != 0) {
+            (true, false) => (0x7fff_ffff, 0xc0), // |Rb|  = Rb & 0x7fffffff
+            (true, true) => (0x8000_0000, 0xfc),  // -|Rb| = Rb | 0x80000000
+            (false, true) => (0x8000_0000, 0x96), // -Rb   = Rb ^ 0x80000000
+            (false, false) => unreachable!(),
+        };
+        let lop = lower_lop32i(temp, rb, 255, pg, imm, lut)?;
         words.push(lop);
+        carry_the_guard(&mut words, pg, pg_not as u32);
         rb = temp;
     }
     let sel = assemble_sel(rd, ra, rb, pg, pg_not, pa, pa_not);
@@ -1467,40 +1469,51 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
 
 /// The WIDE chain's addend fold with the carry flag handled per the Turing word's own Pu
 /// and Pp: the first word writes the flag only when the Turing word writes a carry
-/// (`write_cc`) and reads it only when the word has the X carry-in (`xcarry`); the second
-/// reads it into the high word. The shapes are lower_imad_wide's own (the anchors
-/// `IADD.CC R11, R11, R4` = 0x5c10800000470b0b and `IADD.X R4, R12, R22` =
-/// 0x5c10080001670c04): the earlier unconditional write carried a carry the Turing code
-/// never wrote, and a consumer reading the flag read the wrong chain's carry.
-pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc: bool, guard: u64) -> Vec<u64> {
-    wide_carry_fold_from(dest, dest, addend, xcarry, write_cc, guard)
+/// The 64-bit addend + carry fold for `IMAD.WIDE`: adds the 64-bit register pair
+/// `(addend, addend+1)` (or `0:0` when `addend == 255`) to `(low_prod, hi_prod)` with
+/// optional incoming carry (`xcarry`), writing `dest:dest+1`.
+/// - Word 1 (`IADD[.X] dest.CC, low_prod, addend_lo`): always publishes the low-word carry
+///   (`writeCC [47] = 1`) so Word 2 receives the internal bit-32 carry; sets `xmode [43]`
+///   when `xcarry` is true.
+/// - Word 2 (`IADD.X dest+1[.CC], hi_prod, addend_hi`): always reads the internal carry
+///   (`xmode [43] = 1`), and publishes the 64-bit carry-out (`writeCC [47] = 1`) iff
+///   `write_cc_hi` (`Pu != PT` on the source Turing `IMAD.WIDE`), matching the sm_61
+///   oracle sequence `IADD R4.CC, R4, R6` (0x5c10800000670404) + `IADD.X R5.CC, R5, R0`
+///   (0x5c10880000070505).
+#[cfg(test)]
+pub fn wide_carry_fold(dest: u32, addend: u32, xcarry: bool, write_cc_hi: bool, guard: u64) -> Vec<u64> {
+    wide_carry_fold_from(dest, dest, dest + 1, addend, xcarry, write_cc_hi, guard)
 }
 
-/// The same fold, where the chain's low product lives in `low_prod` - `dest`, or `tc`
-/// when the addend rode the destination register and the chain preserved it there
-/// (`preserve_dest` in `lower_imad_wide`). The first word reads the product from
-/// `low_prod` and the still-intact addend from `dest` - the native's own arrangement
-/// (native m_div: the chain into R7:R9, then `IADD R6.CC, R6, R7` keeping the addend
-/// in R6; the translation's chain writes `tc` for the same reason).
+/// The same 64-bit fold with explicit `(low_prod, hi_prod)` registers so an addend
+/// overlapping `dest:dest+1` remains intact until both words of the fold have read it.
 pub fn wide_carry_fold_from(
     dest: u32,
     low_prod: u32,
+    hi_prod: u32,
     addend: u32,
     xcarry: bool,
-    write_cc: bool,
+    write_cc_hi: bool,
     guard: u64,
 ) -> Vec<u64> {
     // (the guard carries Pg at [16-18] and Pg@not at [19]: the words run under the
     // source instruction's own guard, inversion included)
+    let addend_hi = if addend == 255 { 255 } else { addend + 1 };
     vec![
         0x5c10_0000_0000_0000u64
             | guard
             | dest as u64
             | (low_prod as u64) << 8
             | (addend as u64) << 20
-            | ((write_cc as u64) << 47)
+            | (1 << 47)
             | ((xcarry as u64) << 43),
-        0x5c10_0000_0000_0000u64 | guard | (dest as u64 + 1) | ((dest as u64 + 1) << 8) | (255 << 20) | (1 << 43),
+        0x5c10_0000_0000_0000u64
+            | guard
+            | (dest as u64 + 1)
+            | (hi_prod as u64) << 8
+            | (addend_hi as u64) << 20
+            | ((write_cc_hi as u64) << 47)
+            | (1 << 43),
     ]
 }
 
@@ -1692,11 +1705,12 @@ mod asm_tests {
                 ((w >> 16) & 7) as u32,
             )
         };
-        // the addend fold with the carry flag both read (the X variant) and written
+        // the addend fold with the carry flag both read (the X variant) and written:
+        // addend 6 is the 64-bit register pair R6:R7, so the high fold adds R7.
         let words = lower_imad_wide(12, 2, 5, 7, false, [9, 7, 6, 10, 11, 0, 0, 0, 0], 6, true, false).unwrap();
         let (cc, x) = (words[words.len() - 2], words[words.len() - 1]);
         assert_eq!(fields(cc), (12, 12, 6, 7), "the carry-writing add 0x{cc:016x}");
-        assert_eq!(fields(x), (13, 13, 255, 7), "the carry-reading add 0x{x:016x}");
+        assert_eq!(fields(x), (13, 13, 7, 7), "the carry-reading add 0x{x:016x}");
         assert_eq!((cc >> 47) & 1, 1, "the low add does not write the carry");
         assert_eq!((cc >> 43) & 1, 1, "the X variant does not read the incoming carry");
         assert_eq!((x >> 43) & 1, 1, "the high add does not read the carry");

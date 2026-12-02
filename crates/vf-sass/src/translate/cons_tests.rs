@@ -341,29 +341,37 @@ fn the_carry_scan_refuses_the_chains_the_flag_cannot_carry() {
     assert!(carry_scan(&read, 0, &Carry::Producer(0)).is_err());
 }
 
-/// The WIDE chain's addend fold writes the carry flag only when the Turing word writes a
-/// carry (Pu) and reads it only when the word has the X carry-in (Pp): the earlier
-/// unconditional write left the flag holding a carry the Turing code never wrote (dbl's
-/// second chain), and the next consumer read the wrong chain's carry. The shapes are the
-/// native anchors `IADD.CC R11, R11, R4` and `IADD.X R4, R12, R22`, guarded PT.
+/// The WIDE chain's 64-bit addend fold adds `(addend, addend+1)` (or `RZ:RZ` when `addend == 255`)
+/// to `(dest, dest+1)`: the low word (`IADD[.X] dest.CC, dest, addend`) always publishes its
+/// bit-32 carry into the high word and reads the incoming carry iff `xcarry` (`Pp` with `X`),
+/// while the high word (`IADD.X dest+1[.CC], dest+1, addend+1`) always reads the low word's
+/// carry and publishes the 64-bit carry-out iff `write_cc_hi` (`Pu != PT`), matching the
+/// sm_61 oracle (`IADD R4.CC, R4, R6` = 0x5c10800000670404 + `IADD.X R5.CC, R5, R0` =
+/// 0x5c10880000070505).
 #[test]
 fn the_wide_fold_writes_and_reads_the_flag_only_as_the_turing_word_does() {
     use super::pascal::wide_carry_fold;
-    // Pu set, X set: the fold writes and reads
+    // Pu set, X set: low word reads incoming carry and writes bit-32 carry; high word adds
+    // addend+1 (R7), reads bit-32 carry, and publishes the 64-bit carry-out.
     let w = wide_carry_fold(12, 6, true, true, 7 << 16);
-    assert_eq!((w[0] >> 47) & 1, 1, "writes the carry");
-    assert_eq!((w[0] >> 43) & 1, 1, "reads the incoming carry");
-    assert_eq!((w[1] >> 43) & 1, 1, "the high word reads the carry");
-    assert_eq!((w[1] >> 47) & 1, 0, "the high word writes none");
+    assert_eq!((w[0] >> 47) & 1, 1, "low word writes bit-32 carry");
+    assert_eq!((w[0] >> 43) & 1, 1, "low word reads incoming carry");
+    assert_eq!((w[1] >> 43) & 1, 1, "high word reads bit-32 carry");
+    assert_eq!((w[1] >> 47) & 1, 1, "high word publishes 64-bit carry-out for Pu");
     assert_eq!(w[0] & 0xff, 12);
     assert_eq!((w[0] >> 20) & 0xff, 6);
+    assert_eq!(w[1] & 0xff, 13);
+    assert_eq!((w[1] >> 20) & 0xff, 7, "high word adds Rc+1");
     assert_eq!((w[0] >> 16) & 7, 7, "guarded PT");
-    // the X variant of a word that writes no carry (dbl's IMAD.WIDE.U32.X with Pu = PT):
-    // the flag is read, not written
+    // the X variant of a word that writes no 64-bit carry-out (dbl 0x280: IMAD.WIDE.U32.X
+    // with Pu = PT): low word still writes internal bit-32 carry for the high word; high word
+    // adds addend+1 (R11) and does NOT write a 64-bit carry-out.
     let w = wide_carry_fold(6, 10, true, false, 7 << 16);
-    assert_eq!((w[0] >> 47) & 1, 0, "no spurious write");
+    assert_eq!((w[0] >> 47) & 1, 1, "low word passes internal carry to high word");
     assert_eq!((w[0] >> 43) & 1, 1, "the carry-in is still read");
-    // no X, no addend, no Pu: no fold at all (the caller emits none)
+    assert_eq!((w[1] >> 43) & 1, 1, "high word reads internal carry");
+    assert_eq!((w[1] >> 47) & 1, 0, "high word writes no carry when Pu = PT");
+    assert_eq!((w[1] >> 20) & 0xff, 11, "high word adds Rc+1");
 }
 
 /// The const-bank wide multiply-add (`IMAD.WIDE R2, R2, R3, c[0x0][0x160]`, the address

@@ -235,6 +235,16 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                     {
                         fd.pool_need = fd.pool_need.max(2);
                     }
+                    if fd.src.iter().any(|d| d.name == "imad__RsIR_RIR") {
+                        fd.pool_need = fd.pool_need.max(3);
+                    }
+                    if fd
+                        .src
+                        .iter()
+                        .any(|d| d.name == "fmul__RIR_RI" && ((d.word >> 73) & 1) != 0)
+                    {
+                        fd.pool_need = fd.pool_need.max(1);
+                    }
                     if fd.src.iter().any(|d| d.name.starts_with("imad_wide")) {
                         fd.pool_need = fd.pool_need.max(super::pascal::WIDE_CHAIN_POOL);
                     }

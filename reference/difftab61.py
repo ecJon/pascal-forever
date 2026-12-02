@@ -686,7 +686,8 @@ EXPECTED_RESIDUALS = {
 ('SUSPICIOUS', 'Imm_SHR', 'IsSigned(Integer32)'),
 ('FORM', 'Const_IADD', None),
 ('SUSPICIOUS', 'MOV32I', 'uImm'),
-('FORM', 'IADD', 'xmode'),
+('STRUCT', 'IADD3', 'dir'),   # t 03d8 IADD3.RS (dir=1) vs n 0578 IADD3 (dir=0): positional after wide-fold carry fix
+('FORM', 'IADD', None),       # t 03f0 IADD RZ.CC vs n 0590 Const_IADD R12.CC (nvdisasm both images, 2026-12-02)
 ('SEQ3', 'LEA_HI_REG', None),
 ('SEQ3', 'IADD3', None),
 ('FORM', 'ISETP', None), ('FORM', 'ISETP', None),

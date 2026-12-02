@@ -374,18 +374,17 @@ fn the_imad_register_move_is_the_mov_the_native_uses() {
     assert_eq!(w, 0x5c98078000470008, "MOV R8, R4, PT (the Pg 7 of 0x5c9807800ff70004)");
     assert_eq!(field(w, "Pg"), 7, "PT");
     assert_eq!(field(w, "Pg@not"), 0, "no inversion");
-    // the negate move refuses rather than passing as a plain copy (the corpus's negate
-    // form is `IMAD.MOV R0, RZ, RZ, -R7` with Rc@negate at record bit 75; the k_fit kernel
-    // that carries it natively refuses earlier, at an iabs this round did not touch, so
-    // mathk's own 0xfa0 move patched with that bit fires the refusal)
+    // The negated move (`IMAD.MOV Rd, RZ, RZ, -Rc`, Rc@negate at record bit 75) lowers to
+    // `IADD Rd, -Rc, RZ` (sm_61 oracle `neg.s32`: 0x5c1200000ff70007), never passing as a plain
+    // MOV; patching mathk 0xfa0 (`IMAD.MOV.U32 R8, RZ, RZ, R4`) with bit 75 yields `IADD R8, -R4, RZ`.
     let record = records(CORPUS_135, "mathk")[0xfa0 / 16];
     let negated = record | (1u128 << 75);
     let bytes = patched(CORPUS_135, "mathk", &[(0xfa0, negated)]);
-    let refused = pascal(&bytes);
-    let message = refusal(&refused, "mathk").unwrap_or_else(|| panic!("the negate move must refuse, not pass as MOV"));
-    assert!(
-        message.contains("negates its source"),
-        "the refusal names the negate: {message}"
+    let translated_neg = pascal(&bytes);
+    let w_neg = became_one(&translated_neg, "mathk", 0xfa0);
+    assert_eq!(
+        w_neg, 0x5c1200000ff70408,
+        "IMAD.MOV R8, RZ, RZ, -R4 -> IADD R8, -R4, RZ"
     );
 }
 
@@ -3287,4 +3286,204 @@ fn the_flo_and_popc_results_are_announced_the_native_way() {
         "the popc I2F waits the POPC's board w{wsb_popc}"
     );
     let _ = (wait_flo, wait_popc);
+}
+
+/// Every Turing `IMAD.WIDE` with a register addend `Rc != RZ` adds a 64-bit register pair
+/// `(Rc, Rc+1)` to the 64-bit product, and when `Pu != PT` publishes the 64-bit carry-out
+/// from the HIGH add (`IADD.X Rd+1.CC, hi_prod, Rc+1`, verified against the sm_61 oracle).
+/// When `Rc` overlaps `Rd:Rd+1` (`dbl` 0x300: `IMAD.WIDE.U32 R4, R7, -0x3e8, R4`), both
+/// product halves must stay in temporaries until the fold reads the intact `R4:R5`.
+#[test]
+fn the_wide_addend_fold_adds_both_words_and_preserves_the_high_word() {
+    let result = pascal(CORPUS_135);
+    let iadd_fields = |w: u64| {
+        assert_eq!(decode(w).name, "IADD", "expected IADD, got 0x{w:016x}");
+        (
+            (w & 0xff) as u32,
+            ((w >> 8) & 0xff) as u32,
+            ((w >> 20) & 0xff) as u32,
+            ((w >> 43) & 1) as u32, // xmode
+            ((w >> 47) & 1) as u32, // writeCC
+        )
+    };
+
+    // 1. dbl 0x230: IMAD.WIDE.U32 R10, P0, R4, 0x20c49ba5, R6 (64-bit addend R6:R7, carry-out P0)
+    let w230 = became(&result, "dbl", 0x230);
+    let (lo, hi) = (w230[w230.len() - 2].1, w230[w230.len() - 1].1);
+    assert_eq!(iadd_fields(lo), (10, 10, 6, 0, 1), "dbl 0x230 low fold 0x{lo:016x}");
+    assert_eq!(iadd_fields(hi), (11, 11, 7, 1, 1), "dbl 0x230 high fold 0x{hi:016x}");
+
+    // 2. dbl 0x280: IMAD.WIDE.U32.X R6, R5, 0x20c49ba5, R12, P0 (64-bit addend R12:R13, carry-in P0)
+    let w280 = became(&result, "dbl", 0x280);
+    let (lo, hi) = (w280[w280.len() - 2].1, w280[w280.len() - 1].1);
+    assert_eq!(iadd_fields(lo), (6, 6, 12, 1, 1), "dbl 0x280 low fold 0x{lo:016x}");
+    assert_eq!(iadd_fields(hi), (7, 7, 13, 1, 0), "dbl 0x280 high fold 0x{hi:016x}");
+
+    // 3. dbl 0x300: IMAD.WIDE.U32 R4, R7, -0x3e8, R4 (in-place 64-bit addend R4:R5)
+    let w300 = became(&result, "dbl", 0x300);
+    // Before the final two fold words, nothing may overwrite R4 or R5.
+    for (_, w, _) in &w300[..w300.len() - 2] {
+        let w = *w;
+        let rd = (w & 0xff) as u32;
+        assert!(
+            rd != 4 && rd != 5,
+            "dbl 0x300 overwrote R{rd} before reading addend R4:R5 (word 0x{w:016x})"
+        );
+    }
+    let (lo, hi) = (w300[w300.len() - 2].1, w300[w300.len() - 1].1);
+    let (lo_rd, lo_ra, lo_rb, lo_x, lo_cc) = iadd_fields(lo);
+    let (hi_rd, hi_ra, hi_rb, hi_x, hi_cc) = iadd_fields(hi);
+    assert_eq!(
+        (lo_rd, lo_rb, lo_x, lo_cc),
+        (4, 4, 0, 1),
+        "dbl 0x300 low fold 0x{lo:016x}"
+    );
+    assert!(
+        lo_ra != 4 && lo_ra != 5,
+        "dbl 0x300 low product must come from temp, got R{lo_ra}"
+    );
+    assert_eq!(
+        (hi_rd, hi_rb, hi_x, hi_cc),
+        (5, 5, 1, 0),
+        "dbl 0x300 high fold 0x{hi:016x}"
+    );
+    assert!(
+        hi_ra != 4 && hi_ra != 5,
+        "dbl 0x300 high product must come from temp, got R{hi_ra}"
+    );
+    assert_ne!(lo_ra, hi_ra, "low and high product temps must be distinct");
+}
+
+/// On GP104 (sm_61), FP16 arithmetic (`HMUL2`, `HADD2`, `HFMA2`, `HSET2`, `HSETP2`) executes on
+/// the variable-latency half-precision pipe and announces its result on a write scoreboard
+/// (verified against both native `k_basic.sm61` `HMUL2.F32` `[u=22 w=1]` and sm_61 oracle
+/// snippets for all five mnemonics). Without the announcement, `half_dot`'s `FADD R6, R6, R7`
+/// raced ahead of `HMUL2.F32 R6, R2.H0_H0, R5.H0_H0` and read stale R6.
+#[test]
+fn the_fp16_instructions_announce_their_results_on_a_scoreboard() {
+    for corpus in [CORPUS_135, CORPUS_129] {
+        let result = pascal(corpus);
+        let elf = Elf::parse(&result.bytes).unwrap();
+        let section = &elf.sections[elf.section(".text.half_dot").expect("half_dot's section")];
+        let mut slots: Vec<(u64, u32, u32, u32)> = Vec::new(); // (word, u, wsb, wait)
+        for block in section.data.chunks(32).filter(|b| b.len() == 32) {
+            let ctrl = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            for k in 0..3 {
+                let w = u64::from_le_bytes(block[8 + 8 * k..16 + 8 * k].try_into().unwrap());
+                let (u, wsb, _rsb, wait) = super::finish::group_of(ctrl, k);
+                slots.push((w, u, wsb, wait));
+            }
+        }
+        let &(_, _, wsb_hmul2, _) = slots
+            .iter()
+            .find(|(w, ..)| *w == 0x5d0b000020570206) // HMUL2.F32 R6, R2.H0_H0, R5.H0_H0
+            .expect("HMUL2.F32 in half_dot");
+        let &(_, _, _, wait_fadd) = slots
+            .iter()
+            .find(|(w, ..)| *w == 0x5c58000000770606) // FADD R6, R6, R7
+            .expect("FADD R6, R6, R7 in half_dot");
+        assert!(
+            wsb_hmul2 <= 3 || wsb_hmul2 == 5,
+            "HMUL2.F32 must announce on a write scoreboard, got w{wsb_hmul2}"
+        );
+        assert_eq!(
+            wait_fadd & (1 << wsb_hmul2),
+            1 << wsb_hmul2,
+            "FADD R6, R6, R7 must wait HMUL2.F32's scoreboard w{wsb_hmul2} (wait=0x{wait_fadd:02x})"
+        );
+    }
+}
+
+/// The register-register unsigned wide multiply (`imad_wide__RRR_RRR`, `mathk` 0x2c0 of the
+/// CUDA 12.9 corpus: `IMAD.WIDE.U32 R4, R4, R7, RZ`) lowers directly to the 8-word unsigned
+/// XMAD + IADD3.RS chain verified against `ptxas 12.9.2 -arch=sm_61` (`sm61_oracle.py snippet`),
+/// without needing a `MOV32I` materialization of the multiplier.
+#[test]
+fn the_register_wide_multiply_lowers_to_the_native_xmad_chain() {
+    let result = pascal(CORPUS_129);
+    assert!(
+        refusal(&result, "mathk").is_none(),
+        "k_basic.129 mathk should translate: {:?}",
+        refusal(&result, "mathk")
+    );
+    let words = became(&result, "mathk", 0x2c0);
+    assert_eq!(
+        words.len(),
+        8,
+        "unsigned reg*reg IMAD.WIDE is 8 words (7 XMAD + IADD3.RS)"
+    );
+    // First 7 words are XMAD reading Ra=R4 and Rb=R7 (the last reads merge temp), word 7 is
+    // IADD3.RS writing Rd+1=R5; word 6 is XMAD.PSL.CBCC writing Rd=R4.
+    for (idx, (_, w, _)) in words[..7].iter().enumerate() {
+        assert_eq!(decode(*w).name, "XMAD", "word {idx} must be XMAD: 0x{w:016x}");
+    }
+    assert_eq!(words[6].1 & 0xff, 4, "XMAD.PSL.CBCC writes Rd=R4");
+    assert_eq!(decode(words[7].1).name, "IADD3", "word 7 must be IADD3.RS");
+    assert_eq!(words[7].1 & 0xff, 5, "IADD3.RS writes Rd+1=R5");
+    assert_eq!((words[7].1 >> 37) & 3, 1, "IADD3.RS dir=1");
+
+    // 0x720: IMAD.MOV R10, RZ, RZ, -R9 -> IADD R10, -R9, RZ (oracle: 0x5c1200000ff70007)
+    let w720 = became(&result, "mathk", 0x720);
+    assert_eq!(w720.len(), 1);
+    assert_eq!(w720[0].1, 0x5c1200000ff7090a, "IMAD.MOV -R9 -> IADD R10, -R9, RZ");
+
+    // 0x730: @P0 LOP3.LUT R4, RZ, R4, RZ, 0x33, !PT -> @P0 LOP.PASS_B R4, RZ, ~R4 (oracle: 0x5c4707000060ff06)
+    let w730 = became(&result, "mathk", 0x730);
+    assert_eq!(w730.len(), 1);
+    assert_eq!(
+        w730[0].1, 0x5c4707000040ff04,
+        "@P0 LOP3 NOT -> @P0 LOP.PASS_B R4, RZ, ~R4"
+    );
+
+    // 0x940: FSEL R10, R5, |R2|, !P1 -> LOP32I.AND temp, R2, 0x7fffffff + SEL R10, temp, R5, P1
+    let w940 = became(&result, "mathk", 0x940);
+    assert_eq!(w940.len(), 2, "FSEL |R2| must clear sign bit before SEL");
+    assert_eq!(decode(w940[0].1).name, "LOP32I");
+    assert_eq!((w940[0].1 >> 20) & 0xffff_ffff, 0x7fff_ffff);
+    assert_eq!(decode(w940[1].1).name, "SEL");
+}
+
+/// Immediate float multiply with `|Ra|` (`fmul__RIR_RI`, e.g. `k_basic.129 mathk` 0x920:
+/// `FMUL R5, |R2|, 16777216`): Maxwell `Imm_FMUL` has no `Ra@absolute` field, so `|Ra|` must
+/// clear the sign bit (`LOP32I.AND temp, Ra, 0x7fffffff`) before multiplying. Dropping `|Ra|`
+/// turned negative denormals negative before `MUFU.SQRT`, producing NaN on the GTX 1070.
+#[test]
+fn the_immediate_fmul_preserves_ra_absolute() {
+    let result = pascal(CORPUS_129);
+    let w920 = became(&result, "mathk", 0x920);
+    assert_eq!(w920.len(), 2, "FMUL R5, |R2|, 16777216 must emit LOP32I.AND + Imm_FMUL");
+    assert_eq!(decode(w920[0].1).name, "LOP32I", "first word clears sign bit of R2");
+    let temp = (w920[0].1 & 0xff) as u32;
+    assert_eq!((w920[0].1 >> 8) & 0xff, 2, "LOP32I reads R2");
+    assert_eq!((w920[0].1 >> 20) & 0xffff_ffff, 0x7fff_ffff, "mask is 0x7fffffff");
+    assert_eq!(decode(w920[1].1).name, "Imm_FMUL", "second word is Imm_FMUL");
+    assert_eq!((w920[1].1 & 0xff) as u32, 5, "Imm_FMUL writes R5");
+    assert_eq!(((w920[1].1 >> 8) & 0xff) as u32, temp, "Imm_FMUL reads |R2| from temp");
+}
+
+/// Immediate multiply-add with `-Rc` and `Rd == Ra` (`imad__RsIR_RIR`, `k_basic.129 mathk`
+/// 0xe10: `IMAD R7, R7, 0x800000, -R6`): must negate `Rc` via `IADD dst, -R6, RZ` (oracle
+/// `0x5c1200000ff70007`) and must NOT overwrite `R7` (`Ra`) before `XMAD.PSL.CBCC` reads
+/// `R7.H1`. Without both fixes, `powf` underflowed to 0.0 for `|x| <= 0.25`.
+#[test]
+fn the_immediate_imad_negates_rc_and_preserves_ra_when_rd_equals_ra() {
+    let result = pascal(CORPUS_129);
+    let we10 = became(&result, "mathk", 0xe10);
+    // Must contain an IADD negating R6 (`PSign[48..49]=2, Ra=6, Rb=255`).
+    let has_neg_r6 = we10.iter().any(|(_, w, _)| {
+        decode(*w).name == "IADD" && ((*w >> 8) & 0xff) == 6 && ((*w >> 20) & 0xff) == 255 && ((*w >> 48) & 3) == 2
+    });
+    assert!(has_neg_r6, "0xe10 must negate R6 with IADD dst, -R6, RZ: {we10:#018x?}");
+    // Nothing before the final XMAD.PSL.CBCC may overwrite R7 (Ra).
+    for (_, w, _) in &we10[..we10.len() - 1] {
+        assert_ne!(
+            *w & 0xff,
+            7,
+            "0xe10 overwrote R7 before XMAD.PSL.CBCC read R7.H1: 0x{w:016x}"
+        );
+    }
+    let last = we10.last().unwrap().1;
+    assert_eq!(decode(last).name, "XMAD");
+    assert_eq!(last & 0xff, 7, "final XMAD.PSL.CBCC writes Rd=R7");
+    assert_eq!((last >> 8) & 0xff, 7, "final XMAD.PSL.CBCC reads intact Ra=R7");
 }

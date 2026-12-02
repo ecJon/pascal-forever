@@ -1793,17 +1793,14 @@ fn the_sm70_func_symbols_say_what_nvccs_images_say() {
 }
 
 /// The second corpus: the CUDA 12.9 nvcc's build of k_basic_nodiv.cu (no CALL in it).
-/// The counts moved from 6 to 4 with the carry investigations (2026-11-30): dbl now walks
-/// its whole carry chain (the IADD3.X / IMAD.WIDE.X pairs lower to the native IADD.CC/X
-/// words); half_dot went back to its hmul2 rule and mathk to the honest wide-multiply
-/// refusal its rule documents. The sx32 round (2026-11-30) lands the sign-extending LEA:
-/// dbl translates here too - six of the seven, mathk at its documented refusal.
+/// All seven kernels now translate cleanly (including `mathk`'s `imad_wide__RRR_RRR`,
+/// negated `IMAD.MOV`, `@P0 LOP3` bitwise NOT, and `FSEL |Rb|`).
 #[test]
 fn the_cuda_12_corpus_translates_six_kernels_and_refuses_the_rest_documented() {
     check_corpus(
         include_bytes!("../../../../tests/kernels/k_basic.129.sm75.cubin"),
-        6,
-        &["imad_wide__RRR_RRR"],
+        7,
+        &[],
     );
 }
 

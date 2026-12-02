@@ -456,17 +456,13 @@ fn announces61(d: &Decoded) -> Option<Announces61> {
         "LDG" | "LDS" | "LDL" => Announces61::Loads,
         _ if d.mnemonic.starts_with("ATOM") => Announces61::Loads,
         "S2R" => Announces61::S2R,
-        // FLO and POPC: the native half_dot61 announces both on the lowest boards
-        // (FLO.U32 w0 at 0xd8, POPC w0 at 0x70) and makes their distance-1 readers
-        // wait whole (IADD32I -R10 wait=01, I2F wait=01). Without the announcement
-        // the reader took the register before the fixed-function write landed, and
-        // the clz term ran with the FLO's input in place of its result: half_dot's
-        // y came out as product + popc(i) + (30 - i) for a run-dependent subset of
-        // the elements (the FLO word itself is the native's, so the board was the
-        // only difference).
-        "FLO" | "POPC" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" | "SHFL" | "DADD" | "DMUL" | "DFMA" | "DSETP" => {
-            Announces61::Lowest
-        }
+        // FLO, POPC, MUFU, conversions, SHFL, FP64, and FP16 (HADD2/HMUL2/HFMA2/HSET2/HSETP2):
+        // all execute on variable-latency pipes on GP104 and announce on the lowest free
+        // scoreboard (verified against native k_basic.sm61 half_dot and sm_61 oracle snippets
+        // for all five FP16 mnemonics). Without FP16 announcement, half_dot's FADD read stale R6
+        // before HMUL2.F32 finished writing it.
+        "FLO" | "POPC" | "MUFU" | "F2F" | "F2I" | "I2F" | "I2I" | "SHFL" | "DADD" | "DMUL" | "DFMA" | "DSETP"
+        | "HADD2" | "HMUL2" | "HFMA2" | "HSET2" | "HSETP2" => Announces61::Lowest,
         _ => return None,
     })
 }
@@ -2141,5 +2137,39 @@ mod emit61_tests {
         let mut items = vec![one(producer, &mut dec61), one(consumer, &mut dec61)];
         let prepared = prepare61(&mut items, &[], &mut dec61).expect("the pair is emitted");
         assert_eq!(prepared[0].u, 6, "the producer's stall");
+    }
+
+    /// Every sm_61 FP16 instruction (`HMUL2`, `HADD2`, `HFMA2`, `HSET2`, `HSETP2`, words from
+    /// ptxas 12.9.2 -arch=sm_61 oracle snippets) announces on a write scoreboard, and its
+    /// dependent consumer waits that board.
+    #[test]
+    fn all_fp16_ops_announce_on_a_scoreboard_and_consumers_wait() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "fp16", true);
+            item.d = Some(dec61.decode(word).expect("sm_61 word decodes"));
+            item
+        };
+        // (producer word from sm_61 oracle, consumer reading producer's Rd or Pd)
+        let pairs: &[(&str, u128, u128)] = &[
+            ("HMUL2", 0x5d0b000020570206, 0x5c58000000770606), // HMUL2.F32 R6 -> FADD R6, R6, R7
+            ("HADD2", 0x5d10000000270005, 0x5c98078000570000), // HADD2 R5 -> MOV R0, R5
+            ("HFMA2", 0x5d00000000270003, 0x5c98078000370000), // HFMA2 R3 -> MOV R0, R3
+            ("HSET2", 0x5d18039000270006, 0x5c10000000670000), // HSET2 R6 -> IADD R0, R0, R6
+            ("HSETP2", 0x5d2103e820270007, 0x5c98078000580000), // HSETP2 P0 -> @!P0 MOV R0, R5
+        ];
+        for &(label, prod, cons) in pairs {
+            let mut items = vec![one(prod, &mut dec61), one(cons, &mut dec61)];
+            let prepared = prepare61(&mut items, &[], &mut dec61).expect(label);
+            let wb = prepared[0]
+                .write_board
+                .unwrap_or_else(|| panic!("{label} must announce a write scoreboard"));
+            assert_eq!(
+                prepared[1].wait & (1 << wb),
+                1 << wb,
+                "{label} consumer must wait write board {wb} (wait=0x{:02x})",
+                prepared[1].wait
+            );
+        }
     }
 }
