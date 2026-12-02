@@ -3487,3 +3487,221 @@ fn the_immediate_imad_negates_rc_and_preserves_ra_when_rd_equals_ra() {
     assert_eq!(last & 0xff, 7, "final XMAD.PSL.CBCC writes Rd=R7");
     assert_eq!((last >> 8) & 0xff, 7, "final XMAD.PSL.CBCC reads intact Ra=R7");
 }
+
+// ---- BSSY / BREAK / BSYNC -> PBK / BRK / SSY / SYNC (fail-first) ---------------------------------
+
+/// Replace `.text.saxpy` inside `CORPUS_129` with a 15-instruction synthetic sm_75 body
+/// (preserving the `EXIT` at offset `0xd0` and section size `0xf0` so ELF metadata stays valid)
+/// and translate the cubin for `sm_61`.
+fn translate_synthetic_saxpy61(words: &[u128; 15]) -> TranslateResult {
+    let edits: Vec<(usize, u128)> = words.iter().enumerate().map(|(i, &w)| (16 * i, w)).collect();
+    let bytes = patched(CORPUS_129, "saxpy", &edits);
+    pascal(&bytes)
+}
+
+fn sm75_nop() -> u128 {
+    0x000fc00000000000_0000000000007918
+}
+fn sm75_exit(pg: u32, pg_not: u32) -> u128 {
+    0x000fea0003800000_000000000000094d | ((u128::from(pg) & 7) << 12) | ((u128::from(pg_not) & 1) << 15)
+}
+fn sm75_bssy(reg: u32, from: usize, target: usize) -> u128 {
+    let rel = (target as i64 - (from as i64 + 1)) * 16;
+    0x000fe20003800000_0000000000007945 | ((u128::from(reg) & 0xf) << 16) | (u128::from((rel as u32) & !3u32) << 32)
+}
+fn sm75_bsync(reg: u32) -> u128 {
+    0x000fea0003800000_0000000000007941 | ((u128::from(reg) & 0xf) << 16)
+}
+fn sm75_break(pg: u32, pg_not: u32, reg: u32) -> u128 {
+    0x000fea0003800000_0000000000000942
+        | ((u128::from(pg) & 7) << 12)
+        | ((u128::from(pg_not) & 1) << 15)
+        | ((u128::from(reg) & 0xf) << 16)
+}
+fn sm75_bra(pg: u32, pg_not: u32, from: usize, target: usize) -> u128 {
+    let rel = (target as i64 - (from as i64 + 1)) * 16;
+    let imm = (rel as u64) & ((1u64 << 50) - 1);
+    0x000fea0003800000_0000000000000947
+        | ((u128::from(pg) & 7) << 12)
+        | ((u128::from(pg_not) & 1) << 15)
+        | (u128::from(imm) << 32)
+}
+fn sm75_isetp_p0() -> u128 {
+    // ISETP.GE.AND P0, PT, R2, R3, PT
+    0x000fe20003f06070_000000030200720c
+}
+
+/// Nested Turing `BSSY B0, L_outer; BSSY B1, L_inner; ... @P0 BREAK B1; @P0 BRA L_outer_sync;
+/// ... BSYNC B1; L_inner: ... L_outer_sync: BSYNC B0; L_outer: EXIT` (the PyTorch
+/// `vectorized_elementwise_kernel` idiom) must lower to Maxwell `PBK L_outer; SSY L_inner; ...
+/// @P0 BRK; NOP; ... SYNC; ... BRK; EXIT` with exact relocations.
+#[test]
+fn nested_bssy_break_bsync_lowers_to_pbk_ssy_brk_sync() {
+    //  0: ISETP.GE.AND P0, PT, R2, R3, PT
+    //  1: BSSY B0, 12       (.L_outer = 12 -> 0xc0)
+    //  2: BSSY B1, 9        (.L_inner = 9  -> 0x90)
+    //  3: @P0 BRA 6         (divergent forward branch inside inner region)
+    //  4: NOP
+    //  5: @P0 EXIT          (matches CORPUS_129 saxpy EIATTR_EXIT_INSTR_OFFSETS = 0x50)
+    //  6: @P0 BREAK B1      -> @P0 BRK (0xe34000000000000f)
+    //  7: @P0 BRA 11        -> folded NOP (targets BSYNC B0 at 11)
+    //  8: BSYNC B1          -> SYNC (0xf0f800000007000f)
+    //  9: NOP               (.L_inner)
+    // 10: NOP
+    // 11: BSYNC B0          -> BRK (0xe34000000007000f)
+    // 12: NOP               (.L_outer)
+    // 13: EXIT              (matches CORPUS_129 saxpy EIATTR_EXIT_INSTR_OFFSETS = 0xd0)
+    // 14: BRA 14
+    let words: [u128; 15] = [
+        sm75_isetp_p0(),
+        sm75_bssy(0, 1, 12),
+        sm75_bssy(1, 2, 9),
+        sm75_bra(0, 0, 3, 6),
+        sm75_nop(),
+        sm75_exit(0, 0),
+        sm75_break(0, 0, 1),
+        sm75_bra(0, 0, 7, 11),
+        sm75_bsync(1),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_bsync(0),
+        sm75_nop(),
+        sm75_exit(7, 0),
+        sm75_bra(7, 0, 14, 14),
+    ];
+    let result = translate_synthetic_saxpy61(&words);
+    let saxpy_refused = result
+        .report
+        .iter()
+        .find(|r| r.name == "saxpy")
+        .and_then(|r| r.refused.as_deref());
+    assert_eq!(
+        saxpy_refused, None,
+        "nested LIFO BSSY/BREAK/BSYNC should translate cleanly, got: {saxpy_refused:?}"
+    );
+    let pbk = became(&result, "saxpy", 0x10);
+    let ssy = became(&result, "saxpy", 0x20);
+    let brk_early = became(&result, "saxpy", 0x60);
+    let folded_bra = became(&result, "saxpy", 0x70);
+    let sync = became(&result, "saxpy", 0x80);
+    let brk_pop = became(&result, "saxpy", 0xb0);
+    let l_inner = became(&result, "saxpy", 0x90)[0].0;
+    let l_outer = became(&result, "saxpy", 0xc0)[0].0;
+
+    // Exact classes and words anchored against native sm_61 / sm61_oracle.py.
+    assert_eq!(decode(pbk[0].1).name, "PBK", "outer BSSY B0 lowers to PBK");
+    assert_eq!(decode(ssy[0].1).name, "SSY", "inner BSSY B1 lowers to SSY");
+    assert_eq!(brk_early[0].1, 0xe34000000000000f, "@P0 BREAK B1 lowers to @P0 BRK");
+    assert_eq!(folded_bra[0].1, 0x50b0000000070f00, "@P0 BRA BSYNC_B0 folds to NOP");
+    assert_eq!(sync[0].1, 0xf0f800000007000f, "inner BSYNC B1 lowers to SYNC");
+    assert_eq!(
+        brk_pop[0].1, 0xe34000000007000f,
+        "outer BSYNC B0 lowers to unguarded BRK"
+    );
+
+    // Exact relative byte relocations: target = slot + 8 + signed(sImm).
+    let pbk_simm = get(&decode(pbk[0].1), "sImm");
+    let pbk_off = if pbk_simm >= (1 << 23) {
+        pbk_simm as i64 - (1 << 24)
+    } else {
+        pbk_simm as i64
+    };
+    assert_eq!(
+        pbk[0].0 as i64 + 8 + pbk_off,
+        l_outer as i64,
+        "PBK sImm must land on .L_outer"
+    );
+
+    let ssy_simm = get(&decode(ssy[0].1), "sImm");
+    let ssy_off = if ssy_simm >= (1 << 23) {
+        ssy_simm as i64 - (1 << 24)
+    } else {
+        ssy_simm as i64
+    };
+    assert_eq!(
+        ssy[0].0 as i64 + 8 + ssy_off,
+        l_inner as i64,
+        "SSY sImm must land on .L_inner"
+    );
+}
+
+/// Negative control (fail-first): non-LIFO barrier nesting (`BSSY B0; BSSY B1; BSYNC B0; BSYNC B1`)
+/// is valid on Turing's register-addressed barriers but UNSOUND on Maxwell's LIFO stack — it must
+/// be refused honestly instead of silently emitting mismatched SSY/SYNC pairs.
+#[test]
+fn non_lifo_bsync_nesting_is_refused() {
+    let words: [u128; 15] = [
+        sm75_nop(),
+        sm75_bssy(0, 1, 7),
+        sm75_bssy(1, 2, 9),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_exit(0, 0),
+        sm75_bsync(0), // non-LIFO: B1 is still on top of the stack!
+        sm75_nop(),
+        sm75_bsync(1),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_exit(7, 0),
+        sm75_bra(7, 0, 14, 14),
+    ];
+    let result = translate_synthetic_saxpy61(&words);
+    let saxpy_refused = result
+        .report
+        .iter()
+        .find(|r| r.name == "saxpy")
+        .and_then(|r| r.refused.as_deref());
+    assert!(
+        saxpy_refused.is_some(),
+        "non-LIFO BSSY B0; BSSY B1; BSYNC B0; BSYNC B1 MUST be refused on sm_61"
+    );
+}
+
+/// Regression test: `@!P0 SHF.R.U32` and `@!P0 LOP3.LUT` (as emitted in PyTorch's
+/// `bfloat16_copy_kernel_cuda`) must preserve the inverted guard bit (`Pg@not` = bit 19) on the
+/// lowered Maxwell `SHR.U32` and `LOP32I.AND` words instead of dropping inversion to `@P0`.
+#[test]
+fn negated_guard_preserved_on_shf_and_lop32i() {
+    // @!P0 SHF.R.U32.HI R4, RZ, 0x10, R3 (Pg=0, Pg@not=1 at bit 15)
+    let shf_np0: u128 = 0x000fe20000011603_00000010ff048819;
+    // @!P0 LOP3.LUT R4, R4, 0x1, RZ, 0xc0, !PT (Pg=0, Pg@not=1 at bit 15)
+    let lop3_np0: u128 = 0x000fe200078ec0ff_0000000104048812;
+    let words: [u128; 15] = [
+        sm75_isetp_p0(),
+        shf_np0,
+        lop3_np0,
+        sm75_nop(),
+        sm75_nop(),
+        sm75_exit(0, 0),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_nop(),
+        sm75_exit(7, 0),
+        sm75_bra(7, 0, 14, 14),
+    ];
+    let result = translate_synthetic_saxpy61(&words);
+    let saxpy_refused = result
+        .report
+        .iter()
+        .find(|r| r.name == "saxpy")
+        .and_then(|r| r.refused.as_deref());
+    assert_eq!(saxpy_refused, None, "refused: {saxpy_refused:?}");
+    let shr = became(&result, "saxpy", 0x10)[0].1;
+    let lop = became(&result, "saxpy", 0x20)[0].1;
+    assert_eq!(
+        (shr >> 16) & 0xf,
+        8,
+        "SHR.U32 must keep @!P0 (bits [19:16]=8): 0x{shr:016x}"
+    );
+    assert_eq!(
+        (lop >> 16) & 0xf,
+        8,
+        "LOP32I must keep @!P0 (bits [19:16]=8): 0x{lop:016x}"
+    );
+}

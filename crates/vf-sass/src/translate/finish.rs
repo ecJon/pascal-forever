@@ -300,11 +300,30 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
         }
     };
     let (read_pairs, write_pairs) = pairs61(d);
+    let ldg_quad = matches!(d.mnemonic, "LDG" | "LDL")
+        && d.ops
+            .iter()
+            .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "LDInteger")
+            .is_some_and(|&(_, v)| v == 6);
+    let stg_quad = d.mnemonic == "STG"
+        && d.ops
+            .iter()
+            .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "CInteger")
+            .is_some_and(|&(_, v)| v == 6);
+    let global_e64 = matches!(d.mnemonic, "LDG" | "STG" | "RED" | "ATOM")
+        && d.ops
+            .iter()
+            .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "E")
+            .is_some_and(|&(_, v)| v == 1);
     for &(name_id, value) in &d.ops {
         let name = SM61_OP_NAMES[name_id as usize];
         if reads_reg61(name) {
             push(&mut reads, b'R', value);
-            if read_pairs && value != 255 {
+            if stg_quad && name.starts_with("Rb") && value != 255 {
+                push(&mut reads, b'R', value + 1);
+                push(&mut reads, b'R', value + 2);
+                push(&mut reads, b'R', value + 3);
+            } else if (read_pairs || (global_e64 && name.starts_with("Ra"))) && value != 255 {
                 push(&mut reads, b'R', value + 1);
             }
             if let Some(half) = fold_half(d.mnemonic, value) {
@@ -314,7 +333,11 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
             push(&mut reads, b'P', value);
         } else if writes_reg61(name) {
             push(&mut writes, b'R', value);
-            if write_pairs && value != 255 {
+            if ldg_quad && value != 255 {
+                push(&mut writes, b'R', value + 1);
+                push(&mut writes, b'R', value + 2);
+                push(&mut writes, b'R', value + 3);
+            } else if write_pairs && value != 255 {
                 push(&mut writes, b'R', value + 1);
             }
         } else if writes_pred61(name) {
@@ -717,6 +740,18 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             }
         }
 
+        // A control transfer (`BRA`/`BRK`/`SYNC`/`CAL`/`RET`/`JMX`) can jump past a fallthrough
+        // consumer that later releases a scoreboard in this linear pass (e.g. `LDG.E.128 R4;
+        // @!P0 BRA .L_target` where the fallthrough path waits bit 5 and `.L_target` reads R4).
+        // Waiting all outstanding scoreboards on the transfer itself (anchored in native sm_61:
+        // `BRA` with `wait=0x20`) guarantees every taken and fallthrough path observes them.
+        if transfers61(&d) && d.mnemonic != "EXIT" && !outstanding.is_empty() {
+            for board in outstanding.drain(..) {
+                wait |= 1 << board;
+                busy[board as usize] = false;
+            }
+        }
+
         // A reader of a result that announces nothing: the floor must be covered
         // by the stalls since the writer. What is missing is raised on the items
         // between, which is always safe; where they cannot take it, the function
@@ -785,12 +820,20 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         // `then`/`also` stand empty; the borrowed-register protection is the
         // placement's (Borrowed::spans), not the control stream's. So the bits are
         // discarded rather than mapped, and the emitter refuses nothing for them.
-        let family_u = control_u61(&d);
         let next_consumes = items.get(k + 1).is_some_and(|next| {
             let nd = next.d.clone().unwrap();
             let (next_reads, _) = hands61(&nd, &next.more_reads, &next.more_writes);
             next_reads.iter().any(|r| writes.contains(r))
         });
+        // On GP104, an S2R whose destination is read in the immediately following slot must carry
+        // u = 31 (as native sm_61 emits for `S2R R0, SR_CTAID.X; SHL R28, R0, 0xa` and `S2R R2,
+        // SR_TID.X; ISETP P0, R2, R0`): with u = 17 (stall=1), the immediate consumer checks the
+        // scoreboard before S2R registers it, executes early, and S2R later overwrites the register.
+        let family_u = if d.mnemonic == "S2R" && next_consumes {
+            Some(31)
+        } else {
+            control_u61(&d)
+        };
         let run_ends = items.get(k + 1).is_none_or(|next| next.origin != items[k].origin)
             && !super::AROUND.contains(&items[k].what);
         let origin_stall = if run_ends {
@@ -1509,6 +1552,9 @@ mod emit61_tests {
                             break;
                         }
                     }
+                    if wait != 0 {
+                        outstanding.retain(|(b, _)| (wait >> b) & 1 == 0);
+                    }
                     let _ = read_sb;
                     if write_sb != 7 && !writes.is_empty() {
                         outstanding.push((write_sb, writes));
@@ -2171,5 +2217,63 @@ mod emit61_tests {
                 prepared[1].wait
             );
         }
+    }
+
+    /// On GP104, an `S2R` whose destination is consumed in the immediately following slot must
+    /// carry `u = 31` (matching native sm_61 `S2R R0, SR_CTAID.X; SHL R28, R0, 0xa`); when the
+    /// next slot does not read it, `u = 17` stands (native `saxpy61`).
+    #[test]
+    fn s2r_with_immediate_consumer_carries_u31() {
+        let mut dec61 = Decoder::new(61);
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "s2r", true);
+            item.d = Some(dec61.decode(word).expect("sm_61 word decodes"));
+            item
+        };
+        let s2r_r0 = 0xf0c8000002570000u128; // S2R R0, SR_CTAID.X
+        let shl_r0 = 0x3848000000a70000u128; // SHL R0, R0, 0xa
+        let mut items = vec![one(s2r_r0, &mut dec61), one(shl_r0, &mut dec61)];
+        let prepared = prepare61(&mut items, &[], &mut dec61).expect("s2r+shl prepares");
+        assert_eq!(
+            prepared[0].u, 31,
+            "S2R immediately consumed by next slot must carry u=31"
+        );
+        assert_eq!(prepared[1].wait & 1, 1, "immediate consumer waits board 0");
+    }
+
+    /// A control transfer (`BRA`, `BRK`, `SYNC`) drains outstanding scoreboards so a taken branch
+    /// skipping a fallthrough consumer still waits for prior loads (`LDG.E.128 R4; @!P0 BRA`).
+    /// Also verifies `hands61` tracks all 4 registers (`Rd..Rd+3` / `Rb..Rb+3`) of 128-bit
+    /// `LDG.E.128` / `STG.E.128`.
+    #[test]
+    fn ldg128_quad_hands_and_control_transfer_wait_drain() {
+        let mut dec61 = Decoder::new(61);
+        let ldg128 = 0xeed6200000070204u128; // LDG.E.128 R4, [R2]
+        let stg128 = 0xeede200000070608u128; // STG.E.128 [R6], R8
+        let (l_reads, l_writes) = hands61(&dec61.decode(ldg128).unwrap(), &[], &[]);
+        assert!(l_reads.contains(&(b'R', 2)) && l_reads.contains(&(b'R', 3)));
+        for r in 4..8 {
+            assert!(l_writes.contains(&(b'R', r)), "LDG.E.128 must write R{r}");
+        }
+        let (s_reads, _) = hands61(&dec61.decode(stg128).unwrap(), &[], &[]);
+        assert!(s_reads.contains(&(b'R', 6)) && s_reads.contains(&(b'R', 7)));
+        for r in 8..12 {
+            assert!(s_reads.contains(&(b'R', r)), "STG.E.128 must read R{r}");
+        }
+
+        let one = |word: u128, dec61: &mut Decoder| {
+            let mut item = Item::new(word, 0, "w", true);
+            item.d = Some(dec61.decode(word).expect("sm_61 word decodes"));
+            item
+        };
+        let bra = 0xe24000000008000fu128; // @!P0 BRA
+        let mut items = vec![one(ldg128, &mut dec61), one(bra, &mut dec61)];
+        let prepared = prepare61(&mut items, &[], &mut dec61).expect("ldg128+bra prepares");
+        assert_eq!(prepared[0].write_board, Some(5));
+        assert_eq!(
+            prepared[1].wait & (1 << 5),
+            1 << 5,
+            "BRA after outstanding LDG.E.128 must wait board 5"
+        );
     }
 }

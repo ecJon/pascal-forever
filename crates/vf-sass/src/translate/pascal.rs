@@ -3056,3 +3056,807 @@ mod bsync_tests {
         assert_eq!(lower_bsync(), 0xf0f800000007000f);
     }
 }
+
+/// The Maxwell PBK (base `0xe2a0000000000000`, `Opcode12 = 0xe2a`, `CA = 0`, `Imm24` sImm at
+/// bits `[43:20]`): pushes a break-reconvergence token onto the Maxwell SIMT convergence stack.
+/// Anchored against `ptxas -arch=sm_61` (`PBK (.L_x_3)` = `0xe2a0000005000000` where
+/// `target = pc + 8 + sImm`). Predicated forms refuse because Maxwell `PBK` carries no guard.
+pub fn lower_pbk(pg: u32, pg_not: u32, sa: u32) -> Result<(u64, u64), Refused> {
+    if pg != 7 || pg_not != 0 {
+        return Err(Refused(
+            "the predicated BSSY/PBK: the Maxwell PBK carries no guard".into(),
+        ));
+    }
+    Ok((0xe2a0000000000000u64, u64::from(sa) * 4))
+}
+
+/// The Maxwell BRK (base `0xe34000000000000f`, `Opcode12 = 0xe34`, `CCC_1 = Test@T = 0xf` at
+/// bits `[3:0]`, `Pred` at `[18:16]`, `PredNot` at `[19]`): breaks active lanes satisfying the
+/// guard predicate out of inner `SSY`/`DIV` scopes to the topmost `PBK` target. Anchored against
+/// `ptxas -arch=sm_61` (`BRK` = `0xe34000000007000f`, `@P0 BRK` = `0xe34000000000000f`,
+/// `@!P0 BRK` = `0xe34000000008000f`).
+pub fn lower_brk(pg: u32, pg_not: u32) -> Result<u64, Refused> {
+    if pg > 7 || pg_not > 1 || (pg == 7 && pg_not == 1) {
+        return Err(Refused(format!(
+            "unsupported guard predicate ({pg}, not={pg_not}) for Maxwell BRK"
+        )));
+    }
+    Ok(0xe34000000000000fu64 | ((u64::from(pg) & 7) << 16) | ((u64::from(pg_not) & 1) << 19))
+}
+
+/// Per-instruction barrier lowering decision for Pascal (`sm_61`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierAction61 {
+    /// `BSSY` lowered to Maxwell `SSY` (pushed as a `SYNC` token).
+    Ssy,
+    /// `BSSY` lowered to Maxwell `PBK` (pushed as a `BRK` token, targeted by an inner `BREAK`).
+    Pbk,
+    /// `BSYNC` lowered to unguarded Maxwell `SYNC` (pops matching `SSY` token).
+    Sync,
+    /// `BSYNC` lowered to unguarded Maxwell `BRK` (pops matching `PBK` token).
+    BrkPop,
+    /// `BREAK` lowered to predicated Maxwell `@[!]Pg BRK`.
+    BrkBreak { pg: u32, pg_not: u32 },
+    /// `BRA` immediately following a lowered `BREAK` (same guard, targeting the enclosing
+    /// `PBK`'s `BSYNC`): folded to `NOP` because Maxwell `@[!]Pg BRK` already branches to `PBK`.
+    FoldedBraNop,
+}
+
+/// Verified per-function LIFO barrier plan for `target_sm == 61`.
+#[derive(Clone, Debug, Default)]
+pub struct BarrierPlan61 {
+    pub actions: std::collections::HashMap<usize, BarrierAction61>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarrierEntry61 {
+    reg: u32,
+    target: usize,
+    bssy_idx: usize,
+}
+
+fn rel_target_idx75(i: usize, d: &Decoded, n: usize) -> Result<usize, Refused> {
+    let Some((rel_fid, scale)) = super::util::find_relative(d, 75) else {
+        return Err(Refused(format!(
+            "barrier analysis: {} at 0x{:x} has no relative target",
+            d.mnemonic,
+            16 * i
+        )));
+    };
+    let v = crate::field::signed(rel_fid, d.word);
+    let target_bytes = 16 * i as i64 + 16 + v * scale as i64;
+    if target_bytes % 16 != 0 || target_bytes < 0 || target_bytes > 16 * n as i64 {
+        return Err(Refused(format!(
+            "barrier analysis: {} at 0x{:x} targets out-of-range offset 0x{:x}",
+            d.mnemonic,
+            16 * i,
+            target_bytes
+        )));
+    }
+    Ok((target_bytes / 16) as usize)
+}
+
+/// Verify Maxwell LIFO barrier-stack soundness across all reachable paths of `src` and produce
+/// the `BSSY`/`BREAK`/`BSYNC` -> `PBK`/`BRK`/`SSY`/`SYNC` lowering plan.
+///
+/// Soundness invariants enforced (any violation refuses honestly):
+/// 1. Every reachable PC has a single unique active barrier stack (no inconsistent stack at CFG
+///    merges, no multi-definition of an active barrier register, no redefinition of an active `Bn`).
+/// 2. Every `BSSY` and `BSYNC` is unguarded (`Pg = PT, Pp = PT`), and every `BSYNC Bn` pops the
+///    exact top of the stack (`top.reg == Bn`) and immediately precedes its `BSSY` target
+///    (`bsync_idx + 1 == top.target`).
+/// 3. Every `BREAK B_inner` breaks only the top barrier on a stack of depth >= 2, has `Pp = PT`,
+///    and is immediately followed by a non-target `bra_` with identical `(Pg, Pg@not)`, `Pp = PT`,
+///    `cond = 0` targeting an unguarded `BSYNC B_outer` where `B_outer` is the immediately
+///    enclosing barrier (`stack[len - 2]`) with `bra_target + 1 == outer.target`.
+/// 4. No `BSSY` is required to be both `PBK` (targeted by a `BREAK`) and `SSY` (broken past by a
+///    `BREAK` targeting an even outer barrier), guaranteeing the topmost `PBK` token at every
+///    emitted `@[!]Pg BRK` is uniquely `B_outer`.
+/// 5. Indirect/absolute jumps (`BRX`, `BRXU`, `JMX`, `JMXU`, `JMP`) inside an active barrier
+///    region or in any function containing `BREAK` are refused.
+/// 6. Internal `CALL.REL` callees are analyzed with a fresh empty local stack and must return
+///    with an empty local stack at `RET`; `BMOV.32.CLEAR` may not clear an active barrier.
+pub fn plan_barriers61(src: &[Decoded]) -> Result<BarrierPlan61, Refused> {
+    use crate::generated::fields::{OP_COND, OP_PG, OP_PG_AT_NOT, OP_PP, OP_PP_AT_NOT};
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let has_any = src.iter().any(|d| matches!(d.mnemonic, "BSSY" | "BSYNC" | "BREAK"));
+    if !has_any || src.is_empty() {
+        return Ok(BarrierPlan61::default());
+    }
+    let n = src.len();
+    let has_break = src.iter().any(|d| d.mnemonic == "BREAK");
+
+    // Precompute every statically resolvable branch/BSSY/call target so we never fold a `BRA`
+    // after `BREAK` if another path can jump directly to that `BRA`.
+    let mut branch_targets: HashSet<usize> = HashSet::new();
+    for (i, d) in src.iter().enumerate() {
+        if matches!(d.mnemonic, "BRA" | "BSSY" | "CALL")
+            && let Some((rel_fid, scale)) = super::util::find_relative(d, 75)
+        {
+            let v = crate::field::signed(rel_fid, d.word);
+            let t = 16 * i as i64 + 16 + v * scale as i64;
+            if t >= 0 && t % 16 == 0 && (t / 16) as usize <= n {
+                branch_targets.insert((t / 16) as usize);
+            }
+        }
+    }
+
+    let mut visited: Vec<Option<Vec<BarrierEntry61>>> = vec![None; n];
+    let mut worklist: VecDeque<usize> = VecDeque::new();
+    let mut actions: HashMap<usize, BarrierAction61> = HashMap::new();
+    let mut bsync_owners: HashMap<usize, usize> = HashMap::new();
+    let mut needs_pbk: HashSet<usize> = HashSet::new();
+    let mut needs_ssy: HashSet<usize> = HashSet::new();
+
+    let push_edge = |target: usize,
+                     stack: Vec<BarrierEntry61>,
+                     from_pc: usize,
+                     visited: &mut [Option<Vec<BarrierEntry61>>],
+                     worklist: &mut VecDeque<usize>|
+     -> Result<(), Refused> {
+        if target == n {
+            if let Some(top) = stack.last() {
+                return Err(Refused(format!(
+                    "barrier B{} pushed at 0x{:x} is still active at end of function (from 0x{:x})",
+                    top.reg,
+                    16 * top.bssy_idx,
+                    16 * from_pc
+                )));
+            }
+            return Ok(());
+        }
+        if target > n {
+            return Err(Refused(format!(
+                "barrier analysis: branch from 0x{:x} leaves function",
+                16 * from_pc
+            )));
+        }
+        match &visited[target] {
+            None => {
+                visited[target] = Some(stack);
+                worklist.push_back(target);
+                Ok(())
+            }
+            Some(prev) => {
+                if *prev == stack {
+                    Ok(())
+                } else {
+                    Err(Refused(format!(
+                        "non-LIFO or inconsistent barrier stack at 0x{:x} (edge from 0x{:x})",
+                        16 * target,
+                        16 * from_pc
+                    )))
+                }
+            }
+        }
+    };
+
+    visited[0] = Some(Vec::new());
+    worklist.push_back(0);
+
+    while let Some(i) = worklist.pop_front() {
+        let stack = visited[i].clone().unwrap();
+        let d = &src[i];
+        let pg = d.op_or(OP_PG, 7);
+        let pg_not = d.op_or(OP_PG_AT_NOT, 0);
+        let pp = d.op_or(OP_PP, 7);
+        let pp_not = d.op_or(OP_PP_AT_NOT, 0);
+        let unguarded_pg = pg == 7 && pg_not == 0;
+        let unguarded_pp = pp == 7 && pp_not == 0;
+
+        match d.mnemonic {
+            "BRX" | "BRXU" | "JMX" | "JMXU" | "JMP" => {
+                if !stack.is_empty() || has_break {
+                    return Err(Refused(format!(
+                        "indirect or absolute jump ({}) at 0x{:x} inside barrier-tracked function: Maxwell LIFO stack soundness cannot be verified",
+                        d.mnemonic,
+                        16 * i
+                    )));
+                }
+                if !(unguarded_pg && unguarded_pp) {
+                    push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+                }
+            }
+            "BMOV" => {
+                if d.name == "bmov_clear__Rd" {
+                    let cbu = d.op_or_name("cbu_state", 64);
+                    if cbu < 16 && stack.iter().any(|e| e.reg == cbu) {
+                        return Err(Refused(format!(
+                            "BMOV clears active barrier B{cbu} at 0x{:x}: ambiguous barrier lifetime",
+                            16 * i
+                        )));
+                    }
+                }
+                push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+            }
+            "BSSY" => {
+                if d.name != "bssy_" {
+                    return Err(Refused(format!(
+                        "unsupported BSSY form ({}) at 0x{:x} on sm_61",
+                        d.name,
+                        16 * i
+                    )));
+                }
+                if !unguarded_pg || !unguarded_pp {
+                    return Err(Refused(format!(
+                        "the predicated BSSY at 0x{:x}: the Maxwell SSY/PBK carries no guard",
+                        16 * i
+                    )));
+                }
+                let reg = d.op_or_name("barReg", 16);
+                if reg >= 16 {
+                    return Err(Refused(format!("invalid BSSY barrier register at 0x{:x}", 16 * i)));
+                }
+                let target = rel_target_idx75(i, d, n)?;
+                if stack.iter().any(|e| e.reg == reg) {
+                    return Err(Refused(format!(
+                        "ambiguous barrier register B{reg} redefined while active at 0x{:x}",
+                        16 * i
+                    )));
+                }
+                if stack.len() >= 32 {
+                    return Err(Refused(format!("barrier stack depth exceeds 32 at 0x{:x}", 16 * i)));
+                }
+                let mut next_stack = stack;
+                next_stack.push(BarrierEntry61 {
+                    reg,
+                    target,
+                    bssy_idx: i,
+                });
+                push_edge(i + 1, next_stack, i, &mut visited, &mut worklist)?;
+            }
+            "BSYNC" => {
+                if d.name != "bsync_" {
+                    return Err(Refused(format!(
+                        "unsupported BSYNC form ({}) at 0x{:x} on sm_61",
+                        d.name,
+                        16 * i
+                    )));
+                }
+                if !unguarded_pg || !unguarded_pp {
+                    return Err(Refused(format!(
+                        "predicated BSYNC at 0x{:x} is not lowered on sm_61",
+                        16 * i
+                    )));
+                }
+                let reg = d.op_or_name("barReg", 16);
+                if reg >= 16 {
+                    return Err(Refused(format!("invalid BSYNC barrier register at 0x{:x}", 16 * i)));
+                }
+                let Some(&top) = stack.last() else {
+                    return Err(Refused(format!(
+                        "BSYNC B{reg} at 0x{:x} with empty barrier stack",
+                        16 * i
+                    )));
+                };
+                if top.reg != reg {
+                    return Err(Refused(format!(
+                        "non-LIFO BSYNC B{reg} at 0x{:x}: top of Maxwell barrier stack is B{}",
+                        16 * i,
+                        top.reg
+                    )));
+                }
+                if i + 1 != top.target {
+                    return Err(Refused(format!(
+                        "BSYNC B{reg} at 0x{:x} does not immediately precede its BSSY target 0x{:x}",
+                        16 * i,
+                        16 * top.target
+                    )));
+                }
+                bsync_owners.insert(i, top.bssy_idx);
+                let mut next_stack = stack;
+                next_stack.pop();
+                push_edge(i + 1, next_stack, i, &mut visited, &mut worklist)?;
+            }
+            "BREAK" => {
+                if d.name != "break_inst_" {
+                    return Err(Refused(format!(
+                        "unsupported BREAK form ({}) at 0x{:x} on sm_61",
+                        d.name,
+                        16 * i
+                    )));
+                }
+                if !unguarded_pp || (pg == 7 && pg_not == 1) {
+                    return Err(Refused(format!(
+                        "BREAK with secondary/false predicate at 0x{:x} is not lowered on sm_61",
+                        16 * i
+                    )));
+                }
+                let reg = d.op_or_name("barReg", 16);
+                if reg >= 16 {
+                    return Err(Refused(format!("invalid BREAK barrier register at 0x{:x}", 16 * i)));
+                }
+                let Some(&inner) = stack.last() else {
+                    return Err(Refused(format!(
+                        "BREAK B{reg} at 0x{:x} with empty barrier stack",
+                        16 * i
+                    )));
+                };
+                if inner.reg != reg {
+                    return Err(Refused(format!(
+                        "non-LIFO BREAK B{reg} at 0x{:x}: top of barrier stack is B{}",
+                        16 * i,
+                        inner.reg
+                    )));
+                }
+                if stack.len() < 2 {
+                    return Err(Refused(format!(
+                        "BREAK B{reg} at 0x{:x} has no enclosing outer barrier for Maxwell PBK/BRK",
+                        16 * i
+                    )));
+                }
+                let outer = stack[stack.len() - 2];
+
+                let j = i + 1;
+                if j >= n {
+                    return Err(Refused(format!("BREAK B{reg} at 0x{:x} has no following BRA", 16 * i)));
+                }
+                if branch_targets.contains(&j) {
+                    return Err(Refused(format!(
+                        "BRA at 0x{:x} after BREAK at 0x{:x} is a branch target and cannot be folded into Maxwell BRK",
+                        16 * j,
+                        16 * i
+                    )));
+                }
+                let bra = &src[j];
+                let bra_pg = bra.op_or(OP_PG, 7);
+                let bra_pg_not = bra.op_or(OP_PG_AT_NOT, 0);
+                let bra_pp = bra.op_or(OP_PP, 7);
+                let bra_pp_not = bra.op_or(OP_PP_AT_NOT, 0);
+                let bra_cond = bra.op_or(OP_COND, 0);
+                if bra.name != "bra_"
+                    || bra_cond != 0
+                    || bra_pp != 7
+                    || bra_pp_not != 0
+                    || (bra_pg, bra_pg_not) != (pg, pg_not)
+                {
+                    return Err(Refused(format!(
+                        "BREAK B{reg} at 0x{:x} is not immediately followed by a matching guarded BRA",
+                        16 * i
+                    )));
+                }
+                let bra_target = rel_target_idx75(j, bra, n)?;
+                if bra_target >= n || src[bra_target].name != "bsync_" {
+                    return Err(Refused(format!(
+                        "BRA at 0x{:x} after BREAK B{reg} targets 0x{:x}, which is not an enclosing BSYNC",
+                        16 * j,
+                        16 * bra_target
+                    )));
+                }
+                let outer_sync = &src[bra_target];
+                let outer_sync_unguarded = outer_sync.op_or(OP_PG, 7) == 7
+                    && outer_sync.op_or(OP_PG_AT_NOT, 0) == 0
+                    && outer_sync.op_or(OP_PP, 7) == 7
+                    && outer_sync.op_or(OP_PP_AT_NOT, 0) == 0;
+                let outer_sync_reg = outer_sync.op_or_name("barReg", 16);
+                if !outer_sync_unguarded || outer_sync_reg != outer.reg || bra_target + 1 != outer.target {
+                    return Err(Refused(format!(
+                        "BRA at 0x{:x} after BREAK B{reg} targets BSYNC B{outer_sync_reg} at 0x{:x}, not enclosing outer barrier B{} (target 0x{:x})",
+                        16 * j,
+                        16 * bra_target,
+                        outer.reg,
+                        16 * outer.target
+                    )));
+                }
+
+                needs_pbk.insert(outer.bssy_idx);
+                needs_ssy.insert(inner.bssy_idx);
+                actions.insert(i, BarrierAction61::BrkBreak { pg, pg_not });
+                actions.insert(j, BarrierAction61::FoldedBraNop);
+
+                // Taken path (broken threads): inner barrier popped, arriving at outer BSYNC.
+                let broken_stack = stack[..stack.len() - 1].to_vec();
+                push_edge(bra_target, broken_stack, i, &mut visited, &mut worklist)?;
+                // Fallthrough path (non-broken threads, when guarded): stack unchanged, resume at j + 1.
+                if !unguarded_pg {
+                    push_edge(j + 1, stack, j, &mut visited, &mut worklist)?;
+                }
+            }
+            "BRA" => {
+                if d.name == "bra_" || (d.name == "bra_rel_" && super::util::find_relative(d, 75).is_some()) {
+                    let target = rel_target_idx75(i, d, n)?;
+                    let never_taken = pg == 7 && pg_not == 1;
+                    let always_taken = unguarded_pg && unguarded_pp && d.op_or(OP_COND, 0) == 0;
+                    if !never_taken {
+                        push_edge(target, stack.clone(), i, &mut visited, &mut worklist)?;
+                    }
+                    if !always_taken {
+                        push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+                    }
+                } else if !stack.is_empty() || has_break {
+                    return Err(Refused(format!(
+                        "unrecognized BRA form ({}) at 0x{:x} inside barrier-tracked function",
+                        d.name,
+                        16 * i
+                    )));
+                }
+            }
+            "CALL" => {
+                if d.name.starts_with("call_rel") && super::util::find_relative(d, 75).is_some() {
+                    let callee = rel_target_idx75(i, d, n)?;
+                    if callee < n {
+                        push_edge(callee, Vec::new(), i, &mut visited, &mut worklist)?;
+                    }
+                }
+                push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+            }
+            "RET" => {
+                if let Some(top) = stack.last() {
+                    return Err(Refused(format!(
+                        "RET at 0x{:x} with active barrier B{} still on stack",
+                        16 * i,
+                        top.reg
+                    )));
+                }
+                if !(unguarded_pg && unguarded_pp) {
+                    push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+                }
+            }
+            "EXIT" => {
+                if !(unguarded_pg && unguarded_pp) {
+                    push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+                }
+            }
+            _ => {
+                push_edge(i + 1, stack, i, &mut visited, &mut worklist)?;
+            }
+        }
+    }
+
+    // Verify no BSSY is simultaneously required to act as PBK (catch BRK) and SSY (pass BRK through).
+    for &idx in &needs_pbk {
+        if needs_ssy.contains(&idx) {
+            return Err(Refused(format!(
+                "barrier BSSY at 0x{:x} cannot be both PBK (outer break target) and SSY (inner break-through) on Maxwell's single break-token stack",
+                16 * idx
+            )));
+        }
+    }
+
+    // Populate actions for every BSSY/BSYNC and reject any unreachable/unverified BREAK (or
+    // unreachable BSSY/BSYNC in a BREAK-bearing function).
+    for (idx, d) in src.iter().enumerate() {
+        match d.mnemonic {
+            "BREAK" => {
+                if !actions.contains_key(&idx) {
+                    return Err(Refused(format!("unreachable or unverified BREAK at 0x{:x}", 16 * idx)));
+                }
+            }
+            "BSSY" => {
+                if visited[idx].is_some() {
+                    let act = if needs_pbk.contains(&idx) {
+                        BarrierAction61::Pbk
+                    } else {
+                        BarrierAction61::Ssy
+                    };
+                    actions.insert(idx, act);
+                } else if has_break {
+                    return Err(Refused(format!("unreachable or unverified BSSY at 0x{:x}", 16 * idx)));
+                }
+            }
+            "BSYNC" => {
+                if let Some(&owner) = bsync_owners.get(&idx) {
+                    let act = if needs_pbk.contains(&owner) {
+                        BarrierAction61::BrkPop
+                    } else {
+                        BarrierAction61::Sync
+                    };
+                    actions.insert(idx, act);
+                } else if has_break {
+                    return Err(Refused(format!("unreachable or unverified BSYNC at 0x{:x}", 16 * idx)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(BarrierPlan61 { actions })
+}
+
+/// The Maxwell 128-bit global load/store (`LDG.E.128` / `STG.E.128`, `sz == 6`):
+/// anchored bit-for-bit against native `sm_61` words (`LDG.E.128 R12, [R2]` = `0xeed620000007020c`,
+/// `LDG.E.128 R4, [R2+0x800]` = `0xeed6200080070204`, `STG.E.128 [R22], R8` = `0xeede200000071608`,
+/// `STG.E.128 [R22+0x800], R4` = `0xeede200080071604`). Same layout as the 32/64-bit `LDG`/`STG`
+/// rules with `LDInteger`/`CInteger` = 6 at bits `[50:48]`; refuses any unanchored modifier.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_ldg_stg_128(
+    is_store: bool,
+    data_reg: u32,
+    ra: u32,
+    ra_offset: u32,
+    pg: u32,
+    pg_not: u32,
+    e64: u32,
+    sco: u32,
+    sem: u32,
+    private: u32,
+    pu: u32,
+    pnz: u32,
+) -> Result<u64, Refused> {
+    if e64 != 1 {
+        return Err(Refused(
+            "128-bit LDG/STG without 64-bit .E addressing is not anchored".into(),
+        ));
+    }
+    if sco != 3 || sem > 1 || private != 0 {
+        return Err(Refused(format!(
+            "128-bit LDG/STG carries unanchored memory attributes (sco={sco}, sem={sem}, private={private})"
+        )));
+    }
+    if !is_store && (pu != 7 || pnz != 7) {
+        return Err(Refused(format!(
+            "128-bit LDG carries unanchored predicate operand (Pu={pu}, Pnz={pnz})"
+        )));
+    }
+    if data_reg != 255 && !data_reg.is_multiple_of(4) {
+        return Err(Refused(format!(
+            "128-bit LDG/STG data register R{data_reg} is not 4-aligned"
+        )));
+    }
+    if ra != 255 && !ra.is_multiple_of(2) {
+        return Err(Refused(format!(
+            "128-bit LDG/STG 64-bit address register R{ra} is not even-aligned"
+        )));
+    }
+    let base: u64 = if is_store {
+        0xeede200000000000
+    } else {
+        0xeed6200000000000
+    };
+    Ok(base
+        | u64::from(data_reg & 0xff)
+        | (u64::from(ra & 0xff) << 8)
+        | ((u64::from(pg) & 7) << 16)
+        | ((u64::from(pg_not) & 1) << 19)
+        | ((u64::from(ra_offset) & 0xff_ffff) << 20))
+}
+
+#[cfg(test)]
+mod pbk_brk_tests {
+    use super::*;
+    use crate::decode::Decoder;
+
+    fn decode75(words: &[u128]) -> Vec<Decoded> {
+        let mut dec = Decoder::new(75);
+        words
+            .iter()
+            .map(|&w| dec.decode(w).unwrap_or_else(|| panic!("invalid sm_75 word 0x{w:032x}")))
+            .collect()
+    }
+
+    fn w_nop() -> u128 {
+        0x000fc00000000000_0000000000007918
+    }
+    fn w_exit() -> u128 {
+        0x000fea0003800000_000000000000794d
+    }
+    fn w_bssy(reg: u32, pg: u32, pg_not: u32, from: usize, target: usize) -> u128 {
+        let rel = (target as i64 - (from as i64 + 1)) * 16;
+        0x000fe20003800000_0000000000000945
+            | ((u128::from(pg) & 7) << 12)
+            | ((u128::from(pg_not) & 1) << 15)
+            | ((u128::from(reg) & 0xf) << 16)
+            | (u128::from((rel as u32) & !3u32) << 32)
+    }
+    fn w_bsync(reg: u32, pg: u32, pg_not: u32) -> u128 {
+        0x000fea0003800000_0000000000000941
+            | ((u128::from(pg) & 7) << 12)
+            | ((u128::from(pg_not) & 1) << 15)
+            | ((u128::from(reg) & 0xf) << 16)
+    }
+    fn w_break(reg: u32, pg: u32, pg_not: u32) -> u128 {
+        0x000fea0003800000_0000000000000942
+            | ((u128::from(pg) & 7) << 12)
+            | ((u128::from(pg_not) & 1) << 15)
+            | ((u128::from(reg) & 0xf) << 16)
+    }
+    fn w_bra(pg: u32, pg_not: u32, from: usize, target: usize) -> u128 {
+        let rel = (target as i64 - (from as i64 + 1)) * 16;
+        let imm = (rel as u64) & ((1u64 << 50) - 1);
+        0x000fea0003800000_0000000000000947
+            | ((u128::from(pg) & 7) << 12)
+            | ((u128::from(pg_not) & 1) << 15)
+            | (u128::from(imm) << 32)
+    }
+    fn w_brx() -> u128 {
+        // BRX R0, 0x0 (brx_, opcode 0x949, Pg=PT, Pp=PT)
+        0x000fea0003800000_0000000000007949
+    }
+    fn w_bmov_clear(reg: u32) -> u128 {
+        0x000fe20000100000_0000000000ff7355 | ((u128::from(reg) & 0x3f) << 24)
+    }
+
+    #[test]
+    fn pbk_and_brk_encodings_match_sm61_oracle() {
+        let mut dec61 = Decoder::new(61);
+        let (pbk, target) = lower_pbk(7, 0, 20).unwrap();
+        assert_eq!(pbk, 0xe2a0000000000000);
+        assert_eq!(target, 80);
+        assert_eq!(dec61.decode(u128::from(pbk)).unwrap().name, "PBK");
+        assert!(lower_pbk(0, 0, 20).is_err(), "predicated PBK must refuse");
+        assert!(lower_pbk(7, 1, 20).is_err(), "@!PT PBK must refuse");
+
+        // Oracle hex words from ptxas -arch=sm_61:
+        let brk_pt = lower_brk(7, 0).unwrap();
+        assert_eq!(brk_pt, 0xe34000000007000f);
+        assert_eq!(dec61.decode(u128::from(brk_pt)).unwrap().name, "BRK");
+
+        let brk_p0 = lower_brk(0, 0).unwrap();
+        assert_eq!(brk_p0, 0xe34000000000000f);
+        assert_eq!(dec61.decode(u128::from(brk_p0)).unwrap().name, "BRK");
+
+        let brk_np0 = lower_brk(0, 1).unwrap();
+        assert_eq!(brk_np0, 0xe34000000008000f);
+        assert_eq!(dec61.decode(u128::from(brk_np0)).unwrap().name, "BRK");
+
+        assert!(lower_brk(7, 1).is_err(), "@!PT BRK must refuse");
+
+        // Anchored 128-bit global load/store words from sm_61:
+        assert_eq!(
+            lower_ldg_stg_128(false, 12, 2, 0, 7, 0, 1, 3, 1, 0, 7, 7).unwrap(),
+            0xeed620000007020c
+        );
+        assert_eq!(
+            lower_ldg_stg_128(false, 4, 2, 0x800, 7, 0, 1, 3, 1, 0, 7, 7).unwrap(),
+            0xeed6200080070204
+        );
+        assert_eq!(
+            lower_ldg_stg_128(true, 8, 22, 0, 7, 0, 1, 3, 1, 0, 7, 7).unwrap(),
+            0xeede200000071608
+        );
+        assert_eq!(
+            lower_ldg_stg_128(true, 4, 22, 0x800, 7, 0, 1, 3, 1, 0, 7, 7).unwrap(),
+            0xeede200080071604
+        );
+        assert!(lower_ldg_stg_128(false, 5, 2, 0, 7, 0, 1, 3, 1, 0, 7, 7).is_err());
+    }
+
+    #[test]
+    fn plan_accepts_nested_lifo_break_and_multi_break() {
+        // Two @P0 BREAK B1 sites inside [B0, B1] (like bitwise_not_kernel_cuda).
+        let src = decode75(&[
+            w_bssy(0, 7, 0, 0, 10), // 0: outer -> 10
+            w_bssy(1, 7, 0, 1, 8),  // 1: inner -> 8
+            w_bra(1, 0, 2, 5),      // 2: @P1 BRA 5
+            w_break(1, 0, 0),       // 3: @P0 BREAK B1
+            w_bra(0, 0, 4, 9),      // 4: @P0 BRA 9 (BSYNC B0)
+            w_break(1, 0, 1),       // 5: @!P0 BREAK B1
+            w_bra(0, 1, 6, 9),      // 6: @!P0 BRA 9 (BSYNC B0)
+            w_bsync(1, 7, 0),       // 7: BSYNC B1
+            w_nop(),                // 8: .L_inner
+            w_bsync(0, 7, 0),       // 9: BSYNC B0
+            w_exit(),               // 10: .L_outer
+        ]);
+        let plan = plan_barriers61(&src).expect("nested LIFO multi-break must verify");
+        assert_eq!(plan.actions[&0], BarrierAction61::Pbk);
+        assert_eq!(plan.actions[&1], BarrierAction61::Ssy);
+        assert_eq!(plan.actions[&3], BarrierAction61::BrkBreak { pg: 0, pg_not: 0 });
+        assert_eq!(plan.actions[&4], BarrierAction61::FoldedBraNop);
+        assert_eq!(plan.actions[&5], BarrierAction61::BrkBreak { pg: 0, pg_not: 1 });
+        assert_eq!(plan.actions[&6], BarrierAction61::FoldedBraNop);
+        assert_eq!(plan.actions[&7], BarrierAction61::Sync);
+        assert_eq!(plan.actions[&9], BarrierAction61::BrkPop);
+    }
+
+    #[test]
+    fn plan_refuses_non_lifo_and_unsound_barriers() {
+        // 1. Non-LIFO BSYNC pop order: BSSY B0; BSSY B1; BSYNC B0; BSYNC B1
+        let non_lifo = decode75(&[
+            w_bssy(0, 7, 0, 0, 3),
+            w_bssy(1, 7, 0, 1, 4),
+            w_bsync(0, 7, 0),
+            w_bsync(1, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&non_lifo).is_err());
+
+        // 2. Non-LIFO BREAK of non-top barrier (B1 while B2 is on top)
+        let non_top_break = decode75(&[
+            w_bssy(0, 7, 0, 0, 8),
+            w_bssy(1, 7, 0, 1, 7),
+            w_bssy(2, 7, 0, 2, 6),
+            w_break(1, 0, 0),
+            w_bra(0, 0, 4, 7),
+            w_bsync(2, 7, 0),
+            w_bsync(1, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&non_top_break).is_err());
+
+        // 3. Role conflict: B1 must be both PBK (for BREAK B2) and SSY (for BREAK B1 -> B0)
+        let role_conflict = decode75(&[
+            w_bssy(0, 7, 0, 0, 11),
+            w_bssy(1, 7, 0, 1, 10),
+            w_bssy(2, 7, 0, 2, 6),
+            w_break(2, 0, 0),
+            w_bra(0, 0, 4, 9), // breaks B2 -> BSYNC B1 (forces B1 = PBK)
+            w_bsync(2, 7, 0),
+            w_break(1, 1, 0),
+            w_bra(1, 0, 7, 10), // breaks B1 -> BSYNC B0 (forces B1 = SSY -> CONFLICT!)
+            w_nop(),
+            w_bsync(1, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&role_conflict).is_err());
+
+        // 4. Indirect jump (BRX) inside active barrier region
+        let brx_in_barrier = decode75(&[w_bssy(0, 7, 0, 0, 3), w_brx(), w_bsync(0, 7, 0), w_exit()]);
+        assert!(plan_barriers61(&brx_in_barrier).is_err());
+
+        // 5. Ambiguous / redefined active barrier register (BSSY B0 while B0 is active)
+        let redef_b0 = decode75(&[
+            w_bssy(0, 7, 0, 0, 4),
+            w_bssy(0, 7, 0, 1, 3),
+            w_bsync(0, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&redef_b0).is_err());
+
+        // 6. Inconsistent barrier stack at CFG merge point
+        let merge_mismatch = decode75(&[w_bra(0, 0, 0, 2), w_bssy(0, 7, 0, 1, 3), w_bsync(0, 7, 0), w_exit()]);
+        assert!(plan_barriers61(&merge_mismatch).is_err());
+
+        // 7. Mismatched guard between BREAK and following BRA (@!P0 BREAK vs @P0 BRA)
+        let guard_mismatch = decode75(&[
+            w_bssy(0, 7, 0, 0, 6),
+            w_bssy(1, 7, 0, 1, 5),
+            w_break(1, 0, 1),
+            w_bra(0, 0, 3, 5),
+            w_bsync(1, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&guard_mismatch).is_err());
+
+        // 8. Intervening instruction between BREAK and BRA
+        let intervening = decode75(&[
+            w_bssy(0, 7, 0, 0, 7),
+            w_bssy(1, 7, 0, 1, 6),
+            w_break(1, 0, 0),
+            w_nop(),
+            w_bra(0, 0, 4, 6),
+            w_bsync(1, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&intervening).is_err());
+
+        // 9. Branch landing directly on the BRA immediately after BREAK (cannot fold!)
+        let branch_to_folded_bra = decode75(&[
+            w_bssy(0, 7, 0, 0, 7),
+            w_bssy(1, 7, 0, 1, 6),
+            w_bra(1, 0, 2, 4), // jumps directly to the BRA at 4!
+            w_break(1, 0, 0),
+            w_bra(0, 0, 4, 6),
+            w_bsync(1, 7, 0),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&branch_to_folded_bra).is_err());
+
+        // 10. BREAK + BRA targeting a non-BSYNC instruction
+        let non_bsync_target = decode75(&[
+            w_bssy(0, 7, 0, 0, 7),
+            w_bssy(1, 7, 0, 1, 5),
+            w_break(1, 0, 0),
+            w_bra(0, 0, 3, 5), // targets NOP at 5, not BSYNC B0 at 6
+            w_bsync(1, 7, 0),
+            w_nop(),
+            w_bsync(0, 7, 0),
+            w_exit(),
+        ]);
+        assert!(plan_barriers61(&non_bsync_target).is_err());
+
+        // 11. BMOV clearing an active barrier register
+        let bmov_active = decode75(&[w_bssy(0, 7, 0, 0, 3), w_bmov_clear(0), w_bsync(0, 7, 0), w_exit()]);
+        assert!(plan_barriers61(&bmov_active).is_err());
+
+        // 12. Predicated BSYNC
+        let pred_bsync = decode75(&[w_bssy(0, 7, 0, 0, 2), w_bsync(0, 0, 0), w_exit()]);
+        assert!(plan_barriers61(&pred_bsync).is_err());
+    }
+}

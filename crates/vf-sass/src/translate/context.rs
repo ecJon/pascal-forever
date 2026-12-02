@@ -92,6 +92,8 @@ pub(super) struct Ctx<'a> {
     pub(super) top_again: Option<usize>,
     /// Whether the first instruction sets R1 from c[0x0][0x28] unguarded.
     pub(super) entry_sets_r1: bool,
+    /// For target_sm == 61: verified LIFO barrier lowering plan (BSSY/BREAK/BSYNC -> PBK/BRK/SSY/SYNC).
+    pub(super) barriers61: super::pascal::BarrierPlan61,
 }
 
 impl Ctx<'_> {

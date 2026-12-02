@@ -48,6 +48,11 @@ pub(super) fn translate_function(
             "matrix instructions in a function that can be entered elsewhere than at its start".into(),
         ));
     }
+    let barriers61 = if target_sm == 61 {
+        super::pascal::plan_barriers61(&fd.src)?
+    } else {
+        super::pascal::BarrierPlan61::default()
+    };
     let rows_n = q.map_or_else(Default::default, |p| p.rows());
     let mut ctx = Ctx {
         target_sm,
@@ -89,6 +94,7 @@ pub(super) fn translate_function(
         lower_item_idx: None,
         top_again: None,
         entry_sets_r1: false,
+        barriers61,
     };
 
     let frame = ctx.borrow.as_ref().map_or(0, |b| b.frame_bytes);
@@ -238,8 +244,13 @@ pub(super) fn translate_function(
         // address at the call - so the record is no branch of this target and takes no
         // relocation (the sm_70 RET carries the offset field; the sm_61 one has none, and
         // the branch pass would refuse the item for having nowhere to write it).
-        let is_pascal_ret = target_sm == 61 && d.name == "ret__REL";
-        if !is_pascal_ret && let Some((rel_fid, scale)) = find_relative(d, 75) {
+        let skip_pascal_rel = target_sm == 61
+            && (d.name == "ret__REL"
+                || matches!(
+                    ctx.barriers61.actions.get(&i),
+                    Some(super::pascal::BarrierAction61::FoldedBraNop)
+                ));
+        if !skip_pascal_rel && let Some((rel_fid, scale)) = find_relative(d, 75) {
             let v = field::signed(rel_fid, d.word);
             let target = 16 * i as i64 + 16 + v * scale as i64;
             if target % 16 != 0 || target < 0 || target > 16 * fd.src.len() as i64 {

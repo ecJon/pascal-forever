@@ -827,6 +827,8 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // The register-amount funnel shift (`shf__RRR_RRR` - only mathk's corpus words
         // carry it): the amount lives in Rb, one half in Ra or Rc with the other at RZ.
         if name == "shf__RRR_RRR" {
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or(OP_PG_AT_NOT, 0);
             let taken = super::pascal::lower_shf(
                 name,
                 16 * i,
@@ -835,14 +837,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(OP_RC, 255),
                 d.op_or(OP_RB, 255),
                 0,
-                d.op_or(OP_PG, 7),
+                pg,
                 d.op_or(crate::generated::fields::OP_CW, 0),
                 d.op_or(crate::generated::fields::OP_FMT, 0),
                 d.op_or(crate::generated::fields::OP_DIR, 0),
                 d.op_or(crate::generated::fields::OP_HILO, 0),
             )?;
             if let Some((w, what)) = taken {
-                return Ok(vec![Item::new(w as u128, i, what, true)]);
+                let mut words = vec![w];
+                super::pascal::carry_the_guard(&mut words, pg, pg_not);
+                return Ok(vec![Item::new(words[0] as u128, i, what, true)]);
             }
             // dir 0, hilo 0: the low word of the left shift - the rule path's funnel.
         }
@@ -955,6 +959,11 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             } else {
                 upg
             };
+            let pg_not = if is_uniform {
+                d.op_or(OP_UPG_AT_NOT, 0)
+            } else {
+                d.op_or(OP_PG_AT_NOT, 0)
+            };
             let (w, what) = super::pascal::lower_shf(
                 name,
                 16 * i,
@@ -970,20 +979,80 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(crate::generated::fields::OP_HILO, 0),
             )?
             .expect("the immediate-amount SHF lowers or refuses, it has no rule-path form");
-            return Ok(vec![Item::new(w as u128, i, what, true)]);
+            let mut words = vec![w];
+            super::pascal::carry_the_guard(&mut words, pg, pg_not);
+            return Ok(vec![Item::new(words[0] as u128, i, what, true)]);
         }
-        // The divergence barrier set: the Maxwell SSY (the target rides item.target, the
-        // finish pass rewrites it through the SM61 tables' RSImm field)
+        // Verified LIFO convergence-barrier lowering (BSSY/BREAK/BSYNC -> PBK/BRK/SSY/SYNC
+        // and folded BRA after BREAK -> NOP), produced by `plan_barriers61`.
+        if let Some(action) = ctx.barriers61.actions.get(&i).copied() {
+            match action {
+                super::pascal::BarrierAction61::Ssy => {
+                    let (w, target) = super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_SA, 0))?;
+                    let mut item = Item::new(w as u128, i, "bssy->SSY", true);
+                    item.target = Some(target);
+                    return Ok(vec![item]);
+                }
+                super::pascal::BarrierAction61::Pbk => {
+                    let (w, target) =
+                        super::pascal::lower_pbk(d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0), d.op_or(OP_SA, 0))?;
+                    let mut item = Item::new(w as u128, i, "bssy->PBK", true);
+                    item.target = Some(target);
+                    return Ok(vec![item]);
+                }
+                super::pascal::BarrierAction61::Sync => {
+                    let w = super::pascal::lower_bsync();
+                    return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
+                }
+                super::pascal::BarrierAction61::BrkPop => {
+                    let w = super::pascal::lower_brk(7, 0)?;
+                    return Ok(vec![Item::new(w as u128, i, "bsync->BRK", true)]);
+                }
+                super::pascal::BarrierAction61::BrkBreak { pg, pg_not } => {
+                    let w = super::pascal::lower_brk(pg, pg_not)?;
+                    return Ok(vec![Item::new(w as u128, i, "break->BRK", true)]);
+                }
+                super::pascal::BarrierAction61::FoldedBraNop => {
+                    return Ok(vec![Item::new(super::finish::NOP61, i, "bra(break)->NOP", true)]);
+                }
+            }
+        }
+        // Fallback for BSSY/BSYNC in unreachable code without BREAK (already checked in plan_barriers61).
         if name == "bssy_" {
             let (w, target) = super::pascal::lower_bssy(d.op_or(OP_PG, 7), d.op_or(OP_SA, 0))?;
             let mut item = Item::new(w as u128, i, "bssy->SSY", true);
             item.target = Some(target);
             return Ok(vec![item]);
         }
-        // The divergence barrier release: the Maxwell SYNC (stack-paired with its SSY)
         if name == "bsync_" {
             let w = super::pascal::lower_bsync();
             return Ok(vec![Item::new(w as u128, i, "bsync->SYNC", true)]);
+        }
+        // 128-bit global loads/stores (`ldg__sImmOffset` / `stg__sImmOffset` with `sz == 6`):
+        // anchored against native `LDG.E.128` (`0xeed62000...`) and `STG.E.128` (`0xeede2000...`).
+        if matches!(name, "ldg__sImmOffset" | "stg__sImmOffset") && d.op_or(OP_SZ, 0) == 6 {
+            let is_store = name == "stg__sImmOffset";
+            let data_reg = if is_store {
+                d.op_or(OP_RB, 255)
+            } else {
+                d.op_or(OP_RD, 255)
+            };
+            let w = super::pascal::lower_ldg_stg_128(
+                is_store,
+                data_reg,
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RA_OFFSET, 0),
+                d.op_or(OP_PG, 7),
+                d.op_or(OP_PG_AT_NOT, 0),
+                d.op_or_name("e", 0),
+                d.op_or_name("sco", 0),
+                d.op_or_name("sem", 0),
+                d.op_or_name("private", 0),
+                d.op_or(OP_PU, 7),
+                d.op_or_name("Pnz", 7),
+            )?;
+            let what = if is_store { "stg128->STG.128" } else { "ldg128->LDG.128" };
+            return Ok(vec![Item::new(w as u128, i, what, true)]);
         }
         // The uniform-addressed RED: the word decodes as red_uniform__RaRZ (warp_sum's
         // `[UR4], R4`, nvdisasm) while the address lives in the uniform-register pair
@@ -1089,15 +1158,19 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     .map(|word| Item::new(word as u128, i, "lop3->LOP.NZ", true))
                     .collect());
             }
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = d.op_or(OP_PG_AT_NOT, 0);
             let w = super::pascal::lower_lop32i(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
                 d.op_or(OP_RC, 255),
-                d.op_or(OP_PG, 7),
+                pg,
                 d.op_or(OP_SB, 0),
                 d.op_or(OP_IMM8, 0),
             )?;
-            return Ok(vec![Item::new(w as u128, i, "lop3->LOP32I", true)]);
+            let mut words = vec![w];
+            super::pascal::carry_the_guard(&mut words, pg, pg_not);
+            return Ok(vec![Item::new(words[0] as u128, i, "lop3->LOP32I", true)]);
         }
         // `LOP3.LUT Rd, RZ, Rb, RZ, 0x33, !PT` (bitwise NOT of Rb; e.g. k_basic.129 mathk
         // 0x730/0x740): the sm_61 rule pins Pp@not=0 so `!PT` refuses, while the sm_61 oracle
