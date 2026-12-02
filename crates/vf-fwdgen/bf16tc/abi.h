@@ -105,4 +105,30 @@ typedef struct {
     long long n;
 } VfCopyArgs;
 
+/* Pascal (sm_61) fp32 path: exact conversion of up to two column-major bf16 matrices (rows x cols,
+ * leading dimension ld_src) to fp32 (leading dimension ld_dst, a multiple of 8 floats, 16-byte aligned).
+ * vec == 1 when src is 16-byte aligned and ld_src is a multiple of 8 (16-byte loads, 16-byte stores). */
+typedef struct {
+    const unsigned short *src;
+    float *dst;
+    long long ld_src, ld_dst;
+    int rows, cols;
+    int vec;
+    int nblocks; /* blocks of the launch that serve this segment (0: absent) */
+} VfCvtSeg;
+
+typedef struct {
+    VfCvtSeg seg[2];
+} VfCvtArgs;
+
+/* Pascal (sm_61) fp32 path epilogue: reads the fp32 SGEMM output src (mc x n, leading dimension lds,
+ * a multiple of 8 floats, 16-byte aligned), applies alpha, optional beta * C and bias, and writes D
+ * as bf16 (rounded to nearest even, NaN -> 0x7fff) or fp32. */
+typedef struct {
+    const float *src;
+    long long lds;
+    int mc, n;
+    VfOut o;
+} VfF32EpiArgs;
+
 #endif

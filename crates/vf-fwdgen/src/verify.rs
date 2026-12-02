@@ -33,7 +33,7 @@ pub fn run(args: &Args) -> Result<(), String> {
         problems.extend(bf16::check_kernels());
         if problems.is_empty() {
             println!(
-                "PASS  {}/{} (exports the runtime's functions only; nothing imported but libc; the kernels of kernels.manifest, sm_70 machine code only)",
+                "PASS  {}/{} (exports the runtime's functions only; nothing imported but libc; the kernels of kernels.manifest, sm_61 and sm_70 machine code only)",
                 bf16::DIR,
                 bf16::RUNTIME
             );

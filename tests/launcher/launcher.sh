@@ -920,7 +920,7 @@ if [ "$(printf '%s\n' "$out" | grep -c 'compute capability: 1 6.1')" = 1 ] \
     && printf '%s\n' "$out" | grep -qF "$_told61" \
     && printf '%s\n' "$out" | grep -q "a Pascal GPU is there, which this branch targets" \
     && printf '%s\n' "$out" | grep -q "NOTICE bf16 cuBLAS variants in $arch_ok/forward/bf16tc" \
-    && printf '%s\n' "$out" | grep -q "their kernels are sm_70 machine code, which the sm_61 target does not run (the layer's translation takes sm_75 and sm_80 code); VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
+    && printf '%s\n' "$out" | grep -q "their kernels are sm_61 and sm_70 machine code; VF_BF16_FP32_GEMM is on by default on sm_61 and serves the Pascal fp32 path, VF_CUBLAS_BF16_TC=1 and VF_CUBLAS_BF16_SKINNY=1 serve a V100" \
     && printf '%s\n' "$out" | grep -q "NOTICE VF_TRITON_TC=1: on the sm_61 target this is not the path it serves" \
     && printf '%s\n' "$out" | grep -q "the hook compiles a kernel's products for sm_80 only on a machine whose GPUs are all Volta and declines elsewhere (it says so at the first kernel); a kernel it does compile rides the layer's translation to the target" \
     && ! printf '%s\n' "$out" | grep -q "^NOTICE no Volta GPU found$"; then
@@ -965,7 +965,7 @@ fi
 # and the line about what callers are told is the Pascal target's alone (it was measured there).
 name="doctor-volta-ok"
 out=$(env -u VF_DEVICE_SM -u VF_CAPABILITY PATH="$smi:$PATH" VF_TRITON_TC=1 VF_TEST_GPU_CAPS=7.0 VF_TEST_GPU_NAME="Tesla V100" "$arch_ok/bin/vf" doctor 2>&1) || true
-if printf '%s\n' "$out" | grep -qF "ok    bf16 cuBLAS variants in $arch_ok/forward/bf16tc (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; built for Volta: the kernels of the variants are sm_70 only)" \
+if printf '%s\n' "$out" | grep -qF "ok    bf16 cuBLAS variants in $arch_ok/forward/bf16tc (libcublas.so.13, libcublasLt.so.13, libvf_cublas_bf16.so; the kernels of the variants are sm_61 and sm_70 machine code)" \
     && printf '%s\n' "$out" | grep -q "ok    VF_TRITON_TC=1: a Python started through the launcher has Triton compile its products of these types for sm_80" \
     && ! printf '%s\n' "$out" | grep -q "capability told on the sm_61 target"; then
     pass "$name"
@@ -1467,7 +1467,7 @@ path1=$bL:$bB:$bF:$bC
 # to run a command and to print the environment (status 2, nothing printed), with a line that
 # has WANTED; else $_why says what it did.
 bfclean() {
-    env -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY "$@"
+    env -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY -u VF_BF16_FP32_GEMM "$@"
 }
 envvar() {
     (unset "$2"; eval "$1"; eval 'printf "%s" "${'"$2"'-unset}"')
@@ -1532,6 +1532,58 @@ if [ "$(envvar "$e" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e" LD_LIBRARY_PA
     pass "$name"
 else
     fail "$name" "env: $e; run: $r; with TC=0: $r0; with TC=1: $r11"
+fi
+
+name="bf16-fp32"
+e=$(bfclean VF_BF16_FP32_GEMM=1 "$bvf" env) || true
+r=$(bfclean VF_BF16_FP32_GEMM=1 "$bvf" sh -c 'printf "%s|%s|%s" "$LD_LIBRARY_PATH" "${VF_AUDIT_MAP-unset}" "${VF_BF16_FP32_GEMM-unset}"') || true
+doc_safe=$(bfclean VF_SAFE=1 VF_BF16_FP32_GEMM=1 "$bvf" doctor 2>&1) || true
+if [ "$(envvar "$e" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e" LD_LIBRARY_PATH)" = "$path1" ] \
+    && [ "$(envvar "$e" VF_BF16_FP32_GEMM)" = 1 ] \
+    && [ "$r" = "$path1|$map1|1" ] \
+    && printf '%s\n' "$doc_safe" | grep -q "VF_BF16_FP32_GEMM=1" \
+    && bf16_refused "$bfi" "VF_BF16_FP32_GEMM is '2': the accepted values are 0 and 1" VF_BF16_FP32_GEMM=2; then
+    pass "$name"
+else
+    fail "$name" "env: $e; run: $r; safe doctor: $doc_safe; refuse: $_why"
+fi
+
+# On Pascal (sm_61, auto-detected or explicit VF_DEVICE_SM=61), VF_BF16_FP32_GEMM is on by default
+# when unset: cuBLAS routes to forward/bf16tc automatically, VF_BF16_FP32_GEMM=0 disables routing,
+# VF_SAFE=1 reports it turned off in doctor, missing variants fall back quietly (explicit =1 still
+# refuses), and Volta (sm_70) is untouched.
+name="bf16-fp32-default-sm61"
+_p_seen='printf "%s|%s|%s|%s" "$LD_LIBRARY_PATH" "${VF_AUDIT_MAP-unset}" "${VF_DEVICE_SM-unset}" "${VF_BF16_FP32_GEMM-unset}"'
+e61_auto=$(bfclean -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=6.1 "$bvf" env) || true
+r61_auto=$(bfclean -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=6.1 "$bvf" sh -c "$_p_seen") || true
+r61_exp=$(bfclean VF_DEVICE_SM=61 "$bvf" sh -c "$_p_seen") || true
+r61_off=$(bfclean VF_DEVICE_SM=61 VF_BF16_FP32_GEMM=0 "$bvf" sh -c "$_p_seen") || true
+d61_def=$(bfclean VF_DEVICE_SM=61 "$bvf" doctor 2>&1) || true
+d61_safe=$(bfclean VF_DEVICE_SM=61 VF_SAFE=1 "$bvf" doctor 2>&1) || true
+d61_safe0=$(bfclean VF_DEVICE_SM=61 VF_SAFE=1 VF_BF16_FP32_GEMM=0 "$bvf" doctor 2>&1) || true
+d70_def=$(bfclean -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=7.0 "$bvf" sh -c "$_p_seen") || true
+d70_safe=$(bfclean -u VF_DEVICE_SM PATH="$smi:$PATH" VF_TEST_GPU_CAPS=7.0 VF_SAFE=1 "$bvf" doctor 2>&1) || true
+# Archive without forward/bf16tc: unset on sm_61 falls back quietly to forward/, explicit =1 refuses.
+bno61=$tmp/bf16-no-sm61
+mk_archive "$bno61" cuda12
+r61_nobf=$(bfclean VF_DEVICE_SM=61 "$bno61/bin/vf" sh -c 'printf "%s" "$VF_AUDIT_MAP"') || true
+_st_nobf=0
+bfclean VF_DEVICE_SM=61 "$bno61/bin/vf" true || _st_nobf=$?
+if [ "$(envvar "$e61_auto" VF_AUDIT_MAP)" = "$map1" ] && [ "$(envvar "$e61_auto" LD_LIBRARY_PATH)" = "$path1" ] \
+    && [ "$(envvar "$e61_auto" VF_DEVICE_SM)" = 61 ] && [ "$(envvar "$e61_auto" VF_BF16_FP32_GEMM)" = unset ] \
+    && [ "$r61_auto" = "$path1|$map1|61|unset" ] \
+    && [ "$r61_exp" = "$path1|$map1|61|unset" ] \
+    && [ "$r61_off" = "$path0|$map0|61|0" ] \
+    && printf '%s\n' "$d61_def" | grep -qF "ok    VF_BF16_FP32_GEMM (default on sm_61): libcublas.so.13 is $bB/libcublas.so.13" \
+    && printf '%s\n' "$d61_safe" | grep -qF "not used: VF_PAIRS in machine code, VF_BF16_FP32_GEMM unset, by default 1" \
+    && ! printf '%s\n' "$d61_safe0" | grep '^ok    VF_SAFE=1:' | grep -q "VF_BF16_FP32_GEMM" \
+    && [ "$d70_def" = "$path0|$map0|unset|unset" ] \
+    && ! printf '%s\n' "$d70_safe" | grep '^ok    VF_SAFE=1:' | grep -q "VF_BF16_FP32_GEMM" \
+    && [ "$_st_nobf" = 0 ] && printf '%s\n' "$r61_nobf" | grep -qF "libcublas.so.13=$bno61/forward/libcublas.so.13" \
+    && bf16_refused "$bno61" "VF_BF16_FP32_GEMM=1 selects the bf16 cuBLAS variants, which are not installed" VF_BF16_FP32_GEMM=1; then
+    pass "$name"
+else
+    fail "$name" "auto: $r61_auto; exp: $r61_exp; off: $r61_off; d61_def: $d61_def; d61_safe: $d61_safe; d70: $d70_def; nobf($_st_nobf): $r61_nobf; refuse: $_why"
 fi
 
 # With cuBLAS alone among the CUDA 12.9.2 libraries (vf fetch without --all), forward is left off
@@ -1663,7 +1715,8 @@ fi
 # itself.
 sclean() {
     env -u VF_SAFE -u VF_BF16_TC_GROUPS -u VF_BF16_TC_TILES -u VF_BF16_COLUMN -u VF_BF16_ROW -u VF_TRANSLATE \
-        -u VF_PAIRS -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY "$@"
+        -u VF_PAIRS -u LD_LIBRARY_PATH -u LD_AUDIT -u VF_AUDIT_MAP -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY \
+        -u VF_BF16_FP32_GEMM "$@"
 }
 name="safe-run"
 r1=$(sclean VF_SAFE=1 "$vf" sh -c 'printf "%s" "${VF_SAFE-unset}"') || true

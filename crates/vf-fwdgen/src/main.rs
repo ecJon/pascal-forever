@@ -288,6 +288,17 @@ fn main() {
             }
             Ok(())
         }
+        Some("build-bf16") if args.len() == 2 => {
+            let out = std::path::Path::new(&args[1]);
+            let problems = bf16::check_kernels();
+            if !problems.is_empty() {
+                Err(problems.join("; "))
+            } else {
+                bf16::build_runtime(&out.join("gen"), out).map(|rt| {
+                    println!("built {}", rt.display());
+                })
+            }
+        }
         // The packaged runtime of the bf16 variants against the kernels and manifest this generator was
         // built with, without the toolkits (scripts/package.sh)
         Some("check-bf16") if args.len() == 2 => {

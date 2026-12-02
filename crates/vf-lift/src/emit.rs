@@ -1620,14 +1620,41 @@ fn entry_text(k: &Kernel, e: &Emitter) -> String {
         prev_end = p.offset + p.size;
     }
     writeln!(out, ".visible .entry {}({})", k.name, params.join(", ")).unwrap();
+    // The launch contract of the source kernel, so that every block size that launched it on the
+    // GPU it was built for launches the lifted kernel here: both architectures have the same
+    // 64K-register SM file and the same 1024-thread block limit. A kernel whose ELF records block
+    // dimensions carries them again (`.reqntid`, `.maxntid`): the driver enforces on this GPU
+    // what it enforced on the source's. And every kernel with a register count carries a cap:
+    // without one, the compiler may use more registers than the source kernel had (the lift's
+    // temporaries enlarge the pressure) and a launch refuses with "too many resources requested
+    // for launch". A spill is the compiler's own local allocation and never touches the window
+    // the LDL/STL names.
+    if let Some([x, y, z]) = k.reqntid {
+        // The kernel demands these dimensions (Triton writes `.reqntid` for every kernel): a
+        // launch of others was refused on the source GPU, and is refused here.
+        writeln!(out, ".reqntid {x}, {y}, {z}").unwrap();
+    } else if let Some([x, y, z]) = k.maxntid {
+        // The kernel was built under `__launch_bounds__` (`__global__` kernels of the CUDA C
+        // compiler record the bound as EIATTR_MAX_THREADS): the program itself cannot launch
+        // the kernel with more threads than it promises, there as here.
+        writeln!(out, ".maxntid {x}, {y}, {z}").unwrap();
+    }
     if k.regcount > 0 {
-        // The source kernel's register budget: the launch configuration the program uses was
-        // valid for a kernel of this many registers on the source GPU, and both architectures
-        // have the same 64K-register SM file — without the cap the driver's compiler may use
-        // more (the lift's temporaries enlarge the pressure) and every launch refuses with
-        // "too many resources requested for launch". ptxas spills to meet the cap; the spills
-        // are its own local allocations and never touch the window the LDL/STL names.
-        writeln!(out, ".maxnreg {}", k.regcount).unwrap();
+        // The register count is the kernel's occupancy as much as its launch contract: a count
+        // of R keeps a block of up to ceil(R / 8) * 8 * 32 * ceil(threads / 32) registers —
+        // with 65,536 on the SM, at most ceil(R / 8) * 8 <= 64 keeps every block of up to 1024
+        // threads launchable, which is what a count of at most 64 allowed on the source GPU
+        // too. Such a kernel is capped at 64, not at its own count: the launch configurations
+        // are the same, and the lift's expanded temporaries (Turing's uniform registers become
+        // ordinary ones) fit without the spills a tighter cap forces. Above 64 the count
+        // stays: a kernel of, say, 80 registers launches blocks of up to 800 threads there,
+        // which a cap of 128 (512 threads) would refuse. (Measured on the GTX 1070,
+        // Qwen-Image-2.1: the kernels of the pipeline that ran at 30-42 registers for their
+        // source counts lost their local-memory spills and ran up to 2.9x faster at the 64
+        // cap; where the compiler then takes far more registers than the source had, a
+        // latency-bound kernel can give up its occupancy and run slower, which is why the cap
+        // bounds the compiler at twice the source's budget rather than leaving it free.)
+        writeln!(out, ".maxnreg {}", k.regcount.max(64)).unwrap();
     }
     writeln!(out, "{{").unwrap();
     writeln!(out, "\t.reg .b32 %r<256>;").unwrap();

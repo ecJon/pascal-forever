@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build the kernels of the bf16 cuBLAS runtime: crates/vf-fwdgen/bf16tc/kernels.cu into crates/vf-fwdgen/bf16tc/kernels.fatbin,
-# sm_70 machine code only, with the CUDA 12.9.2 compiler of toolkits/, and write
+# sm_61 and sm_70 machine code only, with the CUDA 12.9.2 compiler of toolkits/, and write
 # crates/vf-fwdgen/bf16tc/kernels.manifest (the compiler, the flags, the hashes of the sources and of the result).
 # Both files are checked in: the forwarding libraries are built from them without a CUDA compiler.
 #   scripts/build-bf16-kernels.sh            rebuild both files
@@ -22,7 +22,7 @@ case $version in *cuda_12.9.r12.9*) ;; *) echo "build-bf16-kernels: $nvcc is not
 # of the flags, and not in the manifest (nothing on most systems).
 . "$root/scripts/nvcc-host.sh"
 nvcc_host_args "$nvcc"
-flags=(-gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets -O3 -fmad=false --compress-mode=none -frandom-seed=vf-bf16 -std=c++17)
+flags=(-gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets -O3 -fmad=false --compress-mode=none -frandom-seed=vf-bf16 -std=c++17)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp "$src/kernels.cu" "$src/abi.h" "$work/"
@@ -33,21 +33,23 @@ if grep -n '^[[:space:]]*#[[:space:]]*include' "$src/kernels.cu" "$src/abi.h" | 
 fi
 # Relative names in a directory of its own: nothing of the checkout's path reaches the output.
 (cd "$work" && "$nvcc" "${NVCC_HOST_ARGS[@]}" "${flags[@]}" -fatbin -o kernels.fatbin kernels.cu)
-(cd "$work" && "$nvcc" "${NVCC_HOST_ARGS[@]}" -arch=compute_70 -Wno-deprecated-gpu-targets -O3 -fmad=false -frandom-seed=vf-bf16 -std=c++17 -ptx -o kernels.ptx kernels.cu)
-if grep -q '\.extern \.func' "$work/kernels.ptx"; then
-    echo "build-bf16-kernels: the PTX calls functions from outside the source:" >&2
-    grep '\.extern \.func' "$work/kernels.ptx" >&2
-    exit 1
-fi
-inspect() {  # inspect FILE: sm_70 machine code only, one image, no PTX
+for arch in compute_61 compute_70; do
+    (cd "$work" && "$nvcc" "${NVCC_HOST_ARGS[@]}" -arch="$arch" -Wno-deprecated-gpu-targets -O3 -fmad=false -frandom-seed=vf-bf16 -std=c++17 -ptx -o "kernels-$arch.ptx" kernels.cu)
+    if grep -q '\.extern \.func' "$work/kernels-$arch.ptx"; then
+        echo "build-bf16-kernels: the $arch PTX calls functions from outside the source:" >&2
+        grep '\.extern \.func' "$work/kernels-$arch.ptx" >&2
+        exit 1
+    fi
+done
+inspect() {  # inspect FILE: sm_61 and sm_70 machine code only, two images, no PTX
     if [ -n "$("$cuobjdump" -lptx "$1" 2>/dev/null)" ]; then
         echo "build-bf16-kernels: $1 holds PTX" >&2
         return 1
     fi
     local elfs
     elfs=$("$cuobjdump" -lelf "$1")
-    if [ "$(echo "$elfs" | grep -c 'sm_70')" != 1 ] || [ "$(echo "$elfs" | wc -l)" != 1 ]; then
-        echo "build-bf16-kernels: $1 does not hold exactly one sm_70 image: $elfs" >&2
+    if [ "$(echo "$elfs" | grep -c 'sm_61')" != 1 ] || [ "$(echo "$elfs" | grep -c 'sm_70')" != 1 ] || [ "$(echo "$elfs" | wc -l)" != 2 ]; then
+        echo "build-bf16-kernels: $1 does not hold exactly one sm_61 and one sm_70 image: $elfs" >&2
         return 1
     fi
 }
@@ -67,7 +69,7 @@ if [ "$check" = 1 ]; then
     inspect "$src/kernels.fatbin" || bad=1
     cmp -s "$work/kernels.fatbin" "$src/kernels.fatbin" || { echo "FAIL  the rebuilt kernels.fatbin differs from the checked-in one"; bad=1; }
     cmp -s "$work/kernels.manifest" "$src/kernels.manifest" || { echo "FAIL  the manifest differs:"; diff "$src/kernels.manifest" "$work/kernels.manifest" || true; bad=1; }
-    [ "$bad" = 0 ] && echo "PASS  kernels.fatbin and kernels.manifest are what the source and the compiler give ($(stat -c %s "$src/kernels.fatbin") bytes, sm_70 machine code only, no external function)"
+    [ "$bad" = 0 ] && echo "PASS  kernels.fatbin and kernels.manifest are what the source and the compiler give ($(stat -c %s "$src/kernels.fatbin") bytes, sm_61 and sm_70 machine code only, no external function)"
     exit "$bad"
 fi
 cp "$work/kernels.fatbin" "$work/kernels.manifest" "$src/"

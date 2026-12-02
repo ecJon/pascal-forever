@@ -1017,7 +1017,7 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         ),
         _ => return Err(format!("the operand shape {shape} of {}", d.name)),
     };
-    if scale == 0 || scale >= 32 {
+    if scale >= 32 {
         return Err(format!("a LEA with scale {scale}"));
     }
 
@@ -1026,7 +1026,18 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let part_neg;
     if hi {
         part_neg = false;
-        if sx32 {
+        if scale == 0 {
+            if sx32 {
+                let a = e.val32(ra, ra_neg, ra_inv, &g);
+                e.line(&format!("{g}shr.s32 {part}, {a}, 31;"));
+            } else if let Some(sc) = sc_imm {
+                e.line(&format!("{g}mov.b32 {part}, {};", hex(sc)));
+            } else if rc < 255 {
+                e.line(&format!("{g}mov.b32 {part}, {};", e.src(rc)));
+            } else {
+                e.line(&format!("{g}mov.b32 {part}, 0;"));
+            }
+        } else if sx32 {
             let a = e.val32(ra, ra_neg, ra_inv, &g);
             e.line(&format!("{g}shr.s32 {part}, {a}, {};", 32 - scale));
         } else {
@@ -1048,7 +1059,11 @@ fn lea(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     } else {
         part_neg = ra_neg;
         let a = e.val32(ra, false, ra_inv, &g);
-        e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
+        if scale == 0 {
+            e.line(&format!("{g}mov.b32 {part}, {a};"));
+        } else {
+            e.line(&format!("{g}shl.b32 {part}, {a}, {scale};"));
+        }
     }
 
     let pu = s(d, "Pu", 7);

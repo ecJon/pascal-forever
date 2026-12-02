@@ -206,6 +206,8 @@ fn emit_one_frame(local_size: u32, name: &'static str, ops: &[(&str, u32)]) -> R
         local_size,
         shared_size: 0,
         regcount: 0,
+        reqntid: None,
+        maxntid: None,
         tables: Vec::new(),
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
@@ -673,6 +675,67 @@ fn lea_computes_carry_sum_before_writing_rd() {
 }
 
 #[test]
+fn lea_scale_zero_handles_lo_hi_and_sx32() {
+    // LEA.LO R4, R2, R3, 0 -> R2 + R3
+    let lo = emit_one(
+        "lea_lo_noimm__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("hilo", 0),
+            ("Rd", 4),
+            ("Pu", 7),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("scaleU5", 0),
+        ],
+    );
+    assert!(
+        lo.contains("mov.b32 %t0, %r2;") && lo.contains("add.u32") && lo.contains("mov.b32 %r4,"),
+        "{lo}"
+    );
+
+    // LEA.HI R4, R2, R3, R5, 0 -> R5 + R3 (0 bits from Ra)
+    let hi = emit_one(
+        "lea_hi_noimm__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("hilo", 1),
+            ("sx32", 0),
+            ("Rd", 4),
+            ("Pu", 7),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("Rc", 5),
+            ("scaleU5", 0),
+        ],
+    );
+    assert!(
+        hi.contains("mov.b32 %t0, %r5;") && hi.contains("add.u32") && hi.contains("mov.b32 %r4,"),
+        "{hi}"
+    );
+
+    // LEA.HI.SX32 R4, R2, R3, 0 -> ((i32)R2 >> 31) + R3
+    let sx = emit_one(
+        "lea_hi_noimm__RRR_RRR",
+        &[
+            ("Pg", 7),
+            ("hilo", 1),
+            ("sx32", 1),
+            ("Rd", 4),
+            ("Pu", 7),
+            ("Ra", 2),
+            ("Rb", 3),
+            ("Rc", 255),
+            ("scaleU5", 0),
+        ],
+    );
+    assert!(
+        sx.contains("shr.s32 %t0, %r2, 31;") && sx.contains("add.u32") && sx.contains("mov.b32 %r4,"),
+        "{sx}"
+    );
+}
+
+#[test]
 fn f2f_f64_f32_writes_destination_register_pair() {
     // F2F.F64.F32 R4, R0
     let ptx = emit_one(
@@ -870,6 +933,8 @@ fn r2ur_lifts_plain_move_and_refuses_or_or_predicate_write() {
         local_size: 0,
         shared_size: 0,
         regcount: 0,
+        reqntid: None,
+        maxntid: None,
         tables: Vec::new(),
     };
     let make_dec = |name: &'static str, ops: &[(&str, u32)]| Decoded {
@@ -1032,6 +1097,8 @@ fn const0_mirror_emitted_from_params_base_when_no_constants_follow_params() {
             local_size: 0,
             shared_size: 0,
             regcount: 0,
+            reqntid: None,
+            maxntid: None,
             tables: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
@@ -1145,6 +1212,8 @@ fn control_flow_combines_pg_and_pp_predicates() {
             local_size: 0,
             shared_size: 0,
             regcount: 0,
+            reqntid: None,
+            maxntid: None,
             tables: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
@@ -1174,6 +1243,8 @@ fn brx_guarded_skips_when_guard_false() {
         local_size: 0,
         shared_size: 0,
         regcount: 0,
+        reqntid: None,
+        maxntid: None,
         tables: vec![(0, vec![16, 32])],
     };
     let mut e = crate::emit::Emitter::new(&kernel, 0);
@@ -1481,6 +1552,8 @@ fn dynamic_shared_memory_emits_extern_shared_declaration() {
             local_size: 0,
             shared_size: 0,
             regcount: 0,
+            reqntid: None,
+            maxntid: None,
             tables: Vec::new(),
         }],
         globals: crate::cubin::Globals { vars: Vec::new() },
@@ -1600,20 +1673,162 @@ fn the_entry_carries_the_source_register_budget_as_maxnreg() {
     // EIATTR_REGCOUNT of the entry symbol becomes `.maxnreg`: the launch configuration the
     // program uses was valid for that register count on the source GPU, and without the cap
     // the driver's compiler may use more and every launch refuses with "too many resources
-    // requested for launch". k_basic's kernels carry REGCOUNT records (counts 24-40); on the
-    // GPU this was the difference for the VAE decoder's conv on the 1070.
+    // requested for launch". k_basic's kernels carry REGCOUNT records (counts 10-40); on the
+    // GPU this was the difference for the VAE decoder's conv on the 1070. A count of at most
+    // 64 is raised to 64: both keep every block of up to 1024 threads launchable (64 * 1024
+    // is the 65,536 registers of the SM, and the allocation granularity of 8 divides 64), so
+    // the launch configurations are the same, while the lift's expanded temporaries (Turing's
+    // uniform registers become ordinary ones) fit without the spills a tighter cap forces.
     let result = lift(KBASIC, &Options::default()).expect("the module lifts");
     assert!(result.ptx.contains(".maxnreg "), "no .maxnreg: {}", result.ptx);
-    // Each cap is the plain decimal count of the entry's ELF record.
-    assert!(
-        result
-            .ptx
+    // Every cap of a kernel whose ELF count is at most 64 is 64, and a cap is always the plain
+    // decimal count.
+    let module = Module::parse(KBASIC).expect("the module parses");
+    for k in &module.kernels {
+        assert!(
+            k.reqntid.is_none() && k.maxntid.is_none(),
+            "k_basic records block dimensions"
+        );
+        let b = body(&result.ptx, &k.name);
+        let cap = b
             .lines()
-            .filter(|l| l.starts_with(".maxnreg "))
-            .all(|l| l[".maxnreg ".len()..].parse::<u32>().is_ok()),
-        "a cap that is not a register count: {}",
-        result.ptx
+            .find_map(|l| l.strip_prefix(".maxnreg "))
+            .unwrap_or_else(|| panic!("no .maxnreg for {}: {}", k.name, b));
+        let cap: u32 = cap.parse().expect("a cap that is not a register count");
+        if k.regcount <= 64 {
+            assert_eq!(cap, 64, "count {} of {} not raised to 64: {b}", k.regcount, k.name);
+        } else {
+            assert_eq!(cap, k.regcount, "count {} of {} changed: {b}", k.regcount, k.name);
+        }
+    }
+}
+
+#[test]
+fn a_count_above_64_stays_the_cap() {
+    // Above 64 the ELF count stays the cap: a kernel of, say, 80 registers launches blocks of
+    // up to 800 threads on the source GPU, which a cap of 128 (512 threads) would refuse. The
+    // counts of the corpus are raised to 100, and every cap follows them.
+    let mut cubin = KBASIC.to_vec();
+    let e = vf_sass::elf::Elf::parse(&cubin).expect("the fixture parses");
+    let info = e
+        .sections
+        .iter()
+        .find(|s| s.name == ".nv.info" && s.stype == 1879048192)
+        .expect("a module .nv.info");
+    let at = info.offset as usize;
+    let mut raised = 0;
+    let mut pos = at;
+    let end = at + info.data.len();
+    while pos + 12 <= end {
+        if cubin[pos] == 4 && cubin[pos + 1] == 0x2f && cubin[pos + 2] == 8 {
+            cubin[pos + 8..pos + 12].copy_from_slice(&100u32.to_le_bytes());
+            raised += 1;
+        }
+        pos += 4 + u16::from_le_bytes([cubin[pos + 2], cubin[pos + 3]]) as usize;
+    }
+    assert!(raised > 0, "no REGCOUNT record found");
+    let result = lift(&cubin, &Options::default()).expect("the module lifts");
+    let caps: Vec<u32> = result
+        .ptx
+        .lines()
+        .filter_map(|l| l.strip_prefix(".maxnreg "))
+        .map(|l| l.parse().expect("a cap that is not a register count"))
+        .collect();
+    assert!(!caps.is_empty(), "no caps: {}", result.ptx);
+    assert!(
+        caps.iter().all(|&c| c == 100),
+        "caps above 64 not kept at 100: {caps:?}"
     );
+}
+
+// The launch-metadata corpus: tests/kernels/k_launch.cu, whose `bounds256` carries
+// `__launch_bounds__(256)` (EIATTR_MAX_THREADS) and whose `plain_pair` carries only its
+// REGCOUNT. Built with the CUDA 13.5 toolchain, as the other .135 fixtures.
+const KLAUNCH: &[u8] = include_bytes!("../../../tests/kernels/k_launch.135.sm75.cubin");
+
+// The required-block corpus: tests/kernels/k_reqntid.ptx, the form of Triton's PTX, built by
+// ptxas for sm_75 (EIATTR_REQNTID, which no CUDA C compiler writes).
+const KREQNTID: &[u8] = include_bytes!("../../../tests/kernels/k_reqntid.135.sm75.cubin");
+
+#[test]
+fn a_launch_bounds_kernel_is_given_maxntid_beside_the_register_cap() {
+    // EIATTR_MAX_THREADS of the entry (the `.maxntid` of `__launch_bounds__`) becomes the
+    // entry's `.maxntid`: the program itself cannot launch the kernel with more threads than
+    // the bound promises, there as here. The register rule stands beside it: the count bounds
+    // what the compiler spends (and with it the occupancy), the bound bounds what may launch.
+    let result = lift(KLAUNCH, &Options::default()).expect("the module lifts");
+    let bounded = body(&result.ptx, "bounds256");
+    assert!(
+        bounded.contains(".maxntid 256, 1, 1\n"),
+        "no .maxntid of the bound: {bounded}"
+    );
+    assert!(
+        bounded.contains(".maxnreg 64\n"),
+        "no raised cap beside the bound: {bounded}"
+    );
+    // The kernel without a bound carries only the register rule.
+    let plain = body(&result.ptx, "plain_pair");
+    assert!(plain.contains(".maxnreg 64\n"), "no raised cap: {plain}");
+    assert!(!plain.contains(".maxntid"), "a bound the ELF does not record: {plain}");
+}
+
+#[test]
+fn a_required_block_is_given_reqntid_beside_the_register_cap() {
+    // EIATTR_REQNTID of the entry (Triton writes `.reqntid` for every kernel) becomes the
+    // entry's `.reqntid`: a launch of other dimensions was refused on the source GPU, and is
+    // refused here. The register rule stands beside it, as for a bound.
+    let result = lift(KREQNTID, &Options::default()).expect("the module lifts");
+    let b = body(&result.ptx, "reqntid128");
+    assert!(b.contains(".reqntid 128, 1, 1\n"), "no .reqntid: {b}");
+    assert!(
+        b.contains(".maxnreg 64\n"),
+        "no raised cap beside the required block: {b}"
+    );
+    assert!(!b.contains(".maxntid"), "a bound beside the required block: {b}");
+}
+
+#[test]
+fn a_block_dimension_record_of_the_wrong_shape_refuses_the_module() {
+    // EIATTR_MAX_THREADS decides what launches stay possible here; a record of a shape the
+    // lift does not read exactly is a refusal, not a guess at the dimensions (the record's
+    // length is turned from 12 bytes into 11 in the fixture's own .nv.info).
+    let mut cubin = KLAUNCH.to_vec();
+    let e = vf_sass::elf::Elf::parse(&cubin).expect("the fixture parses");
+    let info = e
+        .sections
+        .iter()
+        .find(|s| s.name == ".nv.info.bounds256")
+        .expect("the kernel's .nv.info");
+    let at = info.offset as usize;
+    let record = cubin[at..at + info.data.len()]
+        .windows(4)
+        .position(|w| w == [4, 0x05, 0x0c, 0x00])
+        .expect("the EIATTR_MAX_THREADS record")
+        + at;
+    cubin[record + 2] = 0x0b;
+    let why = lift(&cubin, &Options::default()).expect_err("the module must be refused");
+    assert!(why.contains("EIATTR_MAX_THREADS"), "a refusal of another reason: {why}");
+}
+
+#[test]
+fn a_block_dimension_record_of_zero_refuses_the_module() {
+    // Dimensions of zero name no block; the record is refused, not read as a bound.
+    let mut cubin = KLAUNCH.to_vec();
+    let e = vf_sass::elf::Elf::parse(&cubin).expect("the fixture parses");
+    let info = e
+        .sections
+        .iter()
+        .find(|s| s.name == ".nv.info.bounds256")
+        .expect("the kernel's .nv.info");
+    let at = info.offset as usize;
+    let record = cubin[at..at + info.data.len()]
+        .windows(4)
+        .position(|w| w == [4, 0x05, 0x0c, 0x00])
+        .expect("the EIATTR_MAX_THREADS record")
+        + at;
+    cubin[record + 4..record + 8].copy_from_slice(&0u32.to_le_bytes());
+    let why = lift(&cubin, &Options::default()).expect_err("the module must be refused");
+    assert!(why.contains("EIATTR_MAX_THREADS"), "a refusal of another reason: {why}");
 }
 
 #[test]
@@ -1733,6 +1948,8 @@ fn bank64_and_bank32_straddling_adjacent_parameters_load_each_param() {
         local_size: 0,
         shared_size: 0,
         regcount: 0,
+        reqntid: None,
+        maxntid: None,
         tables: Vec::new(),
     };
 

@@ -71,7 +71,7 @@ run() {  # run NAME DIR ENV... -- ARGS... : the test program with LD_LIBRARY_PAT
     while [ "$1" != -- ]; do envs+=("$1"); shift; done
     shift
     log=$out/$name.log
-    env -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY -u VF_SAFE -u VF_BF16_CONTROL -u VF_BF16_INJECT -u STUB_CUBLAS_VERSION \
+    env -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY -u VF_BF16_FP32_GEMM -u VF_DEVICE_SM -u VF_SAFE -u VF_BF16_CONTROL -u VF_BF16_INJECT -u STUB_CUBLAS_VERSION \
         -u VF_BF16_TC_MIN_K -u STUB_LAYER_ADD \
         LD_LIBRARY_PATH="$out/old/lib" "${envs[@]}" "$out/host_test" "$dir" "$@" >"$log" 2>&1
     status=$?
@@ -108,14 +108,35 @@ run skinny "$out/test" VF_CUBLAS_BF16_SKINNY=1 -- skinny
 pass skinny "H3: the skinny path's bounds and its rule for 12.9's sequential kernel"
 run otherbuild "$out/test" VF_CUBLAS_BF16_SKINNY=1 STUB_CUBLAS_VERSION=120901 -- otherbuild
 pass otherbuild "the skinny path with another cuBLAS than the 12.9.2 its rule was measured on: everything forwarded"
+run fp32 "$out/test" VF_BF16_FP32_GEMM=1 -- fp32
+pass fp32 "Pascal sm_61 fp32 SGEMM path (explicit =1): gate, 1/M/K-chunking, all 4 layouts, cuBLASLt+bias, graph capture, OOM fallback, sm_70 forwarding"
+run fp32-default "$out/test" VF_DEVICE_SM=61 -- fp32
+pass fp32-default "Pascal sm_61 fp32 SGEMM path (default unset with VF_DEVICE_SM=61): served on sm_61, forwarded on sm_70"
+run fp32-off "$out/test" VF_DEVICE_SM=61 VF_BF16_FP32_GEMM=0 -- fp32-off
+pass fp32-off "Pascal sm_61 with VF_BF16_FP32_GEMM=0: runtime not loaded, everything forwarded"
+run fp32-safe "$out/test" VF_SAFE=1 VF_BF16_FP32_GEMM=1 -- fp32-safe
+said=$(grep -c "VF_SAFE=1: the fp32 path serves nothing" "$log")
+if [ "$status" = 0 ] && grep -q '^ok ' "$log" && [ "$said" = 1 ]; then
+    echo "PASS  VF_SAFE=1 + VF_BF16_FP32_GEMM=1: fp32 calls forwarded (counted for safe mode), said once"
+else
+    echo "FAIL  VF_SAFE=1 + VF_BF16_FP32_GEMM=1: status $status, said $said times ($log)"; failed=1
+fi
+run fp32-safe-default "$out/test" VF_SAFE=1 VF_DEVICE_SM=61 -- fp32-safe
+said=$(grep -c "VF_SAFE=1: the fp32 path serves nothing" "$log")
+if [ "$status" = 0 ] && grep -q '^ok ' "$log" && [ "$said" = 1 ]; then
+    echo "PASS  VF_SAFE=1 + VF_DEVICE_SM=61 (VF_BF16_FP32_GEMM unset): fp32 calls forwarded (counted for safe mode), said once"
+else
+    echo "FAIL  VF_SAFE=1 + VF_DEVICE_SM=61 (unset): status $status, said $said times ($log)"; failed=1
+fi
 run off "$out/test" -- off
 pass off "H1: no switch, everything forwarded and the runtime not loaded"
 run safe "$out/test" VF_SAFE=1 VF_CUBLAS_BF16_TC=1 -- safe
 said=$(grep -c "VF_SAFE=1: the tensor-core path serves nothing" "$log")
-if [ "$status" = 0 ] && grep -q '^ok ' "$log" && [ "$said" = 1 ]; then
-    echo "PASS  VF_SAFE=1: tensor-core calls forwarded whatever VF_CUBLAS_BF16_TC says (counted for safe mode), skinny calls served, said once"
+said_fp32=$(grep -c "VF_SAFE=1: the fp32 path serves nothing" "$log")
+if [ "$status" = 0 ] && grep -q '^ok ' "$log" && [ "$said" = 1 ] && [ "$said_fp32" = 0 ]; then
+    echo "PASS  VF_SAFE=1: tensor-core calls forwarded whatever VF_CUBLAS_BF16_TC says (counted for safe mode), skinny calls served, said once (no fp32 noise on sm_70)"
 else
-    echo "FAIL  VF_SAFE=1: status $status, said $said times ($log)"; failed=1
+    echo "FAIL  VF_SAFE=1: status $status, tc said $said times, fp32 said $said_fp32 times ($log)"; failed=1
 fi
 # Only the exact value 1 turns safe mode on: with any other value the tensor-core path serves (mode
 # notsafe), and the runtime says once that safe mode stays off.

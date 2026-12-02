@@ -554,7 +554,7 @@ pub fn manifest_hash(kind: &str, file: &str) -> Option<&'static str> {
 }
 
 /// Problems of the kernels as compiled into this generator: the manifest's hashes, and what the fat
-/// binary holds (sm_70 machine code only, one image, uncompressed).
+/// binary holds (sm_61 and sm_70 machine code only, two images, uncompressed).
 pub fn check_kernels() -> Vec<String> {
     let mut problems = Vec::new();
     for (kind, file, bytes) in [
@@ -578,9 +578,9 @@ pub fn check_kernels() -> Vec<String> {
                 .iter()
                 .map(|e| (e.kind(), e.sm(), e.is_compressed()))
                 .collect();
-            if kinds != [(vf_fatbin::KIND_ELF, 70, false)] {
+            if kinds != [(vf_fatbin::KIND_ELF, 61, false), (vf_fatbin::KIND_ELF, 70, false)] {
                 problems.push(format!(
-                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not one uncompressed sm_70 image"
+                    "kernels.fatbin holds {kinds:?} (kind, sm, compressed), not uncompressed sm_61 and sm_70 images"
                 ));
             }
         }

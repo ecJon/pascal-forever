@@ -49,10 +49,18 @@ pub struct Kernel {
     pub const0: Vec<u8>,
     /// The size in bytes of the static shared memory of this kernel.
     pub shared_size: u32,
-    /// The register count of the entry symbol (EIATTR_REGCOUNT): emitted as the entry's
-    /// `.maxnreg` cap, so the driver's compiler keeps the register budget the source kernel
-    /// launched with. 0 when the ELF records no count (no cap).
+    /// The register count of the entry symbol (EIATTR_REGCOUNT): the entry's `.maxnreg` cap, at
+    /// least 64 (a count of at most 64 is raised to 64: both keep every block of up to 1024
+    /// threads launchable). 0 when the ELF records no count (no cap).
     pub regcount: u32,
+    /// The block dimensions the kernel asks for (EIATTR_REQNTID, attribute 0x10 of its
+    /// `.nv.info`): emitted again as the entry's `.reqntid`, which the driver enforces here as
+    /// it did on the source GPU.
+    pub reqntid: Option<[u32; 3]>,
+    /// The block dimensions the kernel may be launched with (EIATTR_MAX_THREADS, attribute 0x05,
+    /// the `.maxntid` of `__launch_bounds__`): emitted again as the entry's `.maxntid`, which
+    /// the driver enforces here as it did on the source GPU.
+    pub maxntid: Option<[u32; 3]>,
     /// The jump tables of the section's branches through a register (`BRX`), from `.nv.info`'s
     /// records of attribute 0x34: (the branch's byte offset, the byte offsets it may lead to).
     pub tables: Vec<(u32, Vec<u32>)>,
@@ -275,6 +283,59 @@ fn tables_of(info: &[u8]) -> Result<Vec<(u32, Vec<u32>)>, String> {
     Ok(out)
 }
 
+/// The block dimensions of one kind of record.
+type Dims = Option<[u32; 3]>;
+
+/// The block dimensions a kernel asks for or may be launched with, from its `.nv.info` section:
+/// attribute 0x10 (EIATTR_REQNTID) and 0x05 (EIATTR_MAX_THREADS), whose byte-array bodies are the
+/// three dimensions as words. A record of another shape is refused, not guessed at: it decides
+/// what launches stay possible on this GPU.
+fn launch_dims_of(info: &[u8]) -> Result<(Dims, Dims), String> {
+    let mut reqntid = None;
+    let mut maxntid = None;
+    let mut pos = 0;
+    while pos + 4 <= info.len() {
+        let fmt = info[pos];
+        let attr = info[pos + 1];
+        let len = u16_at(info, pos + 2)? as usize;
+        let step = if fmt == 4 { 4 + len } else { 4 };
+        if fmt == 4 && matches!(attr, 0x05 | 0x10) {
+            let body = info
+                .get(pos + 4..pos + 4 + len)
+                .ok_or_else(|| "a record of block dimensions reaches past its section".to_string())?;
+            if len != 12 {
+                let name = if attr == 0x10 {
+                    "EIATTR_REQNTID"
+                } else {
+                    "EIATTR_MAX_THREADS"
+                };
+                return Err(format!("{name} is {len} bytes, not 12"));
+            }
+            let dims = [u32_at(body, 0)?, u32_at(body, 4)?, u32_at(body, 8)?];
+            if dims.contains(&0) {
+                let name = if attr == 0x10 {
+                    "EIATTR_REQNTID"
+                } else {
+                    "EIATTR_MAX_THREADS"
+                };
+                return Err(format!("{name} names a dimension of zero"));
+            }
+            let seen = if attr == 0x10 { &mut reqntid } else { &mut maxntid };
+            if seen.is_some_and(|previous| previous != dims) {
+                let name = if attr == 0x10 {
+                    "EIATTR_REQNTID"
+                } else {
+                    "EIATTR_MAX_THREADS"
+                };
+                return Err(format!("{name} names two different sets of dimensions"));
+            }
+            *seen = Some(dims);
+        }
+        pos += step;
+    }
+    Ok((reqntid, maxntid))
+}
+
 /// The symbols of one section that are functions: the kernel (bind global) and the local ones.
 fn funcs_of(symbols: &[Symbol], section: usize) -> Vec<FuncSym> {
     let mut out: Vec<FuncSym> = symbols
@@ -390,6 +451,7 @@ impl Module {
             let (params_base, params_size, params) =
                 params_of(&info.data).map_err(|why| format!("{info_name}: {why}"))?;
             let tables = tables_of(&info.data).map_err(|why| format!("{info_name}: {why}"))?;
+            let (reqntid, maxntid) = launch_dims_of(&info.data).map_err(|why| format!("{info_name}: {why}"))?;
             let const2 = e
                 .section(&format!(".nv.constant2.{name}"))
                 .map(|i| e.sections[i].data.clone())
@@ -459,6 +521,8 @@ impl Module {
                 local_size,
                 shared_size,
                 regcount,
+                reqntid,
+                maxntid,
                 tables,
             });
         }
