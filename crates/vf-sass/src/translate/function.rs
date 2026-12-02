@@ -43,6 +43,11 @@ pub(super) fn translate_function(
     hold_at: &HashMap<u32, u32>,
     borrow: Option<&mut Borrowed>,
 ) -> Result<TransResult, Refused> {
+    if (fd.ampere || !fd.ampere_ops.is_empty()) && target_sm != 70 {
+        return Err(Refused(format!(
+            "sm_80 machine code has no sm_{target_sm} word translation"
+        )));
+    }
     if fd.needs_lane && fd.entered_inside {
         return Err(Refused(
             "matrix instructions in a function that can be entered elsewhere than at its start".into(),

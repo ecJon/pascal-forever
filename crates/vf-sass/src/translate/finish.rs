@@ -121,6 +121,11 @@ pub(crate) const NOP61: u128 = 0x50b0000000070f00;
 /// for the body of a refused function of the Pascal target.
 pub(crate) const EXIT61: u64 = 0xe30000000007000f;
 
+/// What ptxas 12.9.2 writes for `trap;` on sm_61: `BPT.TRAP 0x1` (group u=29, wr=7, rd=7, wait=0),
+/// then `BRA` to itself (`sImm = -8`, group u=31, wr=7, rd=7, wait=0).
+pub(crate) const TRAP61: u64 = 0xe3a00000001000c0;
+pub(crate) const STAY61: u64 = 0xe2400fffff87000f;
+
 /// Byte offset of the slot of item `k`.
 pub(crate) fn slot_offset(k: usize) -> u64 {
     (32 * (k / 3) + 8 * (k % 3 + 1)) as u64
