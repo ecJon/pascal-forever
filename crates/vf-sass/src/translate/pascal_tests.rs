@@ -5175,3 +5175,78 @@ fn guard_inversion_audit_every_hand_lowering() {
         .expect("must emit predicated BRK");
     assert_decoded_guard61(&[brk_word], 1, 1, "break_inst_ -> BRK @!P1");
 }
+
+/// Item 4: a refused function's stub on sm_61 must start with Maxwell `BPT.TRAP 0x1`
+/// (`0xe3a0_0000_0010_00c0`, control group u=29, wr=7, rd=7, wait=0) followed by
+/// `BRA` to itself (`0xe240_0fff_ff87_000f`, control group u=31, wr=7, rd=7, wait=0),
+/// matching `ptxas -arch=sm_61` on a `trap;` kernel, while preserving remapped `EXIT`
+/// words at `.nv.info.<fn>` 0x1c offsets and symbol sizes.
+#[test]
+fn refused_sm61_stub_traps_loudly_with_oracle_words() {
+    // Patch saxpy's first instruction (0x00) to an unsupported predicated CALL so saxpy is
+    // refused while keeping its real `.nv.info.saxpy` 0x1c exits and symbols.
+    let call_rel = find_sm75_class(&[CORPUS_135], "call_rel__RIR");
+    let bad_call = (call_rel & !(0xfu128 << 12)) | (1u128 << 12) | (1u128 << 15); // @!P1 CALL -> refused
+    let bytes = patched(CORPUS_135, "saxpy", &[(0x00, bad_call)]);
+    let result = pascal(&bytes);
+    assert!(
+        refusal(&result, "saxpy").is_some(),
+        "saxpy with @!P1 CALL must be refused"
+    );
+    assert!(
+        refusal(&result, "histo").is_none(),
+        "other kernels in the same cubin still translate"
+    );
+
+    let out_elf = Elf::parse(&result.bytes).unwrap();
+    let si = out_elf.section(".text.saxpy").unwrap();
+    let code = &out_elf.sections[si].data;
+    assert!(
+        code.len() >= 32 && code.len().is_multiple_of(32),
+        "whole 32-byte blocks"
+    );
+
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let slot0 = u64::from_le_bytes(code[8..16].try_into().unwrap());
+    let slot1 = u64::from_le_bytes(code[16..24].try_into().unwrap());
+
+    // Exact ptxas -arch=sm_61 Oracle words & control groups for `trap;`:
+    assert_eq!(slot0, 0xe3a0_0000_0010_00c0, "slot 0 must be BPT.TRAP 0x1");
+    assert_eq!(slot1, 0xe240_0fff_ff87_000f, "slot 1 must be BRA self (-8)");
+    assert_eq!(
+        super::finish::group_of(ctrl0, 0),
+        (29, 7, 7, 0),
+        "slot 0 (BPT.TRAP) must carry Oracle control group (29, 7, 7, 0)"
+    );
+    assert_eq!(
+        super::finish::group_of(ctrl0, 1),
+        (31, 7, 7, 0),
+        "slot 1 (BRA self) must carry Oracle control group (31, 7, 7, 0)"
+    );
+
+    // Recorded exits in .nv.info.saxpy (0x1c) must still point to EXIT61 words with u=31.
+    let ii = out_elf.section(".nv.info.saxpy").unwrap();
+    let exits = super::attributes::find_exits(&out_elf.sections[ii].data);
+    assert!(!exits.is_empty(), "saxpy keeps its recorded 0x1c exit offsets");
+    for off in exits {
+        let off = off as usize;
+        let w = u64::from_le_bytes(code[off..off + 8].try_into().unwrap());
+        assert_eq!(w, super::finish::EXIT61, "exit offset 0x{off:x} must hold EXIT61");
+        let blk = off / 32;
+        let lane = (off % 32) / 8 - 1;
+        let ctrl = u64::from_le_bytes(code[blk * 32..blk * 32 + 8].try_into().unwrap());
+        assert_eq!(
+            super::finish::group_of(ctrl, lane),
+            (31, 7, 7, 0),
+            "EXIT at 0x{off:x} must carry u=31"
+        );
+    }
+
+    // FUNC symbol bookkeeping stays intact: entry at 0 with size == code.len().
+    let syms = out_elf.symbols().unwrap();
+    let saxpy_sym = syms
+        .iter()
+        .find(|s| s.shndx as usize == si && s.info & 0xf == 2 && s.value == 0)
+        .expect("saxpy FUNC symbol at 0");
+    assert_eq!(saxpy_sym.size, code.len() as u64);
+}

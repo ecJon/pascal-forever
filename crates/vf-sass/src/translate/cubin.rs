@@ -1239,12 +1239,12 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 }
             }
         } else if target_sm == 61 {
-            // Refused function of the Pascal target: the same idea, in the native
-            // sm_61 stream - 32-byte blocks of a control word and three slots,
-            // NOP words with u = 0, and a plain EXIT wherever an exit was recorded
-            // (its new slot offset, in place of the old 16-byte offset the 0x1c
-            // attribute keeps). The Volta trap pair is not a word of this
-            // architecture; a body of NOPs and EXITs does nothing and leaves.
+            // Refused function of the Pascal target: 32-byte blocks of a control word and
+            // three slots, starting with the Maxwell trap pair from `ptxas -arch=sm_61`
+            // (`BPT.TRAP 0x1` at slot 0 with group u=29, `BRA` to itself at slot 1 with
+            // group u=31) so that anything that ever launched a stub stops loudly instead
+            // of silently doing nothing, while keeping NOPs with u = 0 elsewhere and a
+            // plain EXIT wherever an exit was recorded (remapped in attribute 0x1c).
             let info_name = format!(".nv.info.{}", name);
             let mut exits = Vec::new();
             if let Some(ii) = e.section(&info_name) {
@@ -1275,22 +1275,34 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
             let n_insns = e.sections[si].data.len() / 16;
             let blocks = n_insns.div_ceil(3);
             let exit_word = super::finish::EXIT61;
+            let trap_word = super::finish::TRAP61;
+            let stay_word = super::finish::STAY61;
             let mut slots = vec![super::finish::NOP61 as u64; blocks * 3];
+            let mut exit_slots: HashSet<usize> = HashSet::new();
             for &at in &exits {
                 let slot = at as usize / 16;
                 if slot < slots.len() {
                     slots[slot] = exit_word;
+                    exit_slots.insert(slot);
                 }
             }
             if exits.is_empty() && !slots.is_empty() {
                 slots[0] = exit_word;
             }
+            for (slot, word) in [(0usize, trap_word), (1, stay_word)] {
+                if slot < slots.len() && !exit_slots.contains(&slot) {
+                    slots[slot] = word;
+                }
+            }
             let mut code = Vec::with_capacity(blocks * 32);
             for b in 0..blocks {
                 let mut groups = [super::finish::padding_group(); 3];
                 for j in 0..3 {
-                    if slots[3 * b + j] == exit_word {
+                    let w = slots[3 * b + j];
+                    if w == exit_word || w == stay_word {
                         groups[j] = super::finish::group61(31, 7, 7, 0);
+                    } else if w == trap_word {
+                        groups[j] = super::finish::group61(29, 7, 7, 0);
                     }
                 }
                 code.extend_from_slice(&super::finish::control_word61(groups).to_le_bytes());
