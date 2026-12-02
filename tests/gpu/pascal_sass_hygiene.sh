@@ -14,6 +14,7 @@ set -uo pipefail
 W=$(cd "$(dirname "$0")/../.." && pwd)
 . "$W/tests/gpu/env.sh"
 vf_clear_settings
+export VF_TRANSLATE=sass
 T=$W/toolkits
 nvcc=$T/cuda-12.9.2/bin/nvcc
 out=${VF_OUT:-$VF_TEST_ROOT}
