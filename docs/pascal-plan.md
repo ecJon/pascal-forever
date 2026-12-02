@@ -1,6 +1,6 @@
 # Pascal 开发计划:让 GTX 1070 用上 CUDA 13
 
-状态:活跃开发计划(分支 `pascal`,基线 commit 6bd4038)。
+状态:活跃开发计划(分支 `pascal`,初始基线 commit 6bd4038,当前已推进至 `861a628`)。
 方法与拒绝原则同 [AGENTS.md](../AGENTS.md):**宁可拒绝,不可猜**;每个修复带一个能失败的测试;
 不在真卡上比对过参照的,不说"能用"。
 
@@ -10,12 +10,12 @@
 
 分层验收(gate,逐级收窄):
 
-| Gate | 内容 | 判定 |
-|---|---|---|
-| G0 | 构建与测试绿 | `scripts/build.sh` + `cargo test --workspace` 全绿(无 GPU 也可) |
-| G1 | 端到端最小路径 | 一条含基本算术/内存/共享内存的 CUDA 13 kernel 经 vf 翻译,在 1070 上给出与原生 CUDA 12 build 逐位一致的结果 |
-| G2 | 推理负载 | llama.cpp CUDA 13 build(或同等的 fp16 GEMM 负载)在 1070 上出 token,greedy 序列与 CPU 参照一致 |
-| G3 | 完整验收 | CUDA 13 PyTorch 轮子的常用 op 集合 + 一个推理引擎,与参照逐项比对一致;`vf doctor` 在 1070 上每行真实 |
+| Gate | 内容 | 判定 | 当前状态(`861a628`) |
+|---|---|---|---|
+| G0 | 构建与测试绿 | `scripts/build.sh` + `cargo test --workspace` 全绿(无 GPU 也可) | **通过**(`cargo test --workspace` 746 通过 / 0 失败 / 1 忽略,`vf-sass` 257;fmt/clippy `-D warnings` 清零;`compare.sh` 20/20;`difftab61 --selftest` PASS) |
+| G1 | 端到端最小路径 | 一条含基本算术/内存/共享内存的 CUDA 13 kernel 经 vf 翻译,在 1070 上给出与原生 CUDA 12 build 逐位一致的结果 | **通过(PASS G1)**:`tests/gpu/pascal_g1.sh` 在 GTX 1070(驱动 580.196.11)上 `cubin-135` **7/7 IDENTICAL**、`ptx-135` 7/7、`ptx-129` 7/7;`cubin-129` 5/6(`mathk` 对默认精度原生构建 1856/2000,144 处为已知 `MUFU.SQRT` −1 ULP) |
+| G2 | 推理负载 | llama.cpp CUDA 13 build(或同等的 fp16 GEMM 负载)在 1070 上出 token,greedy 序列与 CPU 参照一致 | **PTX 路线已达成(严格口径 + 意图口径,早于本轮,见 [DECISIONS-413](../reference/DECISIONS-413.md) "G2 判定")**:严格口径(`compute_61`-PTX 经 vf 与 CPU 参照逐字节一致,Q8_0 双 prompt)与意图口径(CUDA 13.5 `compute_75` PTX 构建在 1070 出 token,210 t/s)均已定案;SASS 路线尚未跑过 G2 负载;追踪项(Q4_K_M prefill 6.3 t/s)仍开放 |
+| G3 | 完整验收 | CUDA 13 PyTorch 轮子的常用 op 集合 + 一个推理引擎,与参照逐项比对一致;`vf doctor` 在 1070 上每行真实 | **未闭环(open)**:PyTorch 2.14.1+cu130 纯 `vf-sass` 16 op 为 8 PASS(5 个走 `vf-sass`,4 个与 CPU 逐位一致、`gelu` 在容差内;3 个 matmul 走转发 cuBLAS 12.9)/ 8 REFUSED / 0 错值 / 0 故障;Qwen-Image-2.1 仅静态覆盖率(1269/7548 函数,47/93 热点),未端到端跑纯 `vf-sass`;`vf doctor` 在 1070 上 exit 0 |
 
 最终判定以 G2/G3 的实测为准。**"翻译器内部完整"不构成任何 gate 的证据。**
 
@@ -25,10 +25,16 @@
 - 驱动 580.196.11(CUDA 13.0 用户态;R580 是支持 Pascal 的最后分支,与 V100 同前提)
 - 原生参照编译器:仓库 `toolkits/cuda-12.9.2/bin/nvcc`(V12.9.86),`--list-gpu-arch` 含 `compute_61`
   ——原生 Pascal 参照 build 在本地即可产出(与 vf 路由的 CUDA 12.9 库同版本)
+
+基线 commit `6bd4038` 时现状:
 - vf-proxy 目前全部按 V100/sm_70 硬编码(`profile.rs:74`、`callers.rs:919`);
   `target_sm` 只存在于 vf-sass 内部(`translate/mod.rs:308`,默认 70),**整个代码库没有调用方设置它**
 - 数据侧四表 + 翻译器 Pascal 分支已落地(151 commits,见 [DECISIONS-413](../reference/DECISIONS-413.md));
   尚无任何翻译输出在真卡上执行过
+
+截至 `861a628`(2026-12-03):
+- 前端接线(`VF_DEVICE_SM=61`、`policy.device_sm`、`target_sm` 贯通、双视图 capability、`vf doctor` sm_61 行)与 `vf-sass` 的 `sm_61` 翻译/控制字/记分板发射器已落地至 `861a628`
+- 真卡实测状态(GTX 1070):G1 经 `tests/gpu/pascal_g1.sh` 达到 `cubin-135` **7/7 IDENTICAL(PASS G1)**;G2 已于此前经 PTX 路线达成严格口径与意图口径(见 [DECISIONS-413](../reference/DECISIONS-413.md) "G2 判定",SASS 路线尚未跑过 G2 负载,Q4_K_M prefill 6.3 t/s 追踪项仍开放);PyTorch 2.14.1+cu130 16 op 纯 `vf-sass` 为 8 PASS / 8 REFUSED / 0 错值 / 0 故障,G3 仍未闭环(详见第 6 节与 [DECISIONS-413](../reference/DECISIONS-413.md))
 
 ## 3. 分层剩余工作
 
@@ -321,4 +327,25 @@ G1 的中期结果(代理汇报,**协调者尚未独立复跑**,详见 [DECISION
 - **根因一条**:GP104 的进位标志有 6 拍读延迟且跨 kernel 不清零——dbl 的非法访存与"毒化下一个进程"由此而来;发射器把标志当作一只 hand 记账(距离不足即抬停顿),路径上没有生产者的读一律拒绝。顺带抓出 129 语料 mathk 的 uniform 进位链静默错译(生产者不写进位)。
 - **波次二(五个代理并行,共用 1070,flock 互斥)**:`dblmod`(dbl 的 mod 项)、`halfdot`(half_dot 的值)、`ph129`(129 语料 mathk 的 imad_wide 寄存器形 218 + sinf 的 Payne-Hanek 路径)、`g3census`(torch 2.14.1+cu130 的 23,693 个 sm_75 kernel 过 sm_61 翻译的覆盖率普查,纯主机侧)、`g3site`(torch 站点 + 1070 上的首次实跑)。
 - **G3 的裁决性前提**(轮子盘点):torch 轮子里没有一行 PTX,G3 只能走 SASS 路线;覆盖率数字决定后续修复轮的排序。
+
+### 2026-12-03:离线 Oracle 轮(`e773658`..`861a628`,9 提交已快进至 `pascal`)——G1 7/7 过关,PyTorch 纯 SASS 8/16 无故障
+
+详见 [DECISIONS-413](../reference/DECISIONS-413.md) "离线 Oracle 轮(`e773658`..`861a628`,已快进至 `pascal`)"。
+
+- **方法路线**:离线编译器 Oracle `tests/scripts/sm61_oracle.py`(`e773658`)——用 `lift` 分支构建的 `vf-lift` 把 Turing 指令/微序列抬升为 PTX,经 CUDA 12.9.2 `ptxas -arch=sm_61` 产出官方 `sm_61` 指令词、控制字、`nvdisasm` 与 Maxwell 字段解码。双模式:`cubin`(整图,可经 `reference/difftab61.py` 对照)与 `snippet --reg-inputs`(防 DCE `.entry`,从全局内存装载输入以保持寄存器形;`.param` 输入会被 `ptxas` 折叠为常量库形)。整函数对 Oracle 跑 `difftab61` 噪声仍大(`ptxas` 重优化带来大量 `SEQ3`/`FORM` 行,据试点汇报、未复核单独 Oracle difftab 日志,与原生 difftab 现象一致),高信号用法是控制字/记分板比对 + 单指令片段。另以 `exp/lift-capture` @ `11adec0`(不在 `pascal` 分支上)的 `VF_CAPTURE_SM61` 捕获的真实 PyTorch/Qwen-Image `sm_61` cubin 作锚。
+- **G1 真卡验收(GTX 1070,驱动 580.196.11,`tests/gpu/pascal_g1.sh` @ `861a628`,日志 `/tmp/e3-g1/logs/pascal-g1/summary.txt`)**:
+  - `cubin-135` **7/7 IDENTICAL(PASS G1)**——本轮前为 5/7(`dbl` 与 `half_dot` 值错);`ptx-135` 7/7、`ptx-129` 7/7;`cubin-129` 5/6(`dbl` 因源不同跳过,`mathk` 对默认精度原生构建 1856/2000,144 处为已知 `MUFU.SQRT` 对 `sqrt.rn.f32` 的 −1 ULP;`2793cf4` 提交说明汇报对 `--prec-div=false --prec-sqrt=false` 原生构建为 2000/2000 逐位一致,于 `861a628` 未复测)。
+  - 双视图 capability(`libcudart.so.12` 见真实 6.1,无 GPU 代码的驱动 API 调用方见 7.5)与 `vf doctor` exit 0 均核实。
+- **主机侧验收(`861a628`)**:`/tmp/accept-cargo-test.log` **746 通过 / 0 失败 / 1 忽略**(`vf-sass` 257);`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings` 清零;`tests/sass/compare.sh` 20/20(61 函数,6 拒绝);`reference/difftab61.py --selftest` PASS。
+- **PyTorch 2.14.1+cu130 纯 `vf-sass` 实测(GTX 1070,16 op,日志 `/tmp/e3-torch-logs/table-detail.txt` 及同目录 `div-*`/`bcast-*`/`sweeps-*`、`/tmp/accept-expm1.out`)**:
+  - **8 PASS / 8 REFUSED / 0 错值 / 0 故障**。走 `vf-sass` 的 5 个:`add_f32`、`mul_f32`、`relu`、`cast_f32_bf16` 与 CPU 逐位一致(`max_diff=0`);`gelu` 在容差内(`max_diff=2.38419e-07`,仅对 CPU 比对、非逐位一致)。3 个 matmul(`f32`/`f16`/`bf16`)走转发的 cuBLAS 12.9,不经 `vf-sass`。
+  - 8 个诚实拒绝及当前阻塞:`silu`(三输入谓词 LOP3)、`layer_norm`(交错进位谓词 `P3`)、`rmsnorm`(`MeanOps` reduce kernel 的 `ERRBAR`)、`softmax`(带寄存器第二源的符号扩展 `LEA.HI`)、`sum`/`amax`(`ERRBAR`)、`cast_f32_f16`(`f2f_f32_downconvert__RRR_RRR`)、`cast_f16_f32`(进位谓词 `P1` 被当作布尔谓词读取)。
+  - 稳健性:22 个发散 warp 尺寸(`1..4097`,含 20 个非 32 倍数与 32/1024)在 `add_f32`/`mul_f32`/`add_inplace_f32`/`pow2_f32`/`relu_f32`/`cast_f32_bf16` 上 132/132 逐位一致;广播 `mul` 6 形状 × 50 次启动 300/300 逐位一致;`expm1` 8 个尺寸(`N % 1024 >= 256`)× 50 次启动 400/400 无故障(脚本 `/64` 归一化后 `<= 5.96e-08`,即 `max_abs <= 3.81e-06`)。
+- **静态覆盖率(`861a628`,日志 `/tmp/accept-cov/{torch,qwen}.txt` 及 `.json`)**:
+  - PyTorch 捕获(`/tmp/vf-capture-torch`,13 cubin):**621 / 3123 函数通过**(据汇报本轮前 16/3123,未复核;首波 `bcf9c68` 后 110/3123,合并 `ad4b8b6` 时 528/3123),**9 / 17 热点 kernel 通过**(前 0/17)。
+  - Qwen-Image 捕获(`/tmp/vf-capture-qwen`,56 cubin):**1269 / 7548 函数通过**(据汇报 `pascal` 基线 43/7548,未复核;`ad4b8b6` 时 992/7548),**47 / 93 热点通过**(据汇报前 2/93,未复核;`ad4b8b6` 时 40/93)。其中 294 个 `sm_80` 函数(含 2 个热点:`dequantize_block_q4_K`/`q6_K`)不走此 `sm_75 -> sm_61` 路线。
+- **本轮落地提交(9 个)**:`e773658`(离线 Oracle)、`2793cf4`(`dbl` 64 位加数折叠 + 保留高字,`half_dot` 五条 FP16 记分板宣告,`cubin-129 mathk` 寄存器 `imad_wide` 及修饰/别名修复)、`bcf9c68`(`cs2r SRZ`/`shf__RCR_RCR`/`prmt__RuIR_RIR`/`fsel__RCR_RCR`)、`880a745`(LIFO `BSSY`/`BREAK`/`BSYNC` → `PBK`/`BRK`/`SSY`/`SYNC` 与 `plan_barriers61` 拒绝规则,`LDG`/`STG.128`,`S2R` 紧邻消费 `u=31`,控制转移排空记分板,`SHF`/`LOP32I` 守卫反位)、`1ae54c5`(波次二 18 项降低/17 新测试 + 4 项 GP104 真卡修复:`shf__RCR_RCR` 寄存器移位、`imad` `Rd==Ra` 保护、uniform 访存宣告读记分板 `says=true`、距离-1 记分板抬 `u=29`)、`ad4b8b6`(语义合并,统一 `LDG`/`STG` 构造器保 `.CI` 位)、`b7ea992`(偶地址对齐拒绝收窄回普通 `LDG`/`STG` 词,恢复 124 个 PyTorch 误拒函数)、`ca747c2`(`mov__RC`/`fadd__RRI_RI`/`frnd__f32_R` 保 `Pg@not`,拒绝 `umov__UR`/`ULDC` 反位 uniform 守卫)、`861a628`(`LDG` 发射 `u=18` 取代 `17`,消 `expm1` 尾路径 700 故障)。
+- **真卡确立的硬件定律与静默缺陷类**:①GP104 距离-1 记分板武装延迟(`u=17` 漏等 → `u=29`);②`LDG` 须 `u>=18`(17 在 `expm1` 重复启动 700);③控制转移排空未结记分板;④`S2R` 紧邻消费须 `u=31`;⑤**丢失守卫反位(`Pg@not`,位 19)是完全静默的缺陷类**,已两次仅靠真卡检出(先 `SHF`/`LOP32I`,后 `MOV`/`FADD`/`FRND`),主机检查从未抓到;⑥PyTorch `vectorized_elementwise_kernel` 嵌套 `BSSY`/`BREAK`/`BSYNC` 惯用法与 `plan_barriers61` LIFO 不变式。
+- **未验证项与既有潜伏缺陷**:8 个被拒 PyTorch op 从未执行;Qwen-Image-2.1 未经纯 `vf-sass` 端到端运行;`gelu`/`expm1` 仅与 CPU 比对;matmul 走 cuBLAS;`cubin-129 mathk` 对默认精度原生为 1856/2000。核实 `crates/vf-sass/src/translate/pascal.rs:347-363` 的 `lower_wide_shift`/`lower_wide_shift_into` 在 `861a628` **仍先发 `SHL lo_dest, ra, k` 再发 `SHR hi_dest, ra, 32-k`**(`dest==ra` 时 `i>=2^29` 高字错,现有单测含 `block_sum` 0x70 断言该顺序),本轮未动、留待后续修复。
+- **下一轮坐标(按拒绝数与风险排序)**:①全量 `sm_61` 降低路径的**守卫反位机械审计** + 性质测试;②高计数局部项:`iadd3_noimm__RRR_RRR`(591/1135)、`isetp__RCR_RCR`(193/644)、`hadd2__RR`(186/297)、三输入谓词 `LOP3`(`silu` + Qwen 6 热点)、`f2f_f32_downconvert__RRR_RRR`(`cast_f32_f16`)及 Qwen 热点单指令(`fmnmx__RIR_RIR` 8、`iabs__RCR_C` 3);③结构项:进位谓词对 Maxwell 单 CC 标志(Top-10 合计 724/1291,全桶合计 **764 PyTorch / 1468 Qwen-Image**,另加 `lea_hi_noimm_sx32_x__RCR_RCR` 74/130)、uniform 寄存器家(`umov__UI` 772、`uprmt` 84/139、`s2ur_` 61)、带寄存器符号源的 `LEA.HI`(161/162,`softmax`)、`ERRBAR` 在 `sm_61` 的语义(`rmsnorm`/`sum`/`amax`),以及修复 `lower_wide_shift` 潜伏顺序缺陷。
 
