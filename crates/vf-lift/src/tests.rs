@@ -1634,3 +1634,58 @@ fn ldc_dynamic_bank0_inside_parameter_addresses_param_symbol() {
     assert!(ptx.contains("ld.param.b64 "), "{ptx}");
     assert!(!ptx.contains("c0g_"), "must not read zero-filled c0g_ mirror: {ptx}");
 }
+
+#[test]
+fn mufu_sin_and_cos_convert_turns_to_radians() {
+    // On sm_75, MUFU.COS (mufuop=0) and MUFU.SIN (mufuop=1) take turns (radians / 2pi), whereas
+    // PTX cos.approx.f32 and sin.approx.f32 take radians. Lifting MUFU.COS/SIN directly onto the
+    // turns input evaluates trig on [0, 1) rad instead of [0, 2pi), making Box-Muller randn
+    // strictly positive.
+    let cos_ptx = emit_one("mufu__R", &[("Pg", 7), ("mufuop", 0), ("Rd", 32), ("Rb", 35)]);
+    assert!(
+        cos_ptx.contains("0f40c90fdb") && cos_ptx.contains("cos.approx.f32 "),
+        "MUFU.COS must scale turns by 2pi before cos.approx.f32: {cos_ptx}"
+    );
+    let sin_ptx = emit_one("mufu__R", &[("Pg", 7), ("mufuop", 1), ("Rd", 22), ("Rb", 34)]);
+    assert!(
+        sin_ptx.contains("0f40c90fdb") && sin_ptx.contains("sin.approx.f32 "),
+        "MUFU.SIN must scale turns by 2pi before sin.approx.f32: {sin_ptx}"
+    );
+    let rsq_ptx = emit_one("mufu__R", &[("Pg", 7), ("mufuop", 5), ("Rd", 35), ("Rb", 36)]);
+    assert!(
+        !rsq_ptx.contains("0f40c90fdb") && rsq_ptx.contains("rsqrt.approx.f32 "),
+        "MUFU.RSQ must not scale by 2pi: {rsq_ptx}"
+    );
+}
+
+#[test]
+fn frnd_f64_uses_64bit_cvt_and_refuses_unhandled_f16() {
+    // FRND.F64 R26, R22 (rnd=0 -> rni) and FRND.F64.TRUNC R36, R20 (rnd=3 -> rzi), as emitted in
+    // curand_normal2_double's sincospi reduction.
+    let rni = emit_one("frnd__f64_R", &[("Pg", 7), ("rnd", 0), ("Rd", 26), ("Rb", 22)]);
+    assert!(
+        rni.contains("cvt.rni.f64.f64 ") && rni.contains("{%r22, %r23}") && rni.contains("{%r26, %r27}"),
+        "FRND.F64 must convert f64 pairs: {rni}"
+    );
+    assert!(!rni.contains(".f32.f32"), "FRND.F64 must not emit f32 cvt: {rni}");
+
+    let rzi = emit_one("frnd__f64_R", &[("Pg", 7), ("rnd", 3), ("Rd", 36), ("Rb", 20)]);
+    assert!(
+        rzi.contains("cvt.rzi.f64.f64 ") && rzi.contains("{%r20, %r21}") && rzi.contains("{%r36, %r37}"),
+        "FRND.F64.TRUNC must convert f64 pairs: {rzi}"
+    );
+
+    // FRND.F32 with negation modifier must preserve f32 and apply negation.
+    let f32_neg = emit_one(
+        "frnd__f32_R",
+        &[("Pg", 7), ("rnd", 1), ("Rd", 4), ("Rb", 5), ("Rb@negate", 1)],
+    );
+    assert!(
+        f32_neg.contains("neg.f32 ") && f32_neg.contains("cvt.rmi.f32.f32 "),
+        "FRND.F32 negate: {f32_neg}"
+    );
+
+    // FRND.F16 must refuse rather than silently mis-lifting as f32.
+    let f16_res = emit_one_frame(0, "frnd__f16_R", &[("Pg", 7), ("rnd", 0), ("Rd", 4), ("Rb", 5)]);
+    assert!(f16_res.is_err(), "FRND.F16 should refuse: {f16_res:?}");
+}

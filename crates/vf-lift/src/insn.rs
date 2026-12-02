@@ -2262,7 +2262,7 @@ fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         return Err(format!("a MUFU source operand in {}", d.name));
     };
     let f = e.temp(Ty::F32);
-    let op = match op {
+    let op_name = match op {
         0 => "cos.approx.f32",
         1 => "sin.approx.f32",
         2 => "ex2.approx.f32",
@@ -2273,7 +2273,27 @@ fn mufu(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         9 => "tanh.approx.f32",
         v => return Err(format!("the MUFU operation {v}")),
     };
-    e.line(&format!("{g}{op} {f}, {src};"));
+    let arg = if op == 0 || op == 1 {
+        // On sm_75/sm_80, MUFU.COS and MUFU.SIN take cycles/turns (radians / 2pi: ptxas emits
+        // `FMUL.RZ R, R, 0x3e22f983` ahead of them), whereas PTX cos/sin.approx.f32 take radians.
+        // Reduce to the fractional turn in [-0.5, 0.5] before scaling by 2pi (0f40c90fdb) so large
+        // turn counts do not accumulate phase drift from 2pi's f32 rounding, while preserving -0.0
+        // and mapping +-Inf/NaN to NaN.
+        let whole = e.temp(Ty::F32);
+        let diff = e.temp(Ty::F32);
+        let is_z = e.temp(Ty::Pred);
+        let frac = e.temp(Ty::F32);
+        let rad = e.temp(Ty::F32);
+        e.line(&format!("{g}cvt.rni.f32.f32 {whole}, {src};"));
+        e.line(&format!("{g}sub.rn.f32 {diff}, {src}, {whole};"));
+        e.line(&format!("{g}setp.eq.f32 {is_z}, {whole}, 0f00000000;"));
+        e.line(&format!("{g}selp.f32 {frac}, {src}, {diff}, {is_z};"));
+        e.line(&format!("{g}mul.rn.f32 {rad}, {frac}, 0f40c90fdb;"));
+        rad
+    } else {
+        src
+    };
+    e.line(&format!("{g}{op_name} {f}, {arg};"));
     e.put_float(rd, &f, 32, &g);
     Ok(())
 }
@@ -2635,13 +2655,23 @@ fn f2f(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     }
 }
 
-/// FRND: round to an integer in the float format (ROUND/FLOOR/CEIL/TRUNC).
+/// FRND: round to an integer in the float format (ROUND/FLOOR/CEIL/TRUNC), in F32 or F64.
 fn frnd(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
-    let g = e.guard(d);
-    let Some(dst) = e.dst(s(d, "Rd", 255)) else {
-        return Ok(());
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    if s(d, "sat", 0) != 0 {
+        return Err(format!("a saturating FRND in {}", d.name));
+    }
+    let width = if d.name.contains("__f64_") {
+        64
+    } else if d.name.contains("__f32_") {
+        32
+    } else {
+        return Err(format!("the FRND form {} is not lifted", d.name));
     };
-    let f = ftz(d)?;
+    let g = e.guard(d);
+    let rd = s(d, "Rd", 255);
     let rnd = match s(d, "rnd", 0) {
         0 => "rni",
         1 => "rmi",
@@ -2649,9 +2679,52 @@ fn frnd(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         3 => "rzi",
         v => return Err(format!("a rounding mode {v}")),
     };
-    let r = e.temp(Ty::F32);
-    e.line(&format!("{g}cvt.{rnd}{f}.f32.f32 {r}, {};", e.src(s(d, "Rb", 255))));
-    e.line(&format!("{g}mov.b32 {dst}, {r};"));
+    let src = if has(d, "Rb") {
+        e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = if width == 64 {
+            e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        } else {
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        };
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)?
+    } else if has(d, "Sb") {
+        let lit = if width == 64 {
+            hexf64(s(d, "Sb", 0))
+        } else {
+            hexf32(s(d, "Sb", 0))
+        };
+        e.fsrc_of(&lit, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)?
+    } else {
+        return Err(format!("an FRND source operand in {}", d.name));
+    };
+    if width == 64 {
+        let r = e.temp(Ty::F64);
+        e.line(&format!("{g}cvt.{rnd}.f64.f64 {r}, {src};"));
+        e.put_pair(rd, &r, &g);
+    } else {
+        let Some(dst) = e.dst(rd) else {
+            return Ok(());
+        };
+        let f = ftz(d)?;
+        let r = e.temp(Ty::F32);
+        e.line(&format!("{g}cvt.{rnd}{f}.f32.f32 {r}, {src};"));
+        e.line(&format!("{g}mov.b32 {dst}, {r};"));
+    }
     Ok(())
 }
 
