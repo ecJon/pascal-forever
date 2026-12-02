@@ -1137,6 +1137,59 @@ fn assemble_sel(rd: u32, ra: u32, rb: u32, pg: u32, pg_not: u64, pa: u32, pa_not
         | ((pa as u64) & 7) << 39
 }
 
+/// The Maxwell `Const_SEL` (`SEL Rd, Ra, c[bank][addr], Pa`, anchored by `sm61_oracle.py`:
+/// `SEL R0, R0, c[0x2][0x0], P0` = `0x4ca0000800070000`). Only used when `Pa` is uninverted
+/// (`pa_not == 0`) and no float sign/abs modifiers are set; inverted `!Pa` or modified forms
+/// load the constant into `temp` and delegate to `lower_fsel_reg` (which swaps `Ra`/`Rb` in
+/// `assemble_sel` instead of setting bit 42).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_fsel_const(rd: u32, ra: u32, pg: u32, pg_not: u64, bank: u32, word: u32, pa: u32) -> u64 {
+    0x4ca0_0000_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | (((pg as u64) & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | ((cbank_addr61(bank, word as u64) & 0x3fff) << 20)
+        | (((bank as u64) & 0x1f) << 34)
+        | (((pa as u64) & 7) << 39)
+}
+
+/// The Turing `CS2R Rd, SRZ` (zero-register read, 32-bit `sz=0` or 64-bit `sz=1`).
+/// Maxwell's `CS2R` has no 64-bit `sz` field, so `SRZ` (255) lowers directly to `MOV32I Rd, 0`
+/// (and `MOV32I Rd+1, 0` when `is_64` and `Rd != 255`), preserving the guard predicate.
+pub fn lower_cs2r_srz(rd: u32, pg: u32, pg_not: u64, is_64: bool) -> Result<Vec<u64>, Refused> {
+    if rd == 255 || !is_64 {
+        return Ok(vec![lower_mov32i(rd, pg, pg_not, 0)]);
+    }
+    if rd >= 254 {
+        return Err(Refused(format!(
+            "cs2r_ 64-bit SRZ destination R{} overflows register pair",
+            rd
+        )));
+    }
+    Ok(vec![
+        lower_mov32i(rd, pg, pg_not, 0),
+        lower_mov32i(rd + 1, pg, pg_not, 0),
+    ])
+}
+
+/// The Turing immediate permute (`PRMT[.mode] Rd, Ra, imm16, Rc`, class `prmt__RuIR_RIR`)
+/// to Maxwell `Imm_PRMT` (`0x36c0_0000_0000_0000`), anchored by `sm61_oracle.py` across all
+/// 7 `PMode` values (0=default, 1=F4E, 2=B4E, 3=RC8, 4=ECL, 5=ECR, 6=RC16).
+pub fn lower_prmt_imm(rd: u32, ra: u32, rc: u32, pg: u32, pg_not: u64, imm: u32, pmode: u32) -> Result<u64, Refused> {
+    if pmode > 6 {
+        return Err(Refused(format!("prmt__RuIR_RIR: unsupported PMode {} on sm_61", pmode)));
+    }
+    Ok(0x36c0_0000_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | (((pg as u64) & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | ((imm as u64 & 0xffff) << 20)
+        | ((rc as u64 & 0xff) << 39)
+        | ((pmode as u64 & 0xf) << 48))
+}
+
 /// The Maxwell CALL (`CAL `(...)`, the native k_basic.sm61 mathk word
 /// 0xe260000037800040: INC 1, the offset the finish pass relocates). The corpus's calls are
 /// unconditional (Pg PT): a guarded one refuses - the CAL's encoding of the guard is not in
@@ -2015,6 +2068,47 @@ mod fsel_tests {
         // the temporary as Ra and the register as Rb
         assert_eq!((sel >> 8) & 0xFF, 9, "the swapped Ra = the constant");
         assert_eq!((sel >> 20) & 0xFF, 8, "the swapped Rb = the register");
+    }
+
+    /// `Const_SEL` matches the `sm61_oracle.py` anchor `SEL R0, R0, c[0x2][0x0], P0` = `0x4ca0000800070000`.
+    #[test]
+    fn the_fsel_const_matches_oracle_anchor() {
+        let w = super::lower_fsel_const(0, 0, 7, 0, 2, 0, 0);
+        assert_eq!(w, 0x4ca0_0008_0007_0000);
+    }
+
+    /// `CS2R Rd, SRZ` (64-bit) lowers to two `MOV32I` zeroes on `Rd` and `Rd+1`;
+    /// 32-bit `CS2R.32 Rd, SRZ` lowers to one; `Rd >= 254` in 64-bit mode refuses.
+    #[test]
+    fn the_cs2r_srz_lowers_to_mov32i_zeroes() {
+        let w64 = super::lower_cs2r_srz(6, 7, 0, true).expect("64-bit SRZ lowers");
+        assert_eq!(w64.len(), 2);
+        assert_eq!(w64[0], super::lower_mov32i(6, 7, 0, 0));
+        assert_eq!(w64[1], super::lower_mov32i(7, 7, 0, 0));
+        let w32 = super::lower_cs2r_srz(6, 2, 1, false).expect("32-bit SRZ lowers");
+        assert_eq!(w32, vec![super::lower_mov32i(6, 2, 1, 0)]);
+        assert!(super::lower_cs2r_srz(254, 7, 0, true).is_err());
+    }
+
+    /// `Imm_PRMT` matches the `sm61_oracle.py` anchors:
+    /// - `PRMT R6, R0, 0x3210, R6` = `0x36c0030321070006`
+    /// - `PRMT.F4E R4, R0, 0x3210, R5` = `0x36c1028321070004`
+    /// - `PRMT.RC16 R0, R0, 0x3210, R5` = `0x36c6028321070000`
+    #[test]
+    fn the_prmt_imm_matches_oracle_anchors() {
+        assert_eq!(
+            super::lower_prmt_imm(6, 0, 6, 7, 0, 0x3210, 0).expect("default mode"),
+            0x36c0_0303_2107_0006
+        );
+        assert_eq!(
+            super::lower_prmt_imm(4, 0, 5, 7, 0, 0x3210, 1).expect("F4E mode"),
+            0x36c1_0283_2107_0004
+        );
+        assert_eq!(
+            super::lower_prmt_imm(0, 0, 5, 7, 0, 0x3210, 6).expect("RC16 mode"),
+            0x36c6_0283_2107_0000
+        );
+        assert!(super::lower_prmt_imm(0, 0, 5, 7, 0, 0x3210, 7).is_err());
     }
 }
 

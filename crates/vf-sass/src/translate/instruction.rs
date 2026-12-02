@@ -846,6 +846,68 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             }
             // dir 0, hilo 0: the low word of the left shift - the rule path's funnel.
         }
+        // Constant-bank funnel shift (`shf__RCR_RCR`, e.g. PyTorch IntDivider `SHF.R.U32.HI Rd, RZ, c[0x0][...], Rc`):
+        // load the shift amount into a borrowed temporary and delegate to `lower_shf`.
+        if name == "shf__RCR_RCR" {
+            let rt = ctx.pool(1)?;
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = ((d.word >> 15) & 1) as u32;
+            let bank = d.op_or(OP_SB_BANK, 0);
+            let addr = d.op_or(OP_SB_ADDR, 0);
+            let mut mov = vec![super::pascal::lower_mov_const(rt, pg, bank, addr)];
+            super::pascal::carry_the_guard(&mut mov, pg, pg_not);
+            let taken = super::pascal::lower_shf(
+                name,
+                16 * i,
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RC, 255),
+                rt,
+                0,
+                pg,
+                d.op_or(crate::generated::fields::OP_CW, 0),
+                d.op_or(crate::generated::fields::OP_FMT, 0),
+                d.op_or(crate::generated::fields::OP_DIR, 0),
+                d.op_or(crate::generated::fields::OP_HILO, 0),
+            )?;
+            if let Some((w, what)) = taken {
+                let mut shift = vec![w];
+                super::pascal::carry_the_guard(&mut shift, pg, pg_not);
+                return Ok(vec![
+                    Item::new(mov[0] as u128, i, "shf-cbank->MOV", true),
+                    Item::new(shift[0] as u128, i, what, true),
+                ]);
+            }
+            return Err(Refused(format!(
+                "shf__RCR_RCR at 0x{:x}: left-low funnel shift with constant-bank amount has no Maxwell lowering",
+                16 * i
+            )));
+        }
+        // Zero-register CS2R (`CS2R Rd, SRZ`, 32-bit or 64-bit): Maxwell CS2R has no 64-bit sz.
+        if name == "cs2r_" && d.op_or_name("SRa", 0) == 255 {
+            let rd = d.op_or(OP_RD, 255);
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = ((d.word >> 15) & 1) as u64;
+            let is_64 = ((d.word >> 80) & 1) != 0;
+            let words = super::pascal::lower_cs2r_srz(rd, pg, pg_not, is_64)?;
+            return Ok(words
+                .into_iter()
+                .map(|w| Item::new(w as u128, i, "cs2r-srz->MOV32I", true))
+                .collect());
+        }
+        // Immediate permute (`prmt__RuIR_RIR`) -> Maxwell `Imm_PRMT`.
+        if name == "prmt__RuIR_RIR" {
+            let w = super::pascal::lower_prmt_imm(
+                d.op_or(OP_RD, 255),
+                d.op_or(OP_RA, 255),
+                d.op_or(OP_RC, 255),
+                d.op_or(OP_PG, 7),
+                ((d.word >> 15) & 1) as u64,
+                d.op_or(OP_SB, 0),
+                ((d.word >> 72) & 0x7) as u32,
+            )?;
+            return Ok(vec![Item::new(w as u128, i, "prmt->Imm_PRMT", true)]);
+        }
         // The uniform constant shift: with the funnel's low half at RZ it is the plain
         // shift of the stand-in register (the compiler pairing of block_sum anchors it).
         if name == "ushf__URuIUR_URIR" || name == "shf__RuIR_RIR" {
@@ -1986,6 +2048,39 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // register (MOV32I) and the negate becomes the sign-bit XOR (LOP32I, the native
         // LOP32I.XOR shape) before the register SEL. The predicates: the source's trailing
         // Pp/Pp@not are the SEL's Pa/Pa@not (the same frame the ISETP rules move).
+        if name == "fsel__RCR_RCR" {
+            let rd = d.op_or(OP_RD, 255);
+            let ra = d.op_or(OP_RA, 255);
+            let pg = d.op_or(OP_PG, 7);
+            let pg_not = ((d.word >> 15) & 1) as u64;
+            let (pa, pa_not) = (d.op_or(OP_PP, 7), ((d.word >> 90) & 1) as u64);
+            let bank = d.op_or(OP_SB_BANK, 0);
+            let addr = d.op_or(OP_SB_ADDR, 0);
+            let ra_mods = (d.word >> 72) & 3;
+            let sb_abs = ((d.word >> 62) & 1) as u64;
+            let sb_neg = ((d.word >> 63) & 1) as u64;
+            if ra_mods != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: Ra sign/abs modifier on const-bank FSEL is not lowered",
+                    d.name,
+                    16 * i
+                )));
+            }
+            if pa_not == 0 && sb_abs == 0 && sb_neg == 0 {
+                let w = super::pascal::lower_fsel_const(rd, ra, pg, pg_not, bank, addr, pa);
+                return Ok(vec![Item::new(w as u128, i, "fsel->Const_SEL", true)]);
+            }
+            let temp = ctx.pool(1)?;
+            let mut mov = vec![super::pascal::lower_mov_const(temp, pg, bank, addr)];
+            super::pascal::carry_the_guard(&mut mov, pg, pg_not as u32);
+            let mut words = mov;
+            let rest = super::pascal::lower_fsel_reg(rd, ra, temp, pg, pg_not, pa, pa_not, sb_neg, sb_abs, temp)?;
+            words.extend(rest);
+            return Ok(words
+                .into_iter()
+                .map(|word| Item::new(word as u128, i, "fsel-cbank->MOV+SEL", true))
+                .collect());
+        }
         if name == "fsel__RIR_RIR" || name == "fsel__RRR_RRR" || name == "sel__RuIR_RIR" {
             let temp = ctx.pool(1)?;
             let (pa, pa_not) = (d.op_or(OP_PP, 7), ((d.word >> 90) & 1) as u64);
