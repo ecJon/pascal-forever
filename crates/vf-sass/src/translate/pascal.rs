@@ -1019,14 +1019,27 @@ pub fn lower_dsetp_imm(
         | (test << 48))
 }
 
-/// The float select with an immediate second source (`FSEL Rd, Ra, F32Imm, !Pp`, the Turing
-/// fsel__RIR_RIR). The Maxwell SEL has no immediate class that carries a float (Imm_SEL's
-/// immediate is a 20-bit SIGNED INTEGER) - the constant goes into a register first
+/// Apply Turing FP32 `Ra`/`Rb` sign/abs modifiers via Maxwell `LOP32I` (`|x|` = AND `0x7fffffff`,
+/// `-x` = XOR `0x80000000`, `-|x|` = OR `0x80000000`), preserving the guard predicate `pg`/`pg_not`.
+fn lower_fp32_mod(dst: u32, src: u32, pg: u32, pg_not: u64, neg: u64, abs_: u64) -> Result<u64, Refused> {
+    let (imm, lut) = match (abs_ != 0, neg != 0) {
+        (true, false) => (0x7fff_ffff, 0xc0), // |x|  = x & 0x7fffffff
+        (true, true) => (0x8000_0000, 0xfc),  // -|x| = x | 0x80000000
+        (false, true) => (0x8000_0000, 0x96), // -x   = x ^ 0x80000000
+        (false, false) => unreachable!(),
+    };
+    let mut words = vec![lower_lop32i(dst, src, 255, pg, imm, lut)?];
+    carry_the_guard(&mut words, pg, pg_not as u32);
+    Ok(words[0])
+}
+
+/// The float select with an immediate second source (`FSEL Rd, [-][|]Ra[|], F32Imm, [!]Pp`,
+/// the Turing `fsel__RIR_RIR`). The Maxwell SEL has no immediate class that carries a float
+/// (Imm_SEL's immediate is a 20-bit SIGNED INTEGER) - the constant goes into a register first
 /// (MOV32I, the literal move), and the select is the register form (`SEL R7, R7, R5, P0` =
-/// 0x5ca0000000570707, the native anchor). With the source's register negate set, the
-/// negate folds into the constant's move and into an XOR of the result (the body's
-/// comment; the old XOR-into-the-temp shape overwrote the constant). Ra's absolute
-/// modifier refuses: the SEL names none and no anchor word carries it.
+/// 0x5ca0000000570707, the native anchor). Sign/abs modifiers on `Ra` lower via `LOP32I`
+/// into `Rd` before `MOV32I temp, imm` and `SEL Rd, Rd, temp, Pa` (one pool register serves
+/// the whole sequence since the second operand is an immediate, never aliasing `Rd`).
 #[allow(clippy::too_many_arguments)]
 pub fn lower_fsel_imm(
     rd: u32,
@@ -1040,26 +1053,9 @@ pub fn lower_fsel_imm(
     abs_: u64,
     temp: u32,
 ) -> Result<Vec<u64>, Refused> {
-    if abs_ != 0 {
-        return Err(Refused(
-            "the absolute-value select has no Maxwell form (the SEL names no absolute modifier)".into(),
-        ));
-    }
-    // The select and what feeds it. With the source's register negate set, the negated
-    // register is the DESTINATION's own value before the select: the XOR writes Rd first
-    // (Rd = -Ra), the constant moves into the temporary, and the SEL reads its two arms
-    // from Rd and the temporary. One register serves the whole sequence. The earlier
-    // shape XORed the register into the immediate's own temporary before the SEL read
-    // it - both SEL sources were the same register, the constant was gone - and the sinf
-    // quadrant select of the source-twin round read the sin coefficient on the cos
-    // branch (sinf of every odd quadrant off). The XOR with 0x80000000 is the IEEE
-    // negate: the Turing modifier flips the sign bit alone, the XOR does the same for
-    // every value including the NaN payloads. Writing Rd early is safe: nothing between
-    // reads it, and the SEL's own read of Ra is unharmed even when Rd == Ra (the arm it
-    // feeds is the negated register).
-    let words = if neg != 0 {
+    let words = if neg != 0 || abs_ != 0 {
         vec![
-            lower_lop32i(rd, ra, 255, pg, 0x8000_0000, 0x96)?,
+            lower_fp32_mod(rd, ra, pg, pg_not, neg, abs_)?,
             lower_mov32i(temp, pg, pg_not, imm),
             assemble_sel(rd, rd, temp, pg, pg_not, pa, pa_not),
         ]
@@ -1072,10 +1068,10 @@ pub fn lower_fsel_imm(
     Ok(words)
 }
 
-/// The register-register float select (`FSEL Rd, Ra, [-][|]Rb[|], [!]Pp`, the Turing
-/// `fsel__RRR_RRR`): sign/abs modifiers on `Rb` lower through `LOP32I` into `temp`
-/// (`|Rb|` = AND `0x7fffffff`, `-Rb` = XOR `0x80000000`, `-|Rb|` = OR `0x80000000`),
-/// followed by the anchored Maxwell `SEL` register form (`0x5ca0000000570707`).
+/// The register-register float select (`FSEL Rd, [-][|]Ra[|], [-][|]Rb[|], [!]Pp`, the Turing
+/// `fsel__RRR_RRR`): sign/abs modifiers on `Ra` and/or `Rb` lower through `LOP32I` into
+/// distinct pool temporaries `temp_a` / `temp_b` (so `Rd == Rb` or `Rd == Ra` aliasing is
+/// impossible), followed by the anchored Maxwell `SEL` register form (`0x5ca0000000570707`).
 #[allow(clippy::too_many_arguments)]
 pub fn lower_fsel_reg(
     rd: u32,
@@ -1085,23 +1081,23 @@ pub fn lower_fsel_reg(
     pg_not: u64,
     pa: u32,
     pa_not: u64,
-    neg: u64,
+    ra_neg: u64,
+    ra_abs: u64,
+    rb_neg: u64,
     rb_abs: u64,
-    temp: u32,
+    temp_a: u32,
+    temp_b: u32,
 ) -> Result<Vec<u64>, Refused> {
     let mut words = Vec::new();
+    let mut ra = ra;
     let mut rb = rb;
-    if rb_abs != 0 || neg != 0 {
-        let (imm, lut) = match (rb_abs != 0, neg != 0) {
-            (true, false) => (0x7fff_ffff, 0xc0), // |Rb|  = Rb & 0x7fffffff
-            (true, true) => (0x8000_0000, 0xfc),  // -|Rb| = Rb | 0x80000000
-            (false, true) => (0x8000_0000, 0x96), // -Rb   = Rb ^ 0x80000000
-            (false, false) => unreachable!(),
-        };
-        let lop = lower_lop32i(temp, rb, 255, pg, imm, lut)?;
-        words.push(lop);
-        carry_the_guard(&mut words, pg, pg_not as u32);
-        rb = temp;
+    if ra_abs != 0 || ra_neg != 0 {
+        words.push(lower_fp32_mod(temp_a, ra, pg, pg_not, ra_neg, ra_abs)?);
+        ra = temp_a;
+    }
+    if rb_abs != 0 || rb_neg != 0 {
+        words.push(lower_fp32_mod(temp_b, rb, pg, pg_not, rb_neg, rb_abs)?);
+        rb = temp_b;
     }
     let sel = assemble_sel(rd, ra, rb, pg, pg_not, pa, pa_not);
     words.push(sel);
@@ -1188,6 +1184,455 @@ pub fn lower_prmt_imm(rd: u32, ra: u32, rc: u32, pg: u32, pg_not: u64, imm: u32,
         | ((imm as u64 & 0xffff) << 20)
         | ((rc as u64 & 0xff) << 39)
         | ((pmode as u64 & 0xf) << 48))
+}
+
+/// The Maxwell `LEA_HI_CONST` (`LEA.HI[.X] Rd[.CC], [-]Ra, c[bank][addr], Rc, scale`),
+/// anchored by `layer_norm` sm_61 oracle (`LEA.HI R0, R7, c[0x0][0x140], RZ, 0x2` =
+/// `0x18177f8005070700`) and verified with `nvdisasm -b SM61` for `Ra@negate` (bit 56)
+/// and non-zero banks (`constBank[34..38]`).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_lea_hi_const(
+    rd: u32,
+    ra: u32,
+    rc: u32,
+    pg: u32,
+    pg_not: u64,
+    bank: u32,
+    addr: u32,
+    scale: u32,
+    ra_neg: u64,
+    xmode: u64,
+    write_cc: u64,
+) -> Result<u64, Refused> {
+    if bank > 0x1f {
+        return Err(Refused(format!("lea_hi_noimm__RCR_RCR: const bank {} > 31", bank)));
+    }
+    if scale > 31 {
+        return Err(Refused(format!("lea_hi_noimm__RCR_RCR: scale {} > 31", scale)));
+    }
+    Ok(0x1800_0000_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | (((pg as u64) & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | ((cbank_addr61(bank, addr as u64) & 0x3fff) << 20)
+        | ((bank as u64 & 0x1f) << 34)
+        | ((rc as u64 & 0xff) << 39)
+        | ((write_cc & 1) << 47)
+        | (7u64 << 48)
+        | ((scale as u64 & 0x1f) << 51)
+        | ((ra_neg & 1) << 56)
+        | ((xmode & 1) << 57))
+}
+
+/// Maxwell `LEA_LO_IMM` (`LEA[.CC] Rd, [-]Ra, imm20, scale`) with bit 56 = imm[19] and
+/// `Ra@negate` at bit 45 (`writeCC` bit 47), verified with `nvdisasm -b SM61`:
+/// - `LEA R9, R11, 0x3, 0x2` = `0x36d7010000370b09`
+/// - `LEA R9.CC, -R11, 0x3, 0x2` = `0x36d7a10000370b09`
+/// - `LEA R9, R11, -0x4, 0x2` = `0x37d7017fffc70b09`
+#[allow(clippy::too_many_arguments)]
+pub fn lower_lea_lo_imm(
+    rd: u32,
+    ra: u32,
+    pg: u32,
+    pg_not: u64,
+    imm: u32,
+    scale: u32,
+    ra_neg: u64,
+    write_cc: u64,
+) -> u64 {
+    0x36d0_0000_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | (((pg as u64) & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | ((imm as u64 & 0x7_ffff) << 20)
+        | ((ra_neg & 1) << 45)
+        | ((write_cc & 1) << 47)
+        | (7u64 << 48)
+        | ((scale as u64 & 0x1f) << 39)
+        | (((imm as u64 >> 19) & 1) << 56)
+}
+
+/// Maxwell 3-input register `LOP3.LUT Rd, Ra, Rb, Rc, lut` (`0x5be0_0000_0000_0000`, `Pd = PT`),
+/// verified with `nvdisasm -b SM61` (`@P1 LOP3.LUT R14, R12, R24, R19, 0xb8` = `0x5be7098b81810c0e`).
+pub fn lower_lop3_reg(rd: u32, ra: u32, rb: u32, rc: u32, pg: u32, pg_not: u64, lut: u32) -> u64 {
+    0x5be0_0000_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | (((pg as u64) & 7) << 16)
+        | ((pg_not & 1) << 19)
+        | ((rb as u64 & 0xff) << 20)
+        | ((lut as u64 & 0xff) << 28)
+        | ((rc as u64 & 0xff) << 39)
+        | (7u64 << 48)
+}
+
+/// Turing `P2R[.B0..B3] Rd, PR, Ra, imm` (`p2r__RsIR_RIR`) to Maxwell `Imm_P2R`
+/// (`0x38e8_0000_0000_0000`, verified with `nvdisasm -b SM61`: `P2R R13, PR, RZ, 0x10` =
+/// `0x38e800000107ff0d`), or `MOV32I temp, imm` + register `P2R` (`0x5ce8_0000_0000_0000`)
+/// when `imm` exceeds the 19-bit positive immediate field.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_p2r_imm(rd: u32, ra: u32, pg: u32, pg_not: u64, imm: u32, insert: u32, temp: u32) -> Vec<u64> {
+    let guard = (((pg as u64) & 7) << 16) | ((pg_not & 1) << 19);
+    let b3b0 = ((insert as u64) & 3) << 41;
+    if imm <= 0x7_ffff {
+        vec![
+            0x38e8_0000_0000_0000u64
+                | (rd as u64 & 0xff)
+                | ((ra as u64 & 0xff) << 8)
+                | guard
+                | ((imm as u64 & 0x7_ffff) << 20)
+                | b3b0,
+        ]
+    } else {
+        vec![
+            lower_mov32i(temp, pg, pg_not, imm),
+            0x5ce8_0000_0000_0000u64
+                | (rd as u64 & 0xff)
+                | ((ra as u64 & 0xff) << 8)
+                | guard
+                | ((temp as u64 & 0xff) << 20)
+                | b3b0,
+        ]
+    }
+}
+
+/// Unsigned 32x32->hi32 multiply-add (`IMAD.HI.U32 Rd, Ra, Rb, Rc`), exact 5-word sequence
+/// anchored by `sm61_oracle.py` (`ptxas 12.9.2 -arch=sm_61` on `mad.hi.u32`):
+/// 1. `XMAD t0, Ra, Rb, RZ`
+/// 2. `XMAD t1, Ra, Rb.H1, RZ`
+/// 3. `XMAD t2, Ra.H1, Rb.H1, Rc`
+/// 4. `XMAD.CHI t0, Ra.H1, Rb, t0`
+/// 5. `IADD3.RS Rd, t0, t1, t2`
+///
+/// Uses 3 disjoint pool temporaries `t0, t1, t2` so `Rd` may alias `Ra`, `Rb`, or `Rc`.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_imad_hi_u32(
+    rd: u32,
+    ra: u32,
+    rb: u32,
+    rc: u32,
+    pg: u32,
+    pg_not: u64,
+    t0: u32,
+    t1: u32,
+    t2: u32,
+) -> [u64; 5] {
+    let guard = (((pg as u64) & 7) << 16) | ((pg_not & 1) << 19);
+    let xmad = |base: u64, dst: u32, a: u32, b: u32, c: u32| -> u64 {
+        base | (dst as u64 & 0xff)
+            | ((a as u64 & 0xff) << 8)
+            | guard
+            | ((b as u64 & 0xff) << 20)
+            | ((c as u64 & 0xff) << 39)
+    };
+    let w0 = xmad(0x5b00_0000_0000_0000, t0, ra, rb, 255);
+    let w1 = xmad(0x5b00_0008_0000_0000, t1, ra, rb, 255);
+    let w2 = xmad(0x5b20_0008_0000_0000, t2, ra, rb, rc);
+    let w3 = xmad(0x5b28_0000_0000_0000, t0, ra, rb, t0);
+    let w4 = 0x5cc0_0020_0000_0000u64
+        | (rd as u64 & 0xff)
+        | ((t0 as u64 & 0xff) << 8)
+        | guard
+        | ((t1 as u64 & 0xff) << 20)
+        | ((t2 as u64 & 0xff) << 39);
+    [w0, w1, w2, w3, w4]
+}
+
+/// Assemble a Maxwell `PSETP.bop0.bopopt Pd, nPd, [!]Pc, [!]Pb, [!]Pa` (`0x5090_0000_0000_0000`),
+/// anchored by `sm61_oracle.py` and `nvdisasm -b SM61`:
+/// - `PSETP.AND.AND P3, PT, PT, PT, PT` = `0x5090_0380_e007_701f`
+/// - `PSETP.OR.AND P2, PT, P2, P4, PT`  = `0x5090_0380_8107_2017`
+/// - `PSETP.XOR.AND P0, PT, P2, P0, PT` = `0x5090_0380_0207_2007`
+///
+/// Evaluates `bopopt(bop0(Pc ^ pc_not, Pb ^ pb_not), Pa ^ pa_not)` where bop 0=AND, 1=OR, 2=XOR.
+#[allow(clippy::too_many_arguments)]
+fn assemble_psetp(
+    pd: u32,
+    npd: u32,
+    pg: u32,
+    pg_not: u32,
+    pc: u32,
+    pc_not: u32,
+    pb: u32,
+    pb_not: u32,
+    pa: u32,
+    pa_not: u32,
+    bop0: u32,
+    bopopt: u32,
+) -> u64 {
+    0x5090_0000_0000_0000u64
+        | (npd as u64 & 7)
+        | ((pd as u64 & 7) << 3)
+        | ((pc as u64 & 7) << 12)
+        | ((pc_not as u64 & 1) << 15)
+        | ((pg as u64 & 7) << 16)
+        | ((pg_not as u64 & 1) << 19)
+        | ((bop0 as u64 & 3) << 24)
+        | ((pb as u64 & 7) << 29)
+        | ((pb_not as u64 & 1) << 32)
+        | ((pa as u64 & 7) << 39)
+        | ((pa_not as u64 & 1) << 42)
+        | ((bopopt as u64 & 3) << 45)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_psetp_one(
+    pd: u32,
+    pg: u32,
+    pg_not: u32,
+    pp: u32,
+    pp_not: u32,
+    pq: u32,
+    pq_not: u32,
+    pr: u32,
+    pr_not: u32,
+    lut: u32,
+) -> Result<u64, Refused> {
+    let mut vars: Vec<u32> = Vec::with_capacity(3);
+    for r in [pp, pq, pr] {
+        if r != 7 && !vars.contains(&r) {
+            vars.push(r);
+        }
+    }
+    let n = 1usize << vars.len();
+    let eval_reg = |r: u32, neg: u32, mask: usize| -> usize {
+        let bit = if r == 7 {
+            1usize
+        } else {
+            let pos = vars.iter().position(|&v| v == r).unwrap();
+            (mask >> pos) & 1
+        };
+        bit ^ ((neg & 1) as usize)
+    };
+    let mut target = [false; 8];
+    for (mask, slot) in target.iter_mut().enumerate().take(n) {
+        let idx = (eval_reg(pp, pp_not, mask) << 2) | (eval_reg(pq, pq_not, mask) << 1) | eval_reg(pr, pr_not, mask);
+        *slot = ((lut >> idx) & 1) != 0;
+    }
+    if target[..n].iter().all(|&b| b) {
+        return Ok(assemble_psetp(pd, 7, pg, pg_not, 7, 0, 7, 0, 7, 0, 0, 0));
+    }
+    if target[..n].iter().all(|&b| !b) {
+        return Ok(assemble_psetp(pd, 7, pg, pg_not, 7, 1, 7, 0, 7, 0, 0, 0));
+    }
+    let mut slots = [7u32; 3];
+    for (k, &r) in vars.iter().enumerate() {
+        slots[k] = r;
+    }
+    let eval_bop = |op: u32, x: bool, y: bool| -> bool {
+        match op {
+            0 => x & y,
+            1 => x | y,
+            _ => x ^ y,
+        }
+    };
+    for outer in [2usize, 1, 0] {
+        let (c_idx, b_idx) = match outer {
+            2 => (0, 1),
+            1 => (0, 2),
+            _ => (1, 2),
+        };
+        let (pc, pb, pa) = (slots[c_idx], slots[b_idx], slots[outer]);
+        for bopopt in 0..3u32 {
+            for bop0 in 0..3u32 {
+                for pc_not in 0..=1u32 {
+                    if pc == 7 && pc_not == 1 {
+                        continue;
+                    }
+                    for pb_not in 0..=1u32 {
+                        if pb == 7 && pb_not == 1 {
+                            continue;
+                        }
+                        for pa_not in 0..=1u32 {
+                            if pa == 7 && pa_not == 1 {
+                                continue;
+                            }
+                            let ok = (0..n).all(|mask| {
+                                let c = eval_reg(pc, pc_not, mask) != 0;
+                                let b = eval_reg(pb, pb_not, mask) != 0;
+                                let a = eval_reg(pa, pa_not, mask) != 0;
+                                eval_bop(bopopt, eval_bop(bop0, c, b), a) == target[mask]
+                            });
+                            if ok {
+                                return Ok(assemble_psetp(
+                                    pd, 7, pg, pg_not, pc, pc_not, pb, pb_not, pa, pa_not, bop0, bopopt,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(Refused(format!(
+        "plop3_lut_2out_: 3-input LUT {lut:#04x} has no single-PSETP Maxwell lowering"
+    )))
+}
+
+/// The Turing 3-input predicate LUT (`PLOP3.LUT Pu, Pv, [!]Pp, [!]Pq, [!]Pr, uimm8, vimm8`,
+/// class `plop3_lut_2out_`) to Maxwell `PSETP`. Exhaustively verifies that the emitted `PSETP`
+/// matches the Turing truth table (`index = (p << 2) | (q << 1) | r`) on every input row and
+/// refuses cleanly for 3-input LUTs (e.g. MAJ3, MUX) or aliased dual outputs that have no
+/// single-`PSETP` lowering.
+#[allow(clippy::too_many_arguments)]
+pub fn lower_plop3(
+    pu: u32,
+    pv: u32,
+    pg: u32,
+    pg_not: u32,
+    pp: u32,
+    pp_not: u32,
+    pq: u32,
+    pq_not: u32,
+    pr: u32,
+    pr_not: u32,
+    uimm8: u32,
+    vimm8: u32,
+) -> Result<Vec<u64>, Refused> {
+    if pu == 7 && pv == 7 {
+        return Ok(vec![assemble_psetp(7, 7, pg, pg_not, 7, 0, 7, 0, 7, 0, 0, 0)]);
+    }
+    if pv == 7 {
+        return Ok(vec![solve_psetp_one(
+            pu, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, uimm8,
+        )?]);
+    }
+    if pu == 7 {
+        return Ok(vec![solve_psetp_one(
+            pv, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, vimm8,
+        )?]);
+    }
+    if pu == pv {
+        return Err(Refused(
+            "plop3_lut_2out_: dual outputs target the same predicate".into(),
+        ));
+    }
+    let inputs = [pp, pq, pr];
+    if !inputs.contains(&pu) {
+        Ok(vec![
+            solve_psetp_one(pu, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, uimm8)?,
+            solve_psetp_one(pv, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, vimm8)?,
+        ])
+    } else if !inputs.contains(&pv) {
+        Ok(vec![
+            solve_psetp_one(pv, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, vimm8)?,
+            solve_psetp_one(pu, pg, pg_not, pp, pp_not, pq, pq_not, pr, pr_not, uimm8)?,
+        ])
+    } else {
+        Err(Refused(
+            "plop3_lut_2out_: dual outputs both alias input predicates - no single-PSETP Maxwell lowering".into(),
+        ))
+    }
+}
+
+/// Compute a 64-bit effective address `(shadow, shadow+1) = (u_lo, u_hi) + (ra, ra_hi)` for
+/// uniform-addressed memory operations (`*_uniform__Ra32` with `ra_hi = RZ`, `*_uniform__Ra64`
+/// with `ra_hi = ra + 1`), anchored by `sm61_oracle.py`:
+/// - `IADD R8.CC, R9, R4` = `0x5c10800000470908`
+/// - `IADD.X R9, RZ, R5`  = `0x5c1008000057ff09`
+///
+/// Refuses cleanly if `shadow` is odd or overflows the register file (Maxwell `.E` requires an
+/// even-aligned register pair).
+pub fn lower_u64_addr_add(
+    shadow: u32,
+    ra: u32,
+    ra_hi: u32,
+    u_lo: u32,
+    u_hi: u32,
+    pg: u32,
+    pg_not: u64,
+) -> Result<[u64; 2], Refused> {
+    if !shadow.is_multiple_of(2) || shadow >= 254 {
+        return Err(Refused(format!(
+            "uniform-addressed 64-bit pointer requires an even register pair, got R{}",
+            shadow
+        )));
+    }
+    let guard = (((pg as u64) & 7) << 16) | ((pg_not & 1) << 19);
+    let add_lo = 0x5c10_8000_0000_0000u64
+        | (shadow as u64 & 0xff)
+        | ((ra as u64 & 0xff) << 8)
+        | guard
+        | ((u_lo as u64 & 0xff) << 20);
+    let add_hi = 0x5c10_0800_0000_0000u64
+        | ((shadow + 1) as u64 & 0xff)
+        | ((ra_hi as u64 & 0xff) << 8)
+        | guard
+        | ((u_hi as u64 & 0xff) << 20);
+    Ok([add_lo, add_hi])
+}
+
+/// The Turing `BRA` with non-default fields (`BRA.U` and two-predicate `@[!]Pg BRA [!]Pp, target`):
+/// - `depth != 0` or `cond >= 2` (`DIV`/`CONV`): refuses cleanly (no Maxwell counterpart).
+/// - Single effective predicate (`Pp == PT && !Pp@not`, or `Pg == PT && !Pg@not`, or `Pg == Pp &&
+///   Pg@not == Pp@not`): single Maxwell `BRA[.U]` with `Test = T (0xf)` and `U = cond & 1` (bit 7).
+/// - Two distinct predicates (`@[!]Pg BRA[.U] [!]Pp, target`, e.g. PyTorch `sum`/`mean` 0xf50):
+///   `ISET.EQ.AND RZ.CC, RZ, RZ, [!]Pp` (`0x5b55_8000_0ff7_ffff`, verified via `sm61_oracle.py` and
+///   `nvdisasm -b SM61`) followed by `@[!]Pg BRA[.U] CC.NEU, target` (`Test = 0xd`, anchored by
+///   `sum` sm_61 oracle `0xe24000000880000d`). No scratch register/predicate and no extra branch.
+pub fn lower_bra(pg: u32, pg_not: u32, pp: u32, pp_not: u32, cond: u32, depth: u32) -> Result<Vec<u64>, Refused> {
+    if depth != 0 {
+        return Err(Refused(format!("bra_: depth {} has no sm_61 lowering", depth)));
+    }
+    if cond > 1 {
+        return Err(Refused(format!("bra_: cond {} (DIV/CONV) has no sm_61 lowering", cond)));
+    }
+    let u_bit = ((cond as u64) & 1) << 7;
+    if pp == 7 && pp_not == 0 {
+        let bra = 0xe240_0000_0000_000fu64 | (((pg as u64) & 7) << 16) | (((pg_not as u64) & 1) << 19) | u_bit;
+        return Ok(vec![bra]);
+    }
+    if pg == 7 && pg_not == 0 {
+        let bra = 0xe240_0000_0000_000fu64 | (((pp as u64) & 7) << 16) | (((pp_not as u64) & 1) << 19) | u_bit;
+        return Ok(vec![bra]);
+    }
+    if pg == pp && pg_not == pp_not {
+        let bra = 0xe240_0000_0000_000fu64 | (((pg as u64) & 7) << 16) | (((pg_not as u64) & 1) << 19) | u_bit;
+        return Ok(vec![bra]);
+    }
+    // Two distinct predicates: evaluate `[!]Pp` into `CC` via `ISET.EQ.AND RZ.CC, RZ, RZ, [!]Pp`,
+    // then branch on `@[!]Pg BRA[.U] CC.NEU, target`.
+    let iset = 0x5b55_8000_0ff7_ffffu64 | (((pp as u64) & 7) << 39) | (((pp_not as u64) & 1) << 42);
+    let bra = 0xe240_0000_0000_000du64 | (((pg as u64) & 7) << 16) | (((pg_not as u64) & 1) << 19) | u_bit;
+    Ok(vec![iset, bra])
+}
+
+/// Whether a Turing instruction's Pascal lowering writes `CC` outside a carry chain
+/// (two-predicate `bra_` via `ISET ... RZ.CC`, or uniform-addressed `Ra32`/`Ra64` memory
+/// ops via `IADD.CC` + `IADD.X`). `carry_scan` refuses any carry chain spanning one of these.
+pub fn clobbers_cc_61(d: &Decoded) -> bool {
+    use crate::generated::fields::{OP_PG, OP_PP, OP_RA, OP_RC};
+    if d.name == "bra_" {
+        let pg = d.op_or(OP_PG, 7);
+        let pg_not = ((d.word >> 15) & 1) as u32;
+        let pp = d.op_or(OP_PP, 7);
+        let pp_not = ((d.word >> 90) & 1) as u32;
+        let single = (pp == 7 && pp_not == 0) || (pg == 7 && pg_not == 0) || (pg == pp && pg_not == pp_not);
+        return !single;
+    }
+    if d.name.starts_with("imad_hi__") && d.op_or(OP_RC, 255) != 255 {
+        return true;
+    }
+    if d.name.starts_with("imad_wide") && d.op_or(OP_RC, 255) != 255 {
+        return true;
+    }
+    matches!(
+        d.name,
+        "ldg_uniform__Ra32"
+            | "ldg_uniform__Ra64"
+            | "ldg_zd_uniform__Ra32"
+            | "ldg_zd_uniform__Ra64"
+            | "stg_uniform__Ra32"
+            | "stg_uniform__Ra64"
+            | "ld_uniform__Ra32"
+            | "ld_uniform__Ra64"
+            | "ld_zd_uniform__Ra32"
+            | "ld_zd_uniform__Ra64"
+            | "st_uniform__Ra32"
+            | "st_uniform__Ra64"
+    ) && d.op_or(OP_RA, 255) != 255
 }
 
 /// The Maxwell CALL (`CAL `(...)`, the native k_basic.sm61 mathk word
@@ -1452,7 +1897,10 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
             }
             for &c in &consumers {
                 let mut between = src.iter().enumerate().skip(i + 1).take(c.saturating_sub(i + 1));
-                if let Some((j, _)) = between.clone().find(|(j, _)| carry_role(&src[*j]).is_some()) {
+                if let Some((j, _)) = between
+                    .clone()
+                    .find(|(j, _)| carry_role(&src[*j]).is_some() || clobbers_cc_61(&src[*j]))
+                {
                     return Err(interpose(j, i, c));
                 }
                 if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
@@ -1503,7 +1951,10 @@ pub fn carry_scan(src: &[Decoded], i: usize, form: &Carry) -> Result<(), Refused
                 )));
             };
             let mut between = src.iter().enumerate().skip(prod + 1).take(i.saturating_sub(prod + 1));
-            if let Some((j, _)) = between.clone().find(|(j, _)| carry_role(&src[*j]).is_some()) {
+            if let Some((j, _)) = between
+                .clone()
+                .find(|(j, _)| carry_role(&src[*j]).is_some() || clobbers_cc_61(&src[*j]))
+            {
                 return Err(interpose(j, prod, i));
             }
             if let Some((j, _)) = between.find(|(j, _)| plain_predicate_read(&src[*j], p)) {
@@ -2654,31 +3105,38 @@ pub fn lower_lop_pred(
 /// scale-by-4 put 1 = S8 there). Every other width has no native anchor and refuses.
 pub fn shared_size(sz: u32, load: bool) -> Result<u64, Refused> {
     if load {
+        // Anchored by `sm61_oracle.py` and `nvdisasm -b SM61`:
+        // 32 -> 8 (0xef4c0), U.32 -> 9 (0xef4c1), 64 -> 10 (0xef4d0),
+        // U.64 -> 11 (0xef4d1), 128 -> 12 (0xef4e0), U.128 -> 13 (0xef4e1).
         match sz {
-            12 => Ok(9), // U.32 -> U.32 (the corpus form)
+            4 => Ok(8),
+            12 => Ok(9),
+            5 => Ok(10),
+            13 => Ok(11),
+            6 => Ok(12),
+            14 => Ok(13),
             _ => Err(Refused(format!(
-                "the shared load size {sz} has no anchored Maxwell form (the 32-bit U.32 is the anchored one)"
+                "the shared load size {sz} has no anchored Maxwell form"
             ))),
         }
     } else {
+        // STS CInteger: 32 -> 4, 64 -> 5, 128 -> 6 (verified via sm61_oracle.py).
         match sz {
-            4 => Ok(4), // 32 -> 32 (the corpus form)
+            4 => Ok(4),
+            5 => Ok(5),
+            6 => Ok(6),
             _ => Err(Refused(format!(
-                "the shared store size {sz} has no anchored Maxwell form (the 32-bit form is the anchored one)"
+                "the shared store size {sz} has no anchored Maxwell form"
             ))),
         }
     }
 }
 
-/// The scaled shared access - the `[R7.X4]` forms, every `__shared__` array indexed by
-/// threadIdx. The Maxwell word has no stride field, and the earlier rules dropped the
-/// scaling: the address register went in raw and the 32-bit access landed at `t` bytes
-/// into the window (the G1 rerun: block_sum's CUDA_ERROR_MISALIGNED_ADDRESS). Here a temp
-/// takes `Ra << 2` under the source word's own guard and the access addresses the temp -
-/// the shape of the native build of the same source, which computes `4*tid` once (`SHL
-/// R5, R7, 0x2` = 0x3848000000270705, the k_basic.sm61 block_sum word at 0xb0; the shift
-/// immediate rides SImm(20) at [20..21]) and addresses its LDS/STS with it. The sImm
-/// offset rides raw (24 bits of byte offset on both sides).
+/// The scaled shared access - `[Ra.X4]` (`stride=1`, shift 2), `[Ra.X8]` (`stride=2`, shift 3),
+/// and `[Ra.X16]` (`stride=3`, shift 4). The Maxwell word has no stride field, so a pool temp
+/// computes `Ra << shift` via `Imm_SHL` (`0x3848_0000_0000_0000`, anchored by `block_sum`
+/// `SHL R5, R7, 0x2` and `sm61_oracle.py` `SHL R9, R0, 0x3`), and the `LDS`/`STS` addresses
+/// that temp.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_shared_scaled(
     load: bool,
@@ -2689,19 +3147,25 @@ pub fn lower_shared_scaled(
     pg_not: u32,
     offset: u64,
     sz: u32,
+    stride: u32,
     temp: u32,
 ) -> Result<Vec<u64>, Refused> {
     if ra == 255 {
         return Err(Refused("the scaled shared access addresses RZ".into()));
     }
+    let shift: u64 = match stride {
+        1 => 2, // X4
+        2 => 3, // X8
+        3 => 4, // X16
+        _ => return Err(Refused(format!("unsupported shared memory stride {stride}"))),
+    };
     let size = shared_size(sz, load)?;
     let guard = ((pg as u64) & 7) << 16 | ((pg_not as u64) & 1) << 19;
-    let shl = 0x3848_0000_0000_0000u64 | temp as u64 | (ra as u64) << 8 | guard | 2 << 20;
+    let shl = 0x3848_0000_0000_0000u64 | temp as u64 | (ra as u64) << 8 | guard | (shift << 20);
     let access = if load {
-        // LDS: the 4-bit LDSInteger sits scattered at [50,49,48,44] MSB-first (the
-        // LDSSize field's own bit list); the anchor's 9 = 0b1001 puts bits at 50 and 44.
+        // LDS: the 4-bit LDSInteger sits scattered at [50,49,48,44] MSB-first on base 0xef48.
         let size_bits = ((size >> 3) & 1) << 50 | ((size >> 2) & 1) << 49 | ((size >> 1) & 1) << 48 | (size & 1) << 44;
-        0xef4c_0000_0000_0000u64 | rd as u64 | (temp as u64) << 8 | guard | (offset & 0xff_ffff) << 20 | size_bits
+        0xef48_0000_0000_0000u64 | rd as u64 | (temp as u64) << 8 | guard | (offset & 0xff_ffff) << 20 | size_bits
     } else {
         // STS: CInteger [48..50], Rb [0..7] the data.
         0xef58_0000_0000_0000u64
@@ -2896,7 +3360,7 @@ pub fn lower_shf(
     dir: u32,
     hilo: u32,
 ) -> Result<Option<(u64, &'static str)>, Refused> {
-    if name == "shf__RRR_RRR" {
+    if name == "shf__RRR_RRR" || name == "shf__RCR_RCR" {
         // the signedness from the fmt (FMT_shf: S64 0, U64 1, S32 2, U32 3)
         let Some(signed) = shf_fmt_signed(fmt) else {
             return Err(Refused(format!(

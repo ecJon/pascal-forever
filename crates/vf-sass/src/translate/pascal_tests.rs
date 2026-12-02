@@ -3487,3 +3487,692 @@ fn the_immediate_imad_negates_rc_and_preserves_ra_when_rd_equals_ra() {
     assert_eq!(last & 0xff, 7, "final XMAD.PSL.CBCC writes Rd=R7");
     assert_eq!((last >> 8) & 0xff, 7, "final XMAD.PSL.CBCC reads intact Ra=R7");
 }
+
+// ---- Wave-2 Oracle-verified single-instruction / local-rule tests ----------------------------------
+
+/// Run a synthetic sequence of Turing (`sm_75`) 128-bit instruction words through the full
+/// Pascal (`sm_61`) translation + `finish61` emitter, returning the emitted sm_61 64-bit
+/// instruction words (padding NOPs excluded) along with the raw sm_61 code bytes.
+fn translate_sm75_seq_61(
+    words: &[u128],
+    uniform_homes: &[(u32, u32)],
+    pool: Option<(u32, u32)>,
+) -> Result<(Vec<u64>, Vec<u8>), super::Refused> {
+    use std::collections::HashMap;
+    let mut bytes = Vec::with_capacity(words.len() * 16);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let mut dec75 = Decoder::new(75);
+    let mut dec61 = Decoder::new(61);
+    let fd = super::parse::parse_function(&mut dec75, "synth_wave2", &bytes, 32, vec![])?;
+    let predicates = super::context::stand_ins(&fd)?;
+    let place: HashMap<u32, u32> = uniform_homes.iter().copied().collect();
+    let hold_at: HashMap<u32, u32> = HashMap::new();
+    let res = super::function::translate_function(
+        61,
+        &mut dec61,
+        &fd,
+        &predicates,
+        &place,
+        pool,
+        None,
+        None,
+        None,
+        None,
+        None,
+        32,
+        None,
+        HashMap::new(),
+        HashMap::new(),
+        false,
+        false,
+        &hold_at,
+        None,
+    )?;
+    let code = res.code;
+    let mut out = Vec::new();
+    for b in 0..code.len() / 32 {
+        let ctrl = u64::from_le_bytes(code[b * 32..b * 32 + 8].try_into().unwrap());
+        for k in 0..3 {
+            let w = u64::from_le_bytes(code[b * 32 + 8 * (k + 1)..b * 32 + 8 * (k + 2)].try_into().unwrap());
+            let u = (ctrl >> (21 * k)) & 31;
+            if w == 0x50b0_0000_0007_0f00 && u == 0 {
+                continue;
+            }
+            out.push(w);
+        }
+    }
+    Ok((out, code))
+}
+
+/// Rule 1 (`fsel__RRR_RRR` with `Ra` sign/abs modifiers — PyTorch `gelu` 0x520 blocker):
+/// - `FSEL R12, |R19|, R12, P1` (note `Rd == Rb == R12`! Must NOT clobber `R12` before `SEL`).
+/// - `FSEL R12, |R19|, -|R12|, P1` (both `Ra` and `Rb` modifiers simultaneously -> 2 pool temps).
+/// - `FSEL R14, |R14|, 1.0, P1` (`fsel__RIR_RIR` with `Ra@abs`).
+#[test]
+fn wave2_fsel_ra_modifiers_lower_without_aliasing() {
+    // Exact PyTorch gelu 0x520 word: `FSEL R12, |R19|, R12, P1`
+    let gelu_fsel: u128 = 0x0000_000c_130c_7208u128 | (0x000f_e400_0080_0200u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[gelu_fsel, exit_75], &[], Some((24, 2)))
+        .expect("gelu FSEL R12, |R19|, R12, P1 must lower");
+    assert_eq!(out.len(), 3, "LOP32I.AND + SEL + EXIT");
+    // First word: LOP32I.AND temp(=R24), R19, 0x7fffffff (must NOT overwrite Rd/Rb=R12!)
+    assert_eq!(decode(out[0]).name, "LOP32I");
+    assert_eq!(out[0] & 0xff, 24, "writes pool temp R24, preserving Rb=R12");
+    assert_eq!((out[0] >> 8) & 0xff, 19, "reads Ra=R19");
+    assert_eq!((out[0] >> 20) & 0xffff_ffff, 0x7fff_ffff, "abs mask 0x7fffffff");
+    assert_eq!((out[0] >> 53) & 3, 0, "LOP32I.AND");
+    // Second word: SEL R12, R24, R12, P1
+    assert_eq!(decode(out[1]).name, "SEL");
+    assert_eq!(out[1] & 0xff, 12, "SEL writes R12");
+    assert_eq!((out[1] >> 8) & 0xff, 24, "SEL Ra = |R19| in R24");
+    assert_eq!((out[1] >> 20) & 0xff, 12, "SEL Rb = intact R12");
+    assert_eq!((out[1] >> 39) & 7, 1, "SEL predicate P1");
+
+    // Both Ra@abs and Rb@abs|Rb@neg (`FSEL R12, |R19|, -|R12|, P1`)
+    let both_mods = gelu_fsel | (1u128 << 62) | (1u128 << 63);
+    let (out2, _) = translate_sm75_seq_61(&[both_mods, exit_75], &[], Some((24, 2)))
+        .expect("FSEL with both Ra and Rb modifiers must lower");
+    assert_eq!(out2.len(), 4, "LOP32I(Ra) + LOP32I(Rb) + SEL + EXIT");
+    assert_eq!(decode(out2[0]).name, "LOP32I");
+    assert_eq!(decode(out2[1]).name, "LOP32I");
+    assert_eq!(out2[0] & 0xff, 24, "Ra mod writes temp_a=R24");
+    assert_eq!(out2[1] & 0xff, 25, "Rb mod writes temp_b=R25");
+    assert_eq!((out2[1] >> 20) & 0xffff_ffff, 0x8000_0000, "-|Rb| mask");
+    assert_eq!((out2[1] >> 53) & 3, 1, "LOP32I.OR for -|Rb|");
+    assert_eq!(decode(out2[2]).name, "SEL");
+    assert_eq!((out2[2] >> 8) & 0xff, 24, "SEL Ra = temp_a");
+    assert_eq!((out2[2] >> 20) & 0xff, 25, "SEL Rb = temp_b");
+
+    // Immediate FSEL with Ra@abs (`FSEL R14, |R14|, 1.0, P1`)
+    let imm_abs: u128 = 0x3f80_0000_0e0e_7808u128 | (0x000f_e400_0080_0200u128 << 64);
+    let (out3, _) =
+        translate_sm75_seq_61(&[imm_abs, exit_75], &[], Some((24, 2))).expect("FSEL imm with Ra@abs must lower");
+    assert_eq!(out3.len(), 4, "LOP32I.AND + MOV32I + SEL + EXIT");
+    assert_eq!(decode(out3[0]).name, "LOP32I");
+    assert_eq!((out3[0] >> 20) & 0xffff_ffff, 0x7fff_ffff, "abs mask 0x7fffffff");
+    assert_eq!((out3[0] >> 53) & 3, 0, "LOP32I.AND");
+}
+
+/// Rule 2 (`lea_hi_noimm__RCR_RCR` — PyTorch `layer_norm` 0xc0 blocker):
+/// - Exact layer_norm 0xc0 word: `LEA.HI R0, R0, c[0x0][0x160], RZ, 0x2` ->
+///   Maxwell `LEA_HI_CONST` `LEA.HI R0, R0, c[0x0][0x140], RZ, 0x2` = `0x1817_7f80_0507_0000`
+///   (anchored by `layer_norm` sm_61 oracle `0x18177f8005070700` with `Ra=R7`).
+/// - `Ra@negate` sets bit 56 (`0x1917_7f80_0507_0000`, verified via `nvdisasm -b SM61`).
+/// - `Sb@negate` refuses cleanly (Maxwell `LEA_HI_CONST` has no `Sb@negate` bit).
+#[test]
+fn wave2_lea_hi_const_matches_oracle_and_refuses_sb_negate() {
+    // Exact PyTorch layer_norm 0xc0 word: `LEA.HI R0, R0, c[0x0][0x160], RZ, 0x2`
+    let ln_lea: u128 = 0x0000_5800_0000_7a11u128 | (0x000f_e200_078f_10ffu128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[ln_lea, exit_75], &[], None).expect("layer_norm LEA.HI const must lower");
+    assert_eq!(out.len(), 2, "LEA_HI_CONST + EXIT");
+    assert_eq!(
+        out[0], 0x1817_7f80_0507_0000,
+        "exact oracle LEA.HI R0, R0, c[0x0][0x140], RZ, 0x2"
+    );
+    assert_eq!(decode(out[0]).name, "LEA_HI_CONST");
+
+    // Ra@negate (bit 72 in Turing -> bit 56 in Maxwell LEA_HI_CONST)
+    let neg_ra = ln_lea | (1u128 << 72);
+    let (out_neg, _) = translate_sm75_seq_61(&[neg_ra, exit_75], &[], None).expect("LEA.HI -Ra const must lower");
+    assert_eq!(
+        out_neg[0], 0x1917_7f80_0507_0000,
+        "exact nvdisasm-verified LEA.HI R0, -R0, c[0x0][0x140], RZ, 0x2"
+    );
+
+    // Sb@negate (bit 63 in Turing): Maxwell LEA_HI_CONST has no Sb@negate -> must refuse
+    let neg_sb = ln_lea | (1u128 << 63);
+    assert!(
+        translate_sm75_seq_61(&[neg_sb, exit_75], &[], None).is_err(),
+        "LEA.HI const with Sb@negate must refuse cleanly"
+    );
+}
+
+/// Rule 3 (`bra_` two-predicate `@[!]Pg BRA [!]Pp, target` and `BRA.U` — PyTorch `sum`/`mean`
+/// 0xf50 blocker):
+/// - `@P0 BRA P1, target` -> `ISET.EQ.AND RZ.CC, RZ, RZ, P1` (`0x5b5580800ff7ffff`, u>=13)
+///   + `@P0 BRA CC.NEU, target` (`Test=0xd`, u=29, target relocated in bytes).
+/// - Unguarded `BRA !P2, target` collapses to a single `@!P2 BRA target` (`Test=0xf`).
+/// - `BRA.U` (`cond=1`) emits Maxwell `BRA.U` (`U=1` bit 7).
+/// - `BRA.DIV` (`cond=2`) and `BRA.CONV` (`cond=3`) refuse cleanly.
+/// - A live carry chain spanning a two-predicate `BRA` refuses cleanly (CC clobber protection).
+#[test]
+fn wave2_bra_two_pred_and_uniform_lower_and_refuse_div_conv() {
+    let nop_75: u128 = 0x0000_0000_0000_7918u128 | (0x000f_c000_0000_0000u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // PyTorch sum 0xf50 shape: `@P0 BRA P1, +0x10` (jumps over 1 NOP at 0x10 to EXIT at 0x20)
+    // sImm = +0x10 = 16 -> SCALE 4 -> encoded value = 16/16? Wait: sImm[34..81] with scale 4 -> 16/4 = 4 -> 4 << 34 = 0x10_0000_0000.
+    // Verify against real sum 0xf50 (`+0x50` = 80 = 20*4 -> 0x14 << 34 = 0x50_0000_0000): exact!
+    let bra_p0_p1: u128 = 0x0000_0010_0000_0947u128 | (0x000f_ea00_0080_0000u128 << 64);
+    let (out, code) =
+        translate_sm75_seq_61(&[bra_p0_p1, nop_75, exit_75], &[], None).expect("@P0 BRA P1, target must lower");
+    assert_eq!(out.len(), 4, "ISET.CC + @P0 BRA CC.NEU + NOP + EXIT");
+    assert_eq!(
+        out[0], 0x5b55_8080_0ff7_ffff,
+        "ISET.EQ.AND RZ.CC, RZ, RZ, P1 matches nvdisasm/oracle"
+    );
+    assert_eq!(decode(out[0]).name, "ISET");
+    assert_eq!(decode(out[1]).name, "BRA");
+    assert_eq!(out[1] & 0x1f, 0x0d, "BRA uses CC.NEU (Test=13)");
+    assert_eq!((out[1] >> 16) & 7, 0, "BRA guard is P0");
+    assert_eq!((out[1] >> 19) & 1, 0, "BRA guard not inverted");
+    // Verify control word gives ISET u >= 13 (oracle latency for ISET.CC -> BRA CC.NEU) and BRA u = 29.
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let u_iset = ctrl0 & 31;
+    let u_bra = (ctrl0 >> 21) & 31;
+    assert!(u_iset >= 13, "ISET.CC -> BRA CC.NEU stall must be >= 13, got {u_iset}");
+    assert_eq!(u_bra, 29, "conditional BRA CC.NEU carries u=29, got {u_bra}");
+
+    // Unguarded `BRA !P2, +0x10` (Pg=7, Pg@not=0, Pp=2, Pp@not=1): folds into single `@!P2 BRA`
+    let bra_pt_notp2: u128 = 0x0000_0010_0000_7947u128 | (0x000f_ea00_0500_0000u128 << 64);
+    let (out2, _) = translate_sm75_seq_61(&[bra_pt_notp2, nop_75, exit_75], &[], None)
+        .expect("unguarded BRA !P2 folds into @!P2 BRA");
+    assert_eq!(out2.len(), 3, "single BRA + NOP + EXIT");
+    assert_eq!(decode(out2[0]).name, "BRA");
+    assert_eq!(out2[0] & 0x1f, 0x0f, "single BRA uses Test=T (15)");
+    assert_eq!((out2[0] >> 16) & 7, 2, "folded guard P2");
+    assert_eq!((out2[0] >> 19) & 1, 1, "folded guard inverted");
+
+    // Uniform `BRA.U +0x10` (cond=1 at bits 32..33, Pg=PT, Pp=PT)
+    let bra_u: u128 = 0x0000_0011_0000_7947u128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out3, _) = translate_sm75_seq_61(&[bra_u, nop_75, exit_75], &[], None).expect("BRA.U must lower");
+    assert_eq!(out3.len(), 3, "BRA.U + NOP + EXIT");
+    assert_eq!(decode(out3[0]).name, "BRA");
+    assert_eq!((out3[0] >> 7) & 1, 1, "BRA.U sets Maxwell U bit (bit 7)");
+
+    // BRA.DIV (cond=2) and BRA.CONV (cond=3) must refuse cleanly
+    let bra_div: u128 = 0x0000_0012_0000_7947u128 | (0x000f_ea00_0380_0000u128 << 64);
+    let bra_conv: u128 = 0x0000_0013_0000_7947u128 | (0x000f_ea00_0380_0000u128 << 64);
+    assert!(
+        translate_sm75_seq_61(&[bra_div, nop_75, exit_75], &[], None).is_err(),
+        "BRA.DIV must refuse cleanly"
+    );
+    assert!(
+        translate_sm75_seq_61(&[bra_conv, nop_75, exit_75], &[], None).is_err(),
+        "BRA.CONV must refuse cleanly"
+    );
+}
+
+/// Rule 4 (`ldg_uniform__Ra32` / `stg_uniform__Ra32` — PyTorch `mul` hotspot + 457 functions):
+/// - `LDG.E.SYS R4, [R4.U32+UR4]` with `UR4->R10, UR5->R11`, even pool `R24`:
+///   `IADD R24.CC, R4, R10` + `IADD.X R25, RZ, R11` + `LDG.E R4, [R24]`, with `u >= 6`
+///   between `IADD.CC -> IADD.X` AND between `IADD.X -> LDG.E` (64-bit address pair `R24:R25`).
+/// - `STG.E.SYS [R2.U32+UR4], R5` lowers symmetrically via `IADD.CC + IADD.X + STG.E`.
+/// - Unmapped `UR4` or `UR5`, `URZ`, and odd pool registers all refuse cleanly.
+#[test]
+fn wave2_uniform_ra32_ldg_stg_lower_and_refuse_unmapped() {
+    // Exact PyTorch mul 0x1070 (`LDG.E.SYS R4, [R4.U32+UR4]`) and 0x10c0 (`STG.E.SYS [R2.U32+UR4], R5`)
+    let ldg_u32: u128 = 0x0000_0004_0404_7981u128 | (0x000e_a800_081e_e900u128 << 64);
+    let stg_u32: u128 = 0x0000_0005_0200_7986u128 | (0x0001_e400_0810_e904u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    let (out, code) = translate_sm75_seq_61(&[ldg_u32, stg_u32, exit_75], &[(4, 10), (5, 11)], Some((24, 2)))
+        .expect("LDG/STG [Ra.U32+UR4] must lower when UR4:UR5 mapped and pool even");
+    assert_eq!(out.len(), 7, "3 (LDG) + 3 (STG) + 1 (EXIT)");
+    // LDG sequence: IADD R24.CC, R4, R10; IADD.X R25, RZ, R11; LDG.E R4, [R24]
+    assert_eq!(out[0], 0x5c10_8000_00a7_0418, "IADD R24.CC, R4, R10");
+    assert_eq!(out[1], 0x5c10_0800_00b7_ff19, "IADD.X R25, RZ, R11");
+    assert_eq!(out[2], 0xeed4_2000_0007_1804, "LDG.E R4, [R24]");
+    // Verify finish61 saw the 64-bit address pair dependency (IADD.X R25 -> LDG.E [R24:R25])
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let u_iadd_cc = ctrl0 & 31;
+    let u_iadd_x = (ctrl0 >> 21) & 31;
+    assert!(u_iadd_cc >= 6, "IADD.CC -> IADD.X stall must be >= 6, got {u_iadd_cc}");
+    assert!(
+        u_iadd_x >= 6,
+        "IADD.X R25 -> LDG.E [R24:R25] stall must be >= 6, got {u_iadd_x}"
+    );
+    // STG sequence: IADD R24.CC, R2, R10; IADD.X R25, RZ, R11; STG.E [R24], R5
+    assert_eq!(out[3], 0x5c10_8000_00a7_0218, "IADD R24.CC, R2, R10");
+    assert_eq!(out[4], 0x5c10_0800_00b7_ff19, "IADD.X R25, RZ, R11");
+    assert_eq!(out[5], 0xeedc_2000_0007_1805, "STG.E [R24], R5");
+
+    // Unmapped UR4 or missing UR5 high half -> refuse cleanly
+    assert!(
+        translate_sm75_seq_61(&[ldg_u32, exit_75], &[], Some((24, 2))).is_err(),
+        "unmapped UR4 must refuse"
+    );
+    assert!(
+        translate_sm75_seq_61(&[ldg_u32, exit_75], &[(4, 10)], Some((24, 2))).is_err(),
+        "unmapped UR5 high half must refuse"
+    );
+    // Odd pool register -> refuse cleanly (Maxwell .E requires even pair)
+    assert!(
+        translate_sm75_seq_61(&[ldg_u32, exit_75], &[(4, 10), (5, 11)], Some((25, 2))).is_err(),
+        "odd pool register for 64-bit address pair must refuse"
+    );
+    // URZ (Ra_URb = 63) -> refuse cleanly
+    let ldg_urz = (ldg_u32 & !(0x3fu128 << 32)) | (63u128 << 32);
+    assert!(
+        translate_sm75_seq_61(&[ldg_urz, exit_75], &[(4, 10), (5, 11)], Some((24, 2))).is_err(),
+        "URZ uniform address must refuse"
+    );
+}
+
+/// Evaluate a Maxwell `PSETP` 64-bit word on a predicate register assignment `vals[0..8]`
+/// (with `vals[7] = true` for `PT`).
+fn eval_psetp(w: u64, vals: &[bool; 8]) -> bool {
+    let pc = ((w >> 12) & 7) as usize;
+    let pc_not = ((w >> 15) & 1) != 0;
+    let bop0 = (w >> 24) & 3;
+    let pb = ((w >> 29) & 7) as usize;
+    let pb_not = ((w >> 32) & 1) != 0;
+    let pa = ((w >> 39) & 7) as usize;
+    let pa_not = ((w >> 42) & 1) != 0;
+    let bopopt = (w >> 45) & 3;
+    let c = vals[pc] ^ pc_not;
+    let b = vals[pb] ^ pb_not;
+    let a = vals[pa] ^ pa_not;
+    let t = match bop0 {
+        0 => c & b,
+        1 => c | b,
+        2 => c ^ b,
+        _ => panic!("invalid bop0 {bop0}"),
+    };
+    match bopopt {
+        0 => t & a,
+        1 => t | a,
+        2 => t ^ a,
+        _ => panic!("invalid bopopt {bopopt}"),
+    }
+}
+
+/// Regression caught on real GTX 1070 (nondeterministic `mul_bcast` 3d odd shapes computing `a*a`
+/// on 5 warps): two back-to-back `ldg_uniform__Ra32` share the same pool address pair `R24:R25`.
+/// The first `LDG.E [R24]` reads `R24:R25` asynchronously in the LSU pipe, so it MUST announce a
+/// read scoreboard (`item.says = true`, `read_sb < 7`), and the next instruction (`IADD R24.CC`)
+/// MUST wait on that read scoreboard (`(wait & (1 << read_sb)) != 0`) before overwriting `R24:R25`.
+#[test]
+fn wave2_uniform_addr_mem_announces_read_sb_to_prevent_war_race() {
+    let ldg_u32: u128 = 0x0000_0004_0404_7981u128 | (0x000e_a800_081e_e900u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (_, code) = translate_sm75_seq_61(&[ldg_u32, ldg_u32, exit_75], &[(4, 10), (5, 11)], Some((24, 2)))
+        .expect("back-to-back LDG [Ra.U32+UR4] must lower");
+    // Block 0: slot 0 = IADD R24.CC, slot 1 = IADD.X R25, slot 2 = LDG.E [R24]
+    // Block 1: slot 0 = next IADD R24.CC (overwrites R24!)
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let ctrl1 = u64::from_le_bytes(code[32..40].try_into().unwrap());
+    let ldg_g = (ctrl0 >> 42) & ((1 << 21) - 1);
+    let u_ldg = ldg_g & 31;
+    let read_sb = (ldg_g >> 8) & 7;
+    assert!(
+        read_sb < 7,
+        "LDG.E [R24] must announce a read scoreboard (r<7) to prevent WAR race on R24:R25, got r={read_sb}"
+    );
+    assert!(
+        u_ldg >= 18,
+        "distance-1 scoreboard wait requires stall >= 2 (u >= 18, never u = 17) on GP104, got u={u_ldg}"
+    );
+    let next_iadd_g = ctrl1 & ((1 << 21) - 1);
+    let wait_mask = (next_iadd_g >> 11) & 63;
+    assert_ne!(
+        wait_mask & (1 << read_sb),
+        0,
+        "next IADD R24.CC must wait on LDG.E read scoreboard r={read_sb}, got wait=0x{wait_mask:02x}"
+    );
+}
+
+/// Rule 5 (`plop3_lut_2out_` -> Maxwell `PSETP` — PyTorch `rsqrt` 0x3e0 blocker + 28 functions):
+/// - Exact PyTorch rsqrt 0x3e0 word (`PLOP3.LUT P3, PT, PT, PT, PT, 0x80, 0x0`) ->
+///   `PSETP.AND.AND P3, PT, PT, PT, PT` (`0x5090_0380_e007_701f`).
+/// - 3-input PyTorch LUTs (`0x80`, `0x08`, `0xa8`, `0x2a`, `0xe0`, `0x28`) lower to a single
+///   Maxwell `PSETP` whose truth table matches all 8 `(P0, P1, P2)` rows bit-for-bit.
+/// - Non-PSETP 3-input LUTs (`0xe8` MAJ3, `0xca` MUX) with 3 distinct predicates refuse cleanly.
+#[test]
+fn wave2_plop3_lowers_to_psetp_and_refuses_non_psetp_luts() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact PyTorch rsqrt 0x3e0 word: `PLOP3.LUT P3, PT, PT, PT, PT, 0x80, 0x0`
+    let rsqrt_plop3: u128 = 0x0000_0000_0000_781cu128 | (0x000f_e400_03f6_f070u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[rsqrt_plop3, exit_75], &[], None)
+        .expect("rsqrt PLOP3.LUT P3, PT, PT, PT, PT, 0x80, 0x0 must lower");
+    assert_eq!(out.len(), 2, "PSETP + EXIT");
+    assert_eq!(decode(out[0]).name, "PSETP");
+    assert_eq!(out[0], 0x5090_0380_e007_701f, "PSETP.AND.AND P3, PT, PT, PT, PT");
+
+    // Helper to build a Turing plop3_lut_2out_ with Pu=P3, Pv=PT, Pp=P0, Pq=P1, Pr=P2, given uimm8.
+    let make_plop3 = |uimm8: u8| -> u128 {
+        let base_lo: u128 = 0x0000_0000_0000_781cu128; // Pg=7, Pg@not=0, vimm8=0
+        let u_lo = (uimm8 & 0x7) as u128;
+        let u_hi = ((uimm8 >> 3) & 0x1f) as u128;
+        let hi: u128 = 0x000f_e400_0000_0000u128
+            | u_lo
+            | (2u128 << 4) // Pr = P2 at bits 68..70 (hi bits 4..6)
+            | (u_hi << 8)  // uimm8[7:3] at bits 72..76 (hi bits 8..12)
+            | (1u128 << 13) // Pq = P1 at bits 77..79 (hi bits 13..15)
+            | (3u128 << 17) // Pu = P3 at bits 81..83 (hi bits 17..19)
+            | (7u128 << 20); // Pv = PT at bits 84..86 (hi bits 20..22); Pp = P0 at bits 87..89 (0)
+        base_lo | (hi << 64)
+    };
+
+    for lut in [0x80u8, 0x08, 0xa8, 0x2a, 0xe0, 0x28, 0x00, 0xff, 0x96, 0x69] {
+        let w75 = make_plop3(lut);
+        let (seq, _) = translate_sm75_seq_61(&[w75, exit_75], &[], None)
+            .unwrap_or_else(|e| panic!("PLOP3 LUT {lut:#04x} should lower to PSETP: {e:?}"));
+        assert_eq!(seq.len(), 2, "single PSETP + EXIT for LUT {lut:#04x}");
+        assert_eq!(decode(seq[0]).name, "PSETP");
+        assert_eq!((seq[0] >> 3) & 7, 3, "Pd = P3");
+        assert_eq!(seq[0] & 7, 7, "nPd = PT");
+        for bits in 0u8..8 {
+            let p0 = ((bits >> 2) & 1) != 0;
+            let p1 = ((bits >> 1) & 1) != 0;
+            let p2 = (bits & 1) != 0;
+            let vals = [p0, p1, p2, false, false, false, false, true];
+            let expected = ((lut >> bits) & 1) != 0;
+            let got = eval_psetp(seq[0], &vals);
+            assert_eq!(
+                got, expected,
+                "LUT {lut:#04x} mismatch at (P0={p0},P1={p1},P2={p2}): word=0x{:016x}",
+                seq[0]
+            );
+        }
+    }
+
+    // MAJ3 (0xe8) and MUX (0xca) on 3 distinct predicates have no single-PSETP realization -> refuse
+    for bad_lut in [0xe8u8, 0xca] {
+        let w75 = make_plop3(bad_lut);
+        assert!(
+            translate_sm75_seq_61(&[w75, exit_75], &[], None).is_err(),
+            "non-PSETP 3-input LUT {bad_lut:#04x} must refuse cleanly"
+        );
+    }
+}
+
+/// Bonus local rule A (`lop3_lut__RuIR_RIR` with 3 inputs `Rc != RZ` — PyTorch `gelu` 0x660):
+/// `@P1 LOP3.LUT R14, R12, 0x80000000, R19, 0xb8, !PT` lowers to
+/// `@P1 MOV32I temp, 0x80000000` + `@P1 LOP3.LUT R14, R12, temp, R19, 0xb8` (`0x5be7098b81810c0e`).
+#[test]
+fn wave2_lop3_imm_3input_lowers_to_mov32i_plus_lop3() {
+    let gelu_lop3: u128 = 0x8000_0000_0c0e_1812u128 | (0x000f_e200_078e_b813u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[gelu_lop3, exit_75], &[], Some((24, 1)))
+        .expect("3-input LOP3.LUT with immediate must lower");
+    assert_eq!(out.len(), 3, "MOV32I + LOP3.LUT + EXIT");
+    assert_eq!(decode(out[0]).name, "MOV32I");
+    assert_eq!(out[0] & 0xff, 24);
+    assert_eq!((out[0] >> 20) & 0xffff_ffff, 0x8000_0000);
+    assert_eq!((out[0] >> 16) & 7, 1, "MOV32I keeps @P1 guard");
+    assert_eq!(
+        out[1], 0x5be7_098b_8181_0c0e,
+        "exact nvdisasm-verified @P1 LOP3.LUT R14, R12, R24, R19, 0xb8"
+    );
+}
+
+/// Bonus local rule B (`p2r__RsIR_RIR` — PyTorch `rsqrt` 0x440):
+/// `P2R R13, PR, RZ, 0x10` lowers to Maxwell `Imm_P2R` `0x38e800000107ff0d` and waits for
+/// preceding predicate writers (`ISETP` gets `u >= 13`).
+#[test]
+fn wave2_p2r_imm_matches_oracle_and_tracks_predicate_stall() {
+    // ISETP.GE.AND P4, PT, R7, R2, PT (rsqrt 0x410) -> P2R R13, PR, RZ, 0x10 (rsqrt 0x440)
+    let isetp_p4: u128 = 0x0000_0002_0700_720cu128 | (0x000f_e400_03f8_6270u128 << 64);
+    let rsqrt_p2r: u128 = 0x0000_0010_ff0d_7803u128 | (0x000f_e400_0000_0000u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, code) = translate_sm75_seq_61(&[isetp_p4, rsqrt_p2r, exit_75], &[], Some((24, 1)))
+        .expect("P2R R13, PR, RZ, 0x10 must lower");
+    assert_eq!(out.len(), 3, "ISETP + Imm_P2R + EXIT");
+    assert_eq!(out[1], 0x38e8_0000_0107_ff0d, "exact Imm_P2R R13, PR, RZ, 0x10");
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let u_isetp = ctrl0 & 31;
+    assert!(u_isetp >= 13, "ISETP -> P2R must stall >= 13 cycles, got {u_isetp}");
+}
+
+/// Bonus local rule C (`imad_wide__RCR_RCR` and `imad_hi__RCR_RCR` — `layer_norm` 0x100 & `mul` 0xf0):
+/// - `IMAD.WIDE.U32 R2, R4, c[0x0][0x160], RZ` lowers via `Const_MOV + XMAD chain`.
+/// - `IMAD.HI.U32 R6, R3, c[0x0][0x170], R2` lowers via `Const_MOV + 4x XMAD + IADD3.RS`.
+#[test]
+fn wave2_imad_wide_and_hi_cbank_lower_via_xmad() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // layer_norm 0x100: `IMAD.WIDE.U32 R2, R4, c[0x0][0x160], RZ`
+    let ln_wide: u128 = 0x0000_5800_0402_7a25u128 | (0x002f_c600_078e_00ffu128 << 64);
+    let (out_w, _) = translate_sm75_seq_61(&[ln_wide, exit_75], &[], Some((16, super::pascal::WIDE_CHAIN_POOL)))
+        .expect("IMAD.WIDE.U32 const-bank must lower");
+    assert_eq!(decode(out_w[0]).name, "Const_MOV", "loads c[0x0][0x140] into s");
+    assert_eq!(decode(out_w[1]).name, "XMAD", "starts XMAD wide chain");
+
+    // mul 0xf0: `IMAD.HI.U32 R6, R3, c[0x0][0x170], R2` — in Turing SASS, `Rc` on IMAD.HI is a
+    // 64-bit pair `Rc:Rc+1` (`R2:R3`), so `R6 = ((u64(R3)*u64(c) + (u64(R3)<<32 | u64(R2))) >> 32)`.
+    // Must compute low+high product, then `IADD RZ.CC, lo, R2` + `IADD.X R6, hi, R3` (matching
+    // the sm_61 oracle of `elementwise_kernelILi128ELi2` lines 0x00f0..0x0110!).
+    let mul_hi: u128 = 0x0000_5c00_0306_7a27u128 | (0x000f_e200_078e_0002u128 << 64);
+    let (out_h, _) = translate_sm75_seq_61(&[mul_hi, exit_75], &[], Some((16, super::pascal::WIDE_CHAIN_POOL)))
+        .expect("IMAD.HI.U32 const-bank with 64-bit Rc pair must lower");
+    assert_eq!(decode(out_h[0]).name, "Const_MOV");
+    let n = out_h.len();
+    let iadd_cc = out_h[n - 3];
+    let iadd_x = out_h[n - 2];
+    assert_eq!(decode(iadd_cc).name, "IADD", "low carry fold IADD RZ.CC, lo, R2");
+    assert_eq!(iadd_cc & 0xff, 255, "IADD.CC writes RZ");
+    assert_eq!((iadd_cc >> 20) & 0xff, 2, "IADD.CC adds Rc_lo = R2");
+    assert_eq!((iadd_cc >> 47) & 1, 1, "IADD.CC sets writeCC");
+    assert_eq!(decode(iadd_x).name, "IADD", "high fold IADD.X R6, hi, R3");
+    assert_eq!(iadd_x & 0xff, 6, "IADD.X writes Rd = R6");
+    assert_eq!((iadd_x >> 20) & 0xff, 3, "IADD.X adds Rc_hi = R3");
+    assert_eq!((iadd_x >> 43) & 1, 1, "IADD.X sets xmode");
+
+    // When Rc == RZ (no 64-bit addend), IMAD.HI.U32 lowers directly to Const_MOV + 4x XMAD + IADD3.RS.
+    let mul_hi_rz: u128 = 0x0000_5c00_0306_7a27u128 | (0x000f_e200_078e_00ffu128 << 64);
+    let (out_rz, _) =
+        translate_sm75_seq_61(&[mul_hi_rz, exit_75], &[], Some((16, 4))).expect("IMAD.HI.U32 with Rc=RZ must lower");
+    assert_eq!(out_rz.len(), 7, "Const_MOV + 4x XMAD + IADD3.RS + EXIT");
+    assert_eq!(decode(out_rz[5]).name, "IADD3");
+    assert_eq!(out_rz[5] & 0xff, 6, "IADD3.RS writes Rd=R6");
+}
+
+/// Bonus local rule D (`imad_x__RRsI_RRI` zero-product carry consumer — PyTorch `sum`/`mean` 0x1000):
+/// `IADD3 R9, P0, R0, -R13, RZ` + `IMAD.X R6, RZ, RZ, -0x1, P0` lowers to
+/// `IADD R9.CC, R0, -R13` + `IADD32I.X R6, RZ, -0x1` (`0x1c2ffffffff7ff06`).
+#[test]
+fn wave2_imad_x_zero_product_imm_lowers_to_iadd32i_x() {
+    // Exact PyTorch sum 0xff0 (`IADD3 R9, P0, R0, -R13, RZ`) and 0x1000 (`IMAD.X R6, RZ, RZ, -0x1, P0`)
+    let prod: u128 = 0x8000_000d_0009_7210u128 | (0x000f_ca00_07f1_e0ffu128 << 64);
+    let cons: u128 = 0xffff_ffff_ff06_7424u128 | (0x000f_e200_000e_06ffu128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[prod, cons, exit_75], &[], None)
+        .expect("IMAD.X zero-product immediate carry consumer must lower");
+    assert_eq!(out.len(), 3, "IADD.CC + IADD32I.X + EXIT");
+    assert_eq!(out[1], 0x1c2f_ffff_fff7_ff06, "exact IADD32I.X R6, RZ, -0x1");
+}
+
+/// Bonus local rule E (`lea_lo_noimm__RRR_RRR` carry producer + `lea_hi_noimm_x__RRR_RRR` carry
+/// consumer from PyTorch `sum`/`mean` 0x1010-0x1020, and `iadd3_x_noimm__RCR_RCR` single-carry
+/// consumer from `layer_norm` 0x170):
+/// - `LEA R8, P0, R9, R4, 0x2` + `LEA.HI.X R9, R9, R5, R6, 0x2, P0` ->
+///   `LEA R8.CC, R9, R4, 0x2` (`0x5bd7810000470908`) + `LEA.HI.X R9, R9, R5, R6, 0x2` (`0x5bdf034020570909`).
+/// - `IADD3.X R13, R31, c[0x0][0x16c], RZ, P1, !PT` -> `IADD.X R13, R31, c[0x0][0x14c]` (`0x4c10080005371f0d`).
+#[test]
+fn wave2_lea_reg_carry_pair_and_iadd3_x_cbank_lower_to_maxwell_anchors() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact PyTorch sum 0x1010 (`LEA R8, P0, R9, R4, 0x2`) + 0x1020 (`LEA.HI.X R9, R9, R5, R6, 0x2, P0`)
+    let lea_lo_cc: u128 = 0x0000_0004_0908_7211u128 | (0x000f_c800_0780_10ffu128 << 64);
+    let lea_hi_x: u128 = 0x0000_0005_0909_7211u128 | (0x000f_e200_000f_1406u128 << 64);
+    let (out_lea, _) =
+        translate_sm75_seq_61(&[lea_lo_cc, lea_hi_x, exit_75], &[], None).expect("LEA reg carry pair must lower");
+    assert_eq!(out_lea.len(), 3, "LEA.CC + LEA.HI.X + EXIT");
+    assert_eq!(out_lea[0], 0x5bd7_8100_0047_0908, "exact LEA R8.CC, R9, R4, 0x2");
+    assert_eq!(out_lea[1], 0x5bdf_0340_2057_0909, "exact LEA.HI.X R9, R9, R5, R6, 0x2");
+
+    // IADD3 R12, P1, R30, R4, RZ (producer of P1) + exact layer_norm 0x170 `IADD3.X R13, R31, c[0x0][0x16c], RZ, P1, !PT`
+    let prod_p1: u128 =
+        (0x8000_000d_0009_7210u128 | (0x000f_ca00_07f1_e0ffu128 << 64)) & !(7u128 << 81) | (1u128 << 81);
+    let ln_iadd3_x: u128 = 0x0000_5b00_1f0d_7a10u128 | (0x000f_e200_00ff_e4ffu128 << 64);
+    let (out_iadd, _) = translate_sm75_seq_61(&[prod_p1, ln_iadd3_x, exit_75], &[], None)
+        .expect("IADD3.X const-bank single-carry consumer must lower");
+    assert_eq!(out_iadd.len(), 3, "IADD.CC + Const_IADD.X + EXIT");
+    assert_eq!(
+        out_iadd[1], 0x4c10_0800_0537_1f0d,
+        "exact IADD.X R13, R31, c[0x0][0x14c]"
+    );
+}
+
+/// Bonus local rule F (`iadd3_imm__RsIR_RIR` negated carry producer from `sum`/`mean`/`amax` 0x1060
+/// and `f2i__Rb_32b` `F2I.FTZ.U32.TRUNC.NTZ` from `layer_norm` 0x260):
+/// - `IADD3 R9, P0, -R13, 0x4, RZ` + `IADD3.X R8, RZ, -0x1, RZ, P0, !PT` ->
+///   `IADD32I R9.CC, -R13, 0x4` (`0x1d10000000470d09`, anchored by oracle `0x1d10000000470013`)
+///   + `IADD32I.X R8, RZ, -0x1` (`0x1c2ffffffff7ff08`).
+/// - `F2I.FTZ.U32.TRUNC.NTZ R5, R5` -> `F2I.FTZ.U32.F32.TRUNC R5, R5` (`0x5cb0118000570a05`,
+///   anchored by oracle `0x5cb0118000e70a0e`).
+#[test]
+fn wave2_negated_iadd3_imm_carry_and_f2i_u32_ntz_match_oracle() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact PyTorch sum 0x1060 + 0x1080
+    let neg_prod: u128 = 0x0000_0004_0d09_7810u128 | (0x040f_e400_07f1_e1ffu128 << 64);
+    let cons_imm: u128 = 0xffff_ffff_ff08_7810u128 | (0x000f_e400_007f_e4ffu128 << 64);
+    let (out_sub, _) = translate_sm75_seq_61(&[neg_prod, cons_imm, exit_75], &[], None)
+        .expect("negated IADD32I.CC carry producer must lower");
+    assert_eq!(out_sub.len(), 3);
+    assert_eq!(out_sub[0], 0x1d10_0000_0047_0d09, "exact IADD32I R9.CC, -R13, 0x4");
+    assert_eq!(out_sub[1], 0x1c2f_ffff_fff7_ff08, "exact IADD32I.X R8, RZ, -0x1");
+
+    // Exact PyTorch layer_norm 0x260: `F2I.FTZ.U32.TRUNC.NTZ R5, R5`
+    let ln_f2i: u128 = 0x0000_0005_0005_7305u128 | (0x000e_2400_0021_f000u128 << 64);
+    let (out_f2i, _) = translate_sm75_seq_61(&[ln_f2i, exit_75], &[], None).expect("F2I.FTZ.U32.TRUNC.NTZ must lower");
+    assert_eq!(out_f2i.len(), 2);
+    assert_eq!(out_f2i[0], 0x5cb0_1180_0057_0a05, "exact F2I.FTZ.U32.F32.TRUNC R5, R5");
+}
+
+/// Bonus local rule G (`lea_lo_imm__RuIR_RIR` from `sum`/`mean`/`amax` 0x10d0, and all 7
+/// Maxwell global memory widths `U8/S8/U16/S16/32/64/128` on `ldg__sImmOffset`,
+/// `stg__sImmOffset`, and uniform `ldg`/`stg` including `layer_norm` 0x390 `LDG.E.128`):
+/// - `LEA R9, R11, 0x3, 0x2` -> `LEA_LO_IMM` `0x36d7010000370b09`.
+/// - `LDG.E.128.CONSTANT.SYS R4, [R8]` -> `LDG.E.CI.128 R4, [R8]` (`0xeed6a00000070804`),
+///   and `LDG.E.U8.SYS R4, [R4.U32+UR4]` -> `IADD.CC + IADD.X + LDG.E.U8`.
+#[test]
+fn wave2_lea_lo_imm_and_all_ldg_stg_widths_match_oracle() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact PyTorch sum 0x10d0: `LEA R9, R11, 0x3, 0x2`
+    let sum_lea_imm: u128 = 0x0000_0003_0b09_7811u128 | (0x000f_e200_078e_10ffu128 << 64);
+    let (out_lea, _) =
+        translate_sm75_seq_61(&[sum_lea_imm, exit_75], &[], Some((24, 1))).expect("LEA R9, R11, 0x3, 0x2 must lower");
+    assert_eq!(out_lea.len(), 2, "LEA_LO_IMM + EXIT");
+    assert_eq!(out_lea[0], 0x36d7_0100_0037_0b09, "exact LEA_LO_IMM R9, R11, 0x3, 0x2");
+
+    // Large 32-bit immediate (>20-bit signed): `LEA R9, R11, 0x123456, 0x2` -> MOV32I + LEA_LO_REG
+    let big_lea_imm: u128 = 0x0012_3456_0b09_7811u128 | (0x000f_e200_078e_10ffu128 << 64);
+    let (out_big, _) = translate_sm75_seq_61(&[big_lea_imm, exit_75], &[], Some((24, 1)))
+        .expect("large-imm LEA must lower via MOV32I + LEA_LO_REG");
+    assert_eq!(out_big.len(), 3, "MOV32I + LEA_LO_REG + EXIT");
+    assert_eq!(decode(out_big[0]).name, "MOV32I");
+    assert_eq!(decode(out_big[1]).name, "LEA_LO_REG");
+
+    // Exact layer_norm 0x390: `LDG.E.128.CONSTANT.SYS R4, [R8]`
+    let ldg_128: u128 = 0x0000_0000_0804_7381u128 | (0x000e_a200_001e_6d00u128 << 64);
+    let (out_128, _) = translate_sm75_seq_61(&[ldg_128, exit_75], &[], None).expect("LDG.E.128 must lower");
+    assert_eq!(out_128.len(), 2);
+    assert_eq!(out_128[0], 0xeed6_a000_0007_0804, "exact LDG.E.CI.128 R4, [R8]");
+
+    // Uniform U8 load (`ldg_uniform__Ra32` with sz=0 U8, sem=1 WEAK)
+    let ldg_u8_u32: u128 = (0x0000_0004_0404_7981u128 | (0x000e_a800_081e_e900u128 << 64)) & !(7u128 << 73);
+    let (out_u8, _) = translate_sm75_seq_61(&[ldg_u8_u32, exit_75], &[(4, 10), (5, 11)], Some((24, 2)))
+        .expect("LDG.E.U8 [R4.U32+UR4] must lower");
+    assert_eq!(out_u8.len(), 4, "IADD.CC + IADD.X + LDG.E.U8 + EXIT");
+    assert_eq!(out_u8[2], 0xeed0_2000_0007_1804, "exact LDG.E.U8 R4, [R24]");
+}
+
+/// Bonus local rule H (`ISETP.NE/EQ.AND.EX` 64-bit equality chain from `sum`/`mean`/`amax` 0x9bb0,
+/// and `STS`/`LDS` X8/X16 shared strides + 64/128-bit widths from `layer_norm` 0x2b10):
+/// - `ISETP.NE.AND.EX P0, PT, RZ, c[0x0][0x54c], PT, P0` -> `ISETP.NE.OR P0, PT, RZ, c[0x0][0x52c], P0`.
+/// - `@!P1 STS.64 [R9.X8], R4` -> `@!P1 SHL temp, R9, 0x3` + `@!P1 STS.64 [temp], R4`.
+#[test]
+fn wave2_isetp_ex_ne_eq_and_shared_x8_64bit_lower_to_oracle() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact sum 0xa910: `ISETP.NE.AND.EX P0, PT, RZ, c[0x0][0x54c], PT, P0`
+    let sum_isetp_ex: u128 = 0x0001_5300_ff00_7a0cu128 | (0x000f_e400_03f0_5300u128 << 64);
+    let (out_ex, _) = translate_sm75_seq_61(&[sum_isetp_ex, exit_75], &[], None)
+        .expect("ISETP.NE.AND.EX must lower to Const_ISETP NE.OR");
+    assert_eq!(out_ex.len(), 2);
+    assert_eq!(decode(out_ex[0]).name, "Const_ISETP");
+    assert_eq!((out_ex[0] >> 45) & 3, 1, "bopopt = OR (1) for NE.EX");
+    assert_eq!((out_ex[0] >> 39) & 7, 0, "Pa = P0 (from Pr)");
+    assert_eq!((out_ex[0] >> 49) & 7, 5, "ICmpAll = NE (5)");
+
+    // Exact layer_norm 0x2b10: `@!P1 STS.64 [R9.X8], R4`
+    let ln_sts_x8: u128 = 0x0000_0004_0900_9388u128 | (0x000f_e800_0000_8a00u128 << 64);
+    let (out_sts, _) =
+        translate_sm75_seq_61(&[ln_sts_x8, exit_75], &[], Some((24, 1))).expect("@!P1 STS.64 [R9.X8], R4 must lower");
+    assert_eq!(out_sts.len(), 3, "SHL(3) + STS.64 + EXIT");
+    assert_eq!(out_sts[0], 0x3848_0000_0039_0918, "@!P1 SHL R24, R9, 0x3");
+    assert_eq!(out_sts[1], 0xef5d_0000_0009_1804, "@!P1 STS.64 [R24], R4");
+}
+
+/// Bonus local rule I (`membar_` `MEMBAR.SC.GPU` from `sum`/`mean`/`amax` 0xaa50 and
+/// unscaled 64/128-bit `lds__uImmOffset` / `lds__sImmOffset` / `sts__*` from `layer_norm` 0x2f50):
+/// - `MEMBAR.SC.GPU` -> `MEMBAR.GL.IVALLD` (`0xef98000000070101`, anchored by `sm61_oracle.py`).
+/// - `LDS.U.64 R4, [RZ]` (`lds__uImmOffset` `sz=13`) -> `LDS.U.64 R4, [RZ]` (`0xef4d10000007ff04`).
+#[test]
+fn wave2_membar_gpu_sys_and_unscaled_lds_64_match_oracle() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // Exact sum 0xaa50: `MEMBAR.SC.GPU`
+    let sum_membar: u128 = 0x0000_0000_0000_7992u128 | (0x000f_ea00_0000_2000u128 << 64);
+    let (out_mb, _) = translate_sm75_seq_61(&[sum_membar, exit_75], &[], None).expect("MEMBAR.SC.GPU must lower");
+    assert_eq!(out_mb.len(), 2);
+    assert_eq!(out_mb[0], 0xef98_0000_0007_0101, "exact MEMBAR.GL.IVALLD");
+
+    // Exact layer_norm 0x2f50: `LDS.U.64 R4, [RZ]`
+    let ln_lds64: u128 = 0x0000_0000_ff04_7984u128 | (0x000e_6400_0000_1a00u128 << 64);
+    let (out_lds, _) = translate_sm75_seq_61(&[ln_lds64, exit_75], &[], None).expect("LDS.U.64 [RZ] must lower");
+    assert_eq!(out_lds.len(), 2);
+    assert_eq!(out_lds[0], 0xef4d_1000_0007_ff04, "exact LDS.U.64 R4, [RZ]");
+}
+
+/// Regression caught on real GTX 1070 (`mul_bcast_f32` IntDivider): `shf__RCR_RCR`
+/// (`SHF.R.U32.HI R7, RZ, c[0x0][0x174], R6`) loaded the shift count into a pool temp `rt`,
+/// then delegated to `lower_shf` which only branched to register-shift for `"shf__RRR_RRR"` —
+/// causing `"shf__RCR_RCR"` to emit `Imm_SHR R7, R6, 0x0` (shifting by immediate 0 instead of
+/// `rt`!). Must emit `Const_MOV rt, c[0x0][0x154]` + register `SHR R7, R6, rt`.
+#[test]
+fn wave2_shf_cbank_uses_register_shift_not_imm_zero() {
+    let mul_shf: u128 = 0x0000_5d00_ff07_7a19u128 | (0x000f_c800_0001_1606u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) =
+        translate_sm75_seq_61(&[mul_shf, exit_75], &[], Some((24, 1))).expect("SHF.R.U32.HI const-bank must lower");
+    assert_eq!(out.len(), 3, "Const_MOV + register SHR + EXIT");
+    assert_eq!(decode(out[0]).name, "Const_MOV");
+    assert_eq!(out[0] & 0xff, 24, "loads shift count into temp R24");
+    assert_eq!(
+        decode(out[1]).name,
+        "SHR",
+        "must emit register SHR (not Imm_SHR 0x0!): got 0x{:016x}",
+        out[1]
+    );
+    assert_eq!(out[1] & 0xff, 7, "writes R7");
+    assert_eq!((out[1] >> 8) & 0xff, 6, "shifts R6");
+    assert_eq!((out[1] >> 20) & 0xff, 24, "shift amount read from temp R24");
+}
+
+/// Regression caught on real GTX 1070 (`mul_bcast_f32` IntDivider remainder `0x130`
+/// `IMAD R4, R4, c[0x0][0x16c], R3`): when `Rd == Ra`, `lower_imad_xmad` emitted
+/// `XMAD R4, R4, c[0x0][0x14c], R3` which overwrote `R4.H1` before `XMAD.PSL.CBCC` read
+/// `R4.H1` (turning negative quotient `-1 = 0xffffffff` into garbage!). Must compute into a
+/// pool temp first so `Ra` (`R4`) stays intact until `XMAD.PSL.CBCC` reads `R4.H1`.
+#[test]
+fn wave2_imad_rcr_preserves_ra_when_rd_equals_ra() {
+    let mul_imad: u128 = 0x0000_5b00_0404_7a24u128 | (0x000f_c800_078e_0203u128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[mul_imad, exit_75], &[], Some((24, 2)))
+        .expect("IMAD R4, R4, c[0x0][0x16c], R3 must lower");
+    // Nothing before the final MOV/writeback may overwrite R4 (Ra) before XMAD.PSL.CBCC reads R4.H1.
+    let psl_idx = out
+        .iter()
+        .position(|&w| decode(w).name == "XMAD" && ((w >> 36) & 1) == 1)
+        .expect("must contain XMAD.PSL.CBCC");
+    for &w in &out[..psl_idx] {
+        assert_ne!(
+            w & 0xff,
+            4,
+            "imad__RCR_RCR overwrote Ra=R4 before XMAD.PSL.CBCC read R4.H1: 0x{w:016x}"
+        );
+    }
+    assert_eq!(out[psl_idx] & 0xff, 24, "XMAD.PSL.CBCC writes pool temp R24");
+    assert_eq!(decode(out[psl_idx + 1]).name, "MOV", "final MOV copies result to R4");
+    assert_eq!(out[psl_idx + 1] & 0xff, 4, "final MOV writes Rd=R4");
+}

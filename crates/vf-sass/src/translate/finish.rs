@@ -187,7 +187,7 @@ fn reads_reg61(name: &str) -> bool {
     name.starts_with("Ra") || name.starts_with("Rb") || name.starts_with("Rc") || name == "Register@RZ"
 }
 fn reads_pred61(name: &str) -> bool {
-    name.starts_with("Pa") || name.starts_with("Pg") || name.starts_with("Ps")
+    name.starts_with("Pa") || name == "Pb" || name == "Pc" || name.starts_with("Pg") || name.starts_with("Ps")
 }
 fn writes_reg61(name: &str) -> bool {
     name.starts_with("Rd")
@@ -281,10 +281,56 @@ pub(crate) fn carry61(d: &Decoded) -> (bool, bool) {
             .position(|&n| n == name)
             .is_some_and(|p| d.op(p as u16) == Some(1))
     };
+    let bra_reads_cc = d.mnemonic == "BRA"
+        && SM61_OP_NAMES
+            .iter()
+            .position(|&n| n == "Test")
+            .is_some_and(|p| d.op(p as u16).is_some_and(|v| v != 15));
     (
-        d.mnemonic == "CSETP" || set("X") || set("xmode") || set("XMode"),
+        d.mnemonic == "CSETP" || bra_reads_cc || set("X") || set("xmode") || set("XMode"),
         set("writeCC"),
     )
+}
+
+/// Whether `Ra` of a memory instruction is a 64-bit address register pair `(Ra, Ra+1)`
+/// (Maxwell `.E` 64-bit addressing: `E == 1`). Without this, `IADD.X shadow+1` immediately
+/// before `LDG.E [shadow]` / `STG.E [shadow]` has no detected RAW consumer on `shadow+1`.
+fn addr_pair61(d: &Decoded) -> bool {
+    matches!(d.mnemonic, "LDG" | "STG" | "LD" | "ST" | "ATOM" | "RED")
+        && d.ops.iter().any(|&(n, v)| SM61_OP_NAMES[n as usize] == "E" && v == 1)
+}
+
+/// Number of 32-bit registers in the data operand of a global/local/shared memory op
+/// (`LDG`/`LDL`/`LDS` `Rd`, `STG`/`STL`/`STS` `Rb`): 2 for 64-bit, 4 for 128-bit, else 1.
+fn mem_data_width61(d: &Decoded) -> u32 {
+    match d.mnemonic {
+        "LDG" | "LDL" => match d
+            .ops
+            .iter()
+            .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "LDInteger")
+            .map(|&(_, v)| v)
+        {
+            Some(5) => 2,
+            Some(6) | Some(7) => 4,
+            _ => 1,
+        },
+        "STG" | "STL" | "STS" => match d
+            .ops
+            .iter()
+            .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "CInteger")
+            .map(|&(_, v)| v)
+        {
+            Some(5) => 2,
+            Some(6) | Some(7) => 4,
+            _ => 1,
+        },
+        "LDS" => match (d.word as u64 >> 48) & 7 {
+            5 => 2, // LDS.64 / LDS.U.64 (0xef4d...)
+            6 => 4, // LDS.128 / LDS.U.128 (0xef4e...)
+            _ => 1,
+        },
+        _ => 1,
+    }
 }
 
 /// The reads and writes of an emitted word. RZ (255) and PT (7) are constants and
@@ -300,12 +346,20 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
         }
     };
     let (read_pairs, write_pairs) = pairs61(d);
+    let ra_pair = addr_pair61(d);
+    let mem_w = mem_data_width61(d);
     for &(name_id, value) in &d.ops {
         let name = SM61_OP_NAMES[name_id as usize];
         if reads_reg61(name) {
             push(&mut reads, b'R', value);
-            if read_pairs && value != 255 {
-                push(&mut reads, b'R', value + 1);
+            if value != 255 {
+                if matches!(d.mnemonic, "STG" | "STL" | "STS") && name == "Rb" && mem_w > 1 {
+                    for k in 1..mem_w {
+                        push(&mut reads, b'R', value + k);
+                    }
+                } else if read_pairs || (name == "Ra" && ra_pair) {
+                    push(&mut reads, b'R', value + 1);
+                }
             }
             if let Some(half) = fold_half(d.mnemonic, value) {
                 push(&mut reads, b'R', half);
@@ -314,8 +368,14 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
             push(&mut reads, b'P', value);
         } else if writes_reg61(name) {
             push(&mut writes, b'R', value);
-            if write_pairs && value != 255 {
-                push(&mut writes, b'R', value + 1);
+            if value != 255 {
+                if matches!(d.mnemonic, "LDG" | "LDL" | "LDS") && name == "Rd" && mem_w > 1 {
+                    for k in 1..mem_w {
+                        push(&mut writes, b'R', value + k);
+                    }
+                } else if write_pairs {
+                    push(&mut writes, b'R', value + 1);
+                }
             }
         } else if writes_pred61(name) {
             push(&mut writes, b'P', value);
@@ -332,6 +392,13 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
     }
     if writes_carry {
         push(&mut writes, b'C', 0);
+    }
+    // P2R reads the predicate register file PR (P0..P6), so it must wait for any preceding
+    // predicate writer (ISETP/FSETP/PSETP) to retire.
+    if d.mnemonic == "P2R" {
+        for p in 0..7u32 {
+            push(&mut reads, b'P', p);
+        }
     }
     (reads, writes)
 }
@@ -351,14 +418,17 @@ fn guarded61(d: &Decoded) -> bool {
     // whose 0 is the disabled form: the native @!P1 BRA of block_sum61 0xd8
     // carries Pg = 1 and Pg@not = 1, the translation's bra rule words carry
     // Pg = 7 with the predicate in Pg@not (an anomaly of the rule reported, not
-    // the emitter's), so both fields are read.
-    let (pg, pg_not) = (nid61("Pg"), nid61("Pg@not"));
+    // the emitter's), so both fields are read. A BRA with a CC test (`Test != 15`)
+    // is also conditional and carries u = 29 (verified on sum oracle `BRA CC.NEU`).
+    let (pg, pg_not, test) = (nid61("Pg"), nid61("Pg@not"), nid61("Test"));
     let mut guarded = false;
     for &(name_id, value) in &d.ops {
         if name_id == pg {
             guarded |= value != 7;
         } else if name_id == pg_not {
             guarded |= value != 0;
+        } else if d.mnemonic == "BRA" && name_id == test {
+            guarded |= value != 15;
         }
     }
     guarded
@@ -482,7 +552,7 @@ fn announces61(d: &Decoded) -> Option<Announces61> {
 ///   families).
 fn stall_floor61(d: &Decoded) -> u32 {
     let m = d.mnemonic;
-    if (m.ends_with("SETP") && !m.starts_with('D')) || m.starts_with("LOP") {
+    if (m.ends_with("SETP") && !m.starts_with('D')) || m == "ISET" || m.starts_with("LOP") {
         13
     } else if m == "SHL" {
         // The SHL family's own distance-1 pairs: SHL->STS u=11 (the k_basic.sm61
@@ -613,7 +683,7 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
     let mut pending: Vec<Pending> = Vec::new();
     // The item whose announcements the next one waits whole (`then`/`also`/`says`:
     // the borrowed-register structure the Volta stream carried in its own bits).
-    let mut force_next: Option<usize> = None;
+    let mut force_next: Option<(usize, bool)> = None;
     let mut s2r_turn = 0usize;
     // The carry flag: the item that last wrote it (an index of `prepared`), and how many
     // of the CARRY_FLOOR cycles the stalls since still owe a reader. A word that
@@ -649,9 +719,11 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
         let (reads_carry, writes_carry) = carry61(&d);
         let mut wait = 0u32;
 
-        // The flag after a control transfer or at a branch target: not this path's.
+        // The flag at a branch target: not this path's. (A control transfer itself may
+        // read CC — e.g. `BRA CC.NEU` — so `transfers61(&d)` clears `carry` after `d`
+        // consumes it below.)
         let is_target = items[k].first && targets.contains(&(16 * items[k].origin as u64));
-        if transfers61(&d) || is_target {
+        if is_target {
             carry = None;
             carry_owed = 0;
         }
@@ -694,11 +766,17 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             carry_owed = 0;
         }
 
-        // The announcements of the item before, whole, when the Volta stream said
-        // the next instruction waits them (`then`: a read the instruction made
-        // public; `also`: results written into borrowed registers).
-        if let Some(j) = force_next.take() {
-            for board in [prepared[j].write_board, prepared[j].read_board].into_iter().flatten() {
+        // The announcements of the item before: `then`/`also` wait both write and read
+        // boards whole; `says` alone ("operand read complete" on a memory instruction that
+        // reads a pool address register) waits ONLY `read_board`, leaving `write_board`
+        // (e.g. SB5 of an LDG) armed for the actual consumer of the loaded data.
+        if let Some((j, wait_write)) = force_next.take() {
+            let boards = if wait_write {
+                [prepared[j].write_board, prepared[j].read_board]
+            } else {
+                [None, prepared[j].read_board]
+            };
+            for board in boards.into_iter().flatten() {
                 if busy[board as usize] {
                     wait |= 1 << board;
                     release(board, &mut busy, &mut outstanding);
@@ -714,6 +792,22 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             {
                 wait |= 1 << board;
                 release(board, &mut busy, &mut outstanding);
+            }
+        }
+
+        // Maxwell/Pascal GP104 scoreboard-arming latency (verified on GTX 1070 + all 17
+        // PyTorch oracle sm_61 cubins): a distance-1 wait on a scoreboard announced by the
+        // immediately preceding slot (`write_board` or `read_board`) misses the barrier if
+        // that preceding slot has stall = 1 (`u = 17` = 1-cycle no-yield). `ptxas -arch=sm_61`
+        // emits `u >= 18` (`u = 29` for `LDG`/`STG` read_sb -> `IADD`/`MOV`, `u = 18` for `LDG`
+        // write_sb -> ALU), never `u = 17`. Raise `u == 17` (or `u == 1`) to `29` whenever this
+        // instruction immediately waits on a board announced by the previous slot.
+        if wait != 0
+            && let Some(prev) = prepared.last_mut()
+        {
+            let prev_mask = prev.write_board.map_or(0, |b| 1u32 << b) | prev.read_board.map_or(0, |b| 1u32 << b);
+            if (wait & prev_mask) != 0 && (prev.u == 17 || prev.u == 1) {
+                prev.u = 29;
             }
         }
 
@@ -924,10 +1018,15 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                 0
             };
         }
+        if transfers61(&d) {
+            carry = None;
+            carry_owed = 0;
+        }
 
-        // Whose result the next instruction is made to wait whole.
-        if items[k].then.is_some() || !items[k].also.is_empty() || items[k].says {
-            force_next = Some(prepared.len());
+        // Whose result (or operand read) the next instruction is made to wait.
+        let wait_write = items[k].then.is_some() || !items[k].also.is_empty();
+        if wait_write || items[k].says {
+            force_next = Some((prepared.len(), wait_write));
         }
 
         prepared.push(Prepared {
@@ -1734,7 +1833,17 @@ mod emit61_tests {
         let classified =
             |name: &str| reads_reg61(name) || reads_pred61(name) || writes_reg61(name) || writes_pred61(name);
         // names of these letters that are fields, not registers or predicates
-        let ignored: &[&str] = &["Predicate@PT", "PO", "PNWord", "Round1", "RedOp", "POP", "RROOp"];
+        let ignored: &[&str] = &[
+            "Predicate@PT",
+            "PO",
+            "PNWord",
+            "Round1",
+            "RedOp",
+            "POP",
+            "RROOp",
+            "Pb@not",
+            "Pc@not",
+        ];
         let mut seen: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
         for corpus in [CORPUS_135, CORPUS_129] {
             let result = translate61(corpus);
@@ -1892,7 +2001,8 @@ mod emit61_tests {
                 .collect();
             for k in 1..offs.len() {
                 let (prev, at) = (offs[k - 1], offs[k]);
-                if at != prev + 8 {
+                let adjacent = at == prev + 8 || (prev % 32 == 24 && at == prev + 16);
+                if !adjacent {
                     continue;
                 }
                 let word = u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as u128;
