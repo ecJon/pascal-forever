@@ -4394,3 +4394,41 @@ fn wave2_imad_rcr_preserves_ra_when_rd_equals_ra() {
     assert_eq!(decode(out[psl_idx + 1]).name, "MOV", "final MOV copies result to R4");
     assert_eq!(out[psl_idx + 1] & 0xff, 4, "final MOV writes Rd=R4");
 }
+
+/// The even-address refusal is the plain word's, not the uniform word's (the merge round's
+/// fail-first: the break round's check, put into the builder the two lowerings share, refused
+/// the uniform word too - 124 functions of the torch capture that the wave-2 tree translated,
+/// e.g. the bool kernels and PyTorch `gelu` backward, with `[R5.U32+UR4]`-style addresses).
+/// - `LDG.E.SYS R4, [R5.U32+UR4]` (PyTorch `mul` 0x1070, the 32-bit offset index in R5 instead
+///   of R4) lowers: `IADD R24.CC, R5, R10; IADD.X R25, RZ, R11; LDG.E R4, [R24]` - the address
+///   the word names is the pool pair, even, and R5 is a 32-bit index any register may hold.
+/// - `LDG.E.CI.U8 R4, [R5]` (the plain word, PyTorch `layer_norm` 0x390 at the U8 width, the
+///   address pair at an odd register - which Turing allows and the GP104 does not) refuses;
+///   the same word at `[R4]` lowers to `0xeed0a00000070404`.
+#[test]
+fn wave2_even_address_refusal_is_the_plain_word_not_the_uniform_offset() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // the uniform word: the offset index in R5
+    let ldg_u32_odd: u128 = 0x0000_0004_0504_7981u128 | (0x000e_a800_081e_e900u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[ldg_u32_odd, exit_75], &[(4, 10), (5, 11)], Some((24, 2)))
+        .expect("LDG.E [R5.U32+UR4] must lower: R5 is the 32-bit offset index, not an address pair");
+    assert_eq!(out.len(), 4, "IADD.CC + IADD.X + LDG.E + EXIT");
+    assert_eq!(out[0], 0x5c10_8000_00a7_0518, "IADD R24.CC, R5, R10");
+    assert_eq!(out[1], 0x5c10_0800_00b7_ff19, "IADD.X R25, RZ, R11");
+    assert_eq!(out[2], 0xeed4_2000_0007_1804, "LDG.E R4, [R24]");
+
+    // the plain word at the U8 width: sz (bits 73..75) cleared, the address in R5 / R4
+    let high_u8 = (0x000e_a200_001e_6d00u128 << 64) & !(7u128 << 73);
+    let ldg_u8_r5: u128 = 0x0000_0000_0504_7381u128 | high_u8;
+    let err = translate_sm75_seq_61(&[ldg_u8_r5, exit_75], &[], None)
+        .expect_err("a plain LDG.E.U8 with its address pair at an odd register must refuse");
+    assert!(
+        format!("{err:?}").contains("address register R5 is not even-aligned"),
+        "{err:?}"
+    );
+    let ldg_u8_r4: u128 = 0x0000_0000_0404_7381u128 | high_u8;
+    let (out, _) = translate_sm75_seq_61(&[ldg_u8_r4, exit_75], &[], None).expect("LDG.E.CI.U8 R4, [R4] lowers");
+    assert_eq!(out.len(), 2, "LDG.E.CI.U8 + EXIT");
+    assert_eq!(out[0], 0xeed0_a000_0007_0404, "exact LDG.E.CI.U8 R4, [R4]");
+}

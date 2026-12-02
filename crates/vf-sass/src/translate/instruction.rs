@@ -2215,11 +2215,22 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // builder behind it (`pascal::lower_ldg_stg`) map all 7 Turing widths 1-to-1 at bits
         // `[48..50]` (verified with `sm61_oracle.py` and `nvdisasm`), the 128-bit one included: the
         // break round's own lowering of it joined this one, so the `.CONSTANT` load keeps its
-        // cache operator at every width.
+        // cache operator at every width. `Ra` is the 64-bit address pair here, and the GP104
+        // demands an even one (the break round's refusal, now for every width): Turing names a
+        // pair at any register. (In the uniform word below, the same field is the 32-bit offset
+        // index, and is not an address.)
         if matches!(name, "ldg__sImmOffset" | "stg__sImmOffset") {
             let sz = ((d.word >> 73) & 7) as u32;
             if matches!(sz, 0 | 1 | 3 | 6) {
                 let is_stg = name == "stg__sImmOffset";
+                let ra = ((d.word >> 24) & 0xff) as u32;
+                if ra != 255 && !ra.is_multiple_of(2) {
+                    return Err(Refused(format!(
+                        "{} at 0x{:x}: the 64-bit address register R{ra} is not even-aligned (the GP104 names a 64-bit pair at an even register)",
+                        d.name,
+                        16 * i
+                    )));
+                }
                 let set_ci = !is_stg && ((d.word >> 79) & 3) == 0;
                 let w = lower_global_mem_61(d, i, is_stg, set_ci)?;
                 return Ok(vec![Item::new(w as u128, i, "mem->LDG/STG", true)]);

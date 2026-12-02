@@ -4044,9 +4044,11 @@ pub fn plan_barriers61(src: &[Decoded]) -> Result<BarrierPlan61, Refused> {
 /// `LDG.E.CI.128 R4, [R8]` = 0xeed6a00000070804 (the wave-2 round). Same layout as the 32/64-bit
 /// `LDG`/`STG` rules.
 ///
-/// A 128-bit access names a four-register destination, a multiple of 4; the `.E` address names
-/// an even register pair. The Turing words carry the same constraints, so a word that breaks
-/// them refuses rather than name a misaligned pair.
+/// A 128-bit access names a four-register destination, a multiple of 4. The address register
+/// pair's alignment is not checked here: in the plain `ldg__sImmOffset` word `Ra` is the address,
+/// and the caller refuses an odd one there (the instruction.rs interceptor); in the uniform word
+/// the same field is the 32-bit offset index (`[R5.U32+UR4]`), any register, and the address
+/// the word ends with is the pool pair `lower_u64_addr_add` makes even.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_ldg_stg(
     is_store: bool,
@@ -4061,11 +4063,6 @@ pub fn lower_ldg_stg(
     if sz == 6 && data_reg != 255 && !data_reg.is_multiple_of(4) {
         return Err(Refused(format!(
             "128-bit LDG/STG data register R{data_reg} is not 4-aligned"
-        )));
-    }
-    if ra != 255 && !ra.is_multiple_of(2) {
-        return Err(Refused(format!(
-            "LDG/STG 64-bit address register R{ra} is not even-aligned"
         )));
     }
     let base: u64 = if is_store {
@@ -4177,7 +4174,6 @@ mod pbk_brk_tests {
             0xeede200080071604
         );
         assert!(lower_ldg_stg(false, 5, 2, 0, 7, 0, 6, 0).is_err());
-        assert!(lower_ldg_stg(false, 4, 3, 0, 7, 0, 6, 0).is_err(), "odd address pair");
     }
 
     #[test]
