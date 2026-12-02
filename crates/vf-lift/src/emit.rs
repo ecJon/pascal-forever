@@ -209,6 +209,20 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Guard of a uniform instruction (`@%up1 ` / `@!%up1 `), empty when unconditional (`UPT`).
+    pub fn uguard_of(&self, p: u32, not: u32) -> String {
+        match self.upred(p) {
+            None => String::new(),
+            Some(p) => {
+                if not != 0 {
+                    format!("@!{p} ")
+                } else {
+                    format!("@{p} ")
+                }
+            }
+        }
+    }
+
     /// Effective guard for a control-flow instruction that carries both an execution guard
     /// (`Pg`, `Pg@not`) and a secondary condition predicate (`Pp`, `Pp@not`): `EXIT`, `BRA`,
     /// `BRX`, `CALL`, `RET`, `BREAK`. The instruction takes effect iff both `Pg` and `Pp` hold.
@@ -517,10 +531,44 @@ impl<'a> Emitter<'a> {
                 if let Some(v) = self.system_value(off) {
                     self.line(&format!("mov.u32 {t}, {v};"));
                 } else if let Some(i) = self.kernel.params.iter().position(|p| {
-                    off >= self.kernel.params_base + p.offset && off + 4 <= self.kernel.params_base + p.offset + p.size
+                    let start = self.kernel.params_base + p.offset;
+                    off >= start
+                        && off + 4 <= start + p.size
+                        && (off - start).is_multiple_of(4)
+                        && p.offset.is_multiple_of(4)
+                        && p.size.is_multiple_of(4)
                 }) {
                     let at = off - self.kernel.params_base - self.kernel.params[i].offset;
                     self.line(&format!("ld.param.b32 {t}, [p{i}+{at}];"));
+                } else if off >= self.kernel.params_base
+                    && off < self.kernel.params_base + self.kernel.params_size
+                    && self.kernel.params.iter().any(|p| {
+                        let start = self.kernel.params_base + p.offset;
+                        start < off + 4 && start + p.size > off
+                    })
+                {
+                    // A 32-bit load in the parameter area that straddles sub-word parameters,
+                    // spans a sub-word parameter and alignment padding, or sits at a non-4-byte
+                    // alignment inside a parameter: assemble it byte by byte.
+                    self.line(&format!("mov.b32 {t}, 0;"));
+                    for byte in 0..4u32 {
+                        let addr = off + byte;
+                        let in_param = self.kernel.params.iter().any(|p| {
+                            let start = self.kernel.params_base + p.offset;
+                            addr >= start && addr < start + p.size
+                        });
+                        if !in_param && addr >= self.kernel.const0.len() as u32 {
+                            continue;
+                        }
+                        let b = self.bank_sub(guard, 0, addr, 1, false)?;
+                        if byte == 0 {
+                            self.line(&format!("or.b32 {t}, {t}, {b};"));
+                        } else {
+                            let shifted = self.temp(Ty::B32);
+                            self.line(&format!("shl.b32 {shifted}, {b}, {};", byte * 8));
+                            self.line(&format!("or.b32 {t}, {t}, {shifted};"));
+                        }
+                    }
                 } else if off >= self.kernel.params_base && off + 4 <= self.kernel.const0.len() as u32 {
                     let rel = (off - self.kernel.params_base) as i64;
                     let name = self.const0_name();
@@ -757,12 +805,30 @@ impl<'a> Emitter<'a> {
                 if off >= self.kernel.params_base
                     && off + 8 <= self.kernel.params_base + self.kernel.params_size
                     && let Some(i) = self.kernel.params.iter().position(|p| {
-                        off >= self.kernel.params_base + p.offset
-                            && off + 8 <= self.kernel.params_base + p.offset + p.size
+                        let start = self.kernel.params_base + p.offset;
+                        off >= start
+                            && off + 8 <= start + p.size
+                            && (off - start).is_multiple_of(8)
+                            && p.offset.is_multiple_of(8)
+                            && p.size.is_multiple_of(8)
                     })
                 {
                     let at = off - self.kernel.params_base - self.kernel.params[i].offset;
                     self.line(&format!("ld.param.b64 {t}, [p{i}+{at}];"));
+                } else if off >= self.kernel.params_base
+                    && off < self.kernel.params_base + self.kernel.params_size
+                    && self.kernel.params.iter().any(|p| {
+                        let start = self.kernel.params_base + p.offset;
+                        start < off + 8 && start + p.size > off
+                    })
+                {
+                    // A 64-bit load in the parameter area that straddles adjacent parameters (e.g.
+                    // ptxas coalescing two adjacent 32-bit parameters into ULDC.64 / LDC.64),
+                    // spans a parameter and an alignment gap, or is only 4-byte aligned inside a
+                    // parameter: load the two 32-bit halves separately and pack them.
+                    let lo = self.bank32(guard, 0, off)?;
+                    let hi = self.bank32(guard, 0, off + 4)?;
+                    self.line(&format!("mov.b64 {t}, {{{lo}, {hi}}};"));
                 } else if off >= self.kernel.params_base && off + 8 <= self.kernel.const0.len() as u32 {
                     let rel = (off - self.kernel.params_base) as i64;
                     let name = self.const0_name();

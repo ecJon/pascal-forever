@@ -1689,3 +1689,279 @@ fn frnd_f64_uses_64bit_cvt_and_refuses_unhandled_f16() {
     let f16_res = emit_one_frame(0, "frnd__f16_R", &[("Pg", 7), ("rnd", 0), ("Rd", 4), ("Rb", 5)]);
     assert!(f16_res.is_err(), "FRND.F16 should refuse: {f16_res:?}");
 }
+
+#[test]
+fn bank64_and_bank32_straddling_adjacent_parameters_load_each_param() {
+    use vf_sass::decode::{Decoded, Kind};
+    use vf_sass::generated::fields::OP_NAMES;
+
+    let op_id = |name: &str| {
+        OP_NAMES
+            .iter()
+            .position(|&n| n == name)
+            .unwrap_or_else(|| panic!("unknown operand {name}")) as u16
+    };
+    let make_decoded = |name: &'static str, ops: &[(&str, u32)]| Decoded {
+        word: 0,
+        class_id: 0,
+        kind: Kind::OTHER,
+        mnemonic: "",
+        name,
+        ops: ops.iter().map(|&(k, v)| (op_id(k), v)).collect(),
+        reads: Vec::new(),
+        writes: Vec::new(),
+    };
+
+    // Two adjacent 4-byte parameters p0 (0x160..0x164) and p1 (0x164..0x168), plus two adjacent
+    // 2-byte parameters p2 (0x168..0x16a) and p3 (0x16a..0x16c). const0 covers 0..0x170 so the
+    // old buggy path would silently fall through to c0_k0 (zeros) instead of reading the params.
+    let kernel = crate::cubin::Kernel {
+        name: "straddle".into(),
+        code: Vec::new(),
+        funcs: Vec::new(),
+        params_base: 0x160,
+        params_size: 16,
+        params: vec![
+            crate::cubin::Param { offset: 0, size: 4 },
+            crate::cubin::Param { offset: 4, size: 4 },
+            crate::cubin::Param { offset: 8, size: 2 },
+            crate::cubin::Param { offset: 10, size: 2 },
+        ],
+        const0: vec![0u8; 0x170],
+        const2: Vec::new(),
+        const3: Vec::new(),
+        local_size: 0,
+        shared_size: 0,
+        regcount: 0,
+        tables: Vec::new(),
+    };
+
+    // ULDC.64 UR4, c[0x0][0x160]: spans p0 and p1.
+    let mut e64 = crate::emit::Emitter::new(&kernel, 0);
+    let d64 = make_decoded(
+        "uldc_const__RCR",
+        &[("UPg", 7), ("sz", 5), ("URd", 4), ("Sa_bank", 0), ("Sa_addr", 0x160)],
+    );
+    crate::insn::emit(&mut e64, 0, &d64).expect("ULDC.64 across p0+p1 lifts");
+    assert!(
+        e64.body.contains("ld.param.b32 ")
+            && e64.body.contains("[p0+0]")
+            && e64.body.contains("[p1+0]")
+            && e64.body.contains("mov.b64 ")
+            && e64.body.contains("{%ur4, %ur5}"),
+        "ULDC.64 straddling p0+p1 must load both parameters: {}",
+        e64.body
+    );
+    assert!(
+        !e64.body.contains("c0_k0"),
+        "ULDC.64 straddling p0+p1 must not read c0_k0: {}",
+        e64.body
+    );
+
+    // ULDC UR6, c[0x0][0x168]: 32-bit load spanning two 2-byte parameters p2 and p3.
+    let mut e32 = crate::emit::Emitter::new(&kernel, 0);
+    let d32 = make_decoded(
+        "uldc_const__RCR",
+        &[("UPg", 7), ("sz", 4), ("URd", 6), ("Sa_bank", 0), ("Sa_addr", 0x168)],
+    );
+    crate::insn::emit(&mut e32, 0, &d32).expect("ULDC.32 across p2+p3 lifts");
+    assert!(
+        e32.body.contains("[p2+0]") && e32.body.contains("[p3+0]"),
+        "ULDC.32 straddling p2+p3 must load both parameters: {}",
+        e32.body
+    );
+    assert!(
+        !e32.body.contains("c0_k0"),
+        "ULDC.32 straddling p2+p3 must not read c0_k0: {}",
+        e32.body
+    );
+}
+
+#[test]
+fn uldc_ur_offset_addresses_dynamic_constant_bank_and_refuses_unknown_uldc() {
+    // ULDC UR4, c[0x0][UR36+0x160]: register-indexed load into bank 0 parameter area.
+    let p0_dyn = emit_one(
+        "uldc_ur_offset_",
+        &[
+            ("UPg", 7),
+            ("sz", 4),
+            ("URd", 4),
+            ("URa", 36),
+            ("Sa_bank", 0),
+            ("Sa_offset", 0x160),
+        ],
+    );
+    assert!(
+        p0_dyn.contains("%ur36") && p0_dyn.contains(", p0;") && p0_dyn.contains("ld.param.b32 "),
+        "ULDC URa+0x160 must index p0 dynamically with %ur36: {p0_dyn}"
+    );
+    assert!(
+        !p0_dyn.contains("%ntid.x") && !p0_dyn.contains("c0g_"),
+        "ULDC URa+0x160 must not read %ntid.x or c0g_: {p0_dyn}"
+    );
+
+    // ULDC UR5, c[0x2][UR37+0x8] under uniform predicate @!UP2.
+    let b2_dyn = emit_one(
+        "uldc_ur_offset_",
+        &[
+            ("UPg", 2),
+            ("UPg@not", 1),
+            ("sz", 4),
+            ("URd", 5),
+            ("URa", 37),
+            ("Sa_bank", 2),
+            ("Sa_offset", 0x8),
+        ],
+    );
+    assert!(
+        b2_dyn.contains("@!%up2 ") && b2_dyn.contains("%ur37") && b2_dyn.contains("c2g_k0"),
+        "ULDC bank 2 dynamic must guard on %up2 and use c2g_k0: {b2_dyn}"
+    );
+    assert!(
+        !b2_dyn.contains("@!%p2 "),
+        "ULDC guard must use uniform predicate %up2, not %p2: {b2_dyn}"
+    );
+
+    // Unsupported ULDC class (no Sa_bank / Sa_addr) must refuse instead of silently reading %ntid.x.
+    let bad = emit_one_frame(
+        0,
+        "uldc_imm_",
+        &[("UPg", 7), ("sz", 4), ("URd", 4), ("URa", 2), ("Sa_offset", 0x10)],
+    );
+    assert!(bad.is_err(), "uldc_imm_ should refuse: {bad:?}");
+}
+
+#[test]
+fn plop3_uses_msb_bit_order_handles_constant_true_and_avoids_pu_pv_aliasing() {
+    // PLOP3.LUT P0, PT, P2, PT, PT, 0x08, 0x0 (CompareFunctor<int64> <=):
+    // 0x08 = (!Pp) & Pq & Pr = !P2 (Pp is bit 2 = 0xF0, Pq is bit 1 = 0xCC, Pr is bit 0 = 0xAA).
+    let neg_p2 = emit_one(
+        "plop3_lut_2out_",
+        &[
+            ("Pg", 7),
+            ("Pu", 0),
+            ("Pv", 7),
+            ("Pp", 2),
+            ("Pq", 7),
+            ("Pr", 7),
+            ("uimm8", 0x08),
+            ("vimm8", 0x0),
+        ],
+    );
+    assert!(
+        neg_p2.contains("not.pred ") && neg_p2.contains(", %p2;") && neg_p2.contains("mov.pred %p0, "),
+        "PLOP3 0x08 with Pp=P2, Pq=PT, Pr=PT must write !%p2 to %p0: {neg_p2}"
+    );
+    assert!(
+        !neg_p2.contains("setp.eq.u32 %p0, 1, 0"),
+        "PLOP3 0x08 must not fold to constant false: {neg_p2}"
+    );
+
+    // Constant-true minterm: PLOP3.LUT P0, PT, PT, PT, PT, 0x80, 0x0 -> P0 = true.
+    let const_true = emit_one(
+        "plop3_lut_2out_",
+        &[
+            ("Pg", 7),
+            ("Pu", 0),
+            ("Pv", 7),
+            ("Pp", 7),
+            ("Pq", 7),
+            ("Pr", 7),
+            ("uimm8", 0x80),
+            ("vimm8", 0x0),
+        ],
+    );
+    assert!(
+        const_true.contains("setp.eq.u32 %p0, 1, 1;"),
+        "PLOP3 0x80 on (PT, PT, PT) must emit true: {const_true}"
+    );
+
+    // Dual output where Pu aliases Pp: PLOP3.LUT P0, P1, P0, PT, PT, 0x08, 0x80
+    // (P0 = !P0, P1 = old P0). P1 must be computed before P0 is overwritten.
+    let alias = emit_one(
+        "plop3_lut_2out_",
+        &[
+            ("Pg", 7),
+            ("Pu", 0),
+            ("Pv", 1),
+            ("Pp", 0),
+            ("Pq", 7),
+            ("Pr", 7),
+            ("uimm8", 0x08),
+            ("vimm8", 0x80),
+        ],
+    );
+    let write_p0 = alias.find("mov.pred %p0,").expect("writes %p0");
+    let write_p1 = alias.find("mov.pred %p1,").expect("writes %p1");
+    let read_p0_for_p1 = alias.find("not.pred ").expect("computes !%p0");
+    assert!(
+        read_p0_for_p1 < write_p0 && write_p0 != write_p1,
+        "Pu/Pv aliasing: {alias}"
+    );
+    // Ensure P1 does NOT read %p0 after `mov.pred %p0,` overwrote it.
+    let after_p0 = &alias[write_p0..];
+    assert!(
+        !after_p0.contains(", %p0;"),
+        "Pv must not read %p0 after Pu overwrote it: {alias}"
+    );
+}
+
+#[test]
+fn fsel_imnmx_and_prmt_read_constant_bank_and_uniform_operands() {
+    // FSEL R6, R6, c[0x0][0x168], P0 (torch.clamp_max scalar bound in p1+0):
+    // Sb_addr = 0x168 / 4 = 0x5a.
+    let fsel_c = emit_one(
+        "fsel__RCR_RCR",
+        &[
+            ("Pg", 7),
+            ("Rd", 6),
+            ("Ra", 6),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x5a),
+            ("Pp", 0),
+        ],
+    );
+    assert!(
+        fsel_c.contains("ld.param.b32 ") && fsel_c.contains("[p1+0]"),
+        "FSEL with Sb_bank must load constant bank parameter: {fsel_c}"
+    );
+    assert!(
+        !fsel_c.contains("0f00000000"),
+        "FSEL with Sb_bank must not substitute 0.0f: {fsel_c}"
+    );
+
+    // FSEL with uniform register URb.
+    let fsel_u = emit_one(
+        "fsel__RUR_RUR",
+        &[("Pg", 7), ("Rd", 6), ("Ra", 5), ("URb", 4), ("Pp", 0)],
+    );
+    assert!(fsel_u.contains("%ur4"), "FSEL with URb must read %ur4: {fsel_u}");
+
+    // IMNMX with Sb_bank and URb.
+    let imnmx_c = emit_one(
+        "imnmx__RCR_RCR",
+        &[
+            ("Pg", 7),
+            ("fmt", 1),
+            ("Rd", 4),
+            ("Ra", 5),
+            ("Sb_bank", 0),
+            ("Sb_addr", 0x5a),
+            ("Pp", 7),
+        ],
+    );
+    assert!(
+        imnmx_c.contains("ld.param.b32 ") && imnmx_c.contains("[p1+0]"),
+        "IMNMX with Sb_bank must load constant bank parameter: {imnmx_c}"
+    );
+
+    // PRMT with register selector Rb and mode .f4e (pmode=1): selector must not be forced to 0.
+    let prmt_f4e = emit_one(
+        "prmt__RRR_RRR",
+        &[("Pg", 7), ("pmode", 1), ("Rd", 4), ("Ra", 5), ("Rb", 6), ("Rc", 7)],
+    );
+    assert!(
+        prmt_f4e.contains("prmt.b32.f4e %r4, %r5, %r7, %r6;"),
+        "PRMT.F4E with Rb must pass %r6 as selector: {prmt_f4e}"
+    );
+}

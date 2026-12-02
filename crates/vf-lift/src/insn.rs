@@ -2093,33 +2093,156 @@ fn shared(e: &mut Emitter, d: &Decoded, load: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// ULDC: a uniform load of constant bank 0 or 2 (the address is a byte offset).
+/// Dynamic (register-indexed) constant-bank read shared by `LDC` and `ULDC` (`uldc_ur_offset_`).
+fn load_const_dynamic(
+    e: &mut Emitter,
+    g: &str,
+    bank: u32,
+    off: i64,
+    dyn_src: &str,
+    ty: &str,
+    size: u32,
+) -> Result<(String, bool), String> {
+    if bank == 4 {
+        let v = e.reported_trap(
+            g,
+            "a register-indexed read of the device-launch state in constant bank 4 (a device-side launch)",
+        );
+        if size == 8 {
+            let q = e.temp(Ty::B64);
+            e.line(&format!("{g}mov.b64 {q}, 0;"));
+            return Ok((q, true));
+        }
+        return Ok((v, false));
+    }
+    if bank == 2 {
+        let idx = e.temp(Ty::B64);
+        e.mirror_bank = 2;
+        e.line(&format!("{g}cvt.s64.s32 {idx}, {dyn_src};"));
+        if off != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
+        }
+        let v = e.const_dynamic("c2g_", if size == 8 { "b64" } else { ty }, &idx, g)?;
+        return Ok((v, size == 8));
+    }
+    if bank == 3 {
+        let idx = e.temp(Ty::B64);
+        e.mirror_bank = 3;
+        e.line(&format!("{g}cvt.s64.s32 {idx}, {dyn_src};"));
+        if off != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
+        }
+        let v = e.const_dynamic("c3g_", if size == 8 { "b64" } else { ty }, &idx, g)?;
+        return Ok((v, size == 8));
+    }
+    if bank == 0 {
+        let params_end = e.kernel.params_base + e.kernel.params_size;
+        let param_anchor = if off >= 0 {
+            let off_u = off as u32;
+            e.kernel
+                .params
+                .iter()
+                .position(|p| {
+                    let start = e.kernel.params_base + p.offset;
+                    off_u >= start && off_u < start + p.size
+                })
+                .or_else(|| {
+                    let in_param_region = off_u >= e.kernel.params_base && off_u < params_end;
+                    let no_tail_const0 = off_u < e.kernel.params_base && e.kernel.const0.len() <= params_end as usize;
+                    if in_param_region || no_tail_const0 {
+                        e.kernel.params.iter().position(|p| p.size > 0)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        if let Some(i) = param_anchor {
+            // Dynamic index into the kernel parameter area: address the PTX `.param` symbol
+            // directly so ptxas lowers it to a native `LDC c[0x0][R+...]` on sm_61.
+            let p_start = (e.kernel.params_base + e.kernel.params[i].offset) as i64;
+            let rel = off - p_start;
+            let idx = e.temp(Ty::B64);
+            e.line(&format!("{g}cvt.s64.s32 {idx}, {dyn_src};"));
+            if rel != 0 {
+                e.line(&format!("{g}add.s64 {idx}, {idx}, {rel};"));
+            }
+            let base = e.temp(Ty::B64);
+            e.line(&format!("{g}mov.u64 {base}, p{i};"));
+            let addr = e.temp(Ty::B64);
+            e.line(&format!("{g}add.s64 {addr}, {base}, {idx};"));
+            let k = if size == 8 { "b64" } else { ty };
+            let t = if size == 8 { e.temp(Ty::B64) } else { e.temp(Ty::B32) };
+            e.line(&format!("{g}ld.param.{k} {t}, [{addr}];"));
+            return Ok((t, size == 8));
+        }
+        // Dynamic read of the kernel's own constants past the parameters (`c0g_`).
+        let idx = e.temp(Ty::B64);
+        e.line(&format!("{g}cvt.s64.s32 {idx}, {dyn_src};"));
+        let shift = off - params_end as i64;
+        if shift != 0 {
+            e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
+        }
+        e.mirror_bank = 0;
+        let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, g)?;
+        return Ok((v, size == 8));
+    }
+    Err(format!(
+        "a register-indexed read of constant bank {bank}, which holds nothing this lift emits"
+    ))
+}
+
+/// ULDC: a uniform load of constant bank 0, 2, or 3 (static `uldc_const__RCR` or register-indexed
+/// `uldc_ur_offset_`). Unsupported ULDC classes are refused rather than mis-read.
 fn uldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
-    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
-    let urd = s(d, "URd", 0);
-    let bank = s(d, "Sa_bank", 0);
-    let off = s(d, "Sa_addr", 0);
-    match s(d, "sz", 4) {
-        0..=3 => {
-            let size = match s(d, "sz", 4) {
-                0 => 1,
-                1 => 1,
-                2 => 2,
-                _ => 2,
-            };
-            let signed = matches!(s(d, "sz", 4), 1 | 3);
-            let v = e.bank_sub(&g, bank, off, size, signed)?;
-            e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+    let g = e.uguard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let urd = s(d, "URd", 63);
+    if urd >= 63 {
+        return Ok(());
+    }
+    let sz = s(d, "sz", 4);
+    let (ty, size) = match sz {
+        0 => ("u8", 1u32),
+        1 => ("s8", 1),
+        2 => ("u16", 2),
+        3 => ("s16", 2),
+        4 => ("b32", 4),
+        5 => ("b64", 8),
+        _ => return Err(format!("a uniform constant load of size {sz}")),
+    };
+    let signed = matches!(sz, 1 | 3);
+
+    let (bank, off, dyn_ureg) = match d.name {
+        "uldc_const__RCR" => (s(d, "Sa_bank", 0), s(d, "Sa_addr", 0) as i64, None),
+        "uldc_ur_offset_" => {
+            let ura = s(d, "URa", 63);
+            let raw = s(d, "Sa_offset", 0);
+            let dyn_u = if ura >= 63 { None } else { Some(ura) };
+            (s(d, "Sa_bank", 0), raw as i64, dyn_u)
         }
-        4 => {
-            let v = e.bank32(&g, bank, off)?;
-            e.line(&format!("{g}mov.b32 %ur{urd}, {v};"));
+        other => return Err(format!("an unsupported ULDC form {other}")),
+    };
+
+    let (value, is64) = if let Some(ura) = dyn_ureg {
+        let dyn_src = e.usrc(ura);
+        load_const_dynamic(e, &g, bank, off, &dyn_src, ty, size)?
+    } else {
+        match size {
+            1 | 2 => (e.bank_sub(&g, bank, off as u32, size, signed)?, false),
+            4 => (e.bank32(&g, bank, off as u32)?, false),
+            8 => (e.bank64(&g, bank, off as u32)?, true),
+            _ => return Err(format!("a uniform constant load of size {sz}")),
         }
-        5 => {
-            let v = e.bank64(&g, bank, off)?;
-            e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {v};", urd + 1));
+    };
+
+    if is64 {
+        if urd + 1 >= 63 {
+            return Err(format!("a 64-bit uniform constant load into UR{urd}"));
         }
-        sz => return Err(format!("a uniform constant load of size {sz}")),
+        e.line(&format!("{g}mov.b64 {{%ur{urd}, %ur{}}}, {value};", urd + 1));
+    } else {
+        e.line(&format!("{g}mov.b32 %ur{urd}, {value};"));
     }
     Ok(())
 }
@@ -2541,10 +2664,42 @@ fn f2i(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         7 => "s64",
         v => return Err(format!("an integer destination format {v}")),
     };
-    let src = if sf == "f64" {
-        e.pair(s(d, "Rb", 255))
+    let width = if sf == "f64" { 64 } else { 32 };
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let src = if has(d, "Rb") {
+        e.fsrc(
+            s(d, "Rb", 255),
+            s(d, "Rb@absolute", 0) != 0,
+            s(d, "Rb@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            width,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = if width == 64 {
+            e.bank64(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        } else {
+            e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+        };
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)?
+    } else if has(d, "Sb") {
+        let lit = if width == 64 {
+            hexf64(s(d, "Sb", 0))
+        } else {
+            hexf32(s(d, "Sb", 0))
+        };
+        e.fsrc_of(&lit, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, width, &g)?
     } else {
-        e.src(s(d, "Rb", 255))
+        return Err(format!("a float source operand in {}", d.name));
     };
     if wide {
         let r = e.temp(Ty::B64);
@@ -2741,15 +2896,10 @@ fn fsel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         32,
         &g,
     )?;
-    let b = if has(d, "Sb") {
-        let bits = s(d, "Sb", 0);
-        let bits = if s(d, "Sb@negate", 0) != 0 {
-            bits ^ 0x8000_0000
-        } else {
-            bits
-        };
-        hexf32(bits)
-    } else {
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let b = if has(d, "Rb") {
         e.fsrc(
             s(d, "Rb", 255),
             s(d, "Rb@absolute", 0) != 0,
@@ -2757,6 +2907,28 @@ fn fsel(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             32,
             &g,
         )?
+    } else if has(d, "URb") {
+        e.ufsrc(
+            s(d, "URb", 63),
+            s(d, "URb@absolute", 0) != 0,
+            s(d, "URb@negate", 0) != 0,
+            32,
+            &g,
+        )?
+    } else if has(d, "Sb_bank") {
+        let t = e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?;
+        e.fsrc_of(&t, s(d, "Sb@absolute", 0) != 0, s(d, "Sb@negate", 0) != 0, 32, &g)?
+    } else if has(d, "Sb") {
+        let mut bits = s(d, "Sb", 0);
+        if s(d, "Sb@absolute", 0) != 0 {
+            bits &= 0x7fff_ffff;
+        }
+        if s(d, "Sb@negate", 0) != 0 {
+            bits ^= 0x8000_0000;
+        }
+        hexf32(bits)
+    } else {
+        return Err(format!("a float source operand in {}", d.name));
     };
     let pp = s(d, "Pp", 7);
     let not = s(d, "Pp@not", 0) != 0;
@@ -2790,7 +2962,14 @@ fn imnmx(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         s(d, "Ra@invert", 0) != 0,
         &g,
     );
-    let b = if has(d, "Sb") && !has(d, "Rb") {
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
+    let b = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") && !has(d, "Rb") {
         hex(s(d, "Sb", 0))
     } else {
         e.src(s(d, "Rb", 255))
@@ -2863,8 +3042,15 @@ fn iabs(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
+    if has(d, "Sb_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
     let v = if has(d, "Sb_bank") {
         e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") && !has(d, "Rb") {
+        hex(s(d, "Sb", 0))
     } else {
         e.src(s(d, "Rb", 255))
     };
@@ -3224,8 +3410,19 @@ fn prmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
     let Some(dst) = e.dst(s(d, "Rd", 255)) else {
         return Ok(());
     };
+    if has(d, "Sb_offset") || has(d, "Sc_offset") {
+        return Err(format!("an indexed constant-bank operand in {}", d.name));
+    }
     let a = e.src(s(d, "Ra", 255));
-    let c = e.src(s(d, "Rc", 255));
+    let c = if has(d, "Sc_bank") {
+        e.bank32(&g, s(d, "Sc_bank", 0), s(d, "Sc_addr", 0) * 4)?
+    } else if has(d, "URc") {
+        e.usrc(s(d, "URc", 63))
+    } else if has(d, "Sc") && !has(d, "Rc") {
+        hex(s(d, "Sc", 0))
+    } else {
+        e.src(s(d, "Rc", 255))
+    };
     let mode = s(d, "pmode", 0);
     let suffix = match mode {
         0 => String::new(),
@@ -3237,7 +3434,15 @@ fn prmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
         6 => ".rc16".to_string(),
         v => return Err(format!("a permutation mode {v}")),
     };
-    let sel = if mode == 0 { hex(s(d, "Sb", 0)) } else { "0".to_string() };
+    let sel = if has(d, "Sb_bank") {
+        e.bank32(&g, s(d, "Sb_bank", 0), s(d, "Sb_addr", 0) * 4)?
+    } else if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else if has(d, "Sb") && !has(d, "Rb") {
+        hex(s(d, "Sb", 0))
+    } else {
+        e.src(s(d, "Rb", 255))
+    };
     e.line(&format!("{g}prmt.b32{suffix} {dst}, {a}, {c}, {sel};"));
     Ok(())
 }
@@ -3505,80 +3710,9 @@ fn ldc(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
             8 => (e.bank64(&g, bank, off as u32)?, true),
             _ => return Err(format!("a constant load of size {size}")),
         }
-    } else if bank == 2 {
-        // Dynamic: the global mirror of bank 2, through the generic window.
-        let idx = e.temp(Ty::B64);
-        e.mirror_bank = 2;
-        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
-        if off != 0 {
-            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
-        }
-        let v = e.const_dynamic("c2g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
-        (v, size == 8)
-    } else if bank == 3 {
-        // Dynamic: the global mirror of the module's constant bank (shared by the module's
-        // kernels); the index is into that bank, so the offset rides as it is.
-        let idx = e.temp(Ty::B64);
-        e.mirror_bank = 3;
-        e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
-        if off != 0 {
-            e.line(&format!("{g}add.s64 {idx}, {idx}, {off};"));
-        }
-        let v = e.const_dynamic("c3g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
-        (v, size == 8)
-    } else if bank == 0 {
-        let off_u = off as u32;
-        if off >= 0
-            && let Some(i) = e.kernel.params.iter().position(|p| {
-                off_u >= e.kernel.params_base + p.offset && off_u < e.kernel.params_base + p.offset + p.size
-            })
-        {
-            // Dynamic index into a kernel parameter (e.g., an array inside a struct parameter):
-            // address the PTX `.param` symbol directly; ptxas lowers this to a native `LDC` on sm_61.
-            let p_start = (e.kernel.params_base + e.kernel.params[i].offset) as i64;
-            let rel = off - p_start;
-            let idx = e.temp(Ty::B64);
-            e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
-            if rel != 0 {
-                e.line(&format!("{g}add.s64 {idx}, {idx}, {rel};"));
-            }
-            let base = e.temp(Ty::B64);
-            e.line(&format!("{g}mov.u64 {base}, p{i};"));
-            let addr = e.temp(Ty::B64);
-            e.line(&format!("{g}add.s64 {addr}, {base}, {idx};"));
-            let k = if size == 8 { "b64" } else { ty };
-            let t = if size == 8 { e.temp(Ty::B64) } else { e.temp(Ty::B32) };
-            e.line(&format!("{g}ld.param.{k} {t}, [{addr}];"));
-            (t, size == 8)
-        } else {
-            // Dynamic: the global mirror of the kernel's own constants, past the parameters. The
-            // index reaches the same bytes the LDC reads: the register is the index into the whole
-            // bank 0, so the mirror base is the parameters' end and the address is register + off −
-            // params_end.
-            let params_end = e.kernel.params_base + e.kernel.params_size;
-            let idx = e.temp(Ty::B64);
-            e.line(&format!("{g}cvt.u64.u32 {idx}, {};", e.src(dyn_reg)));
-            let shift = off - params_end as i64;
-            if shift != 0 {
-                e.line(&format!("{g}add.s64 {idx}, {idx}, {shift};"));
-            }
-            e.mirror_bank = 0;
-            let v = e.const_dynamic("c0g_", if size == 8 { "b64" } else { ty }, &idx, &g)?;
-            (v, size == 8)
-        }
-    } else if bank == 4 {
-        let v = e.reported_trap(
-            &g,
-            "a register-indexed read of the device-launch state in constant bank 4 (a device-side launch)",
-        );
-        let q = e.temp(Ty::B64);
-        e.line(&format!("{g}mov.b64 {q}, {v};"));
-        e.put_pair(rd, &q, &g);
-        return Ok(());
     } else {
-        return Err(format!(
-            "a register-indexed read of constant bank {bank}, which this lift does not reproduce"
-        ));
+        let dyn_src = e.src(dyn_reg);
+        load_const_dynamic(e, &g, bank, off, &dyn_src, ty, size)?
     };
     if is64 {
         let q = e.temp(Ty::B64);
@@ -3937,63 +4071,77 @@ fn fchk(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 /// corpus writes one output (Pv is PT) with the tables 0x80 (Pp AND Pq AND Pr) and 0xa8
 /// (Pp AND (Pq OR Pr)).
 fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
+    if !has(d, "uimm8") {
+        return Err(format!("an unsupported PLOP3 form {}", d.name));
+    }
     let g = e.guard(d);
-    // The inputs as (predicate, inverted); a PT or !PT input is (None, inverted).
-    let ins: Vec<(Option<String>, bool)> = [("Pp", "Pp@not"), ("Pq", "Pq@not"), ("Pr", "Pr@not")]
-        .iter()
-        .map(|&(name, not_name)| {
-            let v = s(d, name, 7);
-            let not = s(d, not_name, 0) != 0;
-            (e.pred(v), not)
-        })
-        .collect();
-    // A minterm: the AND of the inputs at the values the combo names. A constant input that
-    // disagrees with its value makes the term false (skipped); one that agrees drops out.
-    let term = |e: &mut Emitter, combo: usize, g: &str| -> Result<Option<String>, String> {
-        let mut acc: Option<String> = None;
-        for (bit, (p, not)) in ins.iter().enumerate() {
-            let want = (combo >> bit) & 1 == 1;
-            match p {
-                None => {
-                    // The constant PT (true) or !PT (false).
-                    if *not == want {
-                        return Ok(None); // false term
-                    }
-                }
-                Some(pr) => {
-                    let inverted = *not != want;
-                    let v = if inverted {
-                        let t = e.temp(Ty::Pred);
-                        e.line(&format!("{g}not.pred {t}, {pr};"));
-                        t
-                    } else {
-                        pr.clone()
-                    };
-                    acc = Some(match acc {
-                        None => v,
-                        Some(a) => {
-                            let t = e.temp(Ty::Pred);
-                            e.line(&format!("{g}and.pred {t}, {a}, {v};"));
-                            t
-                        }
-                    });
-                }
+    // Input truth-table bit positions in NVIDIA SASS (same convention as LOP3.LUT):
+    //   Pp (index 0) = bit 2 (0xF0), Pq (index 1) = bit 1 (0xCC), Pr/UPr (index 2) = bit 0 (0xAA).
+    let in_p = (e.pred(s(d, "Pp", 7)), s(d, "Pp@not", 0) != 0);
+    let in_q = (e.pred(s(d, "Pq", 7)), s(d, "Pq@not", 0) != 0);
+    let in_r = if has(d, "UPr") {
+        (e.upred(s(d, "UPr", 7)), s(d, "UPr@not", 0) != 0)
+    } else {
+        (e.pred(s(d, "Pr", 7)), s(d, "Pr@not", 0) != 0)
+    };
+    let ins = [in_p, in_q, in_r];
+
+    enum Term {
+        False,
+        True,
+        Expr(String),
+    }
+
+    // A minterm: the AND of the inputs at the values `combo` names. Check constant inputs first so
+    // a contradicting constant short-circuits to False without emitting dead instructions.
+    let term = |e: &mut Emitter, combo: usize, g: &str| -> Term {
+        for (idx, (p, not)) in ins.iter().enumerate() {
+            let want = (combo >> (2 - idx)) & 1 == 1;
+            if p.is_none() && *not == want {
+                return Term::False;
             }
         }
-        Ok(acc)
-    };
-    let build = |e: &mut Emitter, table: u32, pd: String, g: &str| -> Result<(), String> {
         let mut acc: Option<String> = None;
-        let mut any = false;
-        let mut all_false = false;
+        for (idx, (p, not)) in ins.iter().enumerate() {
+            let want = (combo >> (2 - idx)) & 1 == 1;
+            let Some(pr) = p else {
+                continue;
+            };
+            // Input signal is `val = if *not { !pr } else { pr }`; matching `val == want` needs
+            // `!pr` iff `*not == want`.
+            let inverted = *not == want;
+            let v = if inverted {
+                let t = e.temp(Ty::Pred);
+                e.line(&format!("{g}not.pred {t}, {pr};"));
+                t
+            } else {
+                pr.clone()
+            };
+            acc = Some(match acc {
+                None => v,
+                Some(a) => {
+                    let t = e.temp(Ty::Pred);
+                    e.line(&format!("{g}and.pred {t}, {a}, {v};"));
+                    t
+                }
+            });
+        }
+        match acc {
+            None => Term::True,
+            Some(expr) => Term::Expr(expr),
+        }
+    };
+
+    let eval_table = |e: &mut Emitter, table: u32, g: &str| -> Term {
+        let mut acc: Option<String> = None;
         for combo in 0..8usize {
             if table & (1 << combo) == 0 {
                 continue;
             }
-            any = true;
-            match term(e, combo, g)? {
-                None => {}
-                Some(m) => {
+            match term(e, combo, g) {
+                Term::False => {}
+                Term::True => return Term::True,
+                Term::Expr(m) => {
                     acc = Some(match acc {
                         None => m,
                         Some(a) => {
@@ -4004,30 +4152,38 @@ fn plop3(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
                     });
                 }
             }
-            // The constant-true term (all three constants agreeing): the table folds to true.
-            if combo == 7 && ins.iter().all(|(p, _)| p.is_none()) {
-                all_false = table != 0; // a constant input set cannot reach here; placeholder
-            }
-        }
-        let _ = all_false;
-        if !any {
-            return Err("a PLOP3 with an empty truth table".into());
         }
         match acc {
-            Some(t) => e.line(&format!("{g}mov.pred {pd}, {t};")),
-            None => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+            None => Term::False,
+            Some(expr) => Term::Expr(expr),
         }
-        Ok(())
     };
-    let pu = s(d, "Pu", 7);
-    if let Some(pd) = e.pred(pu) {
-        build(e, s(d, "uimm8", 0), pd, &g)?;
-    }
-    let pv = s(d, "Pv", 7);
-    if pv != 7
-        && let Some(pd) = e.pred(pv)
+
+    let pu_dst = e.pred(s(d, "Pu", 7));
+    let pv_dst = if has(d, "Pv") { e.pred(s(d, "Pv", 7)) } else { None };
+    let val_u = pu_dst.as_ref().map(|_| eval_table(e, s(d, "uimm8", 0), &g));
+    let mut val_v = pv_dst.as_ref().map(|_| eval_table(e, s(d, "vimm8", 0), &g));
+
+    // If both Pu and Pv are written and Pv's expression refers directly to Pu's destination
+    // predicate register, snapshot it into a temp before Pu overwrites it.
+    if let (Some(pu), Some(Term::Expr(v_reg))) = (&pu_dst, &mut val_v)
+        && v_reg == pu
     {
-        build(e, s(d, "vimm8", 0), pd, &g)?;
+        let snap = e.temp(Ty::Pred);
+        e.line(&format!("{g}mov.pred {snap}, {v_reg};"));
+        *v_reg = snap;
+    }
+
+    let write_out = |e: &mut Emitter, pd: &str, val: Term, g: &str| match val {
+        Term::False => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 0;")),
+        Term::True => e.line(&format!("{g}setp.eq.u32 {pd}, 1, 1;")),
+        Term::Expr(t) => e.line(&format!("{g}mov.pred {pd}, {t};")),
+    };
+    if let (Some(pd), Some(val)) = (pu_dst, val_u) {
+        write_out(e, &pd, val, &g);
+    }
+    if let (Some(pd), Some(val)) = (pv_dst, val_v) {
+        write_out(e, &pd, val, &g);
     }
     Ok(())
 }
@@ -4304,15 +4460,30 @@ fn membar(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
 
 /// UPRMT: the uniform-register byte permutation (the generic form, as PRMT's).
 fn uprmt(e: &mut Emitter, d: &Decoded) -> Result<(), String> {
-    let g = e.guard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
+    let g = e.uguard_of(s(d, "UPg", 7), s(d, "UPg@not", 0));
     let urd = s(d, "URd", 63);
     if urd >= 63 {
         return Ok(());
     }
     let a = e.usrc(s(d, "URa", 63));
     let c = e.usrc(s(d, "URc", 63));
-    let sel = hex(s(d, "Sb", 0));
-    e.line(&format!("{g}prmt.b32 %ur{urd}, {a}, {c}, {sel};"));
+    let mode = s(d, "pmode", 0);
+    let suffix = match mode {
+        0 => String::new(),
+        1 => ".f4e".to_string(),
+        2 => ".b4e".to_string(),
+        3 => ".rc8".to_string(),
+        4 => ".ecl".to_string(),
+        5 => ".ecr".to_string(),
+        6 => ".rc16".to_string(),
+        v => return Err(format!("a permutation mode {v}")),
+    };
+    let sel = if has(d, "URb") {
+        e.usrc(s(d, "URb", 63))
+    } else {
+        hex(s(d, "Sb", 0))
+    };
+    e.line(&format!("{g}prmt.b32{suffix} %ur{urd}, {a}, {c}, {sel};"));
     Ok(())
 }
 
