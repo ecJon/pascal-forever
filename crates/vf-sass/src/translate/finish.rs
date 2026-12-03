@@ -254,13 +254,10 @@ fn pairs61(d: &Decoded) -> (bool, bool) {
                 .map(|&(_, v)| v);
             (sz == Some(5), false)
         }
-        "I2F" => {
-            let f = d
-                .ops
-                .iter()
-                .find(|&&(n, _)| SM61_OP_NAMES[n as usize] == "dstfmt")
-                .map(|&(_, v)| v);
-            (false, f == Some(3))
+        "LDC" => (false, ((d.word as u64 >> 48) & 7) == 5),
+        "I2F" | "F2I" | "F2F" => {
+            let w = d.word as u64;
+            (((w >> 10) & 3) == 3, ((w >> 8) & 3) == 3)
         }
         _ => (false, false),
     }
@@ -334,6 +331,10 @@ fn mem_data_width61(d: &Decoded) -> u32 {
             6 => 4, // LDS.128 / LDS.U.128 (0xef4e...)
             _ => 1,
         },
+        "LDC" => match (d.word as u64 >> 48) & 7 {
+            5 => 2, // LDC.64 (0xef95...)
+            _ => 1,
+        },
         _ => 1,
     }
 }
@@ -374,7 +375,7 @@ pub(crate) fn hands61(d: &Decoded, more_reads: &[(u8, u32, u8)], more_writes: &[
         } else if writes_reg61(name) {
             push(&mut writes, b'R', value);
             if value != 255 {
-                if matches!(d.mnemonic, "LDG" | "LDL" | "LDS") && name == "Rd" && mem_w > 1 {
+                if matches!(d.mnemonic, "LDG" | "LDL" | "LDS" | "LDC") && name == "Rd" && mem_w > 1 {
                     for k in 1..mem_w {
                         push(&mut writes, b'R', value + k);
                     }
@@ -474,7 +475,7 @@ fn control_u61(d: &Decoded) -> Option<u32> {
         // PyTorch's vectorized `expm1` tail path (all 8 tested sizes with `N % 1024 >= 256`);
         // raising `LDG` to `u = 18` (matching `ptxas -arch=sm_61`'s `u >= 18` floor across
         // the 17 PyTorch oracle cubins) passes 400/400 launches across all 8 sizes.
-        "LDG" => 18,
+        "LDG" | "LDC" => 18,
         "LDS" | "LDL" | "STS" | "STG" | "RED" | "FLO" | "POPC" => 17,
         // MUFU: 29, the code the native EX2 pairing and the RCP anchor carry in the
         // layout the emitter produces (`t_expf` of the twin ladder: MUFU.EX2 u=29 with
@@ -534,7 +535,7 @@ enum Announces61 {
 
 fn announces61(d: &Decoded) -> Option<Announces61> {
     Some(match d.mnemonic {
-        "LDG" | "LDS" | "LDL" => Announces61::Loads,
+        "LDG" | "LDS" | "LDL" | "LDC" => Announces61::Loads,
         _ if d.mnemonic.starts_with("ATOM") => Announces61::Loads,
         "S2R" => Announces61::S2R,
         // FLO, POPC, MUFU, conversions, SHFL, FP64, and FP16 (HADD2/HMUL2/HFMA2/HSET2/HSETP2):
@@ -546,6 +547,56 @@ fn announces61(d: &Decoded) -> Option<Announces61> {
         | "HADD2" | "HMUL2" | "HFMA2" | "HSET2" | "HSETP2" => Announces61::Lowest,
         _ => return None,
     })
+}
+
+/// Variable-latency instructions whose operand reads occur asynchronously in the
+/// LSU / MIO / FP64 / conversion pipes on GP104, so overwriting a source register
+/// before the read completes is a hardware WAR hazard unless protected by a read
+/// scoreboard (observed on GTX 1070 in PyTorch `CatArrayBatchedCopy_vectorized`:
+/// `LDC R8, c[0x0][R4+0x540]` followed by `MOV R4, RZ` clobbered `R4` to `0` on
+/// cold-cache warps, reading `c[0x0][0x540]` instead of `c[0x0][0x548]`).
+fn is_late_reader61(d: &Decoded) -> bool {
+    matches!(d.mnemonic, "STG" | "STS" | "STL" | "ST" | "LD" | "RED")
+        || (announces61(d).is_some() && d.mnemonic != "S2R")
+}
+
+/// Whether item `k` needs a read scoreboard (`read_board`) to protect its GPR/predicate
+/// source operands against a later write (WAR) or loop-back control transfer before
+/// `k`'s own `write_board` is guaranteed to be waited.
+fn needs_read_board61(items: &[Item], k: usize, d: &Decoded, reads: &[(u8, u32)], writes: &[(u8, u32)]) -> bool {
+    if items[k].says {
+        return true;
+    }
+    if !is_late_reader61(d) {
+        return false;
+    }
+    let reg_reads: Vec<(u8, u32)> = reads
+        .iter()
+        .copied()
+        .filter(|&(kind, _)| kind == b'R' || kind == b'P')
+        .collect();
+    if reg_reads.is_empty() {
+        return false;
+    }
+    let has_write_board = announces61(d).is_some() && !writes.is_empty();
+    for item in items.iter().skip(k + 1) {
+        let Some(md) = item.d.as_ref() else {
+            continue;
+        };
+        let (m_reads, m_writes) = hands61(md, &item.more_reads, &item.more_writes);
+        if m_writes.iter().any(|w| reg_reads.contains(w)) {
+            return true;
+        }
+        if transfers61(md) {
+            return md.mnemonic != "EXIT";
+        }
+        if has_write_board && m_reads.iter().any(|r| writes.contains(r)) {
+            // Straight-line consumer waits `k`'s write_board before issuing, guaranteeing
+            // `k` has completed both its read and its write before any later instruction.
+            return false;
+        }
+    }
+    false
 }
 
 /// The stall floor of a writer whose family the native anchors never announce: the
@@ -691,6 +742,8 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
     let mut outstanding: Vec<u32> = Vec::new();
     // The item each register was last written by (indices are of `prepared`).
     let mut last_writer: HashMap<(u8, u32), usize> = HashMap::new();
+    // Outstanding late readers whose `read_board` is still busy: (prepared index, GPR/pred reads).
+    let mut active_readers: Vec<(usize, Vec<(u8, u32)>)> = Vec::new();
     let mut pending: Vec<Pending> = Vec::new();
     // The item whose announcements the next one waits whole (`then`/`also`/`says`:
     // the borrowed-register structure the Volta stream carried in its own bits).
@@ -795,7 +848,7 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             }
         }
 
-        // The announced results this instruction reads: wait each board once.
+        // The announced results this instruction reads (RAW): wait each board once.
         for key in &reads {
             if let Some(&wi) = last_writer.get(key)
                 && let Some(board) = prepared[wi].write_board
@@ -805,6 +858,29 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                 release(board, &mut busy, &mut outstanding);
             }
         }
+        // WAR: a write to a register still being read by an outstanding late reader waits
+        // its read_board before overwriting the register.
+        for &(ri, ref r_reads) in &active_readers {
+            if writes.iter().any(|w| r_reads.contains(w))
+                && let Some(board) = prepared[ri].read_board
+                && busy[board as usize]
+            {
+                wait |= 1 << board;
+                release(board, &mut busy, &mut outstanding);
+            }
+        }
+        // WAW: overwriting a register with an in-flight write_board waits that write_board
+        // so the older late write cannot land after the newer write.
+        for key in &writes {
+            if let Some(&wi) = last_writer.get(key)
+                && let Some(board) = prepared[wi].write_board
+                && busy[board as usize]
+            {
+                wait |= 1 << board;
+                release(board, &mut busy, &mut outstanding);
+            }
+        }
+        active_readers.retain(|&(ri, _)| prepared[ri].read_board.is_some_and(|b| busy[b as usize]));
 
         // A control transfer (`BRA`/`BRK`/`SYNC`/`CAL`/`RET`/`JMX`) can jump past a fallthrough
         // consumer that later releases a scoreboard in this linear pass (e.g. `LDG.E.128 R4;
@@ -816,21 +892,21 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                 wait |= 1 << board;
                 busy[board as usize] = false;
             }
+            active_readers.clear();
         }
 
         // Distance-1 scoreboard arming on the GP104 (verified on the GTX 1070 + all 17 PyTorch
         // oracle sm_61 cubins): a wait on a board announced by the immediately preceding slot
         // (`write_board` or `read_board`) misses the barrier if that preceding slot runs
-        // u = 17 (1-cycle no-yield). `ptxas -arch=sm_61` emits u >= 18 there (`u = 29` for
-        // `LDG`/`STG` read_sb -> `IADD`/`MOV`, `u = 18` for `LDG` write_sb -> ALU; 415 LDG /
-        // 238 STG), never `u = 17`. Raise `u == 17` (or `u == 1`) to `29` whenever this
-        // instruction immediately waits on a board announced by the previous slot. The drain
-        // above is included: a transfer one slot behind its load waits a board that is armed.
+        // u = 17 (1-cycle no-yield) or u = 18 (`LDC` read_board -> `MOV`). `ptxas -arch=sm_61`
+        // emits u >= 29 for distance-1 `read_sb` waits (`STG`/`LDG` `u = 29`). Raise `u` in
+        // `{1, 17, 18}` to `29` whenever this instruction immediately waits on a board
+        // announced by the previous slot. The drain above is included.
         if wait != 0
             && let Some(prev) = prepared.last_mut()
         {
             let prev_mask = prev.write_board.map_or(0, |b| 1u32 << b) | prev.read_board.map_or(0, |b| 1u32 << b);
-            if (wait & prev_mask) != 0 && (prev.u == 17 || prev.u == 1) {
+            if (wait & prev_mask) != 0 && matches!(prev.u, 1 | 17 | 18) {
                 prev.u = 29;
             }
         }
@@ -908,11 +984,10 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             let (next_reads, _) = hands61(&nd, &next.more_reads, &next.more_writes);
             next_reads.iter().any(|r| writes.contains(r))
         });
-        // On GP104, an S2R whose destination is read in the immediately following slot must carry
-        // u = 31 (as native sm_61 emits for `S2R R0, SR_CTAID.X; SHL R28, R0, 0xa` and `S2R R2,
-        // SR_TID.X; ISETP P0, R2, R0`): with u = 17 (stall=1), the immediate consumer checks the
-        // scoreboard before S2R registers it, executes early, and S2R later overwrites the register.
-        let family_u = if d.mnemonic == "S2R" && next_consumes {
+        // On GP104, an S2R or LDC whose destination is read in the immediately following slot must
+        // carry u = 31 (verified across 492/493 distance-1 LDC consumer waits in 98 sm_61 oracle
+        // cubins and native S2R anchors).
+        let family_u = if matches!(d.mnemonic, "S2R" | "LDC") && next_consumes {
             Some(31)
         } else {
             control_u61(&d)
@@ -931,13 +1006,16 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
             base
         });
 
-        // The board of its result, when its family announces. Where the wanted
-        // boards are all busy, a drain NOP waits them and the allocation starts
-        // over; loads stack on 5 all the same, as the native streams do.
+        // The board of its result, when its family announces, and its read board when
+        // `says` or an upcoming WAR hazard requires one. Allocate both together so that if
+        // a drain NOP is needed, it is inserted before committing either board (and the
+        // two boards are always distinct).
+        let want_read = needs_read_board61(items, k, &d, &reads, &writes);
         let mut write_board = None;
-        if !writes.is_empty()
-            && let Some(kind) = announces61(&d)
-        {
+        let mut read_board = None;
+        let want_write_kind = if !writes.is_empty() { announces61(&d) } else { None };
+
+        if let Some(kind) = want_write_kind {
             let wanted: &[u32] = match kind {
                 Announces61::Loads => &[5],
                 Announces61::S2R => {
@@ -947,36 +1025,44 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                 }
                 Announces61::Lowest => &[0, 1, 2, 3, 5],
             };
-            write_board = wanted
+            let mut wb_opt = wanted
                 .iter()
                 .copied()
                 .find(|b| !busy[*b as usize])
-                .or_else(|| (kind == Announces61::Loads).then_some(5))
-                .or_else(|| {
-                    insert_drain61(
-                        items,
-                        k,
-                        &mut busy,
-                        &mut outstanding,
-                        &mut prepared,
-                        dec61,
-                        &mut pending,
-                        &mut carry_owed,
-                    );
-                    Some(5)
-                });
-            let board = write_board.unwrap();
-            busy[board as usize] = true;
-            outstanding.push(board);
+                .or_else(|| (kind == Announces61::Loads).then_some(5));
+            let rb_ok = !want_read
+                || wb_opt.is_some_and(|wb| [0u32, 1, 2, 3, 5].into_iter().any(|b| b != wb && !busy[b as usize]));
+            if wb_opt.is_none() || !rb_ok {
+                insert_drain61(
+                    items,
+                    k,
+                    &mut busy,
+                    &mut outstanding,
+                    &mut prepared,
+                    dec61,
+                    &mut pending,
+                    &mut carry_owed,
+                );
+                active_readers.clear();
+                k += 1;
+                wb_opt = Some(if kind == Announces61::Loads { 5 } else { wanted[0] });
+            }
+            let wb = wb_opt.unwrap();
+            busy[wb as usize] = true;
+            if !outstanding.contains(&wb) {
+                outstanding.push(wb);
+            }
+            write_board = Some(wb);
         }
 
-        // The says announcement ("when it has read"): its own board.
-        let mut read_board = None;
-        if items[k].says {
-            let board = [0u32, 1, 2, 3, 5].into_iter().find(|b| !busy[*b as usize]);
-            let board = match board {
+        if want_read {
+            let rb_opt = [0u32, 1, 2, 3, 5]
+                .into_iter()
+                .find(|&b| Some(b) != write_board && !busy[b as usize]);
+            let board = match rb_opt {
                 Some(b) => b,
                 None => {
+                    // Only reachable when `write_board` is `None` (above handled the both-busy case).
                     insert_drain61(
                         items,
                         k,
@@ -987,12 +1073,24 @@ fn prepare61(items: &mut Vec<Item>, src: &[Decoded], dec61: &mut Decoder) -> Res
                         &mut pending,
                         &mut carry_owed,
                     );
-                    5
+                    active_readers.clear();
+                    k += 1;
+                    0
                 }
             };
             busy[board as usize] = true;
-            outstanding.push(board);
+            if !outstanding.contains(&board) {
+                outstanding.push(board);
+            }
             read_board = Some(board);
+            let reg_reads: Vec<(u8, u32)> = reads
+                .iter()
+                .copied()
+                .filter(|&(kind, _)| kind == b'R' || kind == b'P')
+                .collect();
+            if !reg_reads.is_empty() {
+                active_readers.push((prepared.len(), reg_reads));
+            }
         }
 
         // Time passes: what future readers still owe of each stall-floor writer

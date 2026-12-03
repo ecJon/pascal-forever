@@ -610,14 +610,14 @@ fn the_rule_fixed_words_carry_the_anchored_operand_defaults() {
         (
             "ldc__RaRZ",
             "I_LDC",
-            0xef9400000000ff00u64,
-            "the const load's RZ form (the RZ default stays)",
+            0xef9000000000ff00u64,
+            "the const load's RZ form (sz moved dynamically, RZ default stays)",
         ),
         (
             "ldc__RaNonRZ",
-            "I_LDC",
-            0xef94000000000000,
-            "the const load's register form",
+            "LDC",
+            0xef90000000000000,
+            "the const load's register form (sz moved dynamically)",
         ),
         (
             "bar__RED_RI_optionalCount_RI",
@@ -626,28 +626,10 @@ fn the_rule_fixed_words_carry_the_anchored_operand_defaults() {
             "the barrier reduction",
         ),
         (
-            "bar__RED_dfrBlk_RI_optionalCount_RI",
-            "BAR_Red_a_b",
-            0xf0a8180200000000,
-            "the device-scope barrier reduction",
-        ),
-        (
             "bar__ARV_RI_RI",
             "BAR_Arv_imm_a",
             0xf0a8180100000000,
             "the barrier arrive",
-        ),
-        (
-            "vabsdiff4__RRR_RRR",
-            "SImm_VABSDIFF4",
-            0x50180034f0000000,
-            "the video absolute difference",
-        ),
-        (
-            "vabsdiff4__RRU_RRU",
-            "SImm_VABSDIFF4",
-            0x50180034f0000000,
-            "the video absolute difference (uniform)",
         ),
     ] {
         let idx = find_rule_61(sm75, target).expect(what);
@@ -655,6 +637,15 @@ fn the_rule_fixed_words_carry_the_anchored_operand_defaults() {
         let fixed = (u128::from(r.3) << 64) | u128::from(r.2);
         assert_eq!(fixed, u128::from(want), "{what}: the fixed word of {sm75}");
     }
+    // Bogus mappings removed by the dropped-qualifier audit must stay absent:
+    assert!(
+        find_rule_61("vabsdiff4__RRR_RRR", "SImm_VABSDIFF4").is_none(),
+        "vabsdiff4 register->sImm rule must stay absent"
+    );
+    assert!(
+        find_rule_61("bar__RED_dfrBlk_RI_optionalCount_RI", "BAR_Red_a_b").is_none(),
+        "DEFER_BLOCKING barrier rule must stay absent"
+    );
 }
 
 /// The pre-computed const-bank rules carry the parameter shift (conv 8) on the address

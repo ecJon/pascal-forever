@@ -367,13 +367,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                             16 * i
                         )));
                     }
-                    ctx.r(d.op_or(OP_URD, 63))?;
-                    let r = ctx.r(d.op_or(OP_URA, 63))?;
+                    let rd = ctx.r(d.op_or(OP_URD, 63))?;
+                    let ra = ctx.r(d.op_or(OP_URA, 63))?;
                     let upg = d.op_or(OP_UPG, 7);
                     let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
                     let w = 0x1c00_0000_0000_0000u64
-                        | r as u64
-                        | (r as u64) << 8
+                        | rd as u64
+                        | (ra as u64) << 8
                         | (((pg as u64) & 7) << 16)
                         | (((d.op_or(OP_UPG_AT_NOT, 0) as u64) & 1) << 19)
                         | ((d.op_or(OP_SB, 0) as u64) << 20)
@@ -553,10 +553,17 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 // `IMAD.X Rd, Ra, Rb, Rc, Pq` with a zero product -> `IADD.X Rd, RZ, Rc`
                 // (the native mathk61 word 0x5c1008000097ff09).
                 (Carry::Consumer(_), "imad_x__RRR_RRR") => {
-                    let (ra, rb) = (d.op_or(OP_RA, 255), d.op_or(OP_RB, 255));
+                    let (ra, rb, rc) = (d.op_or(OP_RA, 255), d.op_or(OP_RB, 255), d.op_or(OP_RC, 255));
                     if ra != 255 && rb != 255 {
                         return Err(Refused(format!(
                             "{} at 0x{:x}: the carry consumer multiplies two registers - the Maxwell carry form has one register source",
+                            name,
+                            16 * i
+                        )));
+                    }
+                    if d.op_or_name("Rc@negate", 0) != 0 || ((d.word >> 90) & 1) != 0 || d.op_or(OP_PU, 7) != 7 {
+                        return Err(Refused(format!(
+                            "{} at 0x{:x}: negated Rc, inverted carry-in, or carry-out on IMAD.X has no Maxwell lowering",
                             name,
                             16 * i
                         )));
@@ -565,7 +572,7 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                         | d.op_or(OP_RD, 255) as u64
                         | (255u64) << 8
                         | guard
-                        | (if ra == 255 { rb } else { ra } as u64) << 20
+                        | (rc as u64) << 20
                         | (1 << 43);
                     return Ok(vec![Item::new(w as u128, i, "imad.x.carry->IADD.X", true)]);
                 }
@@ -1547,6 +1554,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // The immediate three-input add: the third source at RZ (the observed words) lowers
         // to the single IADD32I; a real third source refuses until the register-IADD3 wiring.
         if name == "iadd3_imm__RsIR_RIR" {
+            if d.op_or_name("Rc@negate", 0) != 0 || d.op_or(OP_PV, 7) != 7 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: negated Rc or second carry output Pv has no sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
             let rt = ctx.pool(1)?;
             let words = super::pascal::lower_iadd3_imm(
                 d.op_or(OP_RD, 255),
@@ -1589,8 +1603,22 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             let ra = d.op_or(OP_RA, 255);
             let rb = d.op_or(OP_RB, 255);
             let imm = d.op_or(OP_SC, 0);
-            let words = if ra == 255 && rb == 255 {
+            let words = if ra == 255 || rb == 255 {
                 vec![super::pascal::lower_mov32i(rd, pg, pg_not, imm)]
+            } else if rd == ra {
+                let pair = ctx.pool(2)?;
+                let mut w = vec![super::pascal::lower_mov32i(pair, pg, pg_not, imm)];
+                w.extend(super::pascal::lower_imad_xmad(
+                    pair,
+                    ra,
+                    pair,
+                    pair + 1,
+                    pg,
+                    super::pascal::BSource::Register(rb),
+                ));
+                w.push(0x5c98_0780_0000_0000u64 | rd as u64 | ((pg as u64 & 7) << 16) | ((pair as u64) << 20));
+                super::pascal::carry_the_guard(&mut w, pg, pg_not as u32);
+                w
             } else {
                 let pair = ctx.pool(2)?;
                 let mut w = vec![super::pascal::lower_mov32i(pair, pg, pg_not, imm)];
@@ -1700,9 +1728,16 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             if ra == 255 {
                 return Err(Refused(format!("{} at 0x{:x} multiplies RZ", d.name, 16 * i)));
             }
-            if wide_x && d.op_or(OP_PP, 7) == 7 {
+            if wide_x && (d.op_or(OP_PP, 7) == 7 || d.op_or_name("Pp@not", 0) != 0) {
                 return Err(Refused(format!(
-                    "{} at 0x{:x}: the X carry-in predicate is PT - there is no carry to read",
+                    "{} at 0x{:x}: unsupported X carry-in predicate (PT or negated)",
+                    d.name,
+                    16 * i
+                )));
+            }
+            if d.op_or_name("Rc@negate", 0) != 0 || d.op_or_name("Rc@invert", 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: negated/inverted Rc addend is not lowered",
                     d.name,
                     16 * i
                 )));
@@ -2149,19 +2184,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     16 * i
                 )));
             }
-            // The Maxwell Imm_ISETP's immediate is 19 bits ([20..38]): a wider one runs into
-            // the Pa, bop and signedness fields (a negative one made a word the sm_61 decoder
-            // refuses - the blk54 fixture's `ISETP.NE.AND P4, PT, R4, -0x1, PT`: the layer
-            // declined the whole kernel), and before that a word that decodes and compares
-            // something else (dbl's `ISETP.GE.U32.AND P0, PT, R6, 0x7fefffff, PT` was the
-            // first wide one). Every immediate from 2^19 up, the negative ones among them,
-            // takes the register form: the MOV32I of the value, then the ISETP with the
-            // register B (the native anchor `ISETP.GE.AND P1, PT, R7, R4, PT` =
-            // 0x5b6d03800047070f: Rb [20..27], Pa PT, the compare and the boolean op at the
-            // Imm_ISETP's own positions). The negative immediate would have its sign at bit
-            // 56 there, as the native ISET words carry it (`ISET.EQ.AND R9, R0, -0x1, PT` =
-            // 0x375503fffff70009), but no native ISETP carries one, and the register form
-            // is anchored. Below 2^19 the single Imm_ISETP word stays.
+            if ((d.word >> 72) & 1) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: extended 64-bit immediate ISETP.EX has no sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
             let sb = d.op_or(OP_SB, 0);
             let wide = sb >= 1 << 19;
             let (icmp, bop, signed) = (
@@ -2169,17 +2198,21 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 d.op_or(OP_BOP, 0),
                 d.op_or(crate::generated::fields::OP_FMT, 0) == 1,
             );
+            let npd = d.op_or(OP_PV, 7);
+            let pa = d.op_or(OP_PP, 7);
+            let pa_not = ((d.word >> 90) & 1) as u32;
             if wide {
                 let temp = ctx.pool(1)?;
                 let mov = super::pascal::lower_mov32i(temp, d.op_or(OP_PG, 7), 0, sb);
                 let word = 0x5b68_0000_0000_0000u64
                     | ((d.op_or(OP_PU, 7) as u64) & 7) << 3
-                    | 7 // nPd: PT (the inverse write the native words leave disabled)
+                    | (u64::from(npd) & 7)
                     | (d.op_or(OP_RA, 255) as u64) << 8
                     | ((d.op_or(OP_PG, 7) as u64) & 7) << 16
                     | ((d.op_or(OP_PG_AT_NOT, 0) as u64) & 1) << 19
                     | (temp as u64) << 20
-                    | (7u64 << 39) // Pa: PT (the trailing predicate, unused)
+                    | ((u64::from(pa) & 7) << 39)
+                    | ((u64::from(pa_not) & 1) << 42)
                     | ((bop as u64) & 3) << 45
                     | ((signed as u64) << 48)
                     | ((icmp as u64) & 7) << 49;
@@ -2188,48 +2221,23 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     Item::new(word as u128, i, "isetp.wide->ISETP", true),
                 ]);
             }
-            let word = super::pascal::lower_isetp_imm(
+            let word = super::pascal::lower_isetp_imm_chain(
                 d.op_or(OP_PU, 7),
-                7,
+                npd,
                 d.op_or(OP_PG, 7),
                 d.op_or(OP_RA, 255),
                 d.op_or(OP_SB, 0),
                 icmp,
                 bop,
                 signed,
+                pa,
+                pa_not,
             );
             return Ok(vec![Item::new(word as u128, i, "isetp->ISETP32I", true)]);
         }
-        // `F2I[.FTZ].[U32|S32].F32[.rnd][.NTZ] Rd, Rb` (`f2i__Rb_32b`, e.g. PyTorch `layer_norm`
-        // 0x260 `F2I.FTZ.U32.TRUNC.NTZ R5, R5`): Maxwell `F2I` carries `dstfmt=32b` (`0xa00`),
-        // `IsSigned` at bit 12 (`U32=0`, `S32=1`), `rnd` at `[39..40]`, `FTZ` at bit 44,
-        // `Rb@negate` at bit 45, `Rb@absolute` at bit 49 (anchored by `sm61_oracle.py`
-        // `cvt.rzi.u32.ftz.f32` -> `0x5cb0118000e70a0e`).
-        if name == "f2i__Rb_32b" {
-            let dstfmt = ((((d.word >> 75) & 3) << 1) | ((d.word >> 72) & 1)) as u32;
-            let srcfmt = ((d.word >> 84) & 3) as u32;
-            if srcfmt == 2 && (dstfmt == 4 || dstfmt == 5) {
-                let is_signed = u64::from(dstfmt == 5);
-                let guard = ((d.op_or(OP_PG, 7) as u64 & 7) << 16) | (((d.word >> 15) & 1) as u64) << 19;
-                let rnd = ((d.word >> 78) & 3) as u64;
-                let ftz = ((d.word >> 80) & 1) as u64;
-                let rb_abs = ((d.word >> 62) & 1) as u64;
-                let rb_neg = ((d.word >> 63) & 1) as u64;
-                let w = 0x5cb0_0000_0000_0a00u64
-                    | (d.op_or(OP_RD, 255) as u64 & 0xff)
-                    | (is_signed << 12)
-                    | guard
-                    | ((d.op_or(OP_RB, 255) as u64 & 0xff) << 20)
-                    | (rnd << 39)
-                    | (ftz << 44)
-                    | (rb_neg << 45)
-                    | (rb_abs << 49);
-                return Ok(vec![Item::new(w as u128, i, "f2i->F2I", true)]);
-            }
-        }
-        // The float round-to-integral (the powf's FRND): the native powf's own
-        // F2F.F32.F32.ROUND word (lower_frnd's anchor). The modifiers the corpus words
-        // carry 0 of refuse.
+        // The float round-to-integral (`FRND[.FTZ][.ROUND|.FLOOR|.CEIL|.TRUNC]`): Maxwell
+        // `F2F[.FTZ].F32.F32.{ROUND,FLOOR,CEIL,TRUNC}` (`lower_frnd_full`). Negated/abs source
+        // modifiers refuse until anchored.
         if name == "frnd__f32_R" {
             if d.op_or(OP_RB_AT_NEGATE, 0) != 0 || ((d.word >> 62) & 1) != 0 {
                 return Err(Refused(format!(
@@ -2243,8 +2251,9 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
             if src == 255 {
                 return Err(Refused(format!("{} at 0x{:x} rounds RZ", d.name, 16 * i)));
             }
-            let word = super::pascal::lower_frnd(rd, src, d.op_or(OP_PG, 7));
-            // the guard's inversion (Pg@not, bit 19): carried, as on every lowered word
+            let rnd = ((d.word >> 78) & 3) as u64;
+            let ftz = ((d.word >> 80) & 1) as u64;
+            let word = super::pascal::lower_frnd_full(rd, src, d.op_or(OP_PG, 7), rnd, ftz);
             let mut words = vec![word];
             super::pascal::carry_the_guard(&mut words, d.op_or(OP_PG, 7), d.op_or(OP_PG_AT_NOT, 0));
             return Ok(vec![Item::new(words[0] as u128, i, "frnd->F2F.ROUND", true)]);
@@ -2423,16 +2432,21 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                     urc
                 )));
             }
-            // the destination uniform's home is looked up (its side effects the same as
-            // the source's), then both fields carry the source's home
-            ctx.r(d.op_or(OP_URD, 63))?;
-            let r = ctx.r(d.op_or(OP_URA, 63))?;
+            if d.op_or_name("URa@negate", 0) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x} negates URa - no calibrated sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
+            let rd = ctx.r(d.op_or(OP_URD, 63))?;
+            let ra = ctx.r(d.op_or(OP_URA, 63))?;
             let upg = d.op_or(OP_UPG, 7);
             let pg = if upg == 7 { 7 } else { ctx.p(upg)? };
             let pg_not = d.op_or(OP_UPG_AT_NOT, 0);
             let w = 0x1c00_0000_0000_0000u64
-                | r as u64
-                | (r as u64) << 8
+                | rd as u64
+                | (ra as u64) << 8
                 | (((pg as u64) & 7) << 16)
                 | (((pg_not as u64) & 1) << 19)
                 | ((d.op_or(OP_SB, 0) as u64) << 20);
@@ -2610,6 +2624,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // Rc), the MOV32I + register-FFMA pair for the rest. The register sources' negates
         // ride nAB [48] and Rc@negate [49]; the fmz reads off [76, 80].
         if name == "ffma__RIR_RIR" {
+            if ((d.word >> 73) & 1) != 0 || ((d.word >> 74) & 1) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: |Ra| or |Rc| on immediate FFMA has no sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
             // the word's product is Ra*imm with the register addend Rc: the Maxwell
             // Imm_FFMA is the same shape (FFMA Rd, Ra, uImm, Rc), so it maps directly
             let fmz = (((d.word >> 76) & 1) | ((d.word >> 79) & 2)) as u64;
@@ -2730,6 +2751,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         // word are the encoding's own zeros: an immediate outside that refuses (the family
         // has no wider class), as does a negate modifier the corpus words never carry.
         if name == "dfma__RsIR_RIR" {
+            if ((d.word >> 73) & 1) != 0 || ((d.word >> 74) & 1) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: |Ra| or |Rc| on immediate DFMA has no sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
             // the word's product is Ra*imm with the register addend Rc: the Maxwell
             // Imm_DFMA is the same shape, so it maps directly
             let w = super::pascal::lower_dfma_imm(
@@ -2772,6 +2800,13 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
                 .collect());
         }
         if name == "dmul__RsIR_RI" {
+            if ((d.word >> 73) & 1) != 0 {
+                return Err(Refused(format!(
+                    "{} at 0x{:x}: |Ra| on immediate DMUL has no sm_61 lowering",
+                    d.name,
+                    16 * i
+                )));
+            }
             let w = super::pascal::lower_dmul_imm(
                 d.op_or(OP_RD, 255),
                 d.op_or(OP_RA, 255),
@@ -3147,78 +3182,85 @@ pub(super) fn translate_one(ctx: &mut Ctx, i: usize, d: &Decoded) -> Result<Vec<
         }
     }
 
-    // Matrix instructions: Turing's LDSM and HMMA.1688.
-    if matches!(name, "ldsm__sImmOffset" | "ldsm__URsIR") {
-        if ctx.q.is_some() && ctx.q.unwrap().loads.contains_key(&i) {
-            return ctx.whole_rows(i, d, wait);
+    // Matrix instructions: Turing's LDSM and HMMA.1688 (Volta 128-bit target only; on sm_61
+    // matrix/HMMA instructions have no verified lowering and refuse cleanly).
+    if ctx.target_sm == 61 && name == "hmma_x8_" {
+        let pred_note = if d.op_or(OP_PG, 7) != 7 || d.op_or(OP_PG_AT_NOT, 0) != 0 {
+            " (under a predicate)"
+        } else {
+            ""
+        };
+        return Err(Refused(format!(
+            "HMMA at 0x{:x} has no sm_61 lowering{pred_note}",
+            16 * i
+        )));
+    }
+    if ctx.target_sm != 61 {
+        if matches!(name, "ldsm__sImmOffset" | "ldsm__URsIR") {
+            if ctx.q.is_some() && ctx.q.unwrap().loads.contains_key(&i) {
+                return ctx.whole_rows(i, d, wait);
+            }
+            return translate_matrix_load(ctx, i, d, &guard, wait);
         }
-        return translate_matrix_load(ctx, i, d, &guard, wait);
-    }
-    if name == "hmma_x8_" {
-        if ctx.q.is_some() && ctx.q.unwrap().sites.contains_key(&i) {
-            return ctx.half_of_pair(i, d, wait);
+        if name == "hmma_x8_" {
+            if ctx.q.is_some() && ctx.q.unwrap().sites.contains_key(&i) {
+                return ctx.half_of_pair(i, d, wait);
+            }
+            return translate_matrix_product(ctx, i, d, wait);
         }
-        return translate_matrix_product(ctx, i, d, wait);
+
+        // 2. IMAD.HI
+        if name.starts_with("imad_hi__") {
+            return translate_imad_hi(ctx, i, d, &guard, wait);
+        }
+
+        // 3. IMNMX
+        if name.starts_with("imnmx__") {
+            return translate_imnmx(ctx, i, d, &guard, wait);
+        }
+
+        // 4. Memory with stride
+        if STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0 {
+            return translate_stride(ctx, i, d, wait);
+        }
     }
 
-    // 2. IMAD.HI
-    if name.starts_with("imad_hi__") {
-        return translate_imad_hi(ctx, i, d, &guard, wait);
-    }
-
-    // 3. IMNMX
-    if name.starts_with("imnmx__") {
-        return translate_imnmx(ctx, i, d, &guard, wait);
-    }
-
-    // 4. Memory with stride
-    // (The Pascal target skips the stride machinery: it assembles Volta classes, and its
-    // stride!=0 gate catches the UNSCALED shared-memory words too (they carry stride 1,
-    // nvdisasm). The sm_61 rule owns the form - its pin translates the stride-1 words and
-    // refuses the scaled ones at application.)
-    if STRIDED.contains(&name) && d.op_or(OP_STRIDE, 0) != 0 && ctx.target_sm != 61 {
-        return translate_stride(ctx, i, d, wait);
-    }
-
-    // 5. ULDC
+    // 5. ULDC (handles both sm_70 and sm_61 inside translate_uldc)
     if name == "uldc_const__RCR" {
         return translate_uldc(ctx, i, d, w);
     }
 
-    // A constant at a place that a uniform register gives
-    if name == "uldc_ur_offset_" {
-        return translate_uldc_at_index(ctx, i, d, wait);
-    }
-
-    // 6. Uniform address
-    for &(prefix, plain) in UNIFORM_ADDRESS {
-        if name.starts_with(prefix) {
-            // The Pascal target: a class the SM61 rules carry goes to the rule path (the
-            // stock uniform-address machinery assembles Volta classes).
-            if ctx.target_sm == 61 && rule::rule_of_target_61(d.class_id).is_some() {
-                break;
-            }
-            return translate_uniform_address(ctx, i, d, plain);
+    if ctx.target_sm != 61 {
+        // A constant at a place that a uniform register gives
+        if name == "uldc_ur_offset_" {
+            return translate_uldc_at_index(ctx, i, d, wait);
         }
-    }
 
-    // 7. R2UR
-    if name == "r2ur__noOR" && d.op_or(OP_PU, 7) == 7 {
-        let r_dest = ctx.r(d.op_or(OP_URD, 63))?;
-        let mut ops = guard.clone();
-        ops.push(("Rd", assemble::OpVal::Int(r_dest)));
-        ops.push(("Rb", assemble::OpVal::Int(d.op_or(OP_RA, 255))));
-        let mov =
-            assemble::assemble("mov__RRR_RR", &ops).ok_or_else(|| Refused("cannot assemble MOV for R2UR".into()))?;
-        let mov = (mov & !(31u128 << USCHED)) | (w & (31u128 << USCHED)) | wait;
-        return Ok(vec![Item::new(mov, i, "move", true)]);
-    }
+        // 6. Uniform address
+        for &(prefix, plain) in UNIFORM_ADDRESS {
+            if name.starts_with(prefix) {
+                return translate_uniform_address(ctx, i, d, plain);
+            }
+        }
 
-    // 8. Cache hint
-    if matches!(name, "ldg__sImmOffset" | "ld__sImmOffset") && d.op_or(OP_SP2, 0) != 0 {
-        let cleared = put_operand(d, OP_SP2, 0, 75)?;
-        if ctx.dec70.decode(cleared).is_some() {
-            return Ok(vec![Item::new(cleared, i, "without its cache hint", true)]);
+        // 7. R2UR
+        if name == "r2ur__noOR" && d.op_or(OP_PU, 7) == 7 {
+            let r_dest = ctx.r(d.op_or(OP_URD, 63))?;
+            let mut ops = guard.clone();
+            ops.push(("Rd", assemble::OpVal::Int(r_dest)));
+            ops.push(("Rb", assemble::OpVal::Int(d.op_or(OP_RA, 255))));
+            let mov = assemble::assemble("mov__RRR_RR", &ops)
+                .ok_or_else(|| Refused("cannot assemble MOV for R2UR".into()))?;
+            let mov = (mov & !(31u128 << USCHED)) | (w & (31u128 << USCHED)) | wait;
+            return Ok(vec![Item::new(mov, i, "move", true)]);
+        }
+
+        // 8. Cache hint
+        if matches!(name, "ldg__sImmOffset" | "ld__sImmOffset") && d.op_or(OP_SP2, 0) != 0 {
+            let cleared = put_operand(d, OP_SP2, 0, 75)?;
+            if ctx.dec70.decode(cleared).is_some() {
+                return Ok(vec![Item::new(cleared, i, "without its cache hint", true)]);
+            }
         }
     }
 
@@ -3548,12 +3590,13 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
             )));
         }
         let r = ctx.r(urd)?;
+        let pg61 = ctx.p(upg)?;
         let mut out = vec![];
         // the word the bytes sit in: the Maxwell address the shared helper makes of it
         // (cbank_addr61 - the parameter and system areas move; the 32/64-bit path below
         // goes through the same lower)
         let mov_word: u128 = if ctx.target_sm == 61 {
-            super::pascal::lower_mov_const(r, ctx.p(upg)?, sa_bank, sa_addr / 4).into()
+            super::pascal::lower_mov_const(r, pg61, sa_bank, sa_addr / 4).into()
         } else {
             let mut ops = guard.clone();
             ops.push(("Rd", assemble::OpVal::Int(r)));
@@ -3563,6 +3606,15 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
         };
         out.push(Item::new(mov_word, i, "constant", true));
         let up = 32 - bits - 8 * at;
+        if ctx.target_sm == 61 {
+            if up > 0 {
+                let shl = super::pascal::lower_shift_imm(r, r, pg61, 0, false, up)?;
+                out.push(Item::new(shl.into(), i, "bytes", true));
+            }
+            let shr = super::pascal::lower_shift_imm(r, r, pg61, 1, kind.starts_with('S'), 32 - bits)?;
+            out.push(Item::new(shr.into(), i, "bytes", true));
+            return Ok(out);
+        }
         if up > 0 {
             let mut ops2 = guard.clone();
             ops2.extend([
@@ -3626,8 +3678,10 @@ fn translate_uldc(ctx: &mut Ctx, i: usize, d: &Decoded, w: u128) -> Result<Vec<I
         };
         out.push(Item::new(word, i, "constant", true));
     }
-    let last = out.last_mut().unwrap();
-    last.word = (last.word & !(31u128 << USCHED)) | (w & (31u128 << USCHED));
+    if ctx.target_sm != 61 {
+        let last = out.last_mut().unwrap();
+        last.word = (last.word & !(31u128 << USCHED)) | (w & (31u128 << USCHED));
+    }
     Ok(out)
 }
 

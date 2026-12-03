@@ -33,92 +33,74 @@ ret__ABS	RET	0
 ret__ABS_UR	RET	0
 rtt_	RTT	0
 f2f_f32_upconvert__RRR_RRR	F2F_2_16	corpus 1/2
-f2f_f32_upconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f32_upconvert__RCR_RCR	Const_F2F_2_16	corpus 0/2
 f2f_f32_upconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
 f2f_f32_upconvert__RUR_RUR	F2F_2_16	corpus 1/2
-f2f_f32_upconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_R16_R_RRR	F2F_2_64	corpus 1/2
-f2f_f64_upconvert__R_R32_R_RRR	F2F_2_64	corpus 1/2
-f2f_f64_upconvert__R_C16_R_RCR	Const_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_I16_R_RIR	Imm_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_32I_R_RIR	Imm_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_UR16_R_RUR	F2F_2_64	corpus 1/2
-f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_64	corpus 1/2
-f2f_f64_upconvert__R_CX16_R_RCXR	Const_F2F_1	corpus 0/2
-f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_1	corpus 0/2
-f2f_f32_downconvert__RRR_RRR	F2F_2_16	corpus 1/2
-f2f_f32_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f32_upconvert__RCXR_RCXR	Const_F2F_2_16	corpus 0/2
+f2f_f64_upconvert__R_R32_R_RRR	F2F_2_64_32	corpus 1/2
+f2f_f64_upconvert__R_C32_R_RCR	Const_F2F_2_64_32	corpus 0/2
+f2f_f64_upconvert__R_UR32_R_RUR	F2F_2_64_32	corpus 1/2
+f2f_f64_upconvert__R_CX32_R_RCXR	Const_F2F_2_64_32	corpus 0/2
+f2f_f32_downconvert__RRR_RRR	F2F_2	corpus 1/2
+f2f_f32_downconvert__RCR_RCR	Const_F2F_2	corpus 0/2
 f2f_f32_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
-f2f_f32_downconvert__RUR_RUR	F2F_2_16	corpus 1/2
-f2f_f32_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
+f2f_f32_downconvert__RUR_RUR	F2F_2	corpus 1/2
+f2f_f32_downconvert__RCXR_RCXR	Const_F2F_2	corpus 0/2
 f2f_f64_downconvert__RRR_RRR	F2F_2_64	corpus 1/2
-f2f_f64_downconvert__RCR_RCR	Const_F2F_1	corpus 0/2
+f2f_f64_downconvert__RCR_RCR	Const_F2F_2_64	corpus 0/2
 f2f_f64_downconvert__RIR_RIR	Imm_F2F_1	corpus 0/2
 f2f_f64_downconvert__RUR_RUR	F2F_2_64	corpus 1/2
-f2f_f64_downconvert__RCXR_RCXR	Const_F2F_1	corpus 0/2
-f2i__Rb_16b	F2I	0
-f2i__Cb_16b	Const_F2I	0
-f2i__Ib_16b	Imm_F2I	0
-f2i__URb_16b	F2I	0
-f2i__CXb_16b	Const_F2I	0
+f2f_f64_downconvert__RCXR_RCXR	Const_F2F_2_64	corpus 0/2
 f2i__Rb_32b	F2I	0
 f2i__Cb_32b	Const_F2I	0
 f2i__IU_32b	Imm_F2I	0
 f2i__URb_32b	F2I	0
 f2i__CXb_32b	Const_F2I	0
-f2i__Rb_64b	F2I	0
-f2i__Cb_64b	Const_F2I	0
-f2i__Ib_64b	Imm_F2I	0
-f2i__URb_64b	F2I	0
-f2i__CXb_64b	Const_F2I	0
-f2i_Rd64__Rb_16b	F2I	0
-f2i_Rd64__Cb_16b	Const_F2I	0
-f2i_Rd64__Ib_16b	Imm_F2I	0
-f2i_Rd64__URb_16b	F2I	0
-f2i_Rd64__CXb_16b	Const_F2I	0
-f2i_Rd64__Rb_32b	F2I	0
-f2i_Rd64__Cb_32b	Const_F2I	0
-f2i_Rd64__IU_32b	Imm_F2I	0
-f2i_Rd64__URb_32b	F2I	0
-f2i_Rd64__CXb_32b	Const_F2I	0
-f2i_Rd64__Rb_64b	F2I	0
-f2i_Rd64__Cb_64b	Const_F2I	0
-f2i_Rd64__Ib_64b	Imm_F2I	0
-f2i_Rd64__URb_64b	F2I	0
-f2i_Rd64__CXb_64b	Const_F2I	0
+f2i__Rb_64b	F2I_64	0
+f2i__Cb_64b	Const_F2I_64	0
+f2i__Ib_64b	Imm_F2I_64	0
+f2i__URb_64b	F2I_64	0
+f2i__CXb_64b	Const_F2I_64	0
+f2i_Rd64__Rb_32b	F2I_I64	0
+f2i_Rd64__Cb_32b	Const_F2I_I64	0
+f2i_Rd64__IU_32b	Imm_F2I_I64	0
+f2i_Rd64__URb_32b	F2I_I64	0
+f2i_Rd64__CXb_32b	Const_F2I_I64	0
+f2i_Rd64__Rb_64b	F2I_64	0
+f2i_Rd64__Cb_64b	Const_F2I_64	0
+f2i_Rd64__Ib_64b	Imm_F2I_64	0
+f2i_Rd64__URb_64b	F2I_64	0
+f2i_Rd64__CXb_64b	Const_F2I_64	0
+i2f__Rb_8b	I2F	0
 i2f__CX_8b	Const_I2F	0
 i2f__UR_8b	I2F	0
-i2f__CX_16b	Const_I2F	0
-i2f__UR_16b	I2F	0
+i2f__Rb_16b	I2F16	0
+i2f__CX_16b	Const_I2F16	0
+i2f__UR_16b	I2F16	0
 i2f__Rb_32b	I2F	0
 i2f__Cb_32b	Const_I2F	0
 i2f__IU_32b	Imm_I2F	0
 i2f__IS_32b	Imm_I2F	0
 i2f__CX_32b	Const_I2F	0
 i2f__UR_32b	I2F	0
-i2f__Rb_64b	I2F_F64	0
-i2f__Cb_64b	Const_I2F	0
-i2f__IU_64b	Imm_I2F	0
-i2f__IS_64b	Imm_I2F	0
-i2f__CX_64b	Const_I2F	0
-i2f__UR_64b	I2F	0
-i2f_Rd64__CX_8b	Const_I2F	0
-i2f_Rd64__UR_8b	I2F	0
-i2f_Rd64__CX_16b	Const_I2F	0
-i2f_Rd64__UR_16b	I2F	0
-i2f_Rd64__Rb_32b	I2F	0
-i2f_Rd64__Cb_32b	Const_I2F	0
-i2f_Rd64__IU_32b	Imm_I2F	0
-i2f_Rd64__IS_32b	Imm_I2F	0
-i2f_Rd64__CX_32b	Const_I2F	0
-i2f_Rd64__UR_32b	I2F	0
-i2f_Rd64__Rb_64b	I2F_F64	0
-i2f_Rd64__Cb_64b	Const_I2F	0
-i2f_Rd64__IU_64b	Imm_I2F	0
-i2f_Rd64__IS_64b	Imm_I2F	0
-i2f_Rd64__CX_64b	Const_I2F	0
-i2f_Rd64__UR_64b	I2F	0
+i2f__Rb_64b	I2F64	0
+i2f__Cb_64b	Const_I2F64	0
+i2f__IU_64b	Imm_I2F64	0
+i2f__IS_64b	Imm_I2F64	0
+i2f__CX_64b	Const_I2F64	0
+i2f__UR_64b	I2F64	0
+i2f_Rd64__Rb_32b	I2F_F64	0
+i2f_Rd64__Cb_32b	Const_I2F_F64	0
+i2f_Rd64__IU_32b	Imm_I2F_F64	0
+i2f_Rd64__IS_32b	Imm_I2F_F64	0
+i2f_Rd64__CX_32b	Const_I2F_F64	0
+i2f_Rd64__UR_32b	I2F_F64	0
+i2f_Rd64__Rb_64b	I2F64	0
+i2f_Rd64__Cb_64b	Const_I2F64	0
+i2f_Rd64__IU_64b	Imm_I2F64	0
+i2f_Rd64__IS_64b	Imm_I2F64	0
+i2f_Rd64__CX_64b	Const_I2F64	0
+i2f_Rd64__UR_64b	I2F64	0
 hadd2__RR	hadd2__v1	corpus 2/2
 hadd2__RU	hadd2__v1	corpus 2/2
 hfma2__RUR	HFMA2_CCST	corpus 1/1
@@ -133,13 +115,6 @@ hmul2__RR	hmul2__v2	0
 # __hmul build (float_imm61.cubin): HMUL2.F32 R10, R8.H0_H0, R10.H0_H0 =
 # 0x5d0b000020a7080a, hmul2__v2, the corpus word's own form.
 hmul2__RU	hmul2__v1	corpus 1/1
-hset2__RR	hset2__v0	0
-hset2__RU	hset2__v0	0
-hsetp2__RR	HSETP2	0
-hsetp2__RI	Imm_HSETP2	0
-hsetp2__RC	Const_HSETP2	0
-hsetp2__RU	HSETP2	0
-hsetp2__RCx	Const_HSETP2	0
 fadd__RRR_RR	FADD	corpus 6/7
 fadd__RRI_RI	Imm_FADD	corpus 1/7
 fadd__RRC_RC	Const_FADD	corpus 0/7
@@ -210,16 +185,9 @@ dsetp__RRCx_RCx	Const_DSETP	corpus 0/2
 dsetp__RRU_RU	DSETP	corpus 2/2
 al2p__RaRZ	AL2P	0
 al2p__RaNonRZ	AL2P	0
-ald_PHYS_	ALD	0
-ast_PHYS_	AST	0
 ipa_	IPA_1	0
 ipa_ur_	IPA_1	0
 isberd_	ISBERD	0
-out__EMIT_Rb	Imm_OUT	0
-out__EMIT_Imm	Imm_OUT	0
-out__EMIT_URb	Imm_OUT	0
-out__CUT	Const_OUT	0
-out__FINAL	Imm_OUT	0
 pixld_	I_PIXLD	0
 flo__RRR_RRR	FLO	corpus 1/1
 flo__RuIR_RIR	Imm_FLO	corpus 0/1
@@ -305,16 +273,8 @@ isetp__RCxR_RCxR	Const_ISETP	corpus 4/14
 isetp__RUR_RUR	ISETP	corpus 7/14
 lea_lo_noimm__RRR_RRR	LEA_LO_REG	0
 lea_lo_noimm__RUR_RUR	LEA_LO_REG	0
-lea_lo_noimm_x__RRR_RRR	LEA_LO_REG	0
-lea_lo_noimm_x__RUR_RUR	LEA_LO_REG	0
 lea_hi_noimm__RRR_RRR	LEA_HI_REG	corpus 2/2
 lea_hi_noimm__RUR_RUR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_x__RRR_RRR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_x__RUR_RUR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_sx32__RRR_RRR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_sx32__RUR_RUR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_sx32_x__RRR_RRR	LEA_HI_REG	corpus 2/2
-lea_hi_noimm_sx32_x__RUR_RUR	LEA_HI_REG	corpus 2/2
 lop3_lut__RRR_RRR	LOP3_LUT	0
 # the BConst row was the mechanical name-match's pick: its operand B is the class's own
 # constant, and the source's register B moved into the LUT field slot where the LUT's own
@@ -363,16 +323,6 @@ sel__RCxR_RCxR	Const_SEL	corpus 5/10
 shf__RRR_RRR	SHF_L_reg	corpus 1/2
 shf__RUR_RUR	SHF_L_reg	corpus 1/2
 shf__RRU_RRU	SHF_L_reg	corpus 1/2
-vabsdiff4__RRR_RRR	SImm_VABSDIFF4	0
-vabsdiff4__RuIR_RIR	Imm_VABSDIFF4	0
-vabsdiff4__RRuI_RRI	Imm_VABSDIFF4	0
-vabsdiff4__RUR_RUR	SImm_VABSDIFF4	0
-vabsdiff4__RRU_RRU	SImm_VABSDIFF4	0
-vabsdiff__RRR_RRR	SImm_VABSDIFF	0
-vabsdiff__RuIR_RIR	Imm_VABSDIFF	0
-vabsdiff__RRuI_RRI	Imm_VABSDIFF	0
-vabsdiff__RUR_RUR	SImm_VABSDIFF	0
-vabsdiff__RRU_RRU	SImm_VABSDIFF	0
 vote_	VOTE	corpus 3/3
 cctl__sUROffset	CCTL	0
 cctl__uUROffset	CCTL	0
@@ -382,25 +332,18 @@ cctlt__Rb	CCTLT_IDX	0
 cctlt__const	CCTLT_IDX	0
 cctlt__URb	CCTLT_IDX	0
 ldc__RaRZ	I_LDC	0
-ldc__RaNonRZ	I_LDC	0
+ldc__RaNonRZ	LDC	0
 ldg_uniform__RaRZ	I_LDG	corpus 0/7
 ldg_uniform__Ra32	I_LDG	corpus 0/7
 ldg_uniform__Ra64	I_LDG	corpus 0/7
-ldg_zd_uniform__RaRZ	I_LDG	corpus 0/7
-ldg_zd_uniform__Ra32	I_LDG	corpus 0/7
-ldg_zd_uniform__Ra64	I_LDG	corpus 0/7
 ldg__sImmOffset	LDG	0
 lds__sImmOffset	LDS	0
 lds__uImmOffset	LDS	0
 sts__sImmOffset	STS	0
 sts__uImmOffset	STS	0
 ldg__uImmOffset	LDG	0
-ldg_zd__sImmOffset	LDG	0
-ldg_zd__uImmOffset	LDG	0
 ld__sImmOffset	LD	0
 ld__uImmOffset	LD	0
-ld_zd__sImmOffset	LD	0
-ld_zd__uImmOffset	LD	0
 stg__sImmOffset	STG	0
 stg__uImmOffset	STG	0
 st__sImmOffset	ST	0
@@ -421,23 +364,18 @@ stg_uniform__Ra32	I_STG	corpus 0/14
 stg_uniform__Ra64	I_STG	corpus 0/14
 stl_uniform_	I_STL	0
 b2r__BAR	B2R_BAR	0
-b2r__WARP	B2R_BAR	0
-b2r__RESULT	B2R_BAR	0
+b2r__WARP	B2R_WARP	0
+b2r__RESULT	B2R_RESULT	0
 bar__ARV_RR_RR	BAR_Arv_imm_a	corpus 1/1
 bar__SYNC_II_optionalCount_II	BAR_Sync	0
 bar__RED_RR_RR	BAR_Red_a_b	corpus 1/1
-bar__RED_dfrBlk_RR_RR	BAR_Red_a_b	corpus 1/1
 bar__RED_RI_optionalCount_RI	BAR_Red_a_b	corpus 1/1
-bar__RED_dfrBlk_RI_optionalCount_RI	BAR_Red_a_b	corpus 1/1
 bar__ARV_RI_RI	BAR_Arv_imm_a	corpus 1/1
 bar__RED_IR_optionalCount_IR	BAR_Red_a_b	corpus 1/1
-bar__RED_dfrBlk_IR_optionalCount_IR	BAR_Red_a_b	corpus 1/1
 bar__ARV_IR_IR	BAR_Arv_imm_a	corpus 1/1
 bar__RED_II_optionalCount_II	BAR_Red_a_b	corpus 1/1
-bar__RED_dfrBlk_II_optionalCount_II	BAR_Red_a_b	corpus 1/1
 bar__ARV_II_II	BAR_Arv_imm_a	corpus 1/1
 cs2r_	CS2R	0
-depbar__noLE	DEPBAR_LE	corpus 1/1
 depbar__LE	DEPBAR_LE	corpus 1/1
 getlmembase_	GETLMEMBASE	0
 lepc_	LEPC	0
