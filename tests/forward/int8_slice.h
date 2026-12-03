@@ -24,6 +24,15 @@
  *     integer arithmetic — the fast epilogue's rounding, pinned bit for bit against the fp64
  *     rne_f16/rne_bf16 over adversarial (a, f) grids by the host tests and, end to end,
  *     against the naive fp64 combine on the GPU (stage-1 "optimized == naive" claim).
+ *   * the rounding-quantization core of the bounded-error amendment (design doc §2 amendment,
+ *     user-approved 2026-12-04; §3.7): i8_rq_scale_* chooses the rounding scale s = 2^Lp that
+ *     fills the window (Lp = ceil(log2(amax/W)), the pinned formula), i8_rq_digits_* gives
+ *     n = RNE(x/s) per element plus the EXACT residual |x - s*n| = resmant * 2^resexp in pure
+ *     integer arithmetic (the measured per-row/col actual error r = max residual the amendment's
+ *     decision and accounting run on), and i8_rq_reskey packs a residual into an
+ *     order-preserving 64-bit key for integer max-reduction. |n| <= W by construction of Lp,
+ *     so the window can never refuse in this mode; only non-finite patterns refuse (the
+ *     amendment keeps inf/nan as a refusal of the call).
  *
  * Fail-first controls (compile-time, test builds only — never defined for the GPU harness):
  * each INT8_CTRL_* corrupts exactly one function above, and the host test must then fail at
@@ -59,6 +68,13 @@ I8HD int ctz32(unsigned x) {
     return __ffs((int)x) - 1;
 #else
     return __builtin_ctz(x);
+#endif
+}
+I8HD int i8_clz32(unsigned x) {
+#ifdef __CUDA_ARCH__
+    return __clz((int)x);
+#else
+    return x ? __builtin_clz(x) : 32;
 #endif
 }
 
@@ -476,6 +492,196 @@ I8HD uint16_t i8_rne_bf16_scaled(long long D, int f, int sgn) {
     unsigned long long a = (D < 0) ? (unsigned long long)(-D) : (unsigned long long)D;
     int s = (D < 0 ? 1 : 0) ^ (sgn & 1);
     return i8_rne_bf16_int(a, f, s);
+}
+
+/* ------------------------ rounding quantization (§3.7, stage B1 amendment) ------------------------ */
+
+/* Control for the rounding-digit packers (test builds only): round up as soon as the leftover
+ * reaches a QUARTER of the scale unit instead of half. The digits stay in-window (the row max
+ * sits exactly on n_raw <= W with r = 0, where the bias never fires), so only the per-element
+ * error bound r <= s/2 can catch it — the amendment's load-bearing check. */
+#if defined(INT8_CTRL_RQ_RNE)
+#define I8_RQ_TIE_UP (1)
+#else
+#define I8_RQ_TIE_UP (0)
+#endif
+
+/* The rounding scale of one row/column from its row-max BIT pattern (nonzero, finite):
+ * the smallest L' with M * 2^(ex - L') <= W for amax = M * 2^ex — exactly the pinned formula
+ * L' = ceil(log2(amax/W)) (all arithmetic integer-exact). d = L' - ex can be NEGATIVE (small
+ * odd mantissas: the window still holds below the canonical exponent grid); the walk starts
+ * at d = -20, below every possible minimum (M >= 1 caps it at -15 for W = 32511). RNE(amax *
+ * 2^-L') <= W follows by monotonicity of round-to-nearest, so the window never refuses in
+ * rounding mode. All-zero rows (maxbits == 0) pin L' = 0, as the exact path pins L. */
+I8HD int i8_rq_scale_f16(unsigned maxbits, int W) {
+    maxbits &= 0x7fffu; /* the sign is irrelevant to the magnitude; -0.0 pins L' = 0 */
+    if (maxbits == 0u) return 0;
+    unsigned e = (maxbits >> 10) & 0x1fu, m = maxbits & 0x3ffu;
+    unsigned M = e ? (1024u | m) : m;
+    int ex = e ? (int)e - 25 : -24;
+    int d = -20;
+    for (;;) {
+        int ok;
+#if defined(INT8_CTRL_RQ_SCALE)
+        int dd = d - 1; /* control: the scale comes out one octave low (n_max up to ~2W) */
+#else
+        int dd = d;
+#endif
+        if (dd >= 0)
+            ok = ((unsigned long long)M <= (unsigned long long)W << dd);
+        else if (dd >= -30)
+            ok = (((unsigned long long)M << (-dd)) <= (unsigned long long)W);
+        else
+            ok = 0;
+        if (ok) break;
+        ++d;
+        if (d > 8) return ex + 8; /* unreachable: M <= 2^11 and W >= 127 bound d in [-15, 5] */
+    }
+    return ex + d;
+}
+
+I8HD int i8_rq_scale_bf16(unsigned maxbits, int W) {
+    maxbits &= 0x7fffu; /* the sign is irrelevant to the magnitude; -0.0 pins L' = 0 */
+    if (maxbits == 0u) return 0;
+    unsigned e = (maxbits >> 7) & 0xffu, m = maxbits & 0x7fu;
+    unsigned M = e ? (128u | m) : m;
+    int ex = e ? (int)e - 134 : -133;
+    int d = -20;
+    for (;;) {
+        int ok;
+#if defined(INT8_CTRL_RQ_SCALE)
+        int dd = d - 1; /* control: the scale comes out one octave low (n_max up to ~2W) */
+#else
+        int dd = d;
+#endif
+        if (dd >= 0)
+            ok = ((unsigned long long)M <= (unsigned long long)W << dd);
+        else if (dd >= -30)
+            ok = (((unsigned long long)M << (-dd)) <= (unsigned long long)W);
+        else
+            ok = 0;
+        if (ok) break;
+        ++d;
+        if (d > 8) return ex + 8; /* unreachable: M <= 2^8 and W >= 127 bound d in [-15, 3] */
+    }
+    return ex + d;
+}
+
+/* Rounding digits of one element at scale 2^Lp, window W, plus the EXACT residual.
+ * n = RNE(x * 2^-Lp) (|n| <= W by construction of Lp from the row amax — the defensive check
+ * below never fires), digits q0/q1 by the same convention-B i8_split_b, and the exact residual
+ * |x - 2^Lp * n| = resmant * 2^resexp (resmant >= 0; 0 iff x is on the scale grid; resmant
+ * < 2^24 and |resexp| <= 133, so ldexp((double)resmant, resexp) is exact in fp64 — n != 0
+ * forces Lp - ex <= 13, which keeps every intermediate < 2^30). Returns nonzero iff the bit
+ * pattern is non-finite (inf/nan refuse the call, per the amendment); a zero element gives
+ * all-zero digits and residual. */
+I8HD int i8_rq_digits_f16(unsigned b, int Lp, int W, int* q0, int* q1, int* resmant, int* resexp) {
+    *q0 = 0;
+    *q1 = 0;
+    *resmant = 0;
+    *resexp = 0;
+    if (iszero_f16(b)) return 0;
+    if (!finite_f16(b)) return 1;
+    unsigned e = (b >> 10) & 0x1fu, m = b & 0x3ffu;
+    unsigned M = e ? (1024u | m) : m;
+    int ex = e ? (int)e - 25 : -24;
+    int d = Lp - ex;
+    long long n;
+    if (d <= 0) { /* exact: x sits on the scale grid (|n| = M * 2^-d is an integer) */
+        if (-d > 17) { /* n = M * 2^-d > 2^17 > any window: refuse by the |n| <= W check */
+            n = 1ll << 40;
+        } else {
+            n = (long long)M << (-d);
+        }
+    } else if (d > 14) { /* M < 2^11 cannot reach even the tie at d >= 12: n = 0, residual = x */
+        n = 0;
+        *resmant = (int)M;
+        *resexp = ex;
+    } else {
+        long long q = (long long)M >> d;
+        long long r = (long long)(M & ((1u << d) - 1u));
+        long long h = 1ll << (d - 1);
+#if defined(INT8_CTRL_RQ_RNE)
+        if (r >= (h >> 1)) q += 1; /* control: biased past the half-unit grid (see I8_RQ_TIE_UP) */
+#else
+        if (r > h || (r == h && (q & 1ll))) q += 1; /* RNE: nearest, ties to even */
+#endif
+        n = q;
+        long long rm = (q == 0) ? (long long)M : ((long long)M - (q << d));
+        *resmant = (int)(rm < 0 ? -rm : rm);
+        *resexp = ex;
+    }
+    if (n > (long long)W || n < -(long long)W) return 1; /* defensive: impossible by construction */
+    if (b & 0x8000u) n = -n; /* the sign bit: the shifts above carry magnitudes only */
+    return i8_split_b(n, q0, q1);
+}
+
+I8HD int i8_rq_digits_bf16(unsigned b, int Lp, int W, int* q0, int* q1, int* resmant, int* resexp) {
+    *q0 = 0;
+    *q1 = 0;
+    *resmant = 0;
+    *resexp = 0;
+    if (iszero_bf16(b)) return 0;
+    if (!finite_bf16(b)) return 1;
+    unsigned e = (b >> 7) & 0xffu, m = b & 0x7fu;
+    unsigned M = e ? (128u | m) : m;
+    int ex = e ? (int)e - 134 : -133;
+    int d = Lp - ex;
+    long long n;
+    if (d <= 0) {
+        if (-d > 17) { /* n = M * 2^-d > 2^17 > any window: refuse by the |n| <= W check */
+            n = 1ll << 40;
+        } else {
+            n = (long long)M << (-d);
+        }
+    } else if (d > 11) { /* M < 2^8 cannot reach even the tie at d >= 9 */
+        n = 0;
+        *resmant = (int)M;
+        *resexp = ex;
+    } else {
+        long long q = (long long)M >> d;
+        long long r = (long long)(M & ((1u << d) - 1u));
+        long long h = 1ll << (d - 1);
+#if defined(INT8_CTRL_RQ_RNE)
+        if (r >= (h >> 1)) q += 1;
+#else
+        if (r > h || (r == h && (q & 1ll))) q += 1;
+#endif
+        n = q;
+        long long rm = (q == 0) ? (long long)M : ((long long)M - (q << d));
+        *resmant = (int)(rm < 0 ? -rm : rm);
+        *resexp = ex;
+    }
+    if (n > (long long)W || n < -(long long)W) return 1;
+    if (b & 0x8000u) n = -n;
+    return i8_split_b(n, q0, q1);
+}
+
+/* Pack a residual (resmant, resexp) into an order-preserving 64-bit key. The mantissa of a
+ * rounding residual spans ~14 octaves (|M - n*2^d| <= 2^13 with the exponent free), so a raw
+ * (exp, mant) pair does NOT order by value; the packer therefore NORMALIZES the mantissa to
+ * exactly 30 bits (rm in [2^top, 2^(top+1)) -> rm * 2^(29-top) in [2^29, 2^30)) and orders
+ * lexicographically on (normalized exp, normalized mant) — an exact, value-preserving
+ * transform, so an integer max over the keys is the numeric max (no fp on the hot path).
+ * A zero residual maps to key 0. |resexp| + the shift stays well inside the +1024 bias. */
+I8HD unsigned long long i8_rq_reskey(int resmant, int resexp) {
+#if defined(INT8_CTRL_RQ_RESID)
+    resmant >>= 1; /* control: the reported residual is one factor of two too small */
+#endif
+    if (resmant <= 0) return 0ull;
+    int top = 31 - i8_clz32((unsigned)resmant); /* position of the highest set bit */
+    int s = 29 - top;
+    if (s < 0) s = 0; /* defense: the packers keep rm < 2^14 */
+    unsigned long long mant = (unsigned long long)(unsigned)resmant << s;
+    int exp = resexp - s;
+    return ((unsigned long long)(exp + 1024) << 30) | mant;
+}
+
+/* Unpack (the host reads a reduced key back: exact residual = ldexp of the parts). */
+I8HD double i8_rq_reskey_value(unsigned long long key) {
+    if (key == 0ull) return 0.0;
+    return ldexp((double)(unsigned)(key & (((unsigned long long)1 << 30) - 1ull)),
+                 (int)(key >> 30) - 1024);
 }
 
 #endif /* INT8_SLICE_H */

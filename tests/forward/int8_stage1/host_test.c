@@ -22,6 +22,17 @@
  *   rne      the integer round-to-nearest-even packers i8_rne_f16_int/_bf16_int bit for bit
  *            against the fp64 rne_f16/rne_bf16 over exhaustive low grids, random wide grids,
  *            exact ties, and the subnormal/overflow boundaries — the fast epilogue's rounding
+ *   round    the stage-B1 rounding-quantization core (§3.7 of the design doc; the bounded-error
+ *            amendment): the window-filling scale i8_rq_scale_* against an independent fp64
+ *            brute (exhaustive bit patterns as the row max, both windows, minimality + the
+ *            RNE(amax/s) <= W window property), the rounding digits i8_rq_digits_* and their
+ *            EXACT residual against an independent fp64 oracle over adversarial bits x every
+ *            scale x both windows, the per-element half-unit error bound r <= s/2 (the
+ *            load-bearing bound of the amendment), the residual key packing (the kernel's
+ *            exact max-reduction) round-tripped, budget = 0 restoring the exact path (rows
+ *            serve iff the exact predicate passes; outputs bit-identical through a pinned-
+ *            order GEMM), and a full small GEMM whose every output element stays within the
+ *            bound built from the MEASURED residuals
  *   all      everything above
  *
  * Each test can fail (fail-first convention): tests/forward/int8_stage1.sh builds one binary
@@ -29,7 +40,9 @@
  * function) and requires the mode that function feeds to fail at the check it breaks:
  *   L_LOW -> "window: stat vs brute", W_OFF -> "window: window decision",
  *   SPLIT_Q0 -> "split: round-trip", BF16_SUBEXP -> "bf16 subnormal",
- *   ZERO_L -> "scales: all-zero row", RNE_TIE -> "rne: int vs fp64".
+ *   ZERO_L -> "scales: all-zero row", RNE_TIE -> "rne: int vs fp64",
+ *   RQ_SCALE -> "round: scale vs brute", RQ_RNE -> "round: half-unit bound",
+ *   RQ_RESID -> "round: reskey accounting".
  * The fp64 converters rne_f16/rne_bf16 and the brute force stay uncorrupted in every control
  * build: they are the references.
  */
@@ -684,6 +697,371 @@ static void mode_rne(void) {
     if (bad) fail_at("rne: int vs fp64 mismatch");
 }
 
+/* ------------------------------ mode: round (§3.7, stage B1) ------------------------------ */
+
+/* Independent rounding-scale oracle: the smallest Lp with amax*2^-Lp <= W (exact fp64 compare;
+ * amax of a half is exact in fp64, so this is the pinned ceil formula without bit counting). */
+static int oracle_scale(double amax, int W) {
+    for (int lp = -310; lp <= 310; ++lp)
+        if (amax * ldexp(1.0, -(double)lp) <= (double)W) return lp;
+    return 310; /* unreachable for finite half values */
+}
+
+/* Independent rounding oracle: n = RNE(x*2^-Lp), exact residual |x - 2^Lp*n| (exact in fp64:
+ * when n != 0, Lp - ex <= 13, so x and 2^Lp*n are integer multiples of 2^ex less than 2^30
+ * quanta apart), digits by the mod formulation. Returns nonzero iff non-finite or |n| > W. */
+static int oracle_rq(double v, int Lp, int W, int* q0, int* q1, double* res) {
+    *q0 = 0;
+    *q1 = 0;
+    *res = 0.0;
+    if (v == 0.0) return 0;
+    if (!isfinite(v)) return 1;
+    double t = ldexp(v, -(double)Lp); /* exact */
+    if (t >= 4611686018427387904.0) return 1; /* |n| >= 2^62: beyond any window (guard the cast) */
+    double fl = floor(t);
+    double r = t - fl;
+    long long n = (long long)fl;
+    if (r > 0.5 || (r == 0.5 && (n & 1ll))) n += 1; /* round-to-nearest-even */
+    double sv = ldexp((double)n, Lp);               /* exact */
+    *res = fabs(v - sv);                            /* exact (integer quanta) */
+    if (n > (long long)W || n < -(long long)W) return 1;
+    long long rr = ((n + 128) % 256 + 256) % 256;
+    long long q0v = rr - 128;
+    long long q1v = (n - q0v) / 256;
+    if (q0v < -128 || q0v > 127 || q1v < -127 || q1v > 127) return 1;
+    *q0 = (int)q0v;
+    *q1 = (int)q1v;
+    return 0;
+}
+
+static int RQD(unsigned b, int Lp, int W, int* q0, int* q1, int* rm, int* re, int dt) {
+    return dt ? i8_rq_digits_bf16(b, Lp, W, q0, q1, rm, re)
+              : i8_rq_digits_f16(b, Lp, W, q0, q1, rm, re);
+}
+static int RQS(unsigned maxbits, int W, int dt) {
+    return dt ? i8_rq_scale_bf16(maxbits, W) : i8_rq_scale_f16(maxbits, W);
+}
+
+static void mode_round(void) {
+    long long scale_bad = 0, bound_bad = 0, reskey_bad = 0, digits_bad = 0, res_bad = 0;
+    long long exact0_bad = 0, gemm_bad = 0, checked = 0;
+    static unsigned bits[4096];
+    for (int dt = 0; dt < 2; ++dt) {
+        /* (a) the scale: every finite pattern as the row max, both windows — the pinned
+         * ceil(log2(amax/W)) formula, plus its window property RNE(amax*2^-Lp) <= W */
+        for (unsigned b = 1; b < 0x10000u; ++b) {
+            if (!FIN(b, dt) || ISZ(b, dt)) continue;
+            double amax = fabs(V(b, dt));
+            for (int wi = 0; wi < 2; ++wi) {
+                int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+                int lp = RQS(b, W, dt);
+                int want = oracle_scale(amax, W);
+                ++checked;
+                if (lp != want) {
+                    if (scale_bad < 5)
+                        printf("      %s scale mismatch bits=%04x W=%d: got Lp=%d, brute %d "
+                               "(amax=%.17g)\n",
+                               dt ? "bf16" : "fp16", b, W, lp, want, amax);
+                    ++scale_bad;
+                }
+                double t = ldexp(amax, -(double)lp);
+                double fl = floor(t);
+                double r = t - fl;
+                long long n = (long long)fl;
+                if (r > 0.5 || (r == 0.5 && (n & 1ll))) n += 1;
+                if (n > (long long)W) ++scale_bad; /* the window must hold at the chosen scale */
+            }
+        }
+        /* (b-e) digits + exact residual + half-unit bound + reskey packing, adversarial bits
+         * x every scale x both windows, against the independent fp64 oracle */
+        int nb = 0;
+        for (unsigned b = 0; b < 0x10000u && nb < 4096; ++b) {
+            unsigned m = b & (dt ? 0x7fu : 0x3ffu);
+            if ((m == 0 || m == (dt ? 0x7fu : 0x3ffu) || (b & 7u) == 0) && nb < 4096) bits[nb++] = b;
+        }
+        while (nb < 2048) {
+            unsigned b = (unsigned)(rng() & 0xffffu);
+            if (FIN(b, dt)) bits[nb++] = b;
+        }
+        for (int Lp = SMIN(dt); Lp <= SMAX(dt); ++Lp) {
+            for (int wi = 0; wi < 2; ++wi) {
+                int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+                for (int i = 0; i < nb; ++i) {
+                    unsigned b = bits[i];
+                    if (!FIN(b, dt)) continue;
+                    double v = V(b, dt);
+                    int e0, e1;
+                    double res;
+                    int eret = oracle_rq(v, Lp, W, &e0, &e1, &res);
+                    int q0, q1, rm, re;
+                    int gret = RQD(b, Lp, W, &q0, &q1, &rm, &re, dt);
+                    ++checked;
+                    if (gret != eret || (gret == 0 && (q0 != e0 || q1 != e1))) {
+                        if (digits_bad < 5)
+                            printf("      %s rq digits mismatch bits=%04x Lp=%d W=%d: got ret %d "
+                                   "(%d,%d), oracle ret %d (%d,%d)\n",
+                                   dt ? "bf16" : "fp16", b, Lp, W, gret, q0, q1, eret, e0, e1);
+                        ++digits_bad;
+                    }
+                    if (gret == 0 && eret == 0) { /* the residual is defined when served */
+                        double gotres = ldexp((double)rm, re);
+                        DblU a, b2;
+                        a.d = gotres;
+                        b2.d = res;
+                        if (a.u != b2.u) {
+                            if (res_bad < 5)
+                                printf("      %s rq residual mismatch bits=%04x Lp=%d W=%d: got "
+                                       "%.17g, oracle %.17g\n",
+                                       dt ? "bf16" : "fp16", b, Lp, W, gotres, res);
+                            ++res_bad;
+                        }
+                        if (gotres > ldexp(1.0, Lp - 1)) { /* the half-unit bound s/2 */
+                            if (bound_bad < 5)
+                                printf("      %s half-unit bound VIOLATED bits=%04x Lp=%d W=%d: "
+                                       "residual %.17g > s/2 %.17g\n",
+                                       dt ? "bf16" : "fp16", b, Lp, W, gotres,
+                                       ldexp(1.0, Lp - 1));
+                            ++bound_bad;
+                        }
+                        unsigned long long key = i8_rq_reskey(rm, re);
+                        if (i8_rq_reskey_value(key) != gotres) {
+                            if (reskey_bad < 5)
+                                printf("      %s reskey round-trip mismatch bits=%04x Lp=%d: "
+                                       "key->%.17g != %.17g\n",
+                                       dt ? "bf16" : "fp16", b, Lp, i8_rq_reskey_value(key),
+                                       gotres);
+                            ++reskey_bad;
+                        }
+                        /* the key's order must be the value's order (the kernel's exact max) */
+                        unsigned long long key2 = i8_rq_reskey(rm + 1, re);
+                        if (rm + 1 < 4096 &&
+                            ((key2 > key) != (ldexp((double)(rm + 1), re) > gotres)))
+                            ++reskey_bad;
+                    }
+                }
+            }
+        }
+        /* (f) budget = 0 restores the exact path: on the exactness corpus, the rounding path
+         * serves a row at residual 0 IFF the exact predicate serves it, and through the pinned
+         * order the GEMM values are bit-identical (the amendment's strict-policy claim) */
+        for (int rep = 0; rep < 400; ++rep) {
+            int kind = (int)(rng() % 5ull);
+            int len = 1 + (int)(rng() % 32ull);
+            for (int i = 0; i < len; ++i) {
+                double v = 0.0;
+                switch (kind) {
+                case 0: v = (double)((long long)(rng() % 255ull) - 127); break;
+                case 1: v = ldexp((double)((long long)(rng() % 255ull) - 127), (int)(rng() % 5ull) - 2); break;
+                case 2: {
+                    static const long long tab[] = {128, 384, 640,  -128, -384, 1152, 3,   5,
+                                                    127, -1,  1024, 1280, -640, 9,    256, 127};
+                    v = (double)tab[rng() % (sizeof tab / sizeof tab[0])];
+                    break;
+                }
+                case 3: {
+                    long long c = 2 * (long long)(rng() % 49ull) + 1;
+                    v = (double)(c + 2 * (long long)(rng() % 3ull) - 1);
+                    break;
+                }
+                default: v = ldexp((double)(rng() % 128ull), dt ? -133 : -24); break;
+                }
+                bits[i] = RNEc(v, dt);
+            }
+            struct BR br = brute_row(bits, len, dt);
+            unsigned maxbits = 0;
+            for (int i = 0; i < len; ++i) {
+                unsigned mag = bits[i] & 0x7fffu;
+                if (mag > maxbits) maxbits = mag;
+            }
+            for (int wi = 0; wi < 2; ++wi) {
+                int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+                int exact_pass = br.finite && br.anynonzero &&
+                                 br.amax * ldexp(1.0, -(double)br.L) <= (double)W;
+                int Lp = RQS(maxbits, W, dt);
+                int rq_exact = 1, any_fail = 0;
+                for (int i = 0; i < len; ++i) {
+                    int q0, q1, rm, re;
+                    if (RQD(bits[i], Lp, W, &q0, &q1, &rm, &re, dt) != 0) any_fail = 1;
+                    if (rm != 0) rq_exact = 0;
+                }
+                ++checked;
+                if (any_fail || rq_exact != exact_pass) {
+                    if (exact0_bad < 5)
+                        printf("      %s budget0 serving mismatch kind=%d W=%d: rq_exact=%d "
+                               "exact_pass=%d any_fail=%d (brute L=%d amax=%.17g)\n",
+                               dt ? "bf16" : "fp16", kind, W, rq_exact, exact_pass, any_fail, br.L,
+                               br.amax);
+                    ++exact0_bad;
+                }
+            }
+        }
+        /* the real (f) value check: pairs of rows through the pinned order, exact vs rq digits */
+        for (int rep = 0; rep < 300; ++rep) {
+            int dt2 = dt;
+            unsigned ra[16], rb[16];
+            int len = 8;
+            for (int i = 0; i < len; ++i) {
+                double v = (double)((long long)(rng() % 255ull) - 127);
+                if (rng() & 1ull) v = ldexp(v, (int)(rng() % 4ull) - 2);
+                ra[i] = RNEc(v, dt2);
+                v = (double)((long long)(rng() % 255ull) - 127);
+                if (rng() & 1ull) v = ldexp(v, (int)(rng() % 4ull) - 2);
+                rb[i] = RNEc(v, dt2);
+            }
+            for (int wi = 0; wi < 2; ++wi) {
+                int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+                struct BR ba = brute_row(ra, len, dt2), bb = brute_row(rb, len, dt2);
+                unsigned ma = 0, mb = 0;
+                for (int i = 0; i < len; ++i) {
+                    if ((ra[i] & 0x7fffu) > ma) ma = ra[i] & 0x7fffu;
+                    if ((rb[i] & 0x7fffu) > mb) mb = rb[i] & 0x7fffu;
+                }
+                int pa = ba.finite && ba.anynonzero &&
+                         ba.amax * ldexp(1.0, -(double)ba.L) <= (double)W;
+                int pb = bb.finite && bb.anynonzero &&
+                         bb.amax * ldexp(1.0, -(double)bb.L) <= (double)W;
+                if (!pa || !pb) continue;
+                int Lpa = RQS(ma, W, dt2), Lpb = RQS(mb, W, dt2);
+                long long dexact = 0, drq = 0;
+                double dot = 0.0;
+                for (int i = 0; i < len; ++i) {
+                    int q0a, q1a, q0b, q1b, rm, re, q0ar, q1ar, q0br, q1br;
+                    expected_digits(V(ra[i], dt2), ba.L, W, &q0a, &q1a);
+                    expected_digits(V(rb[i], dt2), bb.L, W, &q0b, &q1b);
+                    RQD(ra[i], Lpa, W, &q0ar, &q1ar, &rm, &re, dt2);
+                    RQD(rb[i], Lpb, W, &q0br, &q1br, &rm, &re, dt2);
+                    dexact += ((long long)q0a + 256ll * q1a) * ((long long)q0b + 256ll * q1b);
+                    drq += ((long long)q0ar + 256ll * q1ar) * ((long long)q0br + 256ll * q1br);
+                    dot += V(ra[i], dt2) * V(rb[i], dt2);
+                }
+                double vexact = ldexp((double)dexact, ba.L + bb.L);
+                double vrq = ldexp((double)drq, Lpa + Lpb);
+                ++checked;
+                DblU u1, u2, u3;
+                u1.d = vexact;
+                u2.d = vrq;
+                u3.d = dot;
+                if (u1.u != u2.u || u1.u != u3.u) {
+                    if (exact0_bad < 8)
+                        printf("      %s budget0 pinned-order mismatch W=%d: exact %.17g rq %.17g "
+                               "dot %.17g\n",
+                               dt2 ? "bf16" : "fp16", W, vexact, vrq, dot);
+                    ++exact0_bad;
+                }
+            }
+        }
+        /* (g) the load-bearing measured bound on a full small GEMM (2x2-full config, both
+         * sides rounded): every output element within the measured-residual bound */
+        for (int rep = 0; rep < 60; ++rep) {
+            const int M = 4, N = 4, K = 16;
+            unsigned A[4][16], B[4][16];
+            for (int i = 0; i < M; ++i)
+                for (int l = 0; l < K; ++l) {
+                    double v = ldexp((double)((long long)(rng() % 1023ull) - 511),
+                                     -((int)(rng() % 7ull))); /* multiples of 2^-6, |x| <= 8 */
+                    A[i][l] = RNEc(v, dt);
+                }
+            for (int j = 0; j < N; ++j)
+                for (int l = 0; l < K; ++l) {
+                    double v = ldexp((double)((long long)(rng() % 1023ull) - 511),
+                                     -((int)(rng() % 7ull)));
+                    B[j][l] = RNEc(v, dt);
+                }
+            int La[4], Lb[4];
+            double resA[4], resB[4];
+            long long SA[4], SB[4];
+            unsigned ma = 0, mb = 0;
+            for (int i = 0; i < M; ++i)
+                for (int l = 0; l < K; ++l)
+                    if ((A[i][l] & 0x7fffu) > ma) ma = A[i][l] & 0x7fffu;
+            for (int j = 0; j < N; ++j)
+                for (int l = 0; l < K; ++l)
+                    if ((B[j][l] & 0x7fffu) > mb) mb = B[j][l] & 0x7fffu;
+            La[0] = RQS(ma, I8_W_SEG2, dt); /* one row scale from the whole matrix's max: the
+                                             * GEMM contract scales per OUTPUT channel, but the
+                                             * bound machinery is per row; use the joint max so
+                                             * every row shares one scale (a valid choice) */
+            for (int i = 1; i < M; ++i) La[i] = La[0];
+            Lb[0] = RQS(mb, I8_W_SEG2, dt);
+            for (int j = 1; j < N; ++j) Lb[j] = Lb[0];
+            int serve = 1;
+            for (int i = 0; i < M; ++i) {
+                resA[i] = 0.0;
+                SA[i] = 0;
+                for (int l = 0; l < K; ++l) {
+                    int q0, q1, rm, re;
+                    if (RQD(A[i][l], La[i], I8_W_SEG2, &q0, &q1, &rm, &re, dt) != 0) serve = 0;
+                    double r = ldexp((double)rm, re);
+                    if (r > resA[i]) resA[i] = r;
+                    long long n = (long long)q0 + 256ll * q1;
+                    SA[i] += (n < 0 ? -n : n);
+                }
+            }
+            for (int j = 0; j < N; ++j) {
+                resB[j] = 0.0;
+                SB[j] = 0;
+                for (int l = 0; l < K; ++l) {
+                    int q0, q1, rm, re;
+                    if (RQD(B[j][l], Lb[j], I8_W_SEG2, &q0, &q1, &rm, &re, dt) != 0) serve = 0;
+                    double r = ldexp((double)rm, re);
+                    if (r > resB[j]) resB[j] = r;
+                    long long n = (long long)q0 + 256ll * q1;
+                    SB[j] += (n < 0 ? -n : n);
+                }
+            }
+            if (!serve) continue;
+            for (int j = 0; j < N; ++j)
+                for (int i = 0; i < M; ++i) {
+                    long long d = 0;
+                    double dot = 0.0;
+                    for (int l = 0; l < K; ++l) {
+                        int q0a, q1a, q0b, q1b, rm, re;
+                        RQD(A[i][l], La[i], I8_W_SEG2, &q0a, &q1a, &rm, &re, dt);
+                        RQD(B[j][l], Lb[j], I8_W_SEG2, &q0b, &q1b, &rm, &re, dt);
+                        d += ((long long)q0a + 256ll * q1a) * ((long long)q0b + 256ll * q1b);
+                        dot += V(A[i][l], dt) * V(B[j][l], dt);
+                    }
+                    unsigned got = dt ? i8_rne_bf16_scaled(d, La[i] + Lb[j], 0)
+                                      : i8_rne_f16_scaled(d, La[i] + Lb[j], 0);
+                    /* compare against the EXACT PATH'S OUTPUT (want = the pinned epilogue on
+                     * the fp64 dot), inf clamped to the overflow threshold (65520 for fp16,
+                     * 2^128 for bf16): |got - want| <= |got - pre| + |pre - dot| + |dot -
+                     * want| <= bound + one rounding each way = bound + 2 ulps of the clamp */
+                    unsigned want = RNEc(dot, dt);
+                    int gotinf = dt ? ((got & 0x7f80u) == 0x7f80u) : ((got & 0x7c00u) == 0x7c00u);
+                    int wantinf = dt ? ((want & 0x7f80u) == 0x7f80u) : ((want & 0x7c00u) == 0x7c00u);
+                    double thresh = dt ? ldexp(1.0, 128) : 65520.0;
+                    double clampg = gotinf ? ((got & 0x8000u) ? -thresh : thresh) : V(got, dt);
+                    double clampw = wantinf ? ((want & 0x8000u) ? -thresh : thresh) : V(want, dt);
+                    double err = fabs(clampg - clampw);
+                    double bound = ldexp(1.0, Lb[j]) * (double)SB[j] * resA[i] +
+                                   ldexp(1.0, La[i]) * (double)SA[i] * resB[j] +
+                                   2.0 * (double)K * resA[i] * resB[j] +
+                                   2.0 * (dt ? ldexp(1.0, ilogb(fabs(clampw)) - 7)
+                                             : ldexp(1.0, ilogb(fabs(clampw)) - 10));
+                    ++checked;
+                    if (err > bound * (1.0 + 1e-12)) {
+                        if (gemm_bad < 5)
+                            printf("      %s gemm bound VIOLATED (%d,%d): err %.6g > bound %.6g "
+                                   "(resA %.3g resB %.3g gotinf %d wantinf %d dot %.6g)\n",
+                                   dt ? "bf16" : "fp16", i, j, err, bound, resA[i], resB[j],
+                                   gotinf, wantinf, dot);
+                        ++gemm_bad;
+                    }
+                }
+        }
+    }
+    printf("round: %lld checks, %lld scale, %lld digits, %lld residual, %lld half-unit bound, "
+           "%lld reskey, %lld budget0-exact, %lld gemm-bound\n",
+           checked, scale_bad, digits_bad, res_bad, bound_bad, reskey_bad, exact0_bad, gemm_bad);
+    if (scale_bad) fail_at("round: scale vs brute");
+    if (digits_bad || res_bad) fail_at("round: digits vs oracle");
+    if (bound_bad) fail_at("round: half-unit bound");
+    if (reskey_bad) fail_at("round: reskey accounting");
+    if (exact0_bad) fail_at("round: budget0 exactness");
+    if (gemm_bad) fail_at("round: gemm bound");
+}
+
 /* ------------------------------ main: one mode per process ------------------------------ */
 
 int main(int argc, char** argv) {
@@ -695,6 +1073,7 @@ int main(int argc, char** argv) {
     if (all || !strcmp(mode, "bf16sub")) mode_bf16sub();
     if (all || !strcmp(mode, "scales")) mode_scales();
     if (all || !strcmp(mode, "rne")) mode_rne();
+    if (all || !strcmp(mode, "round")) mode_round();
     if (g_bad) {
         printf("FAIL int8-stage1 %s (%d failing checks)\n", mode, g_bad);
         return 1;

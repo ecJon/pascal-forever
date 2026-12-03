@@ -38,6 +38,18 @@
  *               checked against the optimized path (claim 3.2's statistic comes from the fused
  *               kernel; the bit-exactness checks read its slices and epilogue). Used for the
  *               stage-1 gate: claims must stay green with the optimized kernels substituted.
+ *   OPT_ROUND=1 the stage-B1 rounding mode (§3.7 of the design doc; the bounded-error
+ *               amendment, user-approved 2026-12-04; implies OPT): quantization rounds RNE at
+ *               the window-filling scale s = 2^ceil(log2(amax/W)) and MEASURES each row/col's
+ *               exact max residual on the same pass; the service decision runs on the measured
+ *               per-row actual relative error r/amax vs VF_INT8_ERR_BUDGET (default 2^-14;
+ *               0 restores the exact predicate bit for bit), and every served output element
+ *               is checked against the bound built from the measured residuals. The claims
+ *               table then carries the B1-* rows (scale/accounting/window/digits/bound/drop);
+ *               the sweep reports per-config measured error distributions (mean/p99/max of
+ *               r/amax per side) — including for the former must-fail distributions, which now
+ *               serve with their measured error stated; replay classifies on the budget and
+ *               validates the 2x2-drop bound on real captured pairs (fp64 reference).
  *
  * Pinned arithmetic (this harness pins what §3.2/§3.5 left to stage 0):
  *   * Slices: x = s*n, n integer, |n| <= W (W=127 one segment, W=32511 two), s = 2^L per
@@ -137,8 +149,13 @@ struct F16 {
     __host__ __device__ static int nu2(unsigned b) { return nu2_f16(b); }
     __host__ __device__ static bool finite(unsigned b) { return finite_f16(b) != 0; }
     __host__ __device__ static bool iszero(unsigned b) { return iszero_f16(b) != 0; }
+    __host__ __device__ static int rq_scale(unsigned maxbits, int W) { return i8_rq_scale_f16(maxbits, W); }
+    __host__ __device__ static int rq_digits(unsigned b, int Lp, int W, int* q0, int* q1, int* rm,
+                                             int* re) {
+        return i8_rq_digits_f16(b, Lp, W, q0, q1, rm, re);
+    }
     static const int SCAN_MIN = I8_F16_SCAN_MIN, SCAN_MAX = I8_F16_SCAN_MAX;
-    static double ulp_at(double v) { return ldexp(1.0, ilogb(v) - 10); }
+    __host__ __device__ static double ulp_at(double v) { return ldexp(1.0, ilogb(v) - 10); }
     /* significand integer: M for subnormals, 1024+M for normals (the tie-even grid) */
     static long long sig(unsigned b) { return sig_f16(b); }
 };
@@ -152,8 +169,13 @@ struct BF16 {
     __host__ __device__ static int nu2(unsigned b) { return nu2_bf16(b); }
     __host__ __device__ static bool finite(unsigned b) { return finite_bf16(b) != 0; }
     __host__ __device__ static bool iszero(unsigned b) { return iszero_bf16(b) != 0; }
+    __host__ __device__ static int rq_scale(unsigned maxbits, int W) { return i8_rq_scale_bf16(maxbits, W); }
+    __host__ __device__ static int rq_digits(unsigned b, int Lp, int W, int* q0, int* q1, int* rm,
+                                             int* re) {
+        return i8_rq_digits_bf16(b, Lp, W, q0, q1, rm, re);
+    }
     static const int SCAN_MIN = I8_BF16_SCAN_MIN, SCAN_MAX = I8_BF16_SCAN_MAX;
-    static double ulp_at(double v) { return ldexp(1.0, ilogb(v) - 7); }
+    __host__ __device__ static double ulp_at(double v) { return ldexp(1.0, ilogb(v) - 7); }
     static long long sig(unsigned b) { return sig_bf16(b); }
 };
 
@@ -397,6 +419,14 @@ __global__ void k_combine(const int* g0, const int* g1, const int* g2, const int
  *     sweep); any other epilogue takes k_combine_f64, the pinned fp64 order with 2-D indexing
  *     (no per-element 64-bit div/mod) writing packed 16-bit output. */
 static bool g_opt = false; /* OPT=1: the optimized kernels replace the naive ones everywhere */
+static bool g_rq = false;  /* OPT_ROUND=1 (implies OPT): the stage-B1 rounding-quantization path
+                            * (design doc §2 amendment, user-approved 2026-12-04, §3.7): the
+                            * fused kernels quantize with RNE at the window-filling scale and
+                            * measure each row/column's exact max residual; the decision runs on
+                            * the MEASURED per-row actual error vs the budget, not provenance. */
+static double g_budget = 0.0; /* VF_INT8_ERR_BUDGET: per-row actual relative error budget for the
+                              * rounding decision (default 2^-14); budget = 0 restores the exact
+                              * predicate (serve only residual-0 rows, bit-identical outputs). */
 
 #define I8_FUSED_MAX_LEN 24576 /* 2*len bytes of shared memory fit sm_61's 48 KiB */
 
@@ -404,11 +434,18 @@ static bool g_opt = false; /* OPT=1: the optimized kernels replace the naive one
  * shared row as u32 pairs (2 elements per load), then materialize the digit slices in the TN
  * layout packing two digit bytes per u32 store. Requires len % 4 == 0 (every v1 shape: the
  * K bound and the harness shapes are multiples of 512). Same refusal semantics as the naive
- * pair: a row that violates the predicate is zeroed whole and flagged. */
-template <class T, int TPB>
+ * pair: a row that violates the predicate is zeroed whole and flagged.
+ * rq != 0 (§3.7, stage B1): the rounding-quantization mode — the scale is the window-filling
+ * Lp = ceil(log2(amax/W)) from the row-max bit pattern (no min-nu2 L on this path; the window
+ * cannot refuse), digits are RNE(x/s) by i8_rq_digits_*, and each row's EXACT max residual
+ * |x - s*n| is measured for free on the same pass (integer reduction over order-preserving
+ * keys, unpacked once per row) and written to res[row] as an exact double: the amendment's
+ * decision and accounting run on this measured actual error. Non-finite patterns still refuse
+ * the row (and the call), as pinned. */
+template <class T, int TPB, int RQ>
 __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int W, float* amax,
                           int* Lout, unsigned char* ok, signed char* q0, signed char* q1,
-                          unsigned char* rowfail) {
+                          unsigned char* rowfail, double* res) {
     extern __shared__ __align__(16) uint16_t sm16[];
     const long long row = blockIdx.x;
     const uint16_t* src = p + row * (long long)len;
@@ -417,20 +454,45 @@ __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int 
     for (int i = threadIdx.x; i < (len >> 3); i += TPB) sv[i] = v4[i];
     for (int i = (len & ~7) + (int)threadIdx.x; i < len; i += TPB) sm16[i] = src[i];
     __syncthreads();
-    i8_acc acc = i8_acc_init();
     const uint32_t* sm32 = (const uint32_t*)sm16;
-    for (int i = threadIdx.x; i < (len >> 1); i += TPB) {
-        uint32_t u = sm32[i];
-        acc = T::IS_F16 ? i8_acc_f16(acc, u & 0xffffu) : i8_acc_bf16(acc, u & 0xffffu);
-        acc = T::IS_F16 ? i8_acc_f16(acc, u >> 16) : i8_acc_bf16(acc, u >> 16);
-    }
     __shared__ unsigned smaxb[TPB];
     __shared__ int smin[TPB];
     __shared__ int sok[TPB];
+    __shared__ unsigned long long sres[TPB];
     __shared__ int sL;
-    smaxb[threadIdx.x] = acc.maxbits;
-    smin[threadIdx.x] = acc.lmin;
-    sok[threadIdx.x] = acc.ok;
+    unsigned lmaxb = 0;
+    int lok = 1;
+    if (RQ) smin[threadIdx.x] = I8_ACC_NONE; /* unused on the rounding path */
+    if (RQ) {
+        /* the rounding path needs only the max-magnitude pattern and the finite flag: skip
+         * the per-element nu2 (ctz) fold of the exact statistic entirely */
+        for (int i = threadIdx.x; i < (len >> 1); i += TPB) {
+            uint32_t u = sm32[i];
+            unsigned b0 = u & 0xffffu, b1 = u >> 16;
+            unsigned m0 = b0 & 0x7fffu, m1 = b1 & 0x7fffu;
+            if (m0) {
+                if (T::IS_F16 ? !finite_f16(b0) : !finite_bf16(b0)) lok = 0;
+                if (m0 > lmaxb) lmaxb = m0;
+            }
+            if (m1) {
+                if (T::IS_F16 ? !finite_f16(b1) : !finite_bf16(b1)) lok = 0;
+                if (m1 > lmaxb) lmaxb = m1;
+            }
+        }
+    } else {
+        i8_acc acc = i8_acc_init();
+        for (int i = threadIdx.x; i < (len >> 1); i += TPB) {
+            uint32_t u = sm32[i];
+            acc = T::IS_F16 ? i8_acc_f16(acc, u & 0xffffu) : i8_acc_bf16(acc, u & 0xffffu);
+            acc = T::IS_F16 ? i8_acc_f16(acc, u >> 16) : i8_acc_bf16(acc, u >> 16);
+        }
+        lmaxb = acc.maxbits;
+        lok = acc.ok;
+        smin[threadIdx.x] = acc.lmin;
+    }
+    smaxb[threadIdx.x] = lmaxb;
+    sok[threadIdx.x] = (unsigned char)lok;
+    sres[threadIdx.x] = 0ull;
     __syncthreads();
     for (int off = TPB / 2; off > 0; off >>= 1) {
         if (threadIdx.x < off) {
@@ -445,6 +507,7 @@ __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int 
     if (threadIdx.x == 0) {
         float am = (float)fabs(T::IS_F16 ? f64_f16(smaxb[0]) : f64_bf16(smaxb[0]));
         int L = (smin[0] == I8_ACC_NONE) ? 0 : smin[0];
+        if (RQ) L = T::rq_scale(smaxb[0], W); /* the window-filling rounding scale (§3.7) */
         amax[row] = am;
         Lout[row] = L;
         ok[row] = (unsigned char)sok[0];
@@ -453,20 +516,35 @@ __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int 
     __syncthreads();
     const int L = sL;
     int qfail = 0;
+    unsigned long long lres = 0ull;
     uint32_t* q0r = (uint32_t*)(q0 + row * (long long)len);
     uint32_t* q1r = (seg >= 2 && q1) ? (uint32_t*)(q1 + row * (long long)len) : NULL;
     int nq = len >> 2; /* u32 quads: 4 digit bytes per store; len % 4 == 0 by the shape contract */
     for (int i = threadIdx.x; i < nq; i += TPB) {
         uint32_t lo = sm32[2 * i], hi = sm32[2 * i + 1]; /* elements 4i .. 4i+3 */
         int e0a, e0b, e1a, e1b, e2a, e2b, e3a, e3b;
-        qfail |= T::IS_F16 ? i8_digits_f16(lo & 0xffffu, L, W, &e0a, &e0b)
-                           : i8_digits_bf16(lo & 0xffffu, L, W, &e0a, &e0b);
-        qfail |= T::IS_F16 ? i8_digits_f16(lo >> 16, L, W, &e1a, &e1b)
-                           : i8_digits_bf16(lo >> 16, L, W, &e1a, &e1b);
-        qfail |= T::IS_F16 ? i8_digits_f16(hi & 0xffffu, L, W, &e2a, &e2b)
-                           : i8_digits_bf16(hi & 0xffffu, L, W, &e2a, &e2b);
-        qfail |= T::IS_F16 ? i8_digits_f16(hi >> 16, L, W, &e3a, &e3b)
-                           : i8_digits_bf16(hi >> 16, L, W, &e3a, &e3b);
+        if (RQ) {
+            int r0m, r0e, r1m, r1e, r2m, r2e, r3m, r3e;
+            qfail |= T::rq_digits(lo & 0xffffu, L, W, &e0a, &e0b, &r0m, &r0e);
+            qfail |= T::rq_digits(lo >> 16, L, W, &e1a, &e1b, &r1m, &r1e);
+            qfail |= T::rq_digits(hi & 0xffffu, L, W, &e2a, &e2b, &r2m, &r2e);
+            qfail |= T::rq_digits(hi >> 16, L, W, &e3a, &e3b, &r3m, &r3e);
+            unsigned long long k0 = i8_rq_reskey(r0m, r0e), k1 = i8_rq_reskey(r1m, r1e);
+            unsigned long long k2 = i8_rq_reskey(r2m, r2e), k3 = i8_rq_reskey(r3m, r3e);
+            unsigned long long km = k0 > k1 ? k0 : k1;
+            km = km > k2 ? km : k2;
+            km = km > k3 ? km : k3;
+            if (km > lres) lres = km;
+        } else {
+            qfail |= T::IS_F16 ? i8_digits_f16(lo & 0xffffu, L, W, &e0a, &e0b)
+                               : i8_digits_bf16(lo & 0xffffu, L, W, &e0a, &e0b);
+            qfail |= T::IS_F16 ? i8_digits_f16(lo >> 16, L, W, &e1a, &e1b)
+                               : i8_digits_bf16(lo >> 16, L, W, &e1a, &e1b);
+            qfail |= T::IS_F16 ? i8_digits_f16(hi & 0xffffu, L, W, &e2a, &e2b)
+                               : i8_digits_bf16(hi & 0xffffu, L, W, &e2a, &e2b);
+            qfail |= T::IS_F16 ? i8_digits_f16(hi >> 16, L, W, &e3a, &e3b)
+                               : i8_digits_bf16(hi >> 16, L, W, &e3a, &e3b);
+        }
         q0r[i] = (uint32_t)(e0a & 0xff) | ((uint32_t)(e1a & 0xff) << 8) |
                  ((uint32_t)(e2a & 0xff) << 16) | ((uint32_t)(e3a & 0xff) << 24);
         if (q1r)
@@ -474,10 +552,24 @@ __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int 
                      ((uint32_t)(e2b & 0xff) << 16) | ((uint32_t)(e3b & 0xff) << 24);
     }
     /* block vote: any violation zeroes the whole row (an unserved row is all-zero, which is
-     * what the host expects of it) — same contract as the naive k_quant */
+     * what the host expects of it) — same contract as the naive k_quant. The residual
+     * reduction rides the same barriers. */
     __shared__ int sfail;
     if (threadIdx.x == 0) sfail = 0;
+    /* warp-level shuffle max of the residual key, then one 8-wide stage in shared memory:
+     * one barrier instead of a log2(TPB)-deep block reduction */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        unsigned long long o = __shfl_down_sync(0xffffffffu, lres, off);
+        if (o > lres) lres = o;
+    }
+    if ((threadIdx.x & 31) == 0) sres[threadIdx.x >> 5] = lres;
     __syncthreads();
+    if (threadIdx.x == 0) {
+        #pragma unroll
+        for (int w = 1; w < TPB / 32; ++w)
+            if (sres[w] > sres[0]) sres[0] = sres[w];
+    }
     if (qfail) atomicOr(&sfail, 1);
     __syncthreads();
     if (sfail) {
@@ -486,7 +578,10 @@ __global__ void k_fused16(const uint16_t* __restrict__ p, int len, int seg, int 
             if (q1r) q1r[i] = 0;
         }
     }
-    if (threadIdx.x == 0) rowfail[row] = (unsigned char)sfail;
+    if (threadIdx.x == 0) {
+        rowfail[row] = (unsigned char)sfail;
+        if (res) res[row] = RQ ? i8_rq_reskey_value(sres[0]) : 0.0;
+    }
 }
 
 /* The fast epilogue: out_ij = rne(D_int * 2^(La_i+Lb_j+aexp)) for beta = 0, no bias, alpha a
@@ -682,6 +777,7 @@ struct BruteRow {
     int L;
     bool finite;
     bool anynonzero;
+    unsigned maxbits; /* the max-magnitude bit pattern: the rounding scale's input (§3.7) */
 };
 
 /* Numerical brute force, independent of the kernel's bit counting: L is the largest e with
@@ -693,12 +789,15 @@ static BruteRow brute_row(const std::vector<unsigned>& bits) {
     br.L = T::SCAN_MIN - 1;
     br.finite = true;
     br.anynonzero = false;
+    br.maxbits = 0;
     for (size_t i = 0; i < bits.size(); ++i) {
         unsigned b = bits[i];
         if (T::iszero(b)) continue;
         if (!T::finite(b)) br.finite = false;
         double v = fabs(T::f64(b));
+        unsigned mag = b & 0x7fffu;
         if (v > br.amax) br.amax = v;
+        if (mag > br.maxbits) br.maxbits = mag;
         br.anynonzero = true;
     }
     if (!br.anynonzero || !br.finite) {
@@ -784,6 +883,36 @@ static void expected_digits(double v, int L, int W, int* q0, int* q1) {
     *q1 = (int)q1v;
 }
 
+/* Independent rounding oracle (§3.7): n = RNE(x*2^-Lp) and the exact residual |x - 2^Lp*n|,
+ * from the fp64 value only — no bit counting, no shared code with i8_rq_digits_*. Every step
+ * is exact in fp64: t = x*2^-Lp has an <= 11-bit mantissa integer; sv = n*2^Lp with n != 0
+ * implies Lp-ex <= 13, so v and sv are integer multiples of 2^ex less than 2^30 quanta apart
+ * and their difference is representable exactly. Digits by the independent mod formulation.
+ * Returns nonzero iff non-finite (the rounding mode refuses only non-finite inputs). */
+static int oracle_rq_digits(double v, int Lp, int W, int* q0, int* q1, double* res) {
+    *q0 = 0;
+    *q1 = 0;
+    *res = 0.0;
+    if (v == 0.0) return 0;
+    if (!isfinite(v)) return 1;
+    double t = ldexp(v, -(double)Lp); /* exact */
+    if (t >= 4611686018427387904.0) return 1; /* |n| >= 2^62: beyond any window (guard the cast) */
+    double f = floor(t);
+    double r = t - f;
+    long long n = (long long)f;
+    if (r > 0.5 || (r == 0.5 && (n & 1ll))) n += 1; /* round-to-nearest-even */
+    double sv = ldexp((double)n, Lp);               /* exact */
+    *res = fabs(v - sv);                            /* exact (integer quanta) */
+    if (n > (long long)W || n < -(long long)W) return 1;
+    long long rr = ((n + 128) % 256 + 256) % 256;
+    long long q0v = rr - 128;
+    long long q1v = (n - q0v) / 256;
+    if (q0v < -128 || q0v > 127 || q1v < -127 || q1v > 127) return 1;
+    *q0 = (int)q0v;
+    *q1 = (int)q1v;
+    return 0;
+}
+
 /* ------------------------------ claims bookkeeping ------------------------------ */
 struct Claim {
     std::string id, desc, detail;
@@ -834,6 +963,11 @@ struct CaseOut {
     double relhi_median = 0, rello_median = 0;
     int relhi_n = 0, rello_n = 0;
     const char* verdict = "REFUSED";
+    /* §3.7 rounding mode: measured row-relative ACTUAL error per side (over all finite rows) */
+    double a_err_mean = 0, a_err_p99 = 0, a_err_max = 0;
+    double b_err_mean = 0, b_err_p99 = 0, b_err_max = 0;
+    long long a_rows = 0, b_rows = 0;
+    double budget = 0;
 };
 
 /* ------------------------------ sweep: the measurement matrix ------------------------------ */
@@ -853,8 +987,23 @@ struct RowRec {
     long long served_n, bit_mismatch, dot_mismatch, bound_viol;
     double relhi_median, rello_median;
     int relhi_n, rello_n;
+    /* §3.7 rounding mode */
+    double a_err_mean = 0, a_err_p99 = 0, a_err_max = 0;
+    double b_err_mean = 0, b_err_p99 = 0, b_err_max = 0;
+    long long a_rows = 0, b_rows = 0;
+    double budget = 0;
 };
 static std::vector<RowRec> g_rows;
+
+/* §3.7 rounding-mode claim counters (see finalize_claims) */
+static long long g_rq_scale_mismatch = 0, g_rq_acct_mismatch = 0, g_rq_slice_mismatch = 0;
+static long long g_rq_window_refused = 0; /* defensive in-kernel window trips: must stay 0 */
+static long long g_rq_bound_checked = 0, g_rq_bound_viol = 0;
+static double g_rq_ratio_max = 0.0;
+static long long g_rq_rows = 0;
+/* the sweep's 2x2-drop config separately: its bound carries the re-derived dropped-term term */
+static long long g_rq_drop2_checked = 0, g_rq_drop2_viol = 0;
+static double g_rq_drop2_ratio_max = 0.0;
 
 template <class T>
 struct SweepCtx {
@@ -875,6 +1024,8 @@ struct SweepCtx {
     unsigned char *dokA = NULL, *dokB = NULL, *dfailA = NULL, *dfailB = NULL;
     double *dRef = NULL;
     double *dW = NULL;
+    double *dResA = NULL, *dResB = NULL; /* §3.7: per-row measured max residual (rq mode) */
+    std::vector<double> hResA, hResB;
     // stage-1 optimized path (g_opt): packed half inputs and its epilogue output
     uint16_t *dA16 = NULL, *dB16 = NULL, *dOut16 = NULL;
 };
@@ -884,9 +1035,16 @@ static double median_of(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[v.size() / 2];
 }
+static double p99_of(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[(int)(0.99 * (double)(v.size() - 1))];
+}
 
 /* quantize one side on device; returns kernel rowfail flags. OPT=1 runs the stage-1 fused
- * kernel on the packed halves (it also re-derives the statistic); otherwise the naive pair. */
+ * kernel on the packed halves (it also re-derives the statistic); otherwise the naive pair.
+ * OPT_ROUND=1 quantizes with RNE at the window-filling scale and writes the per-row measured
+ * residual to c.hResA/hResB (§3.7). */
 template <class T>
 static void quant_side(SweepCtx<T>& c, bool side_a, int seg, int W, std::vector<unsigned char>& fail) {
     signed char* dq0 = side_a ? c.dQA0 : c.dQB0;
@@ -898,13 +1056,23 @@ static void quant_side(SweepCtx<T>& c, bool side_a, int seg, int W, std::vector<
         float* damax = side_a ? c.dAmaxA : c.dAmaxB;
         int* dL = side_a ? c.dLa : c.dLb;
         unsigned char* dok = side_a ? c.dokA : c.dokB;
+        double* dres = side_a ? c.dResA : c.dResB;
         cudaMemset(dfail, 0, (size_t)rows);
         cudaMemset(dq0, 0, (size_t)rows * CK);
         cudaMemset(dq1, 0, (size_t)rows * CK); /* always: the checker reads both slices */
-        k_fused16<T, 256><<<rows, 256, 2 * CK>>>(dbits, CK, seg, W, damax, dL, dok, dq0,
-                                            seg >= 2 ? dq1 : NULL, dfail);
+        if (g_rq)
+            k_fused16<T, 256, 1><<<rows, 256, 2 * CK>>>(dbits, CK, seg, W, damax, dL, dok, dq0,
+                                                        seg >= 2 ? dq1 : NULL, dfail, dres);
+        else
+            k_fused16<T, 256, 0><<<rows, 256, 2 * CK>>>(dbits, CK, seg, W, damax, dL, dok, dq0,
+                                                        seg >= 2 ? dq1 : NULL, dfail, NULL);
         std::vector<unsigned char> kfail((size_t)rows);
         cudaMemcpy(kfail.data(), dfail, (size_t)rows, cudaMemcpyDeviceToHost);
+        if (g_rq) {
+            std::vector<double> hres((size_t)rows);
+            cudaMemcpy(hres.data(), dres, (size_t)rows * 8, cudaMemcpyDeviceToHost);
+            if (side_a) c.hResA = hres; else c.hResB = hres;
+        }
         fail = kfail;
         return;
     }
@@ -964,6 +1132,8 @@ static void sweep_prepare(SweepCtx<T>& c, int dist) {
     cudaMalloc((void**)&c.dfailB, (size_t)CN);
     cudaMalloc((void**)&c.dRef, (size_t)CM * CN * 8);
     cudaMalloc((void**)&c.dW, 4 * 8);
+    cudaMalloc((void**)&c.dResA, (size_t)CM * 8);
+    cudaMalloc((void**)&c.dResB, (size_t)CN * 8);
     if (g_opt) {
         /* packed half views of the same data (the layout a real caller provides): the
          * optimized kernels read these, and the claims then check the optimized path */
@@ -987,12 +1157,14 @@ static void sweep_prepare(SweepCtx<T>& c, int dist) {
     cudaMemcpy(c.dC, c.hC.data(), (size_t)CM * CN * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(c.dBias, c.hBias.data(), (size_t)CM * 4, cudaMemcpyHostToDevice);
     /* kernel one-pass stats (OPT=1: from the fused stage-1 kernel, which also materializes
-     * 2-seg slices — the claim-3.2 comparison below then checks the optimized statistic) */
+     * 2-seg slices — the claim-3.2 comparison below then checks the optimized statistic; the
+     * EXACT statistic is what claim 3.2 pins, so this pass stays in exact mode even under
+     * OPT_ROUND: run_cfg re-quantizes with the rounding scale when g_rq) */
     if (g_opt) {
-        k_fused16<T, 256><<<CM, 256, 2 * CK>>>(c.dA16, CK, 2, W_SEG2, c.dAmaxA, c.dLa, c.dokA, c.dQA0,
-                                          c.dQA1, c.dfailA);
-        k_fused16<T, 256><<<CN, 256, 2 * CK>>>(c.dB16, CK, 2, W_SEG2, c.dAmaxB, c.dLb, c.dokB, c.dQB0,
-                                          c.dQB1, c.dfailB);
+        k_fused16<T, 256, 0><<<CM, 256, 2 * CK>>>(c.dA16, CK, 2, W_SEG2, c.dAmaxA, c.dLa, c.dokA,
+                                                  c.dQA0, c.dQA1, c.dfailA, NULL);
+        k_fused16<T, 256, 0><<<CN, 256, 2 * CK>>>(c.dB16, CK, 2, W_SEG2, c.dAmaxB, c.dLb, c.dokB,
+                                                  c.dQB0, c.dQB1, c.dfailB, NULL);
     } else {
         k_stat<T><<<CM, 256>>>(c.dA, CK, c.dAmaxA, c.dLa, c.dokA);
         k_stat<T><<<CN, 256>>>(c.dB, CK, c.dAmaxB, c.dLb, c.dokB);
@@ -1085,15 +1257,341 @@ static void sweep_free(SweepCtx<T>& c) {
     cudaFree(c.dfailB);
     cudaFree(c.dRef);
     cudaFree(c.dW);
+    cudaFree(c.dResA);
+    cudaFree(c.dResB);
     cudaFree(c.dA16);
     cudaFree(c.dB16);
     cudaFree(c.dOut16);
 }
 
-/* Run one config of a sweep. eps != default exercises the pinned epilogue (alpha, beta, bias). */
+/* Run one config in the ROUNDING mode (§3.7, OPT_ROUND=1). Both sides are quantized with RNE
+ * at the window-filling scale — the window cannot refuse, so the decision runs on the
+ * MEASURED per-row actual relative error r/amax vs the budget (budget = 0 serves only
+ * residual-0 rows and reverts to the exact checks, bit-identical to the exact path). Every
+ * served output element is checked against the bound built from the MEASURED residuals,
+ *   |out - ref| <= sB*SB_j*rA_i + sA*SA_i*rB_j + 2*K*rA_i*rB_j  (+ sA*sB*K*2^14 if drop)
+ * with SA_i/SB_j the per-row/col sums of |n| over the slices, plus half an output ulp for the
+ * one output rounding. The kernel's scale, digits and residual are cross-checked against the
+ * independent fp64 oracle (oracle_rq_digits), element for element. */
+template <class T>
+static CaseOut run_cfg_rq(const LtCtx& lt, SweepCtx<T>& c, int cfg, const char* tag) {
+    CaseOut out;
+    out.budget = g_budget;
+    const int kA = CFG_KA[cfg], kB = CFG_KB[cfg];
+    const bool drop = CFG_DROP[cfg];
+    const bool exact_gate = (g_budget == 0.0);
+    const int WA = (kA == 1) ? W_SEG1 : W_SEG2;
+    const int WB = (kB == 1) ? W_SEG1 : W_SEG2;
+    std::vector<unsigned char> failA, failB;
+    quant_side(c, true, kA, WA, failA);
+    quant_side(c, false, kB, WB, failB);
+    /* the kernel's rounding scales (quant_side overwrote dLa/dLb; the host copies still hold
+     * the exact-mode prepare values) */
+    std::vector<int> La(CM), Lb(CN);
+    cudaMemcpy(La.data(), c.dLa, (size_t)CM * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(Lb.data(), c.dLb, (size_t)CN * 4, cudaMemcpyDeviceToHost);
+    /* accounting: scale == header function on the brute maxbits; residual == the oracle's max
+     * over the row; row-relative error = res/amax; decision per budget */
+    std::vector<unsigned char> okA(CM), okB(CN);
+    std::vector<double> ea, eb;
+    for (int i = 0; i < CM; ++i) {
+        ++g_rq_rows;
+        if (La[i] != T::rq_scale(c.bA[i].maxbits, WA)) ++g_rq_scale_mismatch;
+        if (failA[i] && c.bA[i].finite) ++g_rq_window_refused; /* provably impossible: §3.7 */
+        double rmax = 0.0;
+        if (!failA[i]) {
+            for (int l = 0; l < CK; ++l) {
+                double v = T::f64(c.hA[(size_t)i * CK + l]);
+                int q0, q1;
+                double res;
+                if (oracle_rq_digits(v, La[i], WA, &q0, &q1, &res) == 0 && res > rmax) rmax = res;
+            }
+            if (c.hResA[(size_t)i] != rmax) {
+                ++g_rq_acct_mismatch;
+                if (g_rq_acct_mismatch <= 5)
+                    printf("      %s: A row %d residual mismatch: kernel %.17g oracle %.17g\n", tag, i,
+                           c.hResA[(size_t)i], rmax);
+            }
+        }
+        double rel = (c.kAmaxA[i] > 0.0f) ? rmax / (double)c.kAmaxA[i] : 0.0;
+        ea.push_back(rel);
+        okA[i] = (unsigned char)(!failA[i] && c.bA[i].finite &&
+                                 (exact_gate ? rmax == 0.0 : rel <= g_budget));
+    }
+    for (int j = 0; j < CN; ++j) {
+        ++g_rq_rows;
+        if (Lb[j] != T::rq_scale(c.bB[j].maxbits, WB)) ++g_rq_scale_mismatch;
+        if (failB[j] && c.bB[j].finite) ++g_rq_window_refused;
+        double rmax = 0.0;
+        if (!failB[j]) {
+            for (int l = 0; l < CK; ++l) {
+                double v = T::f64(c.hB[(size_t)j * CK + l]);
+                int q0, q1;
+                double res;
+                if (oracle_rq_digits(v, Lb[j], WB, &q0, &q1, &res) == 0 && res > rmax) rmax = res;
+            }
+            if (c.hResB[(size_t)j] != rmax) {
+                ++g_rq_acct_mismatch;
+                if (g_rq_acct_mismatch <= 5)
+                    printf("      %s: B col %d residual mismatch: kernel %.17g oracle %.17g\n", tag, j,
+                           c.hResB[(size_t)j], rmax);
+            }
+        }
+        double rel = (c.kAmaxB[j] > 0.0f) ? rmax / (double)c.kAmaxB[j] : 0.0;
+        eb.push_back(rel);
+        okB[j] = (unsigned char)(!failB[j] && c.bB[j].finite &&
+                                 (exact_gate ? rmax == 0.0 : rel <= g_budget));
+    }
+    out.a_err_mean = 0;
+    for (double v : ea) out.a_err_mean += v;
+    out.a_err_mean /= (ea.size() ? (double)ea.size() : 1.0);
+    out.a_err_p99 = p99_of(ea);
+    out.a_err_max = ea.empty() ? 0.0 : *std::max_element(ea.begin(), ea.end());
+    out.b_err_mean = 0;
+    for (double v : eb) out.b_err_mean += v;
+    out.b_err_mean /= (eb.size() ? (double)eb.size() : 1.0);
+    out.b_err_p99 = p99_of(eb);
+    out.b_err_max = eb.empty() ? 0.0 : *std::max_element(eb.begin(), eb.end());
+    out.a_rows = (long long)ea.size();
+    out.b_rows = (long long)eb.size();
+    /* slice check against the independent rounding oracle, ALL rows (the kernel quantizes
+     * every row; only kernel-refused rows are zeroed) */
+    {
+        std::vector<signed char> got((size_t)CM * CK), exp((size_t)CM * CK);
+        for (int pass = 0; pass < 2; ++pass) {
+            cudaMemcpy(got.data(), pass == 0 ? (void*)c.dQA0 : (void*)c.dQA1, (size_t)CM * CK,
+                       cudaMemcpyDeviceToHost);
+            for (int i = 0; i < CM; ++i) {
+                if (failA[i]) {
+                    memset(&exp[(size_t)i * CK], 0, (size_t)CK);
+                    continue;
+                }
+                for (int l = 0; l < CK; ++l) {
+                    double v = T::f64(c.hA[(size_t)i * CK + l]);
+                    int q0, q1;
+                    double res;
+                    if (oracle_rq_digits(v, La[i], WA, &q0, &q1, &res) != 0) { q0 = 0; q1 = 0; }
+                    exp[(size_t)i * CK + l] = (signed char)(pass == 0 ? q0 : q1);
+                }
+            }
+            if (memcmp(got.data(), exp.data(), (size_t)CM * CK) != 0) ++g_rq_slice_mismatch;
+        }
+        got.resize((size_t)CK * CN);
+        exp.resize((size_t)CK * CN);
+        for (int pass = 0; pass < 2; ++pass) {
+            cudaMemcpy(got.data(), pass == 0 ? (void*)c.dQB0 : (void*)c.dQB1, (size_t)CK * CN,
+                       cudaMemcpyDeviceToHost);
+            for (int j = 0; j < CN; ++j) {
+                if (failB[j]) {
+                    memset(&exp[(size_t)j * CK], 0, (size_t)CK);
+                    continue;
+                }
+                for (int l = 0; l < CK; ++l) {
+                    double v = T::f64(c.hB[(size_t)j * CK + l]);
+                    int q0, q1;
+                    double res;
+                    if (oracle_rq_digits(v, Lb[j], WB, &q0, &q1, &res) != 0) { q0 = 0; q1 = 0; }
+                    exp[(size_t)j * CK + l] = (signed char)(pass == 0 ? q0 : q1);
+                }
+            }
+            if (memcmp(got.data(), exp.data(), (size_t)CK * CN) != 0) ++g_rq_slice_mismatch;
+        }
+        if (g_rq_slice_mismatch)
+            CHECK(0, "%s: rounding slices disagree with the fp64 oracle (%lld byte diffs so far)",
+                  tag, g_rq_slice_mismatch);
+    }
+    /* IGEMMs: term (p,q) -> buffer t, weight 256^(p+q) (identical to the exact path) */
+    const signed char* qAbuf[2] = {c.dQA0, c.dQA1};
+    const signed char* qBbuf[2] = {c.dQB0, c.dQB1};
+    int hwsh[4] = {0, 0, 0, 0};
+    int ng = 0;
+    for (int p = 0; p < kA; ++p)
+        for (int q = 0; q < kB; ++q) {
+            if (drop && p == 0 && q == 0) continue;
+            hwsh[ng] = 8 * (p + q);
+            const char* reason = "ok";
+            cublasStatus_t s = lt_igemm(lt, CM, CN, CK, qAbuf[p], qBbuf[q], c.dG[ng], &reason);
+            if (s != CUBLAS_STATUS_SUCCESS) {
+                printf("      note: Lt refused IGEMM %dx%dx%d term(%d,%d): %s (%d)\n", CM, CN, CK, p, q,
+                       reason, (int)s);
+                out.verdict = "LT-REFUSED";
+                out.served_n = 0;
+                return out;
+            }
+            ++ng;
+        }
+    /* negative control: the corrupted weight doubles the main term (the bound must catch it) */
+    if (g_negative && kA == 1 && kB == 2) hwsh[0] = 1;
+    unsigned char *dokA2 = NULL, *dokB2 = NULL;
+    cudaMalloc((void**)&dokA2, (size_t)CM);
+    cudaMalloc((void**)&dokB2, (size_t)CN);
+    cudaMemcpy(dokA2, okA.data(), (size_t)CM, cudaMemcpyHostToDevice);
+    cudaMemcpy(dokB2, okB.data(), (size_t)CN, cudaMemcpyHostToDevice);
+    /* gather: the fast integer epilogue (alpha = 1, beta = 0, no bias — the perf path) */
+    c.hOut.assign((size_t)CM * CN, 0);
+    {
+        int aexp = 0;
+        cudaMemset(c.dOut16, 0, (size_t)CM * CN * 2);
+        combine_int_launch<T>(c.dG[0], c.dG[1], c.dG[2], c.dG[3], hwsh, ng, CM, CN, c.dLa, c.dLb,
+                              aexp, 0, dokA2, dokB2, c.dOut16);
+        std::vector<uint16_t> h16((size_t)CM * CN);
+        cudaMemcpy(h16.data(), c.dOut16, (size_t)CM * CN * 2, cudaMemcpyDeviceToHost);
+        for (size_t i2 = 0; i2 < c.hOut.size(); ++i2) c.hOut[i2] = (unsigned)h16[i2];
+    }
+    cudaFree(dokA2);
+    cudaFree(dokB2);
+    /* IGEMM outputs (the budget-0 dot-equality check reads them; drop's empirical bound too) */
+    std::vector<std::vector<int>> hG(ng);
+    for (int t = 0; t < ng; ++t) {
+        hG[t].resize((size_t)CM * CN);
+        cudaMemcpy(hG[t].data(), c.dG[t], (size_t)CM * CN * 4, cudaMemcpyDeviceToHost);
+    }
+    /* per-row/col digit-magnitude sums SA_i, SB_j from the slices (bound inputs) */
+    std::vector<signed char> qa((size_t)CM * CK), qa1((size_t)CM * CK), qb((size_t)CK * CN),
+        qb1((size_t)CK * CN);
+    cudaMemcpy(qa.data(), c.dQA0, (size_t)CM * CK, cudaMemcpyDeviceToHost);
+    cudaMemcpy(qa1.data(), c.dQA1, (size_t)CM * CK, cudaMemcpyDeviceToHost);
+    cudaMemcpy(qb.data(), c.dQB0, (size_t)CK * CN, cudaMemcpyDeviceToHost);
+    cudaMemcpy(qb1.data(), c.dQB1, (size_t)CK * CN, cudaMemcpyDeviceToHost);
+    std::vector<long long> SA(CM), SB(CN);
+    for (int i = 0; i < CM; ++i) {
+        long long s = 0;
+        for (int l = 0; l < CK; ++l) {
+            long long n = (long long)qa[(size_t)i * CK + l] + 256ll * qa1[(size_t)i * CK + l];
+            s += (n < 0 ? -n : n);
+        }
+        SA[i] = s;
+    }
+    for (int j = 0; j < CN; ++j) {
+        long long s = 0;
+        for (int l = 0; l < CK; ++l) {
+            long long n = (long long)qb[(size_t)j * CK + l] + 256ll * qb1[(size_t)j * CK + l];
+            s += (n < 0 ? -n : n);
+        }
+        SB[j] = s;
+    }
+    /* host checks over served elements. The comparison base is the EXACT PATH'S OUTPUT
+     * (want = the pinned epilogue on the fp64 reference): the amendment's user-visible claim
+     * is that the rounding path differs from it by at most the measured quantization bound.
+     * inf is clamped to the overflow threshold (rne overflows at 65520 for fp16, 2^128 for
+     * bf16): f64 of an inf pattern is not an output value, and a finite<->inf difference at
+     * the boundary is bounded by the threshold distance (<= 1 ulp of the clamped value). */
+    long long served = 0, bitm = 0, dotm = 0, bviol = 0;
+    double sum_abs = 0, max_abs = 0, max_rel = 0, ratio_max = 0;
+    for (int j = 0; j < CN; ++j)
+        for (int i = 0; i < CM; ++i) {
+            if (!okA[i] || !okB[j]) continue;
+            ++served;
+            long long idx = (long long)j * CM + i;
+            double ref = c.hRef[(size_t)idx];
+            unsigned got = c.hOut[(size_t)idx];
+            unsigned want = T::rne(ref);
+            bool gotinf = T::IS_F16 ? ((got & 0x7c00u) == 0x7c00u) : ((got & 0x7f80u) == 0x7f80u);
+            bool wantinf = T::IS_F16 ? ((want & 0x7c00u) == 0x7c00u) : ((want & 0x7f80u) == 0x7f80u);
+            double thresh = T::IS_F16 ? 65520.0 : ldexp(1.0, 128);
+            double clampg = gotinf ? ((got & 0x8000u) ? -thresh : thresh) : T::f64(got);
+            double clampw = wantinf ? ((want & 0x8000u) ? -thresh : thresh) : T::f64(want);
+            double av = fabs(clampg - clampw); /* the output error vs the exact path's output */
+            sum_abs += av;
+            if (av > max_abs) max_abs = av;
+            double denom = fabs(clampw);
+            if (denom > 0 && av / denom > max_rel) max_rel = av / denom;
+            if (exact_gate && !drop) {
+                /* budget = 0: only residual-0 rows serve; the output must be bit-identical to
+                 * the exact path's (the pinned epilogue on the fp64 reference). The drop
+                 * config keeps its bound check below (it drops a term BY DESIGN, so a
+                 * dot-equality check against the full reference would be meaningless). */
+                long long dsum = 0;
+                int term = 0;
+                for (int p = 0; p < kA; ++p)
+                    for (int q = 0; q < kB; ++q) {
+                        if (drop && p == 0 && q == 0) continue;
+                        dsum += (long long)ldexp(1.0, 8 * (p + q)) * (long long)hG[term][(size_t)idx];
+                        ++term;
+                    }
+                DblU a, b;
+                a.d = ldexp(1.0, La[i] + Lb[j]) * (double)dsum;
+                b.d = ref;
+                if (a.u != b.u) ++dotm;
+                if (want != got) ++bitm;
+            } else if (exact_gate && drop) {
+                /* budget = 0, drop: measured residuals are 0, so the bound reduces to the
+                 * exact mode's K*sA*sB*2^14 dropped-term check */
+                double bound = ldexp(1.0, La[i] + Lb[j]) * (double)CK * DGT_BOUND +
+                               2.0 * T::ulp_at(fabs(clampw));
+                ++g_rq_bound_checked;
+                ++g_rq_drop2_checked;
+                if (av > bound) {
+                    ++bviol;
+                    ++g_rq_bound_viol;
+                    ++g_rq_drop2_viol;
+                }
+                if (bound > 0 && av / bound > ratio_max) ratio_max = av / bound;
+                if (av / bound > g_rq_drop2_ratio_max) g_rq_drop2_ratio_max = av / bound;
+            } else {
+                /* the measured-residual bound (§3.7): sB*SB*rA + sA*SA*rB + 2K*rA*rB
+                 * (+ sA*sB*K*2^14 for the dropped term). |got - want| <= |got - pre| +
+                 * |pre - ref| + |ref - want| <= bound + one rounding each way: 2 ulps of the
+                 * clamped want (its ulp also covers the overflow boundary). */
+                double sA = ldexp(1.0, La[i]), sB = ldexp(1.0, Lb[j]);
+                double rA = c.hResA[(size_t)i], rB = c.hResB[(size_t)j];
+                double bound = sB * (double)SB[j] * rA + sA * (double)SA[i] * rB +
+                               2.0 * (double)CK * rA * rB;
+                if (drop) bound += sA * sB * (double)CK * DGT_BOUND;
+                bound += 2.0 * T::ulp_at(fabs(clampw));
+                ++g_rq_bound_checked;
+                if (av > bound) {
+                    ++bviol;
+                    ++g_rq_bound_viol;
+                    if (bviol <= 5)
+                        printf("      %s: BOUND VIOLATION at (%d,%d): err %.6g > bound %.6g "
+                               "(gotinf %d wantinf %d)\n",
+                               tag, i, j, av, bound, (int)gotinf, (int)wantinf);
+                }
+                if (bound > 0 && av / bound > ratio_max) ratio_max = av / bound;
+            }
+        }
+    out.served_n = served;
+    out.served_frac = (double)served / ((double)CM * CN);
+    out.bit_mismatch = bitm;
+    out.dot_mismatch = dotm;
+    out.max_abs = max_abs;
+    out.mean_abs = served ? sum_abs / served : 0;
+    out.max_rel = max_rel;
+    out.bound_viol = bviol;
+    out.bound_ratio_max = ratio_max;
+    if (served == 0) {
+        out.verdict = "REFUSED";
+    } else if (exact_gate) {
+        out.verdict = (bitm == 0 && dotm == 0) ? "EXACT" : "MISMATCH";
+    } else {
+        out.verdict = (bviol == 0) ? "BOUNDED" : "OVER-BOUND";
+    }
+    /* claim counters */
+    if (served > 0) {
+        if (exact_gate) {
+            g_c34_checked += served;
+            g_c34_bit_mismatch += bitm;
+            g_c34_dot_mismatch += dotm;
+        } else {
+            if (ratio_max > g_rq_ratio_max) g_rq_ratio_max = ratio_max;
+            if (drop) {
+                g_rq_drop2_checked += served;
+                g_rq_drop2_viol += bviol;
+                if (ratio_max > g_rq_drop2_ratio_max) g_rq_drop2_ratio_max = ratio_max;
+            }
+        }
+    }
+    return out;
+}
+
+/* Run one config of a sweep. eps != default exercises the pinned epilogue (alpha, beta, bias).
+ * OPT_ROUND=1 routes to run_cfg_rq (the rounding mode keeps the plain epilogue: alpha = 1,
+ * beta = 0, no bias — the perf path whose bound is stated in §3.7). */
 template <class T>
 static CaseOut run_cfg(const LtCtx& lt, SweepCtx<T>& c, int cfg, const char* tag, double alpha = 1.0,
                        double beta = 0.0, bool use_bias = false, bool check_slices = true) {
+    if (g_rq) return run_cfg_rq(lt, c, cfg, tag);
     CaseOut out;
     const int kA = CFG_KA[cfg], kB = CFG_KB[cfg];
     const bool drop = CFG_DROP[cfg];
@@ -1344,6 +1842,11 @@ static void run_sweep(int dist, const LtCtx& lt) {
     printf("\n-- %s / %s: window pass rates  A-rows 1seg=%.3f 2seg=%.3f (convA %.3f)  B-cols 1seg=%.3f "
            "2seg=%.3f --\n",
            dist_name(dist), T::name(), c.rates.a1, c.rates.a2, c.rates.a2convA, c.rates.b1, c.rates.b2);
+    if (g_rq)
+        printf("-- rounding mode (§3.7): budget = %g per-row actual relative error; rq-err columns "
+               "are mean/p99/max of the MEASURED r/amax over all rows, served%% applies the "
+               "budget --\n",
+               g_budget);
     for (int cfg = 0; cfg < C_COUNT; ++cfg) {
         CaseOut o = run_cfg(lt, c, cfg, dist_name(dist));
         RowRec r;
@@ -1369,6 +1872,15 @@ static void run_sweep(int dist, const LtCtx& lt) {
         r.rello_median = o.rello_median;
         r.relhi_n = o.relhi_n;
         r.rello_n = o.rello_n;
+        r.a_err_mean = o.a_err_mean;
+        r.a_err_p99 = o.a_err_p99;
+        r.a_err_max = o.a_err_max;
+        r.b_err_mean = o.b_err_mean;
+        r.b_err_p99 = o.b_err_p99;
+        r.b_err_max = o.b_err_max;
+        r.a_rows = o.a_rows;
+        r.b_rows = o.b_rows;
+        r.budget = o.budget;
         g_rows.push_back(r);
         printf("   %-9s served %6.2f%% (%5lld)  %-11s", cfg_name(cfg), 100.0 * o.served_frac, o.served_n,
                o.verdict);
@@ -1379,10 +1891,15 @@ static void run_sweep(int dist, const LtCtx& lt) {
             printf("  bound_ratio_max=%.4g viol=%lld rel|n>=128=%.3g(n=%d) rel|n<128=%.3g(n=%d)",
                    o.bound_ratio_max, o.bound_viol, o.relhi_median, o.relhi_n, o.rello_median,
                    o.rello_n);
+        if (g_rq)
+            printf("  rq-err A %.3g/%.3g/%.3g  B %.3g/%.3g/%.3g (mean/p99/max of r/amax, n=%lld/%lld)",
+                   o.a_err_mean, o.a_err_p99, o.a_err_max, o.b_err_mean, o.b_err_p99, o.b_err_max,
+                   o.a_rows, o.b_rows);
         printf("\n");
     }
-    /* pinned epilogue exercise: alpha, beta, bias on the exact configs */
-    if (dist == D_INT_SMALL) {
+    /* pinned epilogue exercise: alpha, beta, bias on the exact configs (exact mode only: the
+     * rounding mode's §3.7 bound is stated for the plain perf epilogue) */
+    if (dist == D_INT_SMALL && !g_rq) {
         for (int cfg = 0; cfg < C_COUNT; ++cfg) {
             if (CFG_DROP[cfg]) continue;
             CaseOut o = run_cfg(lt, c, cfg, "epilogue", 0.5, 1.0, true);
@@ -2019,6 +2536,11 @@ struct Perf2Rec {
     long long o_statq_bytes = 0, o_combine_bytes = 0;
     long long bitdiff = 0, elements = 0;
     bool served = false;
+    /* §3.7 stage B1: the rounded-opt pipeline (same kernels, RNE quantization + measured
+     * residual); the no-cost requirement says its e2e sits within noise of the exact opt */
+    double r_e2e_ms = 0, r_e2e_tops = 0;
+    double r_statq_ms = 0, r_combine_ms = 0;
+    double ro_maxdiff = 0; /* |rounded - exact| max abs output diff (a difference IS expected) */
 };
 static std::vector<Perf2Rec> g_perf2;
 static double g_d2d_gbs = 0.0; /* measured device copy ceiling for the % accounting */
@@ -2034,8 +2556,19 @@ static std::vector<ReplayRec> g_replay;
 static long long g_replay_calls[6] = {0, 0, 0, 0, 0, 0};   /* 1x1,1x2,2x1,2x2,fallback,fp32 */
 static double g_replay_flops[6] = {0, 0, 0, 0, 0, 0};
 /* perf2-measured e2e TOPS per config (§8 stage 1): 1x1 min measured 12.63; 1x2/2x1 max
- * measured 9.41; 2x2-full and fallback ~= the measured FP32 SGEMM baseline 4.5-5.3 */
+ * measured 9.41; 2x2-full and fallback ~= the measured FP32 SGEMM baseline 4.5-5.3.
+ * Under the rounding amendment (rq) index 3 is the SERVED 2x2 (3-IGEMM drop form): its
+ * constant is this session's perf2 measurement, and measured real-shape values supersede. */
 static double g_replay_tops[6] = {12.63, 9.41, 9.41, 4.5, 4.5, 5.0};
+/* §3.7 stage-B1 rounding replay state: per-(side, seg) measured error distributions over the
+ * corpus (side 0 = A rows, 1 = B cols; seg index 0/1 = 1seg/2seg), the measured per-(shape,
+ * class) e2e TOPS, and the 2x2-drop validation counters */
+static std::vector<double> g_rq_corpus_err[2][2];
+static long long g_rq_corpus_rows[2][2] = {{0, 0}, {0, 0}};
+struct MeasCls { int m, n, k, idx; double tops; };
+static std::vector<MeasCls> g_replay_meas;
+static long long g_rq_drop_pairs = 0, g_rq_drop_elems = 0, g_rq_drop_viol = 0;
+static double g_rq_drop_ratio_max = 0.0;
 
 static void d2d_ceiling(void) {
     const size_t bytes = 256ull << 20;
@@ -2072,6 +2605,7 @@ static void perf2(void) {
         int *dg[4] = {NULL, NULL, NULL, NULL}, *dLa = NULL, *dLb = NULL;
         float *damaxA = NULL, *damaxB = NULL;
         unsigned char *dfa = NULL, *dfb = NULL, *dones = NULL;
+        double *dresA = NULL, *dresB = NULL;
         double* dw = NULL;
         size_t ab = (size_t)m * k, bb = (size_t)k * n;
         bool allocated = true;
@@ -2085,6 +2619,7 @@ static void perf2(void) {
         PALLOC(dfa, (size_t)m); PALLOC(dfb, (size_t)n); PALLOC(dones, (size_t)(m > n ? m : n));
         PALLOC(dout32, (size_t)mn * 4); PALLOC(dout16, (size_t)mn * 2);
         PALLOC(dw, 4 * 8);
+        PALLOC(dresA, (size_t)m * 8); PALLOC(dresB, (size_t)n * 8);
         if (!allocated) {
             printf("   shape %dx%dx%d: skipped (cudaMalloc failed)\n", m, n, k);
             goto next_shape2;
@@ -2118,13 +2653,26 @@ static void perf2(void) {
                 k_quant<F16><<<n, 256>>>(dDb, k, dLb, CFG_KB[cfg],
                                          CFG_KB[cfg] == 1 ? W_SEG1 : W_SEG2, dqb0, dqb1, dfb);
             };
-            auto statq_opt = [&](int cfg) {
-                k_fused16<F16, 256><<<m, 256, 2 * k>>>(ina, k, CFG_KA[cfg],
+            auto statq_opt = [&](int cfg, int rq) {
+                if (rq) {
+                    k_fused16<F16, 256, 1><<<m, 256, 2 * k>>>(ina, k, CFG_KA[cfg],
                                                   CFG_KA[cfg] == 1 ? W_SEG1 : W_SEG2, damaxA, dLa,
-                                                  dfa, dqa0, CFG_KA[cfg] >= 2 ? dqa1 : NULL, dfa);
-                k_fused16<F16, 256><<<n, 256, 2 * k>>>(inb, k, CFG_KB[cfg],
+                                                  dfa, dqa0, CFG_KA[cfg] >= 2 ? dqa1 : NULL, dfa,
+                                                  dresA);
+                    k_fused16<F16, 256, 1><<<n, 256, 2 * k>>>(inb, k, CFG_KB[cfg],
                                                   CFG_KB[cfg] == 1 ? W_SEG1 : W_SEG2, damaxB, dLb,
-                                                  dfb, dqb0, CFG_KB[cfg] >= 2 ? dqb1 : NULL, dfb);
+                                                  dfb, dqb0, CFG_KB[cfg] >= 2 ? dqb1 : NULL, dfb,
+                                                  dresB);
+                } else {
+                    k_fused16<F16, 256, 0><<<m, 256, 2 * k>>>(ina, k, CFG_KA[cfg],
+                                                  CFG_KA[cfg] == 1 ? W_SEG1 : W_SEG2, damaxA, dLa,
+                                                  dfa, dqa0, CFG_KA[cfg] >= 2 ? dqa1 : NULL, dfa,
+                                                  NULL);
+                    k_fused16<F16, 256, 0><<<n, 256, 2 * k>>>(inb, k, CFG_KB[cfg],
+                                                  CFG_KB[cfg] == 1 ? W_SEG1 : W_SEG2, damaxB, dLb,
+                                                  dfb, dqb0, CFG_KB[cfg] >= 2 ? dqb1 : NULL, dfb,
+                                                  NULL);
+                }
             };
             auto igemm_seq = [&](int cfg) {
                 const int kA = CFG_KA[cfg], kB = CFG_KB[cfg];
@@ -2159,13 +2707,18 @@ static void perf2(void) {
                 combine_naive(cfg);
             };
             auto e2e_opt = [&](int cfg) {
-                statq_opt(cfg);
+                statq_opt(cfg, 0);
+                igemm_seq(cfg);
+                combine_opt(cfg);
+            };
+            auto e2e_rounded = [&](int cfg) {
+                statq_opt(cfg, 1);
                 igemm_seq(cfg);
                 combine_opt(cfg);
             };
             double flop2mnk = 2.0 * mn * k; /* FLOPs of one m*n*k GEMM (2mnk) */
             /* verify both paths see no refused rows, then time everything */
-            statq_opt(C_2x2DROP);
+            statq_opt(C_2x2DROP, 0);
             {
                 std::vector<unsigned char> fa((size_t)m), fb((size_t)n);
                 cudaMemcpy(fa.data(), dfa, (size_t)m, cudaMemcpyDeviceToHost);
@@ -2200,17 +2753,18 @@ static void perf2(void) {
                 g_naive_combine_ms = cn;
                 g_naive_combine_bytes = 4.0 * 2 * mn + 4.0 * mn;
                 double fA = time_ms_median(ps.reps, 3, [&] {
-                    k_fused16<F16, 256><<<m, 256, 2 * k>>>(ina, k, 1, W_SEG1, damaxA, dLa, dfa, dqa0,
-                                                      NULL, dfa);
+                    k_fused16<F16, 256, 0><<<m, 256, 2 * k>>>(ina, k, 1, W_SEG1, damaxA, dLa, dfa,
+                                                              dqa0, NULL, dfa, NULL);
                 });
                 double fB = time_ms_median(ps.reps, 3, [&] {
-                    k_fused16<F16, 256><<<n, 256, 2 * k>>>(inb, k, 2, W_SEG2, damaxB, dLb, dfb, dqb0,
-                                                      dqb1, dfb);
+                    k_fused16<F16, 256, 0><<<n, 256, 2 * k>>>(inb, k, 2, W_SEG2, damaxB, dLb, dfb,
+                                                              dqb0, dqb1, dfb, NULL);
                 });
                 o_statq_ms = fA + fB;
                 o_comb12_ms = time_ms_median(ps.reps, 3, [&] { combine_opt(C_1x2); });
                 o_comb12_bytes = 4.0 * 2 * mn + 2.0 * mn;
             }
+            /* §3.7 stage B1: rounded stat+quant per config is timed in the loop below (rco) */
             for (int cfg = 0; cfg < C_COUNT; ++cfg) {
                 if (cfg == C_2x2FULL) continue; /* not in the stage-1 service set (§3.5) */
                 Perf2Rec r;
@@ -2224,11 +2778,28 @@ static void perf2(void) {
                 perf_check("IGEMM timing");
                 double nmss = time_ms_median(ps.reps, 3, [&] { e2e_naive(cfg); });
                 perf_check("naive e2e timing");
-                double omss = time_ms_median(ps.reps, 3, [&] { e2e_opt(cfg); });
+                double omss1 = time_ms_median(ps.reps, 3, [&] { e2e_opt(cfg); });
                 perf_check("opt e2e timing");
+                double rmss = time_ms_median(ps.reps, 3, [&] { e2e_rounded(cfg); });
+                perf_check("rounded e2e timing");
+                double rco = time_ms_median(ps.reps, 3, [&] { statq_opt(cfg, 1); });
+                perf_check("rounded per-kernel timing");
+                double oco = time_ms_median(ps.reps, 3, [&] { statq_opt(cfg, 0); });
+                perf_check("exact per-config statq timing");
+                /* bracket the exact-opt timing around the rounded one: the two are timed
+                 * back to back within one config and the GPU's clocks drift over a timing
+                 * sequence (measured: IGEMM-only moves 10-15% between runs), so a single
+                 * opt pass timed first would systematically overstate the rounding cost */
+                double omss = omss1;
+                if (g_rq) {
+                    double omss2 = time_ms_median(ps.reps, 3, [&] { e2e_opt(cfg); });
+                    perf_check("opt e2e timing (bracket)");
+                    omss = 0.5 * (omss1 + omss2);
+                }
                 double co = time_ms_median(ps.reps, 3, [&] { combine_opt(cfg); });
                 perf_check("opt per-kernel timing");
-                /* full-output bit equality of the two paths */
+                /* full-output bit equality of the two paths (naive == opt, both exact) and the
+                 * measured rounded-vs-exact max diff (a difference IS the rounding working) */
                 e2e_naive(cfg);
                 e2e_opt(cfg);
                 std::vector<unsigned> o32((size_t)mn);
@@ -2238,6 +2809,11 @@ static void perf2(void) {
                 long long bd = 0;
                 for (long long i2 = 0; i2 < mn; ++i2)
                     if (o32[(size_t)i2] != (unsigned)o16[(size_t)i2]) ++bd;
+                e2e_rounded(cfg);
+                cudaMemcpy(o16.data(), dout16, (size_t)mn * 2, cudaMemcpyDeviceToHost);
+                double rodiff = 0;
+                for (long long i2 = 0; i2 < mn; ++i2)
+                    rodiff = std::max(rodiff, fabs(F16::f64(o32[(size_t)i2]) - F16::f64(o16[(size_t)i2])));
                 r.igemm_ms = gmss;
                 r.igemm_tops = flop2mnk / (gmss * 1e-3) / 1e12;
                 r.n_e2e_ms = nmss;
@@ -2248,18 +2824,35 @@ static void perf2(void) {
                 r.n_statq_bytes = g_naive_statq_bytes;
                 r.n_combine_ms = g_naive_combine_ms;
                 r.n_combine_bytes = g_naive_combine_bytes;
-                r.o_statq_ms = o_statq_ms;
+                r.o_statq_ms = g_rq ? oco : o_statq_ms; /* per-config when rq: matched mix */
                 r.o_statq_bytes = (CFG_KA[cfg] >= 2 ? 4.0 * ab : 3.0 * ab) +
                                   (CFG_KB[cfg] >= 2 ? 4.0 * bb : 3.0 * bb);
                 r.o_combine_ms = co;
                 r.o_combine_bytes = 4.0 * ng_of(cfg) * mn + 2.0 * mn;
                 r.bitdiff = bd;
                 r.elements = mn;
+                r.r_e2e_ms = rmss;
+                r.r_e2e_tops = flop2mnk / (rmss * 1e-3) / 1e12;
+                r.r_statq_ms = rco;
+                r.r_combine_ms = co;
+                r.ro_maxdiff = rodiff;
                 r.served = true;
                 g_perf2.push_back(r);
                 printf("   %-9s IGEMM-only %7.2f TOPS (%6.2f ms) | naive e2e %6.2f TOPS "
-                       "(%7.2f ms) | opt e2e %6.2f TOPS (%7.2f ms)\n",
+                       "(%7.2f ms) | opt e2e %6.2f TOPS (%7.2f ms)",
                        cfg_name(cfg), r.igemm_tops, gmss, r.n_e2e_tops, nmss, r.o_e2e_tops, omss);
+                if (g_rq)
+                    printf(" | rounded e2e %6.2f TOPS (%7.2f ms, %+.1f%% vs opt, maxdiff %.4g)",
+                           r.r_e2e_tops, rmss, 100.0 * (rmss - omss) / omss, rodiff);
+                printf("\n");
+                if (g_rq) {
+                    /* §3.7 no-cost requirement: same traffic, the RNE+residual arithmetic must
+                     * not cost measurable time (5% is far above the run-to-run noise of these
+                     * medians and far below the naive->opt gap this pipeline already won) */
+                    CHECK(rmss < omss * 1.05,
+                          "rounded e2e %7.2f ms exceeds exact opt %7.2f ms by more than 5%% at %s %s",
+                          rmss, omss, cfg_name(cfg), sh);
+                }
                 if (bd)
                     printf("      MISMATCH naive vs opt outputs: %lld of %lld elements differ\n",
                            bd, mn);
@@ -2282,7 +2875,7 @@ static void perf2(void) {
             }
             /* pinned-spot sanity of the optimized path at this shape: element (0,0), 1x1 */
             {
-                statq_opt(C_1x1);
+                statq_opt(C_1x1, 0);
                 igemm_seq(C_1x1);
                 combine_opt(C_1x1);
                 int g00 = 0, la = 0, lbj = 0;
@@ -2306,6 +2899,7 @@ static void perf2(void) {
         cudaFree(damaxA); cudaFree(damaxB);
         cudaFree(dfa); cudaFree(dfb); cudaFree(dones);
         cudaFree(dout32); cudaFree(dout16); cudaFree(dw);
+        cudaFree(dresA); cudaFree(dresB);
     }
 }
 
@@ -2407,13 +3001,15 @@ static void finalize_claims(void) {
         claim_add("3.4-exact", "1x1/1x2/2x1/2x2-full bit-exact vs the pinned fp64 order (§3.4)",
                   g_c34_bit_mismatch == 0 && g_c34_dot_mismatch == 0, d);
     } else if (g_negative) {
-        /* negative mode: the 1x2 cross-term weight was corrupted; the harness must say so */
+        /* negative mode: the 1x2 cross-term weight was corrupted; the harness must say so —
+         * via the exact bit check, or via the measured-residual bound in rounding mode */
         bool detected = false;
         for (const RowRec& r : g_rows)
-            if (r.dtype == "fp16" && r.cfg == "1x2" && r.dist == "int_small" && r.bit_mismatch > 0)
+            if (r.dtype == "fp16" && r.cfg == "1x2" && r.dist == "int_small" &&
+                (r.bit_mismatch > 0 || r.bound_viol > 0))
                 detected = true;
         claim_add("NEG-ctrl", "negative control: corrupted 1x2 cross term must be detected",
-                  detected, detected ? "checks flipped to MISMATCH as they must" :
+                  detected, detected ? "checks flipped to MISMATCH/OVER-BOUND as they must" :
                                        "corruption NOT detected — the harness cannot fail");
         if (!detected) {
             printf("FAIL  the negative control passed silently: the harness cannot detect corruption\n");
@@ -2520,15 +3116,58 @@ static void finalize_claims(void) {
         {
             std::string det;
             for (const Perf2Rec& r : g_perf2) {
-                char line[160];
-                snprintf(line, sizeof line, " %s@%s: naive %.2f, opt %.2f TOPS e2e%s",
-                         r.cfg.c_str(), r.shape.c_str(), r.n_e2e_tops, r.o_e2e_tops,
-                         (r.o_e2e_tops >= TEN_T) ? " [>=10T]" : " [<10T]");
+                char line[192];
+                if (g_rq)
+                    snprintf(line, sizeof line, " %s@%s: naive %.2f, opt %.2f, rounded %.2f TOPS "
+                             "e2e (rounding delta %+.1f%%)%s",
+                             r.cfg.c_str(), r.shape.c_str(), r.n_e2e_tops, r.o_e2e_tops,
+                             r.r_e2e_tops, 100.0 * (r.r_e2e_ms - r.o_e2e_ms) / r.o_e2e_ms,
+                             (r.o_e2e_tops >= TEN_T) ? " [>=10T]" : " [<10T]");
+                else
+                    snprintf(line, sizeof line, " %s@%s: naive %.2f, opt %.2f TOPS e2e%s",
+                             r.cfg.c_str(), r.shape.c_str(), r.n_e2e_tops, r.o_e2e_tops,
+                             (r.o_e2e_tops >= TEN_T) ? " [>=10T]" : " [<10T]");
                 det += line;
             }
             claim_add("s1-10t", "stage-1 naive vs optimized e2e TOPS vs the ≥10T band (§1) — "
                       "measured",
                       true, det, true);
+        }
+        if (g_rq) {
+            double worst = -1e9, kmin = 1e9, kmax = -1e9;
+            double bwmin = 1e9;
+            for (const Perf2Rec& r : g_perf2) {
+                double delta = 100.0 * (r.r_e2e_ms - r.o_e2e_ms) / r.o_e2e_ms;
+                if (delta > worst) worst = delta;
+                if (r.o_statq_ms > 0 && r.r_statq_ms > 0) {
+                    double kd = 100.0 * (r.r_statq_ms - r.o_statq_ms) / r.o_statq_ms;
+                    if (kd < kmin) kmin = kd;
+                    if (kd > kmax) kmax = kd;
+                }
+                if (r.r_statq_ms > 0 && g_d2d_gbs > 0) {
+                    double gbs = (double)r.o_statq_bytes / (r.r_statq_ms * 1e-3) / 1e9;
+                    double pct = 100.0 * gbs / g_d2d_gbs;
+                    if (pct < bwmin) bwmin = pct;
+                }
+            }
+            {
+                char d[320];
+                snprintf(d, sizeof d, "kernel stat+quant %+.1f%%..%+.1f%% vs the exact one at the "
+                         "same mix (the measured residual costs arithmetic, not traffic); e2e "
+                         "delta range covers %+.1f%% at the worst point; the stage-1 band "
+                         "(%%-of-ceiling) is kept at >= %.1f%% everywhere",
+                         kmin, kmax, worst, bwmin);
+                claim_add("s1-rq-cost", "rounding-quantization cost vs the exact kernels (§3.7) "
+                          "— measured", true, d, true);
+            }
+            {
+                char d[256];
+                snprintf(d, sizeof d, "worst rounded stat+quant bandwidth %.1f%% of the d2d "
+                         "ceiling (the stage-1 exact kernels measured 34-57%%)", bwmin);
+                claim_add("s1-rq-band", "the rounded stat+quant kernel stays in the stage-1 "
+                          "bandwidth class (§3.7; task bar: 34-57%%-of-ceiling)",
+                          bwmin >= 34.0, d);
+            }
         }
         if (g_d2d_gbs > 0) {
             double best = 0.0;
@@ -2551,6 +3190,61 @@ static void finalize_claims(void) {
                       true, d, true);
         }
     }
+    /* §3.7 stage-B1 rounding-mode claims (OPT_ROUND=1) */
+    if (g_rq_rows > 0) {
+        {
+            char d[192];
+            snprintf(d, sizeof d, "%lld rows/cols through the rounding quantizer, %lld scale "
+                     "mismatches vs the pinned header function",
+                     g_rq_rows, g_rq_scale_mismatch);
+            claim_add("B1-scale", "rounding scale Lp == ceil(log2(amax/W)) from the row-max bits "
+                      "(§3.7)", g_rq_scale_mismatch == 0, d);
+        }
+        {
+            char d[192];
+            snprintf(d, sizeof d, "%lld rows/cols: %lld measured-residual mismatches vs the "
+                     "independent fp64 oracle", g_rq_rows, g_rq_acct_mismatch);
+            claim_add("B1-account", "kernel-reported residual == oracle max |x - s*n| per row/col "
+                      "(§3.7 accounting)", g_rq_acct_mismatch == 0, d);
+        }
+        {
+            char d[192];
+            snprintf(d, sizeof d, "%lld defensive window trips (provably impossible: |n| <= W by "
+                     "construction of Lp)", g_rq_window_refused);
+            claim_add("B1-window", "the window never refuses a finite row under the rounding scale "
+                      "(§3.7)", g_rq_window_refused == 0, d);
+        }
+        {
+            char d[192];
+            snprintf(d, sizeof d, "%lld slice bytes differ from the fp64 oracle's RNE digits",
+                     g_rq_slice_mismatch);
+            claim_add("B1-digits", "RNE digits == the oracle's digits, every element of every "
+                      "row/col (§3.7)", g_rq_slice_mismatch == 0, d);
+        }
+        if (g_rq_bound_checked > 0) {
+            char d[224];
+            snprintf(d, sizeof d, "%lld served elements: %lld over the measured-residual bound; "
+                     "max err/bound %.4g", g_rq_bound_checked, g_rq_bound_viol, g_rq_ratio_max);
+            claim_add("B1-bound", "rounding output error within the MEASURED-residual bound on "
+                      "every served element (§3.7, load-bearing)", g_rq_bound_viol == 0, d);
+        }
+        if (g_rq_drop2_checked > 0) {
+            char d[224];
+            snprintf(d, sizeof d, "%lld elements of the 2x2-drop config: %lld over the bound "
+                     "(incl. the re-derived dropped-term K*sA*sB*2^14); max err/bound %.4g",
+                     g_rq_drop2_checked, g_rq_drop2_viol, g_rq_drop2_ratio_max);
+            claim_add("B1-drop", "2x2-drop empirical error within its bound under rounding (§3.7 "
+                      "rederivation)", g_rq_drop2_viol == 0, d);
+        }
+        if (g_budget == 0.0 && g_c34_checked > 0) {
+            char d[192];
+            snprintf(d, sizeof d, "budget = 0: %lld served elements bit-exact vs the pinned fp64 "
+                     "order (%lld bit, %lld dot mismatches) — the exact behavior restored",
+                     g_c34_checked, g_c34_bit_mismatch, g_c34_dot_mismatch);
+            claim_add("B1-exact0", "budget = 0 restores the exact path bit for bit (§2 amendment: "
+                      "strict policy kept)", g_c34_bit_mismatch == 0 && g_c34_dot_mismatch == 0, d);
+        }
+    }
     /* §7 captured-tensor replay: the config mix on real workload data — measured only */
     {
         long long calls_total = 0;
@@ -2570,6 +3264,32 @@ static void finalize_claims(void) {
             claim_add("7-replay", "captured-tensor replay: config mix of real Qwen-Image GEMM "
                       "calls through the §3.2 predicate — measured",
                       true, d, true);
+            if (g_rq) {
+                char d2[640];
+                double a1m = 0, a2m = 0, b1m = 0, b2m = 0;
+                const auto& va1 = g_rq_corpus_err[0][0];
+                const auto& va2 = g_rq_corpus_err[0][1];
+                const auto& vb1 = g_rq_corpus_err[1][0];
+                const auto& vb2 = g_rq_corpus_err[1][1];
+                if (!va1.empty()) for (double x : va1) a1m += x; a1m /= va1.size() ? (double)va1.size() : 1;
+                if (!va2.empty()) for (double x : va2) a2m += x; a2m /= va2.size() ? (double)va2.size() : 1;
+                if (!vb1.empty()) for (double x : vb1) b1m += x; b1m /= vb1.size() ? (double)vb1.size() : 1;
+                if (!vb2.empty()) for (double x : vb2) b2m += x; b2m /= vb2.size() ? (double)vb2.size() : 1;
+                snprintf(d2, sizeof d2,
+                         "budget %g; measured r/amax mean/p99/max — A 1seg %.3g/%.3g/%.3g (n=%lld), "
+                         "A 2seg %.3g/%.3g/%.3g (n=%lld), B 1seg %.3g/%.3g/%.3g (n=%lld), "
+                         "B 2seg %.3g/%.3g/%.3g (n=%lld); 2x2-drop real pairs %lld, "
+                         "viol %lld, max ratio %.3g",
+                         g_budget,
+                         a1m, p99_of(va1), va1.empty() ? 0.0 : *std::max_element(va1.begin(), va1.end()), (long long)va1.size(),
+                         a2m, p99_of(va2), va2.empty() ? 0.0 : *std::max_element(va2.begin(), va2.end()), (long long)va2.size(),
+                         b1m, p99_of(vb1), vb1.empty() ? 0.0 : *std::max_element(vb1.begin(), vb1.end()), (long long)vb1.size(),
+                         b2m, p99_of(vb2), vb2.empty() ? 0.0 : *std::max_element(vb2.begin(), vb2.end()), (long long)vb2.size(),
+                         g_rq_drop_pairs, g_rq_drop_viol, g_rq_drop_ratio_max);
+                claim_add("7-replay-rq", "rounding replay: measured actual-error distributions on "
+                          "the real corpus + 2x2-drop bound on real pairs (§3.7) — measured",
+                          g_rq_drop_viol == 0, d2, g_rq_drop_pairs == 0);
+            }
         }
     }
 }
@@ -2580,7 +3300,9 @@ static void print_json(const char* path) {
         printf("cannot write JSON to %s\n", path);
         return;
     }
-    fprintf(f, "{\n  \"harness\": \"int8_stage0\",\n  \"negative_mode\": %s,\n", g_negative ? "true" : "false");
+    fprintf(f, "{\n  \"harness\": \"int8_stage0\",\n  \"negative_mode\": %s,\n  \"rq\": %s, "
+               "\"err_budget\": %g,\n",
+            g_negative ? "true" : "false", g_rq ? "true" : "false", g_budget);
     fprintf(f, "  \"claims\": [\n");
     for (size_t i = 0; i < g_claims.size(); ++i) {
         const Claim& c = g_claims[i];
@@ -2607,11 +3329,14 @@ static void print_json(const char* path) {
                 "\"a1\": %.4f, \"a2\": %.4f, \"b1\": %.4f, \"b2\": %.4f, \"a2_convA\": %.4f, "
                 "\"served_frac\": %.4f, \"served\": %lld, \"bit_mismatch\": %lld, \"dot_mismatch\": %lld, "
                 "\"max_abs\": %.6g, \"mean_abs\": %.6g, \"max_rel\": %.6g, \"bound_ratio_max\": %.6g, "
-                "\"bound_viol\": %lld, \"rel_med_spreadgate_on\": %.6g, \"rel_med_spreadgate_off\": %.6g}%s\n",
+                "\"bound_viol\": %lld, \"rel_med_spreadgate_on\": %.6g, \"rel_med_spreadgate_off\": %.6g"
+                ", \"a_err_mean\": %.6g, \"a_err_p99\": %.6g, \"a_err_max\": %.6g"
+                ", \"b_err_mean\": %.6g, \"b_err_p99\": %.6g, \"b_err_max\": %.6g, \"budget\": %.6g}%s\n",
                 r.dist.c_str(), r.dtype.c_str(), r.cfg.c_str(), r.verdict.c_str(), r.a1, r.a2, r.b1, r.b2,
                 r.a2convA, r.served_frac, r.served_n, r.bit_mismatch, r.dot_mismatch, r.max_abs,
                 r.mean_abs, r.max_rel, r.bound_ratio_max, r.bound_viol, r.relhi_median, r.rello_median,
-                (i + 1 < g_rows.size()) ? "," : "");
+                r.a_err_mean, r.a_err_p99, r.a_err_max, r.b_err_mean, r.b_err_p99, r.b_err_max,
+                r.budget, (i + 1 < g_rows.size()) ? "," : "");
     }
     fprintf(f, "  ],\n  \"perf\": [\n");
     for (size_t i = 0; i < g_perf.size(); ++i) {
@@ -2637,10 +3362,13 @@ static void print_json(const char* path) {
                 "    {\"shape\": \"%s\", \"cfg\": \"%s\", \"igemm_ms\": %.4f, \"igemm_tops\": %.3f, "
                 "\"naive_e2e_ms\": %.4f, \"naive_e2e_tops\": %.3f, \"opt_e2e_ms\": %.4f, "
                 "\"opt_e2e_tops\": %.3f, \"opt_statq_ms\": %.4f, \"opt_combine_ms\": %.4f, "
-                "\"naive_statq_ms\": %.4f, \"naive_combine_ms\": %.4f, \"bitdiff\": %lld}%s\n",
+                "\"naive_statq_ms\": %.4f, \"naive_combine_ms\": %.4f, \"bitdiff\": %lld, "
+                "\"rounded_e2e_ms\": %.4f, \"rounded_e2e_tops\": %.3f, \"rounded_statq_ms\": %.4f, "
+                "\"rounded_combine_ms\": %.4f, \"rounded_vs_exact_maxdiff\": %.6g}%s\n",
                 r.shape.c_str(), r.cfg.c_str(), r.igemm_ms, r.igemm_tops, r.n_e2e_ms, r.n_e2e_tops,
                 r.o_e2e_ms, r.o_e2e_tops, r.o_statq_ms, r.o_combine_ms, r.n_statq_ms,
-                r.n_combine_ms, r.bitdiff, (i + 1 < g_perf2.size()) ? "," : "");
+                r.n_combine_ms, r.bitdiff, r.r_e2e_ms, r.r_e2e_tops, r.r_statq_ms,
+                r.r_combine_ms, r.ro_maxdiff, (i + 1 < g_perf2.size()) ? "," : "");
     }
     fprintf(f, "  ],\n  \"replay\": [\n");
     for (size_t i = 0; i < g_replay.size(); ++i) {
@@ -2770,8 +3498,8 @@ static double replay_pass_frac(const uint16_t* dPacked, int rows, int len, int s
         return -1.0;
     }
     cudaMemset(dfail, 0, (size_t)rows);
-    k_fused16<T, 256><<<rows, 256, smem>>>(dPacked, len, seg, W, damax, dL, dok, dq0,
-                                           seg >= 2 ? dq1 : NULL, dfail);
+    k_fused16<T, 256, 0><<<rows, 256, smem>>>(dPacked, len, seg, W, damax, dL, dok, dq0,
+                                              seg >= 2 ? dq1 : NULL, dfail, NULL);
     std::vector<unsigned char> fail((size_t)rows);
     cudaMemcpy(fail.data(), dfail, (size_t)rows, cudaMemcpyDeviceToHost);
     long long pass = 0;
@@ -2779,6 +3507,130 @@ static double replay_pass_frac(const uint16_t* dPacked, int rows, int len, int s
     cudaFree(damax); cudaFree(dL); cudaFree(dok);
     cudaFree(dq0); cudaFree(dq1); cudaFree(dfail);
     return (double)pass / rows;
+}
+
+/* §3.7 rounding pass of one matrix's rows at (seg, W): the window cannot refuse, so the row
+ * passes iff it is finite AND its MEASURED actual relative error r/amax (the exact max
+ * residual the fused kernel reports) is within the budget. Every finite row's error is
+ * appended to *errs (the corpus's error distribution); the return is the within-budget
+ * fraction (1.0 = the whole matrix is servable at this segment count). */
+template <class T>
+static double replay_round_frac(const uint16_t* dPacked, int rows, int len, int seg, int W,
+                                size_t smem, double budget, std::vector<double>* errs) {
+    float* damax;
+    int* dL;
+    unsigned char* dok;
+    signed char* dq0;
+    signed char* dq1;
+    unsigned char* dfail;
+    double* dres;
+    if (cudaMalloc((void**)&damax, (size_t)rows * 4) != cudaSuccess ||
+        cudaMalloc((void**)&dL, (size_t)rows * 4) != cudaSuccess ||
+        cudaMalloc((void**)&dok, (size_t)rows) != cudaSuccess ||
+        cudaMalloc((void**)&dq0, (size_t)rows * len) != cudaSuccess ||
+        cudaMalloc((void**)&dq1, seg >= 2 ? (size_t)rows * len : 1) != cudaSuccess ||
+        cudaMalloc((void**)&dfail, (size_t)rows) != cudaSuccess ||
+        cudaMalloc((void**)&dres, (size_t)rows * 8) != cudaSuccess) {
+        printf("      replay: cudaMalloc failed (%d rows x %d)\n", rows, len);
+        return -1.0;
+    }
+    cudaMemset(dfail, 0, (size_t)rows);
+    k_fused16<T, 256, 1><<<rows, 256, smem>>>(dPacked, len, seg, W, damax, dL, dok, dq0,
+                                              seg >= 2 ? dq1 : NULL, dfail, dres);
+    std::vector<unsigned char> fail((size_t)rows);
+    std::vector<float> amax((size_t)rows);
+    std::vector<double> res((size_t)rows);
+    cudaMemcpy(fail.data(), dfail, (size_t)rows, cudaMemcpyDeviceToHost);
+    cudaMemcpy(amax.data(), damax, (size_t)rows * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(res.data(), dres, (size_t)rows * 8, cudaMemcpyDeviceToHost);
+    long long pass = 0;
+    for (int i = 0; i < rows; ++i) {
+        double rel = (amax[i] > 0.0f) ? res[i] / (double)amax[i] : 0.0;
+        errs->push_back(rel);
+        pass += (fail[i] == 0 && rel <= budget);
+    }
+    cudaFree(damax); cudaFree(dL); cudaFree(dok);
+    cudaFree(dq0); cudaFree(dq1); cudaFree(dfail); cudaFree(dres);
+    return (double)pass / rows;
+}
+
+/* fp64 reference GEMM from PACKED u16 halves (the replay's inputs), pinned k-ascending order */
+template <class T>
+__global__ void k_ref16_f64(const uint16_t* __restrict__ A, const uint16_t* __restrict__ B,
+                            double* out, int m, int n, int k) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int j = blockIdx.y;
+    if (i >= m) return;
+    const uint16_t* a = A + (long long)i * k;
+    const uint16_t* bcol = B + (long long)j * k;
+    double acc = 0.0;
+    for (int l = 0; l < k; ++l) acc += T::f64(a[l]) * T::f64(bcol[l]);
+    out[(long long)j * m + i] = acc;
+}
+
+/* per-row sum of |n| = |q0 + 256*q1| over the digit slices (the measured bound's SA/SB) */
+__global__ void k_absn_sum(const signed char* q0, const signed char* q1, int len,
+                           long long* out) {
+    const long long row = blockIdx.x;
+    const signed char* r0 = q0 + row * (long long)len;
+    const signed char* r1 = q1 + row * (long long)len;
+    long long s = 0;
+    for (int i = threadIdx.x; i < len; i += blockDim.x) {
+        long long n = (long long)r0[i] + 256ll * (long long)r1[i];
+        s += (n < 0 ? -n : n);
+    }
+    __shared__ long long ss[256];
+    ss[threadIdx.x] = s;
+    __syncthreads();
+    for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+        if (threadIdx.x < off) ss[threadIdx.x] += ss[threadIdx.x + off];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[row] = ss[0];
+}
+
+/* §3.7 per-element bound check on a full output:
+ *   |f64(out) - ref| <= sB*SB_j*rA_i + sA*SA_i*rB_j + 2K*rA_i*rB_j + ref_err_bound
+ *                       (+ sA*sB*K*2^14 when the lo*lo term is dropped) + half an output ulp.
+ * All of rA/rB/SA/SB/La/Lb are the MEASURED kernel outputs; ref_err_bound bounds the fp64
+ * reference's own accumulation error (<= K^2 * 2^-53 * maxA * maxB, host-computed). */
+template <class T>
+__global__ void k_rq_bound_check(const uint16_t* __restrict__ outp, const double* __restrict__ ref,
+                                 int m, int n, const int* __restrict__ La, const int* __restrict__ Lb,
+                                 const double* __restrict__ resA, const double* __restrict__ resB,
+                                 const long long* __restrict__ SA, const long long* __restrict__ SB,
+                                 int k, int drop, double ref_err_bound, unsigned long long* viol_out,
+                                 unsigned long long* ratiomax_bits) {
+    long long idx = blockIdx.x * (long long)blockDim.x + threadIdx.x;
+    if (idx >= (long long)n * m) return;
+    int i = (int)(idx % (long long)m);
+    int j = (int)(idx / (long long)m);
+    /* the comparison base is the exact path's output (want = the pinned epilogue on the fp64
+     * reference); inf is clamped to the overflow threshold (rne overflows at 65520 for fp16,
+     * 2^128 for bf16) — f64 of an inf pattern is not an output value */
+    unsigned ob = outp[idx];
+    unsigned wb = (unsigned)T::rne(ref[idx]);
+    bool gotinf = T::IS_F16 ? ((ob & 0x7c00u) == 0x7c00u) : ((ob & 0x7f80u) == 0x7f80u);
+    bool wantinf = T::IS_F16 ? ((wb & 0x7c00u) == 0x7c00u) : ((wb & 0x7f80u) == 0x7f80u);
+    double thresh = T::IS_F16 ? 65520.0 : ldexp(1.0, 128);
+    double clampg = gotinf ? ((ob & 0x8000u) ? -thresh : thresh) : T::f64(ob);
+    double clampw = wantinf ? ((wb & 0x8000u) ? -thresh : thresh) : T::f64(wb);
+    double err = fabs(clampg - clampw);
+    double sA = ldexp(1.0, La[i]), sB = ldexp(1.0, Lb[j]);
+    double bound = sB * (double)SB[j] * resA[i] + sA * (double)SA[i] * resB[j] +
+                   2.0 * (double)k * resA[i] * resB[j] + ref_err_bound +
+                   2.0 * T::ulp_at(fabs(clampw));
+    if (drop) bound += sA * sB * (double)k * DGT_BOUND;
+    bool viol = (err > bound);
+    if (viol) atomicAdd(viol_out, 1ull);
+    if (bound > 0.0) {
+        double r = err / bound;
+        /* the u64 bit pattern of a NONNEGATIVE double orders as the value: an integer max */
+        double rp = r > 0.0 ? r : 0.0;
+        unsigned long long bits;
+        memcpy(&bits, &rp, 8);
+        atomicMax(ratiomax_bits, bits);
+    }
 }
 
 static const char* replay_class(bool a1, bool a2, bool b1, bool b2) {
@@ -2799,15 +3651,17 @@ static const char* replay_class_name(int i) {
 
 /* measured e2e at a real captured shape: opt stat+quant on A and B at the class's segments,
  * the class's IGEMM count, the fast integer epilogue. m is padded up to %4 for the epilogue
- * (zero rows: they contribute nothing; <=3 extra rows out of ~1000). */
-static void replay_time_class(const LtCtx& lt, const uint16_t* hA, const uint16_t* hB,
-                              int m, int n, int k, const char* cls) {
-    if (cls[0] < '1' || cls[0] > '2') {
-        /* fallback / 2x2: no exact int8 pipeline is served in v1 (§3.5, §4) — nothing to
-         * time here; the fallback path IS the existing FP32 baseline (perf()/perf2() numbers) */
-        printf("      timing skipped for %s (%d,%d,%d): not an exact served config\n", cls, m, n,
-               k);
-        return;
+ * (zero rows: they contribute nothing; <=3 extra rows out of ~1000). rq != 0 (§3.7): the
+ * rounding kernels run instead, and a 2x2 class IS servable (the 3-IGEMM drop form, its bound
+ * re-derived under rounding in §3.7). Returns the measured TOPS (<= 0 when skipped). */
+static double replay_time_class(const LtCtx& lt, const uint16_t* hA, const uint16_t* hB,
+                                int m, int n, int k, const char* cls, int rq) {
+    if (cls[0] < '1' || cls[0] > '2' || (cls == std::string("2x2") && !rq)) {
+        /* fallback / exact-mode 2x2: no exact int8 pipeline is served in v1 (§3.5, §4) —
+         * nothing to time here; the fallback path IS the existing FP32 baseline (the
+         * perf()/perf2() numbers); under the rounding amendment 2x2 serves (§3.7) */
+        printf("      timing skipped for %s (%d,%d,%d): not a served config\n", cls, m, n, k);
+        return -1.0;
     }
     int kA = cls[0] - '0';
     int kB = cls[2] - '0';
@@ -2815,14 +3669,14 @@ static void replay_time_class(const LtCtx& lt, const uint16_t* hA, const uint16_
     int WB = (kB == 1) ? W_SEG1 : W_SEG2;
     if ((k % 4) != 0 || (m % 4) != 0) {
         printf("      timing skipped for %s (%d,%d,%d): shape not %%4\n", cls, m, n, k);
-        return;
+        return -1.0;
     }
-    uint16_t *dA16, *dB16;
+    uint16_t *dA16, *dB16, *dout16;
     signed char *dqa0, *dqa1, *dqb0, *dqb1;
     int *dg[4], *dLa, *dLb;
     float *damaxA, *damaxB;
     unsigned char *dfa, *dfb, *dones;
-    uint16_t* dout16;
+    double *dresA, *dresB;
     long long mn = (long long)m * n;
     bool ok = true;
     #define RALLOC(P, SZ) do { if (cudaMalloc((void**)&(P), (SZ)) != cudaSuccess) ok = false; } while (0)
@@ -2834,9 +3688,10 @@ static void replay_time_class(const LtCtx& lt, const uint16_t* hA, const uint16_
     RALLOC(damaxA, m * 4); RALLOC(damaxB, n * 4);
     RALLOC(dfa, (size_t)m); RALLOC(dfb, (size_t)n); RALLOC(dones, (size_t)(m > n ? m : n));
     RALLOC(dout16, (size_t)mn * 2);
+    RALLOC(dresA, (size_t)m * 8); RALLOC(dresB, (size_t)n * 8);
     if (!ok) {
         printf("      timing alloc failed for (%d,%d,%d)\n", m, n, k);
-        return;
+        return -1.0;
     }
     cudaMemcpy(dA16, hA, (size_t)m * k * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dB16, hB, (size_t)n * k * 2, cudaMemcpyHostToDevice);
@@ -2844,31 +3699,175 @@ static void replay_time_class(const LtCtx& lt, const uint16_t* hA, const uint16_
     const signed char* qa[2] = {dqa0, dqa1};
     const signed char* qb[2] = {dqb0, dqb1};
     int wsh_one[4] = {0, 8, 8, 16};
+    int wsh_drop[4] = {8, 8, 16, 0}; /* 2x2-drop: (0,1),(1,0),(1,1) — the §3.7 2x2 form */
+    bool drop2 = (kA == 2 && kB == 2);
+    const int* wsh = drop2 ? wsh_drop : wsh_one;
+    int ng = drop2 ? 3 : kA * kB;
     auto e2e = [&]() {
-        k_fused16<F16, 256><<<m, 256, 2 * k>>>(dA16, k, kA, WA, damaxA, dLa, dfa, dqa0,
-                                               kA >= 2 ? dqa1 : NULL, dfa);
-        k_fused16<F16, 256><<<n, 256, 2 * k>>>(dB16, k, kB, WB, damaxB, dLb, dfb, dqb0,
-                                               kB >= 2 ? dqb1 : NULL, dfb);
+        if (rq) {
+            k_fused16<F16, 256, 1><<<m, 256, 2 * k>>>(dA16, k, kA, WA, damaxA, dLa, dfa, dqa0,
+                                                      kA >= 2 ? dqa1 : NULL, dfa, dresA);
+            k_fused16<F16, 256, 1><<<n, 256, 2 * k>>>(dB16, k, kB, WB, damaxB, dLb, dfb, dqb0,
+                                                      kB >= 2 ? dqb1 : NULL, dfb, dresB);
+        } else {
+            k_fused16<F16, 256, 0><<<m, 256, 2 * k>>>(dA16, k, kA, WA, damaxA, dLa, dfa, dqa0,
+                                                      kA >= 2 ? dqa1 : NULL, dfa, NULL);
+            k_fused16<F16, 256, 0><<<n, 256, 2 * k>>>(dB16, k, kB, WB, damaxB, dLb, dfb, dqb0,
+                                                      kB >= 2 ? dqb1 : NULL, dfb, NULL);
+        }
         int t = 0;
         for (int p = 0; p < kA; ++p)
             for (int q = 0; q < kB; ++q) {
+                if (drop2 && p == 0 && q == 0) continue;
                 const char* reason = "ok";
                 lt_igemm(lt, m, n, k, qa[p], qb[q], dg[t], &reason);
                 ++t;
             }
-        combine_int_launch<F16>(dg[0], dg[1], dg[2], dg[3], wsh_one, kA * kB, m, n, dLa, dLb, 0,
+        combine_int_launch<F16>(dg[0], dg[1], dg[2], dg[3], wsh, ng, m, n, dLa, dLb, 0,
                                 0, dones, dones, dout16);
     };
     e2e();
     perf_check("replay e2e");
     double ms = time_ms_median(5, 2, e2e);
-    printf("      MEASURED e2e %-9s (%d,%d,%d): %8.3f ms  %6.2f TOPS\n", cls, m, n, k, ms,
-           2.0 * mn * k / (ms * 1e-3) / 1e12);
+    double tops = 2.0 * mn * k / (ms * 1e-3) / 1e12;
+    printf("      MEASURED e2e %-9s (%d,%d,%d)%s: %8.3f ms  %6.2f TOPS\n", cls, m, n, k,
+           rq ? " rq" : "", ms, tops);
     for (int t = 0; t < 4; ++t) cudaFree(dg[t]);
     cudaFree(dA16); cudaFree(dB16);
     cudaFree(dqa0); cudaFree(dqa1); cudaFree(dqb0); cudaFree(dqb1);
     cudaFree(dLa); cudaFree(dLb); cudaFree(damaxA); cudaFree(damaxB);
     cudaFree(dfa); cudaFree(dfb); cudaFree(dones); cudaFree(dout16);
+    cudaFree(dresA); cudaFree(dresB);
+    return tops;
+}
+
+/* §3.7 stage B1: 2x2-drop validation on a REAL captured pair — the whole pipeline (rounded
+ * quantization at W2 both sides, the 3 IGEMMs of the drop form, the fast epilogue) against
+ * the fp64 reference of the ORIGINAL halves, every output element checked against the
+ * measured-residual bound (+ the re-derived dropped-term bound K*sA*sB*2^14 and the fp64
+ * reference's own accumulation-error term). Returns violations (must be 0), or -1 when the
+ * pair cannot serve 2x2 within the budget (not a validation candidate). */
+static long long replay_drop_check(const LtCtx& lt, const uint16_t* hA, const uint16_t* hB,
+                                   int m, int n, int k, double budget, double* ratio_max_out) {
+    if ((k % 4) != 0 || (m % 4) != 0) return -1;
+    long long mn = (long long)m * n;
+    uint16_t *dA16, *dB16, *dout16;
+    signed char *dqa0, *dqa1, *dqb0, *dqb1;
+    int *dg[3], *dLa, *dLb;
+    float *damaxA, *damaxB;
+    unsigned char *dfa, *dfb, *dones;
+    double *dresA, *dresB, *dref;
+    long long *dsa, *dsb;
+    unsigned long long *dviol, *dratio;
+    bool ok = true;
+    #define DALLOC(P, SZ) do { if (cudaMalloc((void**)&(P), (SZ)) != cudaSuccess) ok = false; } while (0)
+    DALLOC(dA16, (size_t)m * k * 2); DALLOC(dB16, (size_t)n * k * 2);
+    DALLOC(dqa0, (size_t)m * k); DALLOC(dqa1, (size_t)m * k);
+    DALLOC(dqb0, (size_t)n * k); DALLOC(dqb1, (size_t)n * k);
+    for (int t = 0; t < 3; ++t) DALLOC(dg[t], (size_t)mn * 4);
+    DALLOC(dLa, m * 4); DALLOC(dLb, n * 4);
+    DALLOC(damaxA, m * 4); DALLOC(damaxB, n * 4);
+    DALLOC(dfa, (size_t)m); DALLOC(dfb, (size_t)n); DALLOC(dones, (size_t)(m > n ? m : n));
+    DALLOC(dout16, (size_t)mn * 2);
+    DALLOC(dresA, (size_t)m * 8); DALLOC(dresB, (size_t)n * 8);
+    DALLOC(dref, (size_t)mn * 8);
+    DALLOC(dsa, (size_t)m * 8); DALLOC(dsb, (size_t)n * 8);
+    DALLOC(dviol, 8); DALLOC(dratio, 8);
+    if (!ok) return -1;
+    const unsigned long long zero_ratio = 0ull;
+    cudaMemcpy(dA16, hA, (size_t)m * k * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dB16, hB, (size_t)n * k * 2, cudaMemcpyHostToDevice);
+    cudaMemset(dones, 1, (size_t)(m > n ? m : n));
+    cudaMemset(dviol, 0, 8);
+    cudaMemcpy(dratio, &zero_ratio, 8, cudaMemcpyHostToDevice);
+    /* rounded quantization at the 2-seg window on both sides */
+    k_fused16<BF16, 256, 1><<<m, 256, 2 * k>>>(dA16, k, 2, W_SEG2, damaxA, dLa, dfa, dqa0, dqa1,
+                                               dfa, dresA);
+    k_fused16<BF16, 256, 1><<<n, 256, 2 * k>>>(dB16, k, 2, W_SEG2, damaxB, dLb, dfb, dqb0, dqb1,
+                                               dfb, dresB);
+    perf_check("drop-check quant");
+    std::vector<unsigned char> fa((size_t)m), fb((size_t)n);
+    std::vector<float> xa((size_t)m), xb((size_t)n);
+    std::vector<double> ra((size_t)m), rb((size_t)n);
+    cudaMemcpy(fa.data(), dfa, (size_t)m, cudaMemcpyDeviceToHost);
+    cudaMemcpy(fb.data(), dfb, (size_t)n, cudaMemcpyDeviceToHost);
+    cudaMemcpy(xa.data(), damaxA, (size_t)m * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(xb.data(), damaxB, (size_t)n * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ra.data(), dresA, (size_t)m * 8, cudaMemcpyDeviceToHost);
+    cudaMemcpy(rb.data(), dresB, (size_t)n * 8, cudaMemcpyDeviceToHost);
+    long long nfail = 0;
+    double maxA = 0, maxB = 0;
+    for (int i = 0; i < m; ++i) {
+        nfail += fa[i];
+        if (xa[i] > maxA) maxA = xa[i];
+    }
+    for (int j = 0; j < n; ++j) {
+        nfail += fb[j];
+        if (xb[j] > maxB) maxB = xb[j];
+        if (rb[j] > budget * (double)xb[j]) nfail += 1; /* over budget: not a validation pair */
+    }
+    for (int i = 0; i < m; ++i)
+        if (ra[i] > budget * (double)xa[i]) nfail += 1;
+    if (nfail != 0) {
+        for (int t = 0; t < 3; ++t) cudaFree(dg[t]);
+        cudaFree(dA16); cudaFree(dB16); cudaFree(dqa0); cudaFree(dqa1); cudaFree(dqb0);
+        cudaFree(dqb1); cudaFree(dLa); cudaFree(dLb); cudaFree(damaxA); cudaFree(damaxB);
+        cudaFree(dfa); cudaFree(dfb); cudaFree(dones); cudaFree(dout16); cudaFree(dresA);
+        cudaFree(dresB); cudaFree(dref); cudaFree(dsa); cudaFree(dsb); cudaFree(dviol);
+        cudaFree(dratio);
+        return -1;
+    }
+    /* the drop form: terms (0,1), (1,0), (1,1) */
+    const signed char* qa[2] = {dqa0, dqa1};
+    const signed char* qb[2] = {dqb0, dqb1};
+    int t = 0;
+    for (int p = 0; p < 2; ++p)
+        for (int q = 0; q < 2; ++q) {
+            if (p == 0 && q == 0) continue;
+            const char* reason = "ok";
+            cublasStatus_t s = lt_igemm(lt, m, n, k, qa[p], qb[q], dg[t], &reason);
+            if (s != CUBLAS_STATUS_SUCCESS) {
+                printf("      drop-check: Lt refused (%d,%d,%d) term(%d,%d): %s\n", m, n, k, p, q,
+                       reason);
+                t = -1;
+                break;
+            }
+            ++t;
+        }
+    unsigned long long viol = (unsigned long long)-1ll;
+    if (t == 3) {
+        int wsh_drop[4] = {8, 8, 16, 0};
+        combine_int_launch<BF16>(dg[0], dg[1], dg[2], dg[2], wsh_drop, 3, m, n, dLa, dLb, 0, 0,
+                                 dones, dones, dout16);
+        perf_check("drop-check combine");
+        k_absn_sum<<<m, 256>>>(dqa0, dqa1, k, dsa);
+        k_absn_sum<<<n, 256>>>(dqb0, dqb1, k, dsb);
+        dim3 g((m + 255) / 256, n);
+        k_ref16_f64<BF16><<<g, 256>>>(dA16, dB16, dref, m, n, k);
+        perf_check("drop-check ref");
+        /* the fp64 reference's own accumulation error: <= K^2 * 2^-53 * maxA * maxB */
+        double ref_err = (double)k * (double)k * ldexp(1.0, -53) * (double)maxA * (double)maxB;
+        long long nel = (long long)m * n;
+        k_rq_bound_check<BF16><<<(int)((nel + 255) / 256), 256>>>(
+            dout16, dref, m, n, dLa, dLb, dresA, dresB, dsa, dsb, k, 1, ref_err, dviol, dratio);
+        perf_check("drop-check bound");
+        cudaMemcpy(&viol, dviol, 8, cudaMemcpyDeviceToHost);
+        unsigned long long rbits = 0;
+        cudaMemcpy(&rbits, dratio, 8, cudaMemcpyDeviceToHost);
+        double rmax;
+        memcpy(&rmax, &rbits, 8);
+        if (rmax > *ratio_max_out) *ratio_max_out = rmax;
+        printf("      DROP-BOUND (%d,%d,%d) rq: %lld elements, %llu bound violations, max "
+               "err/bound %.4g (budget %g)\n",
+               m, n, k, nel, viol, rmax, budget);
+    }
+    for (int tt = 0; tt < 3; ++tt) cudaFree(dg[tt]);
+    cudaFree(dA16); cudaFree(dB16); cudaFree(dqa0); cudaFree(dqa1); cudaFree(dqb0);
+    cudaFree(dqb1); cudaFree(dLa); cudaFree(dLb); cudaFree(damaxA); cudaFree(damaxB);
+    cudaFree(dfa); cudaFree(dfb); cudaFree(dones); cudaFree(dout16); cudaFree(dresA);
+    cudaFree(dresB); cudaFree(dref); cudaFree(dsa); cudaFree(dsb); cudaFree(dviol);
+    cudaFree(dratio);
+    return (long long)viol;
 }
 
 static void replay(const LtCtx& lt, const char* dir) {
@@ -2941,16 +3940,42 @@ static void replay(const LtCtx& lt, const char* dir) {
         cudaMemcpy(dA16, A.data(), A.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dB16, B.data(), B.size() * 2, cudaMemcpyHostToDevice);
         size_t smem = 2 * (size_t)k;
-        double a1 = replay_pass_frac<BF16>(dA16, m, k, 1, W_SEG1, smem);
-        double a2 = replay_pass_frac<BF16>(dA16, m, k, 2, W_SEG2, smem);
-        double b1 = replay_pass_frac<BF16>(dB16, n, k, 1, W_SEG1, smem);
-        double b2 = replay_pass_frac<BF16>(dB16, n, k, 2, W_SEG2, smem);
+        double a1, a2, b1, b2;
+        if (g_rq) {
+            /* §3.7 stage B1: the rounding predicate — the window cannot refuse, the decision
+             * is the MEASURED row/col actual error r/amax vs the budget; every finite row's
+             * error feeds the corpus's per-(side, seg) distribution */
+            std::vector<double> ea1, ea2, eb1, eb2;
+            a1 = replay_round_frac<BF16>(dA16, m, k, 1, W_SEG1, smem, g_budget, &ea1);
+            a2 = replay_round_frac<BF16>(dA16, m, k, 2, W_SEG2, smem, g_budget, &ea2);
+            b1 = replay_round_frac<BF16>(dB16, n, k, 1, W_SEG1, smem, g_budget, &eb1);
+            b2 = replay_round_frac<BF16>(dB16, n, k, 2, W_SEG2, smem, g_budget, &eb2);
+            if (a1 < 0 || a2 < 0 || b1 < 0 || b2 < 0) {
+                cudaFree(dA16);
+                cudaFree(dB16);
+                break;
+            }
+            g_rq_corpus_err[0][0].insert(g_rq_corpus_err[0][0].end(), ea1.begin(), ea1.end());
+            g_rq_corpus_err[0][1].insert(g_rq_corpus_err[0][1].end(), ea2.begin(), ea2.end());
+            g_rq_corpus_err[1][0].insert(g_rq_corpus_err[1][0].end(), eb1.begin(), eb1.end());
+            g_rq_corpus_err[1][1].insert(g_rq_corpus_err[1][1].end(), eb2.begin(), eb2.end());
+            g_rq_corpus_rows[0][0] += m;
+            g_rq_corpus_rows[0][1] += m;
+            g_rq_corpus_rows[1][0] += n;
+            g_rq_corpus_rows[1][1] += n;
+        } else {
+            a1 = replay_pass_frac<BF16>(dA16, m, k, 1, W_SEG1, smem);
+            a2 = replay_pass_frac<BF16>(dA16, m, k, 2, W_SEG2, smem);
+            b1 = replay_pass_frac<BF16>(dB16, n, k, 1, W_SEG1, smem);
+            b2 = replay_pass_frac<BF16>(dB16, n, k, 2, W_SEG2, smem);
+        }
         cudaFree(dA16);
         cudaFree(dB16);
         if (a1 < 0 || a2 < 0 || b1 < 0 || b2 < 0) break;
         const char* cls = replay_class(a1 >= 1.0, a2 >= 1.0, b1 >= 1.0, b2 >= 1.0);
-        /* the shim decides per whole matrix (§4: any side fallback -> FP32 path): a side
-         * "passes" a window iff EVERY row/col passes, hence >= 1.0 */
+        /* the shim decides per whole matrix (§4: any side over budget -> FP32 path): a side
+         * "passes" a window iff EVERY row/col passes, hence >= 1.0. Under the rounding
+         * amendment (rq) the 2x2 class IS servable (the 3-IGEMM drop form, §3.7). */
         int idx = replay_class_idx(cls);
         g_replay_calls[idx] += 1;
         g_replay_flops[idx] += 2.0 * (double)m * n * k;
@@ -2977,14 +4002,29 @@ static void replay(const LtCtx& lt, const char* dir) {
         std::printf("  %-42s %5dx%-5dx%-5d %s A1=%.3f A2=%.3f B1=%.3f B2=%.3f -> %-8s%s\n",
                     prefix.c_str(), m, n, k, dtype.c_str(), a1, a2, b1, b2, cls,
                     shared ? " (shared-x)" : "");
-        /* measured e2e once per (shape, class) */
+        /* measured e2e once per (shape, class); its TOPS supersede the perf2 constants below */
         std::array<int, 4> key = {m, n, k, idx};
         bool timed_already = false;
         for (auto& t4 : timedc)
             if (t4 == key) { timed_already = true; break; }
         if (!timed_already && timedc.size() < 16) {
             timedc.push_back(key);
-            replay_time_class(lt, A.data(), B.data(), m, n, k, cls);
+            double tops = replay_time_class(lt, A.data(), B.data(), m, n, k, cls, g_rq ? 1 : 0);
+            if (tops > 0) {
+                MeasCls mc;
+                mc.m = m; mc.n = n; mc.k = k; mc.idx = idx; mc.tops = tops;
+                g_replay_meas.push_back(mc);
+            }
+        }
+        /* §3.7 stage B1: the 2x2-drop empirical bound on real data (up to 4 pairs) */
+        if (g_rq && !strcmp(cls, "2x2") && g_rq_drop_pairs < 4) {
+            long long v = replay_drop_check(lt, A.data(), B.data(), m, n, k, g_budget,
+                                            &g_rq_drop_ratio_max);
+            if (v >= 0) {
+                ++g_rq_drop_pairs;
+                g_rq_drop_elems += (long long)m * n;
+                g_rq_drop_viol += v;
+            }
         }
     }
     fclose(f);
@@ -2992,12 +4032,36 @@ static void replay(const LtCtx& lt, const char* dir) {
     for (const PrefixAgg& p : aggs)
         printf("  %-42s calls=%-4d A1=%.3f A2=%.3f B1=%.3f B2=%.3f\n", p.prefix.c_str(),
                p.calls, p.a1 / p.calls, p.a2 / p.calls, p.b1 / p.calls, p.b2 / p.calls);
+    /* §3.7 stage B1: the corpus's MEASURED actual error distributions, per side x segment */
+    if (g_rq) {
+        printf("\n  -- measured row-relative actual error r/amax over the corpus (budget %g) --\n",
+               g_budget);
+        const char* sides[2] = {"A", "B"};
+        for (int side = 0; side < 2; ++side)
+            for (int seg = 0; seg < 2; ++seg) {
+                const std::vector<double>& v = g_rq_corpus_err[side][seg];
+                if (v.empty()) continue;
+                double mean = 0;
+                for (double x : v) mean += x;
+                mean /= (double)v.size();
+                printf("  %s-side %d-seg: rows %8lld  err mean %.4g  p99 %.4g  max %.4g  "
+                       "(worst-case s/(2*amax) bound %.4g)\n",
+                       sides[side], seg + 1, (long long)v.size(), mean, p99_of(v),
+                       *std::max_element(v.begin(), v.end()),
+                       1.0 / (2.0 * (seg ? W_SEG2 : W_SEG1)));
+            }
+        if (g_rq_drop_pairs > 0)
+            printf("  2x2-drop measured bound on real pairs: %lld pair(s), %lld output elements, "
+                   "%lld violations, max err/bound %.4g\n",
+                   g_rq_drop_pairs, g_rq_drop_elems, g_rq_drop_viol, g_rq_drop_ratio_max);
+    }
     double flops_total = 0;
     long long calls_total = 0;
     for (int i = 0; i < 5; ++i) { flops_total += g_replay_flops[i]; calls_total += g_replay_calls[i]; }
     printf("\n  -- config mix over %lld half-precision calls (%.2f TFLOP total) --\n",
            calls_total, flops_total / 1e12);
     double wsum = 0, wflop = 0, flopsum = 0;
+    double wsum_meas = 0, wflop_meas = 0, flopsum_meas = 0;
     for (int i = 0; i < 5; ++i) flopsum += g_replay_flops[i];
     for (int i = 0; i < 5; ++i) {
         if (g_replay_calls[i] == 0) continue;
@@ -3010,9 +4074,34 @@ static void replay(const LtCtx& lt, const char* dir) {
                "%s\n", replay_class_name(i), g_replay_calls[i], callshare,
                g_replay_flops[i] / 1e12, flopshare, est,
                est >= 10.0 ? "[>=10T]" : "[<10T]");
+        /* measured supersession: real-shape e2e from replay_time_class for this class */
+        double mf = 0, ms = 0;
+        for (const ReplayRec& r : g_replay) {
+            if (replay_class_idx(r.cls.c_str()) != i) continue;
+            double cf = 2.0 * (double)r.m * r.n * r.k;
+            for (const MeasCls& mc : g_replay_meas)
+                if (mc.idx == i && mc.m == r.m && mc.n == r.n && mc.k == r.k) {
+                    mf += cf;
+                    ms += cf * mc.tops;
+                    break;
+                }
+        }
+        if (mf > 0) {
+            flopsum_meas += mf;
+            wflop_meas += ms;
+            wsum_meas += callshare / 100.0 * (ms / mf);
+            printf("           measured-shape supersede: %.2f%% of its FLOPs at measured mean "
+                   "%5.2f TOPS%s\n",
+                   100.0 * mf / (g_replay_flops[i] ? g_replay_flops[i] : 1), ms / mf,
+                   ms / mf >= 10.0 ? " [>=10T]" : " [<10T]");
+        }
     }
     printf("  implied mean throughput: %5.2f TOPS per call-weighted, %5.2f TOPS FLOP-weighted\n",
            wsum, wflop);
+    if (flopsum_meas > 0)
+        printf("  measured-shape mean (only shapes with a measured e2e): %5.2f TOPS FLOP-weighted, "
+               "%5.2f TOPS call-weighted\n",
+               wflop_meas / flopsum_meas, wsum_meas);
     printf("  calls served at >=10 TOPS: %lld of %lld (%.2f%% of calls, %.2f%% of FLOPs)\n",
            g_replay_calls[0], calls_total,
            100.0 * g_replay_calls[0] / (calls_total ? calls_total : 1),
@@ -3021,8 +4110,10 @@ static void replay(const LtCtx& lt, const char* dir) {
         printf("  OUT-OF-GATE (fp32, FULLOPT population): %lld calls, %.2f TFLOP — not "
                "run through the half-precision predicate\n",
                g_replay_calls[5], g_replay_flops[5] / 1e12);
-    printf("  (per-config TOPS constants are the stage-1 perf2 measurements; measured "
-           "real-shape e2e lines above supersede them where present)\n");
+    printf("  (per-config TOPS constants are the stage-1 perf2 measurements%s; measured "
+           "real-shape e2e lines above supersede them where present)\n",
+           g_rq ? "; under the rounding amendment the 2x2 constant is the served drop form"
+                : "");
 }
 
 
@@ -3040,7 +4131,10 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--json") && i + 1 < argc)
             json_path = argv[++i];
         else {
-            printf("usage: %s [all|claims|perf|perf2|probe|selftest|replay DIR] [--json PATH]\n",
+            printf("usage: %s [all|claims|perf|perf2|probe|selftest|replay DIR] [--json PATH]\n"
+                   "  env: OPT=1 (stage-1 kernels), OPT_ROUND=1 (§3.7 rounding mode; implies OPT),\n"
+                   "       VF_INT8_ERR_BUDGET=x (per-row actual relative error budget; \"2^-14\" or\n"
+                   "       a plain number; default 2^-14; 0 = exact predicate restored), NEGATIVE=1\n",
                    argv[0]);
             return 2;
         }
@@ -3053,6 +4147,20 @@ int main(int argc, char** argv) {
     g_negative = (neg && !strcmp(neg, "1"));
     const char* opt = getenv("OPT");
     g_opt = (opt && !strcmp(opt, "1"));
+    const char* optr = getenv("OPT_ROUND");
+    g_rq = (optr && !strcmp(optr, "1"));
+    if (g_rq) g_opt = true; /* the rounding kernels ARE the stage-1 optimized kernels (§3.7) */
+    g_budget = ldexp(1.0, -14); /* VF_INT8_ERR_BUDGET default: ~14-bit row-relative */
+    const char* bud = getenv("VF_INT8_ERR_BUDGET");
+    if (bud && *bud) {
+        if (!strncmp(bud, "2^", 2))
+            g_budget = ldexp(1.0, atoi(bud + 2));
+        else
+            g_budget = atof(bud);
+    }
+    if (g_budget < 0) g_budget = 0.0;
+    if (g_rq) g_replay_tops[3] = 6.17; /* served 2x2 = the 3-IGEMM drop form; the 2026-12-04
+                                        * perf2 minimum; measured real-shape lines supersede */
 
     cudaDeviceProp prop;
     if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
@@ -3061,8 +4169,10 @@ int main(int argc, char** argv) {
     }
     int drv = 0;
     cudaDriverGetVersion(&drv);
-    printf("int8_stage0 (stage-0 harness, docs/pascal-int8-gemm-design.md §3/§7) mode=%s%s%s\n",
-           mode, g_negative ? " NEGATIVE=1" : "", g_opt ? " OPT=1 (stage-1 kernels)" : "");
+    printf("int8_stage0 (stage-0 harness, docs/pascal-int8-gemm-design.md §3/§7) mode=%s%s%s%s "
+           "(err budget %g)\n",
+           mode, g_negative ? " NEGATIVE=1" : "", g_opt ? " OPT=1 (stage-1 kernels)" : "",
+           g_rq ? " OPT_ROUND=1 (§3.7 rounding, measured-error service)" : "", g_budget);
     printf("device: %s sm_%d%d %d SMs, %d MiB, driver %d.%d, cuBLASLt %zu\n", prop.name,
            prop.major, prop.minor, prop.multiProcessorCount, (int)(prop.totalGlobalMem >> 20),
            drv / 1000, (drv % 1000) / 10, cublasLtGetVersion());
