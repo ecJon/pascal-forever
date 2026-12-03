@@ -1590,6 +1590,23 @@ fn record_handle_route(handle: usize, route: Route) {
     HANDLE_ROUTE_COUNT.store(routes.len(), Relaxed);
 }
 
+/// Propagate the route recorded for `kernel` (a `CUkernel` from `cuLibraryGetKernel`) to
+/// `function` (the `CUfunction` returned by `cuKernelGetFunction`) so `cuLaunchKernel` counts
+/// launches from non-hybrid SASS and lifted libraries as well as hybrid fallback kernels.
+pub fn alias_handle_route(function: usize, kernel: usize) {
+    if function == 0 || kernel == 0 || function == kernel || HANDLE_ROUTE_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    let route = HANDLE_ROUTES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&kernel)
+        .copied();
+    if let Some(route) = route {
+        record_handle_route(function, route);
+    }
+}
+
 /// Record that `name` (handle `kernel_handle`) was given to the program via `route` on `sm_61`.
 /// Emits a once-per-kernel level-2 log line naming the route (and SASS refusal reason for hybrid
 /// fallback kernels).
@@ -1869,5 +1886,30 @@ mod tests {
             line_sass,
             "routes (sm_61): 7 kernels given by SASS (7 launches), 0 by lift (0 launches), 0 refused"
         );
+    }
+
+    #[test]
+    fn alias_handle_route_propagates_sass_and_lift_launches() {
+        let sass_kernel = 0x7003_0001usize;
+        let sass_func = 0x7003_0002usize;
+        let lift_kernel = 0x7003_0003usize;
+        let lift_func = 0x7003_0004usize;
+        record_handle_route(sass_kernel, Route::Sass);
+        record_handle_route(lift_kernel, Route::Lifted);
+
+        let before_sass = SASS_LAUNCHES.load(Relaxed);
+        let before_lift = LIFT_LAUNCHES.load(Relaxed);
+        // Before aliasing, launching the derived CUfunction handles records nothing.
+        record_launch(sass_func);
+        record_launch(lift_func);
+        assert_eq!(SASS_LAUNCHES.load(Relaxed), before_sass);
+        assert_eq!(LIFT_LAUNCHES.load(Relaxed), before_lift);
+
+        alias_handle_route(sass_func, sass_kernel);
+        alias_handle_route(lift_func, lift_kernel);
+        record_launch(sass_func);
+        record_launch(lift_func);
+        assert_eq!(SASS_LAUNCHES.load(Relaxed), before_sass + 1);
+        assert_eq!(LIFT_LAUNCHES.load(Relaxed), before_lift + 1);
     }
 }

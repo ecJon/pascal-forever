@@ -1454,28 +1454,49 @@ impl<'a> Emitter<'a> {
     }
 }
 
-/// Whether `body` mentions `ident` as a whole PTX identifier (not inside a comment or longer name).
-pub(crate) fn body_mentions_ident(body: &str, ident: &str) -> bool {
-    if ident.is_empty() {
+/// Whether `body` mentions any identifier in `idents` as a whole PTX identifier (not inside a
+/// comment or a longer identifier), scanned in a single O(|body|) pass.
+pub(crate) fn body_mentions_any_ident(body: &str, idents: &HashSet<&str>) -> bool {
+    if idents.is_empty() {
         return false;
     }
+    let skip_reg_and_num = !idents
+        .iter()
+        .any(|s| s.as_bytes().first().is_some_and(|&b| b == b'%' || b.is_ascii_digit()));
     let is_id = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'%';
     for line in body.lines() {
         let code = line.split("//").next().unwrap_or(line);
         let bytes = code.as_bytes();
-        let mut from = 0;
-        while let Some(pos) = code[from..].find(ident) {
-            let start = from + pos;
-            let end = start + ident.len();
-            let left_ok = start == 0 || !is_id(bytes[start - 1]);
-            let right_ok = end == bytes.len() || !is_id(bytes[end]);
-            if left_ok && right_ok {
-                return true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_id(bytes[i]) {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_id(bytes[i]) {
+                    i += 1;
+                }
+                if skip_reg_and_num && (bytes[start] == b'%' || bytes[start].is_ascii_digit()) {
+                    continue;
+                }
+                if idents.contains(&code[start..i]) {
+                    return true;
+                }
+            } else {
+                i += 1;
             }
-            from = start + 1;
         }
     }
     false
+}
+
+/// Whether `body` mentions `ident` as a whole PTX identifier (not inside a comment or longer name).
+#[cfg(test)]
+pub(crate) fn body_mentions_ident(body: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let set = HashSet::from([ident]);
+    body_mentions_any_ident(body, &set)
 }
 
 /// Emit the PTX of the whole module.
@@ -1532,6 +1553,13 @@ pub fn emit_selected(
     let mut mirrors: Vec<(usize, &Kernel, Vec<u8>, u32)> = Vec::new();
     let mut dyn_shared: Vec<String> = Vec::new();
     let mut emitted_indices: HashSet<usize> = HashSet::new();
+    let global_names: HashSet<&str> = module
+        .globals
+        .vars
+        .iter()
+        .filter(|v| !v.name.is_empty())
+        .map(|v| v.name.as_str())
+        .collect();
     for (ki, k) in module.kernels.iter().enumerate() {
         if let Some(selected) = only
             && !selected.contains(&k.name)
@@ -1558,12 +1586,7 @@ pub fn emit_selected(
         let lifted = e.emit_range(0, end, String::new(), None);
         match lifted {
             Ok(()) => {
-                let uses_device_global = !module.globals.vars.is_empty()
-                    && module
-                        .globals
-                        .vars
-                        .iter()
-                        .any(|v| body_mentions_ident(&e.body, &v.name));
+                let uses_device_global = body_mentions_any_ident(&e.body, &global_names);
                 functions.push(FunctionReport {
                     name: k.name.clone(),
                     entry: true,

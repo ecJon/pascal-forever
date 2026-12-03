@@ -2091,6 +2091,7 @@ pub unsafe extern "C" fn cuKernelGetFunction(function: *mut *mut c_void, kernel:
     let mod_opt = (found && !module.is_null()).then_some(module as usize);
     // (The module first: `contexts` gives the context of the function from it.)
     fault::alias(unsafe { *function } as usize, kernel as usize, mod_opt);
+    hybrid::alias_handle_route(unsafe { *function } as usize, kernel as usize);
     if hybrid::is_lifted_handle(kernel as usize) {
         hybrid::register_lifted_function(unsafe { *function } as usize, kernel as usize, mod_opt);
         if found {

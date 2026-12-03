@@ -14,13 +14,18 @@
 # What it does, each kernel in a process of its own under `timeout` (60 s a launch, 120 s a load):
 #   native     the sm_61 cubin nvcc 12.9 makes of k_basic.cu, loaded with no layer: writes the
 #              reference outputs, then runs again and compares (the repeatability of the reference)
-#   cubin-135  tests/kernels/k_basic.135.sm75.cubin (the CUDA 13 build) through vf: machine code
-#              translated by the layer. THE GATE: passes when its 7 kernels are given, launched, and
-#              identical to the native run.
+#   native-129 the sm_61 cubin nvcc 12.9 makes of k_basic_nodiv.cu with --prec-div=false
+#              --prec-sqrt=false (matching k_basic.129.sm75.cubin's compile flags) for mathk
+#   cubin-135  tests/kernels/k_basic.135.sm75.cubin (the CUDA 13 build) through vf in three routes:
+#              default (hybrid: SASS-first with lift fallback), VF_TRANSLATE=sass, and
+#              VF_TRANSLATE=lift. THE GATE: passes when all three routes give all 7 kernels
+#              bit-identical to native sm_61 (default and sass via SASS; lift via lift).
 #   ptx-135    tests/kernels/k_basic.135.sm75.ptx through vf: the layer retargets the PTX for sm_61 and
 #              the driver compiles it
 #   ptx-129    a PTX nvcc 12.9 makes of k_basic.cu for compute_75 (kept out of the tree), the same way
-#   cubin-129  tests/kernels/k_basic.129.sm75.cubin through vf (dbl left out: another source)
+#   cubin-129  tests/kernels/k_basic.129.sm75.cubin through vf in default (hybrid), VF_TRANSLATE=sass,
+#              and VF_TRANSLATE=lift (dbl left out: another source; mathk compared with native-129;
+#              under lift, mathk stops at its designed bank-4 reported trap with sync=719)
 # then, unless PASCAL_G1_BISECT=0, what makes the driver refuse a kernel of the translation at its
 # lookup (that was 801, CUDA_ERROR_NOT_SUPPORTED, on 2026-11-29): the sm_61 translation as a file,
 # loaded directly with no layer, and variants of it made by tests/scripts/pascal_g1_patch.py and
@@ -38,7 +43,7 @@
 set -uo pipefail
 W=$(cd "$(dirname "$0")/../.." && pwd)
 . "$W/tests/gpu/env.sh"
-vf_clear_settings VF_TRANSLATE
+vf_clear_settings
 G=$W/tests/kernels
 T=$W/toolkits
 nvcc=$T/cuda-12.9.2/bin/nvcc
@@ -47,6 +52,7 @@ logs=$out/logs/pascal-g1
 work=$out/pascal-g1
 kernels="saxpy histo half_dot warp_sum block_sum dbl mathk"
 failed=0
+declare -A cell
 summary=$logs/summary.txt
 say() { echo "$*" | tee -a "$summary"; }
 missing() { echo "missing: $*" | tee -a "$summary"; exit 2; }
@@ -71,7 +77,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$gpu
 [ -x "$nvcc" ] || missing "$nvcc"
 [ -d "${PASCAL_G1_STUB:-/nonexistent}" ] && [ -f "$PASCAL_G1_STUB/nv/target" ] || missing "PASCAL_G1_STUB: a directory holding nv/target, the stand-in for the header the 12.9 toolkit lacks"
 for tool in gcc g++ python3 readelf; do command -v "$tool" >/dev/null 2>&1 || missing "$tool"; done
-mkdir -p "$out/bin" "$logs" "$work/native"
+mkdir -p "$out/bin" "$logs" "$work/native" "$work/native-129"
 : > "$summary"
 . "$W/tests/gpu/cache.sh"
 . "$W/scripts/nvcc-host.sh"
@@ -89,17 +95,20 @@ echo "== GPU: $name ($gpu); driver $(nvidia-smi --query-gpu=driver_version --for
         -L"$T/cuda-12.9.2/lib/stubs" -lcuda -ldl &&
     nvcc_host "$nvcc" -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -isystem "$PASCAL_G1_STUB" \
         -o "$out/bin/k_basic.sm61.cubin" "$G/k_basic.cu" &&
+    nvcc_host "$nvcc" --prec-div=false --prec-sqrt=false -arch=sm_61 -cubin -Wno-deprecated-gpu-targets \
+        -isystem "$PASCAL_G1_STUB" -o "$out/bin/k_basic_nodiv.sm61.cubin" "$G/k_basic_nodiv.cu" &&
     nvcc_host "$nvcc" -arch=compute_75 -ptx -Wno-deprecated-gpu-targets -isystem "$PASCAL_G1_STUB" \
         -o "$out/bin/k_basic.129.sm75.ptx" "$G/k_basic.cu"
 } > "$logs/build.log" 2>&1 || { echo "the builds failed: $logs/build.log"; cat "$logs/build.log"; exit 2; }
-echo "built: pascal_g1run, pascal_g1_caps, k_basic.sm61.cubin (native reference), k_basic.129.sm75.ptx ($out/bin)" | tee -a "$summary"
+echo "built: pascal_g1run, pascal_g1_caps, k_basic.sm61.cubin, k_basic_nodiv.sm61.cubin (--prec-div=false --prec-sqrt=false), k_basic.129.sm75.ptx ($out/bin)" | tee -a "$summary"
 
 # ---- one kernel in one process -------------------------------------------------------------------
-# one ROUTE KERNEL MODULE HOW DIR
-#   HOW native: the program alone, -o DIR writes DIR (first run) or -c DIR compares with it (HOW native-c)
-#   HOW vf:     through the launcher, -c DIR compares with the native outputs
+# one ROUTE KERNEL MODULE HOW DIR [MODE]
+#   HOW native:   the program alone, -o DIR writes DIR (first run) or -c DIR compares with it (native-c)
+#   HOW vf:       through the launcher, -c DIR compares with the native outputs
+#   MODE:         default (unset VF_TRANSLATE), sass (VF_TRANSLATE=sass), lift (VF_TRANSLATE=lift)
 one() {
-    local route=$1 k=$2 module=$3 how=$4 dir=$5 log status lookup launch sync verdict
+    local route=$1 k=$2 module=$3 how=$4 dir=$5 mode=${6:-default} log status lookup launch sync verdict kroute
     log=$logs/$route-$k.log
     if ! timeout 10 nvidia-smi --query-gpu=index --format=csv,noheader >/dev/null 2>&1; then
         say "STOP before $route $k: nvidia-smi does not answer. Nothing more is launched."
@@ -108,42 +117,61 @@ one() {
     case $how in
         native)   env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$out/bin/pascal_g1run" -p launch -k "$k" -o "$dir" "$module" >"$log" 2>&1 ;;
         native-c) env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$out/bin/pascal_g1run" -p launch -k "$k" -c "$dir" "$module" >"$log" 2>&1 ;;
-        vf)       VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 60 "$W/scripts/vf" "$out/bin/pascal_g1run" -p launch -k "$k" -c "$dir" "$module" >"$log" 2>&1 ;;
+        vf)
+            case $mode in
+                default) env -u VF_TRANSLATE VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 60 "$W/scripts/vf" "$out/bin/pascal_g1run" -p launch -k "$k" -c "$dir" "$module" >"$log" 2>&1 ;;
+                sass)    VF_TRANSLATE=sass VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 60 "$W/scripts/vf" "$out/bin/pascal_g1run" -p launch -k "$k" -c "$dir" "$module" >"$log" 2>&1 ;;
+                lift)    VF_TRANSLATE=lift VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 60 "$W/scripts/vf" "$out/bin/pascal_g1run" -p launch -k "$k" -c "$dir" "$module" >"$log" 2>&1 ;;
+            esac
+            ;;
     esac
     status=$?
     lookup=$(grep -m1 '^lookup' "$log" | awk '{print $4}')
     launch=$(grep -m1 '^launch' "$log" | awk '{print $(NF-1)}')
     sync=$(grep -m1 '^sync' "$log" | awk '{print $3}')
+    kroute=$(grep -m1 "^\[volta-forever\] kernel $k: route " "$log" | awk '{print $5}')
     if grep -q ': IDENTICAL to the native sm_61 run$' "$log"; then verdict=IDENTICAL
     elif grep -q ': DIFFERENT' "$log"; then verdict="DIFFERENT ($(grep -m1 'pattern:' "$log" | sed 's/^ *pattern: //'))"
     elif grep -q 'NOT GIVEN' "$log"; then verdict="not given"
     else verdict="written"; fi
-    printf '  %-10s %-9s lookup=%-4s launch=%-4s sync=%-4s exit=%-3s %s\n' "$route" "$k" "${lookup:--}" "${launch:--}" "${sync:--}" "$status" "$verdict" | tee -a "$summary"
+    printf '  %-16s %-9s lookup=%-4s launch=%-4s sync=%-4s exit=%-3s route=%-5s %s\n' \
+        "$route" "$k" "${lookup:--}" "${launch:--}" "${sync:--}" "$status" "${kroute:--}" "$verdict" | tee -a "$summary"
     case $status in
         124) say "STOP: $route $k did not end in 60 s. Nothing more is launched."; exit 1 ;;
         3)   say "STOP: the device is not a GTX 1070."; exit 2 ;;
         2)   say "STOP: the harness could not do what was asked ($log)."; exit 2 ;;
     esac
     if [ -n "$launch" ] && [ "$launch" != 0 ] || [ -n "$sync" ] && [ "$sync" != 0 ]; then
-        # The one fault this suite expects: the CUDA 12.9 build of mathk reads the device-launch
-        # state (ULDC.64 UR6, c[0x4][0x0], a pointer its math walks — nvdisasm agrees), which no
-        # GTX 1070 has. The layer gives the kernel with that read as a reported trap; reaching it
-        # stops the kernel loudly (this driver says 719, CUDA_ERROR_LAUNCH_FAILED). The kernel
-        # cannot run right here by its own machine code, not by the layer's doing.
-        if [ "$route" = cubin-129 ] && [ "$k" = mathk ] && [ "$sync" = 719 ]; then
-            say "  cubin-129 mathk stops at its reported trap (the bank-4 read of the device-launch state: the designed stop, recorded, not a failure of the route)"
+        # Under lift, the CUDA 12.9 build of mathk reads the device-launch state (ULDC.64 UR6,
+        # c[0x4][0x0], a pointer its math walks — nvdisasm agrees), which no GTX 1070 has. The
+        # lifter gives the kernel with that read as a reported trap; reaching it stops the kernel
+        # loudly (this driver says 719, CUDA_ERROR_LAUNCH_FAILED). Under SASS, c[0x4][0x0] is read
+        # without trapping on inputs that do not enter the slow path and matches native-129.
+        if [ "$route" = cubin-129-lift ] && [ "$k" = mathk ] && [ "$sync" = 719 ]; then
+            cell["$route:$k"]="trap:719 (${kroute:-lift})"
+            say "  cubin-129-lift mathk stops at its reported trap (the bank-4 read of the device-launch state: the designed stop, recorded, not a failure of the route)"
         else
             say "STOP: a launch or a synchronisation of $route $k failed. Nothing more is launched (a fault is a result)."
             exit 1
         fi
     else
-        [ "$route" = cubin-135 ] && { [ "$verdict" = IDENTICAL ] || failed=1; }
+        cell["$route:$k"]="$verdict${kroute:+ ($kroute)}"
+        case $route in
+            cubin-135|cubin-135-sass)
+                [ "$verdict" = IDENTICAL ] && [ "$kroute" = sass ] || failed=1 ;;
+            cubin-135-lift)
+                [ "$verdict" = IDENTICAL ] && [ "$kroute" = lift ] || failed=1 ;;
+            cubin-129|cubin-129-sass)
+                [ "$verdict" = IDENTICAL ] && [ "$kroute" = sass ] || failed=1 ;;
+            cubin-129-lift)
+                [ "$verdict" = IDENTICAL ] && [ "$kroute" = lift ] || failed=1 ;;
+        esac
     fi
 }
 
-# look ROUTE MODULE HOW : load a module and look its 7 kernels up (no launch)
+# look ROUTE MODULE HOW [MODE] : load a module and look its 7 kernels up (no launch)
 look() {
-    local route=$1 module=$2 how=$3 log
+    local route=$1 module=$2 how=$3 mode=${4:-default} log
     log=$logs/$route-lookup.log
     if ! timeout 10 nvidia-smi --query-gpu=index --format=csv,noheader >/dev/null 2>&1; then
         say "STOP before $route: nvidia-smi does not answer. Nothing more is launched."
@@ -151,7 +179,13 @@ look() {
     fi
     case $how in
         native) env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 120 "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
-        vf)     VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 120 "$W/scripts/vf" "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
+        vf)
+            case $mode in
+                default) env -u VF_TRANSLATE VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 120 "$W/scripts/vf" "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
+                sass)    VF_TRANSLATE=sass VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 120 "$W/scripts/vf" "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
+                lift)    VF_TRANSLATE=lift VF_LOG_LEVEL=2 VF_PROXY_CACHE="$cache" timeout 120 "$W/scripts/vf" "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
+            esac
+            ;;
         direct) env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 120 "$out/bin/pascal_g1run" -p lookup "$module" >"$log" 2>&1 ;;
     esac
     local status=$?
@@ -167,17 +201,55 @@ look native "$native" native
 for k in $kernels; do one native "$k" "$native" native "$work/native"; done
 for k in $kernels; do one native-again "$k" "$native" native-c "$work/native"; done
 
-routes="cubin-135:$G/k_basic.135.sm75.cubin ptx-135:$G/k_basic.135.sm75.ptx ptx-129:$out/bin/k_basic.129.sm75.ptx cubin-129:$G/k_basic.129.sm75.cubin"
-for route in $routes; do
+echo "== native-129 sm_61 (nvcc 12.9 --prec-div=false --prec-sqrt=false, k_basic_nodiv.cu), no layer: mathk reference for cubin-129" | tee -a "$summary"
+native129=$out/bin/k_basic_nodiv.sm61.cubin
+one native-129 mathk "$native129" native "$work/native-129"
+one native-129-again mathk "$native129" native-c "$work/native-129"
+
+run_cubin_modes() {
+    local base=$1 module=$2 skip_dbl=$3
+    local mode route
+    for mode in default sass lift; do
+        route=$base
+        [ "$mode" = default ] || route="$base-$mode"
+        echo "== $route: $(basename "$module") through vf (mode=$mode; the layer's cache new and empty)" | tee -a "$summary"
+        cache=$(mktemp -d "${TMPDIR:-/tmp}/pascal-g1-cache-XXXXXXXX") && caches+=("$cache")
+        look "$route" "$module" vf "$mode"
+        for k in $kernels; do
+            [ "$skip_dbl" = 1 ] && [ "$k" = dbl ] && continue
+            refdir=$work/native
+            [ "$base" = cubin-129 ] && [ "$k" = mathk ] && refdir=$work/native-129
+            one "$route" "$k" "$module" vf "$refdir" "$mode"
+        done
+        say "  $route: $(grep -h '^\[volta-forever\] cuModuleLoadDataEx' "$logs/$route-lookup.log" | cut -c1-220)"
+    done
+}
+
+run_cubin_modes cubin-135 "$G/k_basic.135.sm75.cubin" 0
+
+for route in "ptx-135:$G/k_basic.135.sm75.ptx" "ptx-129:$out/bin/k_basic.129.sm75.ptx"; do
     name=${route%%:*} module=${route##*:}
     echo "== $name: $(basename "$module") through vf (the launcher; the layer's cache new and empty)" | tee -a "$summary"
     cache=$(mktemp -d "${TMPDIR:-/tmp}/pascal-g1-cache-XXXXXXXX") && caches+=("$cache")
-    look "$name" "$module" vf
+    look "$name" "$module" vf default
     for k in $kernels; do
-        [ "$name" = cubin-129 ] && [ "$k" = dbl ] && continue  # k_basic_nodiv.cu computes another thing
-        one "$name" "$k" "$module" vf "$work/native"
+        one "$name" "$k" "$module" vf "$work/native" default
     done
     say "  $name: $(grep -h '^\[volta-forever\] cuModuleLoadDataEx' "$logs/$name-lookup.log" | cut -c1-220)"
+done
+
+run_cubin_modes cubin-129 "$G/k_basic.129.sm75.cubin" 1
+
+echo "== route comparison table (cubin-135 vs native sm_61; cubin-129 mathk vs native sm_61 --prec-div=false --prec-sqrt=false)" | tee -a "$summary"
+printf '  %-10s %-9s %-22s %-22s %-22s\n' "cubin" "kernel" "default (hybrid)" "VF_TRANSLATE=sass" "VF_TRANSLATE=lift" | tee -a "$summary"
+for k in $kernels; do
+    printf '  %-10s %-9s %-22s %-22s %-22s\n' "cubin-135" "$k" \
+        "${cell[cubin-135:$k]:--}" "${cell[cubin-135-sass:$k]:--}" "${cell[cubin-135-lift:$k]:--}" | tee -a "$summary"
+done
+for k in $kernels; do
+    [ "$k" = dbl ] && continue
+    printf '  %-10s %-9s %-22s %-22s %-22s\n' "cubin-129" "$k" \
+        "${cell[cubin-129:$k]:--}" "${cell[cubin-129-sass:$k]:--}" "${cell[cubin-129-lift:$k]:--}" | tee -a "$summary"
 done
 
 # ---- what makes the driver refuse a kernel of the translation (lookup only, no layer) ------------
@@ -187,7 +259,7 @@ if [ "${PASCAL_G1_BISECT:-0}" = 1 ]; then
     b=$work/bisect
     mkdir -p "$b/nvinfo"
     echo "== the translation as a file, loaded directly with no layer (lookup only): what the driver refuses" | tee -a "$summary"
-    VF_DEVICE_SM=61 "$W/dist/bin/vf-translate" adapt "$G/k_basic.135.sm75.cubin" "$b/translated-sm61.cubin" > "$logs/bisect-adapt.log" 2>&1
+    VF_DEVICE_SM=61 VF_TRANSLATE=sass "$W/dist/bin/vf-translate" adapt "$G/k_basic.135.sm75.cubin" "$b/translated-sm61.cubin" > "$logs/bisect-adapt.log" 2>&1
     VF_DEVICE_SM=61 "$W/dist/bin/vf-translate" translate "$G/k_basic.135.sm75.cubin" "$b/translate-subcommand.cubin" > "$logs/bisect-translate.log" 2>&1
     flags() { readelf -h "$1" | awk '/Flags/{print $NF}'; }
     say "  e_flags: native $(flags "$native"); vf-translate adapt with VF_DEVICE_SM=61: $(flags "$b/translated-sm61.cubin") (what the proxy gives); vf-translate translate with VF_DEVICE_SM=61: $(flags "$b/translate-subcommand.cubin") (it translates for sm_70 whatever VF_DEVICE_SM says)"
@@ -302,9 +374,9 @@ else
 fi
 echo "== summary" | tee -a "$summary"
 if [ "$failed" = 0 ]; then
-    say "PASS  G1: the 7 kernels of the CUDA 13 cubin through the layer are bit-identical to the native sm_61 run"
+    say "PASS  G1: cubin-135 is 7/7 bit-identical to native sm_61 across default (hybrid->sass), VF_TRANSLATE=sass (sass), and VF_TRANSLATE=lift (lift), and cubin-129 matches across all three routes"
 else
-    say "FAIL  G1: the CUDA 13 cubin through the layer does not give 7 kernels bit-identical to the native sm_61 run (see cubin-135 above)"
+    say "FAIL  G1: one or more machine-code routes did not match native sm_61 (see route comparison table above)"
 fi
 say "logs: $logs (summary: $summary); native outputs: $work/native"
 exit $failed

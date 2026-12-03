@@ -2312,7 +2312,7 @@ fn lift_reports_uses_const3_and_device_global_invariants() {
     );
 
     // Verify the mechanical identifier scanner catches a real global reference while ignoring
-    // comments and substring collisions.
+    // comments and substring collisions, including multi-global single-pass scanning.
     assert!(crate::emit::body_mentions_ident(
         "\tmov.u64 %q1, fit_seen;\n",
         "fit_seen"
@@ -2320,5 +2320,15 @@ fn lift_reports_uses_const3_and_device_global_invariants() {
     assert!(!crate::emit::body_mentions_ident(
         "\t// comment mentioning fit_seen\n\tmov.u64 %q1, my_fit_seen_2;\n",
         "fit_seen"
+    ));
+    let many: Vec<String> = (0..500).map(|i| format!("g_assert_str_{i}")).collect();
+    let many_set: std::collections::HashSet<&str> = many.iter().map(String::as_str).collect();
+    assert!(!crate::emit::body_mentions_any_ident(
+        "\tadd.u32 %r0, %r1, 42;\n\t// g_assert_str_499\n\tmov.u64 %q1, my_g_assert_str_0_x;\n",
+        &many_set
+    ));
+    assert!(crate::emit::body_mentions_any_ident(
+        "\tadd.u32 %r0, %r1, 42;\n\tmov.u64 %q1, g_assert_str_499;\n",
+        &many_set
     ));
 }
