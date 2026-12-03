@@ -9,6 +9,14 @@ noticed is not. The rule that governs every decision here: **refuse rather than 
 refuses a kernel it cannot run right, and so should you refuse to report "it works" for
 something you did not compare with a reference.
 
+## 0. Who does the work
+
+The agent that talks to the user does not process tasks itself: it dispatches them, sums up
+what came back, and accepts the result. Every concrete task — reading code, editing, building,
+running, measuring, diagnosing — goes to a subagent, and the session agent verifies each
+report before it tells the user anything is done. A report of work is not work; check it the
+way you would check your own.
+
 ## 1. Making a program run
 
 VF places its `libcuda.so.1` in front of NVIDIA's driver. It retargets PTX, translates supported
