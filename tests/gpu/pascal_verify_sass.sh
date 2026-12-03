@@ -6,9 +6,12 @@
 #   1. k_sass_ok          - SASS-translatable and liftable, bit-exact with native sm_61
 #   2. k_lift_only        - SASS-refused (BREV), runs via lift fallback (must not trigger verify)
 #   3. k_seeded_mismatch  - SASS-translatable and liftable; writes deterministic values everywhere
-#                           except element target_idx where it writes %clock, guaranteeing a
-#                           mismatch between the SASS launch and the later lift twin launch at exact
-#                           byte offset target_idx * 4 (no test-only hooks in production code)
+#                           except element target_idx where it reads and increments an auxiliary
+#                           device counter passed via two 32-bit halves (ctr_lo, ctr_hi) so the
+#                           verifier snapshots only `out` and not the counter, guaranteeing a
+#                           deterministic mismatch (0x11110000 vs 0x11110001) between the SASS
+#                           launch and the lifted twin launch at exact byte offset target_idx * 4
+#                           (no test-only hooks in production code)
 #   4. k_unliftable       - SASS-translatable (__dp4a / IDP4A) but refused by vf-lift; verifies
 #                           honest skip reporting rather than false "verified"
 #
@@ -78,12 +81,20 @@ extern "C" __global__ void k_lift_only(const uint32_t *a, const uint32_t *b, uin
     }
 }
 
-extern "C" __global__ void k_seeded_mismatch(uint32_t *out, int target_idx, int n) {
+extern "C" __global__ void k_seeded_mismatch(
+    uint32_t *out, int target_idx, int n, uint32_t ctr_lo, uint32_t ctr_hi
+) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        uint32_t c;
-        asm volatile("mov.u32 %0, %%clock;" : "=r"(c));
-        out[i] = (i == target_idx) ? c : (uint32_t)i;
+        uint32_t v = (uint32_t)i;
+        if (i == target_idx) {
+            uint64_t addr = ((uint64_t)ctr_hi << 32) | (uint64_t)ctr_lo;
+            uint32_t *ctr = (uint32_t *)addr + (i - target_idx);
+            uint32_t cur = *ctr;
+            *ctr = cur + 1u;
+            v = cur;
+        }
+        out[i] = v;
     }
 }
 
@@ -352,14 +363,19 @@ int main(int argc, char **argv) {
     } else if (strcmp(mode, "mismatch") == 0) {
         CUfunction f3 = NULL;
         GET_FN(f3, "k_seeded_mismatch");
-        CUdeviceptr d_out;
+        CUdeviceptr d_out, d_ctr;
         uint32_t h_out[256];
+        uint32_t init_ctr = 0x11110000u;
         memset(h_out, 0, sizeof(h_out));
         CHECK(cuMemAlloc(&d_out, sizeof(h_out)));
         CHECK(cuMemcpyHtoD(d_out, h_out, sizeof(h_out)));
+        CHECK(cuMemAlloc(&d_ctr, sizeof(init_ctr)));
+        CHECK(cuMemcpyHtoD(d_ctr, &init_ctr, sizeof(init_ctr)));
         int target_idx = 13;
         int nn = n;
-        void *a3[] = { &d_out, &target_idx, &nn };
+        uint32_t ctr_lo = (uint32_t)(d_ctr & 0xffffffffu);
+        uint32_t ctr_hi = (uint32_t)(d_ctr >> 32);
+        void *a3[] = { &d_out, &target_idx, &nn, &ctr_lo, &ctr_hi };
         CUresult lrc = cuLaunchKernel(f3, 1, 1, 1, 256, 1, 1, 0, NULL, a3, NULL);
         if (lrc != expect_rc) {
             fprintf(stderr, "FAIL k_seeded_mismatch launch expected rc=%d, got %d\n", expect_rc, lrc);
@@ -375,6 +391,7 @@ int main(int argc, char **argv) {
         }
         printf("OK mismatch api=%s launch_rc=%d live_target=0x%08x\n",
                is_lib ? "library" : "module", lrc, h_out[target_idx]);
+        cuMemFree(d_ctr);
         cuMemFree(d_out);
     } else {
         return 2;
