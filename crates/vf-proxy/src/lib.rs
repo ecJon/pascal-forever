@@ -65,6 +65,10 @@
 //! - `VF_CAPTURE_SM61=DIR`: dev-time capture of lifted machine code (`capture`): compiles lifted
 //!   PTX through NVIDIA's real `cuLink*` API into `sm_61` cubin ELFs and writes `(orig, lifted,
 //!   sm61, events.jsonl)` into `DIR`; off when unset or empty.
+//! - `VF_SASS_LIMIT=N`: dev-time bisection on `sm_61` hybrid routing: allow at most the first `N`
+//!   SASS-eligible kernels (deterministic 1-based per-process ordinal) on the SASS route and route
+//!   the `(N+1)`-th and subsequent SASS-eligible kernels to `vf-lift` fallback (`0` routes all to
+//!   lift). Bypasses `.h`/`.t` hybrid/translation disk cache. Unset/empty: disabled.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -152,6 +156,76 @@ pub struct Config {
     pub profile: bool,
     /// What to say once about safe mode (`VF_SAFE`, `vf_adapt::safe_line`): what it turned off.
     pub safe_said: Option<String>,
+    /// `VF_SASS_LIMIT=N`: active cap on SASS-routed kernels on `sm_61` hybrid routing (None when
+    /// unset, invalid, or inactive due to non-hybrid mode / `VF_SAFE=1` / Volta).
+    pub sass_limit: Option<usize>,
+    /// One-time level-1 message about `VF_SASS_LIMIT` (active notice, no-op notice, or invalid
+    /// value warning).
+    pub sass_limit_said: Option<String>,
+}
+
+/// Parse and resolve `VF_SASS_LIMIT` against the active policy. Invalid values warn and resolve to
+/// `None` (never silently treated as `0`).
+pub(crate) fn parse_sass_limit(
+    raw: Option<&str>,
+    device_sm: u32,
+    translate: vf_adapt::Translate,
+    safe: bool,
+) -> (Option<usize>, Option<String>) {
+    let Some(val) = raw else {
+        return (None, None);
+    };
+    if val.is_empty() {
+        return (None, None);
+    }
+    let valid = val.bytes().all(|b| b.is_ascii_digit());
+    let Some(limit) = (if valid { val.parse::<usize>().ok() } else { None }) else {
+        return (
+            None,
+            Some(format!(
+                "warning: ignoring unrecognised VF_SASS_LIMIT={val:?} (expected a non-negative integer)"
+            )),
+        );
+    };
+    if device_sm != 61 {
+        return (
+            None,
+            Some(format!(
+                "VF_SASS_LIMIT={limit} ignored on sm_{device_sm} (applies only to sm_61 hybrid routing)"
+            )),
+        );
+    }
+    if safe {
+        return (
+            None,
+            Some(format!(
+                "VF_SASS_LIMIT={limit} has no effect with VF_SAFE=1 (sm_61 uses pure lift)"
+            )),
+        );
+    }
+    match translate {
+        vf_adapt::Translate::Lift => (
+            None,
+            Some(format!("VF_SASS_LIMIT={limit} has no effect with VF_TRANSLATE=lift")),
+        ),
+        vf_adapt::Translate::Never => (
+            None,
+            Some(format!("VF_SASS_LIMIT={limit} has no effect with VF_TRANSLATE=0")),
+        ),
+        vf_adapt::Translate::Sass => (
+            None,
+            Some(format!(
+                "VF_SASS_LIMIT={limit} ignored with VF_TRANSLATE=sass (pure SASS mode has no lift fallback)"
+            )),
+        ),
+        vf_adapt::Translate::WithoutPtx | vf_adapt::Translate::First | vf_adapt::Translate::Force => (
+            Some(limit),
+            Some(format!(
+                "VF_SASS_LIMIT={limit} active on sm_61: allowing first {limit} SASS-eligible kernels on SASS, \
+                 routing the rest to lift (hybrid/translation disk cache bypassed)"
+            )),
+        ),
+    }
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -164,6 +238,9 @@ pub fn config() -> &'static Config {
         let var = |name: &str| std::env::var(name).ok();
         let (policy, safe_said) = vf_adapt::Policy::default().with_environment_said();
         let capability = policy.told_sm.map(|sm| ((sm / 10) as i32, (sm % 10) as i32));
+        let raw_limit = var("VF_SASS_LIMIT");
+        let (sass_limit, sass_limit_said) =
+            parse_sass_limit(raw_limit.as_deref(), policy.device_sm, policy.translate, policy.safe);
         Config {
             adapt: var("VF_ADAPT").is_none_or(|v| v != "0"),
             lazy: var("VF_LAZY").is_none_or(|v| v != "0"),
@@ -182,6 +259,8 @@ pub fn config() -> &'static Config {
             timing: var("VF_TIMING").is_some_and(|v| v != "0"),
             profile: var("VF_PROFILE").is_some_and(|v| !v.is_empty() && v != "0"),
             safe_said,
+            sass_limit,
+            sass_limit_said,
         }
     })
 }
@@ -322,6 +401,9 @@ extern "C" fn init() {
         _ => {}
     }
     if let Some(said) = &config.safe_said {
+        log::warn(format_args!("{said}"));
+    }
+    if let Some(said) = &config.sass_limit_said {
         log::warn(format_args!("{said}"));
     }
     profile::open();

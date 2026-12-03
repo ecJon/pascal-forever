@@ -1924,6 +1924,20 @@ else
     fail "$name" "lines $_lines value '$_value' d0 '$_d0' safe '$_safe' notsafe '$_notsafe' d1 '$_d1' zero '$_d1zero' list '$_d1list' d1safe '$_d1safe' env '$_d1env'"
 fi
 
+# VF_SASS_LIMIT doctor lines: active on sm_61 hybrid, invalid warned, ignored on sm_70 / VF_SAFE=1 / non-hybrid.
+name="doctor-sass-limit"
+_sl_61=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=61 VF_SASS_LIMIT=3 "$vf" doctor 2>&1 || true)
+_sl_bad=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=61 VF_SASS_LIMIT=bogus "$vf" doctor 2>&1 || true)
+_sl_70=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=70 VF_SASS_LIMIT=3 "$vf" doctor 2>&1 || true)
+_sl_safe=$(env -u VF_TRANSLATE VF_DEVICE_SM=61 VF_SAFE=1 VF_SASS_LIMIT=3 "$vf" doctor 2>&1 || true)
+_sl_sass=$(env -u VF_SAFE VF_DEVICE_SM=61 VF_TRANSLATE=sass VF_SASS_LIMIT=3 "$vf" doctor 2>&1 || true)
+case "$_sl_61/$_sl_bad/$_sl_70/$_sl_safe/$_sl_sass" in
+    *"ok    VF_SASS_LIMIT=3 active on sm_61:"*/*"NOTICE VF_SASS_LIMIT='bogus' is not recognised"*/*"NOTICE VF_SASS_LIMIT=3 ignored on sm_70"*/*"NOTICE VF_SASS_LIMIT=3 has no effect with VF_SAFE=1"*/*"NOTICE VF_SASS_LIMIT=3 has no effect with VF_TRANSLATE=sass"*)
+        pass "$name" ;;
+    *)
+        fail "$name" "61=$_sl_61 | bad=$_sl_bad | 70=$_sl_70 | safe=$_sl_safe | sass=$_sl_sass" ;;
+esac
+
 # Safe mode is decided by safe_mode alone (scripts/vf): the launcher tests the value of VF_SAFE in
 # that function and nowhere else; setup_python and vf doctor ask it for VF_TRITON_TC.
 name="safe mode: decided by safe_mode alone"

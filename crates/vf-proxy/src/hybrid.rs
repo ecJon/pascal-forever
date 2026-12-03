@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
-use std::sync::{Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 
 use vf_adapt::{FallbackUnit, Refused};
 use vf_ptx::deps::ModuleInfo;
@@ -45,12 +45,20 @@ pub enum Route {
     Lifted,
 }
 
-/// Hybrid fallback payload attached to `images::Replacement` for `Outcome::Hybrid`.
+/// Hybrid fallback payload attached to `images::Replacement` for `Outcome::Hybrid` (or
+/// `Outcome::Translated` when `VF_SASS_LIMIT` / `VF_VERIFY_SASS` needs on-demand single-kernel
+/// lifting of SASS-eligible kernels).
 #[derive(Clone, Debug)]
 pub struct HybridPlan {
     pub from_sm: u32,
     pub sass_kernels: HashSet<String>,
+    /// True when the primary image came from `Outcome::Translated` (every non-refused kernel in the
+    /// image is SASS-eligible without enumerating them upfront).
+    pub all_non_refused_sass: bool,
     pub fallback: Vec<FallbackUnit>,
+    /// Original cubin/fatbin bytes kept when `VF_SASS_LIMIT` or `VF_VERIFY_SASS` may lift
+    /// SASS-eligible kernels on demand.
+    pub original_image: Option<Arc<Vec<u8>>>,
 }
 
 /// Compilation state of one lifted kernel within a `HybridOwner`.
@@ -92,6 +100,8 @@ struct HybridOwner {
     /// For `CUmodule` loads, the context active when `owner` was loaded.
     owner_ctx: Option<usize>,
     sass_kernels: HashSet<String>,
+    all_non_refused_sass: bool,
+    original_image: Option<Arc<Vec<u8>>>,
     units: Vec<UnitState>,
     lifted: HashMap<String, LiftedEntry>,
     jit_options: Vec<c_int>,
@@ -215,6 +225,8 @@ pub fn register(
         from_sm: plan.from_sm,
         owner_ctx,
         sass_kernels: plan.sass_kernels,
+        all_non_refused_sass: plan.all_non_refused_sass,
+        original_image: plan.original_image,
         units,
         lifted,
         jit_options,
@@ -391,7 +403,172 @@ pub fn route_of_sass(handle: usize, name: &str) -> Option<u32> {
     let owner = module_owner(handle).unwrap_or(handle);
     let map = HYBRIDS.0.lock().unwrap_or_else(|e| e.into_inner());
     let state = map.get(&owner)?;
-    state.sass_kernels.contains(name).then_some(state.from_sm)
+    if state.lifted.contains_key(name) {
+        return None;
+    }
+    (state.all_non_refused_sass || state.sass_kernels.contains(name)).then_some(state.from_sm)
+}
+
+/// Deterministic per-process ordinal tracker for `VF_SASS_LIMIT=N`.
+///
+/// Assigns 1-based ordinals (`#1`, `#2`, ...) to SASS-eligible kernels in lookup order, memoised
+/// by `(owner_id, kernel_name)` so repeat lookups of the same kernel keep the same ordinal and
+/// route. Ordinals `1..=N` stay on SASS; ordinals `> N` are redirected to the `vf-lift` fallback.
+#[derive(Default)]
+pub(crate) struct SassLimitTracker {
+    next_ordinal: usize,
+    assigned: HashMap<(u64, String), (usize, Route)>,
+}
+
+impl SassLimitTracker {
+    fn assign_or_get(&mut self, owner_id: u64, name: &str, limit: usize) -> (usize, bool, Route) {
+        let key = (owner_id, name.to_string());
+        if let Some(&(ord, route)) = self.assigned.get(&key) {
+            return (ord, false, route);
+        }
+        self.next_ordinal += 1;
+        let ord = self.next_ordinal;
+        let route = if ord <= limit { Route::Sass } else { Route::Lifted };
+        self.assigned.insert(key, (ord, route));
+        (ord, true, route)
+    }
+
+    fn override_route(&mut self, owner_id: u64, name: &str, route: Route) {
+        if let Some(entry) = self.assigned.get_mut(&(owner_id, name.to_string())) {
+            entry.1 = route;
+        }
+    }
+}
+
+static SASS_LIMIT_TRACKER: LazyLock<Mutex<SassLimitTracker>> =
+    LazyLock::new(|| Mutex::new(SassLimitTracker::default()));
+
+/// Check whether `VF_SASS_LIMIT` redirects a SASS-eligible kernel `(handle, name)` to the lifted
+/// PTX fallback. Returns `true` if `name` is now registered in `state.lifted` and must be resolved
+/// through `M_lift`, `false` if it should remain on `M_sass`.
+pub fn redirect_by_sass_limit(handle: usize, name: &str) -> bool {
+    let Some(limit) = crate::config().sass_limit else {
+        return false;
+    };
+    redirect_with_limit(handle, name, limit, &SASS_LIMIT_TRACKER)
+}
+
+pub(crate) fn redirect_with_limit(handle: usize, name: &str, limit: usize, tracker: &Mutex<SassLimitTracker>) -> bool {
+    if !has_active() {
+        return false;
+    }
+    let owner = module_owner(handle).unwrap_or(handle);
+    let (owner_id, from_sm, orig_opt) = {
+        let map = HYBRIDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(state) = map.get(&owner) else {
+            return false;
+        };
+        if state.lifted.contains_key(name) {
+            return true;
+        }
+        if !state.all_non_refused_sass && !state.sass_kernels.contains(name) {
+            return false;
+        }
+        (state.id, state.from_sm, state.original_image.clone())
+    };
+
+    let (ord, is_new, planned_route) = {
+        let mut tr = tracker.lock().unwrap_or_else(|e| e.into_inner());
+        tr.assign_or_get(owner_id, name, limit)
+    };
+
+    if planned_route == Route::Sass {
+        if is_new {
+            log::info(format_args!("VF_SASS_LIMIT: #{ord} {name} -> sass (limit {limit})"));
+        }
+        return false;
+    }
+
+    // Already redirected by another thread? Re-check before lifting.
+    {
+        let map = HYBRIDS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&owner)
+            .is_some_and(|s| s.id == owner_id && s.lifted.contains_key(name))
+        {
+            return true;
+        }
+    }
+
+    let Some(orig) = orig_opt else {
+        tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .override_route(owner_id, name, Route::Sass);
+        log::warn(format_args!(
+            "VF_SASS_LIMIT: #{ord} {name} exceeds limit {limit} but original image was not retained; keeping sass"
+        ));
+        return false;
+    };
+
+    // Lift just this single kernel outside the HYBRIDS lock.
+    let lift_policy = vf_adapt::Policy {
+        device_sm: 61,
+        ..crate::images::policy()
+    };
+    let lifted = match lift_policy.lift_one_kernel(&orig, from_sm, name) {
+        Ok(l) => l,
+        Err(why) => {
+            tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .override_route(owner_id, name, Route::Sass);
+            log::warn(format_args!(
+                "VF_SASS_LIMIT: #{ord} {name} exceeds limit {limit} but cannot fall back to lift ({why}); keeping sass"
+            ));
+            return false;
+        }
+    };
+    if lifted.uses_device_global {
+        tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .override_route(owner_id, name, Route::Sass);
+        log::warn(format_args!(
+            "VF_SASS_LIMIT: #{ord} {name} exceeds limit {limit} but references a module device global; keeping sass"
+        ));
+        return false;
+    }
+
+    let (mutex, condvar) = &*HYBRIDS;
+    let mut map = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = same_owner(&mut map, owner, owner_id) else {
+        return false;
+    };
+    if !state.lifted.contains_key(name) {
+        let unit_idx = state.units.len();
+        state.units.push(UnitState {
+            ptx: lifted.ptx,
+            info: None,
+            materialized: None,
+            materializing: false,
+            materialized_failed: None,
+        });
+        state.sass_kernels.remove(name);
+        state.lifted.insert(
+            name.to_string(),
+            LiftedEntry {
+                unit_idx,
+                sass_reason: format!("VF_SASS_LIMIT={limit} (#{ord})"),
+                reads_const3: lifted.uses_const3,
+                state: LiftedState::Pending,
+            },
+        );
+        condvar.notify_all();
+    }
+    drop(map);
+    crate::kernels::new_generation();
+    if is_new {
+        log::info(format_args!(
+            "VF_SASS_LIMIT: #{ord} {name} -> lift (exceeds limit {limit})"
+        ));
+    }
+    true
 }
 
 /// Check for `kernels::verdict` (`guard`): returns `Some((owner, is_library))` when `handle` is a
@@ -437,7 +614,7 @@ pub fn route_description(owner: usize, kernel: usize, name: &str) -> Option<Stri
             "lifted fallback to PTX (sm_{} -> PTX -> sm_{dev})",
             state.from_sm
         ))
-    } else if state.sass_kernels.contains(name) {
+    } else if state.all_non_refused_sass || state.sass_kernels.contains(name) {
         Some(format!("SASS word translation (sm_{} -> sm_{dev})", state.from_sm))
     } else {
         None
@@ -1641,6 +1818,9 @@ pub fn record_given(kernel_handle: usize, name: &str, route: Route, from_sm: u32
             acc.announced.insert(name.to_string());
             Some(match (route, sass_reason) {
                 (Route::Sass, _) => format!("kernel {name}: route sass (sm_{from_sm} -> sm_{dev})"),
+                (Route::Lifted, Some(why)) if why.starts_with("VF_SASS_LIMIT=") => {
+                    format!("kernel {name}: route lift (sm_{from_sm} -> PTX -> sm_{dev}; {why})")
+                }
                 (Route::Lifted, Some(why)) => {
                     format!("kernel {name}: route lift (sm_{from_sm} -> PTX -> sm_{dev}; SASS refused: {why})")
                 }
@@ -1757,6 +1937,8 @@ mod tests {
         HybridPlan {
             from_sm: 75,
             sass_kernels: ["double_gate".to_string()].into_iter().collect(),
+            all_non_refused_sass: false,
+            original_image: None,
             fallback: vec![FallbackUnit {
                 ptx: b".version 8.0\n.target sm_61\n.address_size 64\n.visible .entry switch_pick() { ret; }\n"
                     .to_vec(),
@@ -1911,5 +2093,125 @@ mod tests {
         record_launch(lift_func);
         assert_eq!(SASS_LAUNCHES.load(Relaxed), before_sass + 1);
         assert_eq!(LIFT_LAUNCHES.load(Relaxed), before_lift + 1);
+    }
+
+    #[test]
+    fn parse_sass_limit_handles_valid_invalid_and_mode_interactions() {
+        use crate::parse_sass_limit;
+        use vf_adapt::Translate;
+
+        // Unset / empty: disabled, no message.
+        assert_eq!(parse_sass_limit(None, 61, Translate::WithoutPtx, false), (None, None));
+        assert_eq!(
+            parse_sass_limit(Some(""), 61, Translate::WithoutPtx, false),
+            (None, None)
+        );
+
+        // Invalid values warn and resolve to None (never silently treated as 0).
+        for bad in ["abc", "-1", "+1", " 2", "1.5", "99999999999999999999999999"] {
+            let (lim, msg) = parse_sass_limit(Some(bad), 61, Translate::WithoutPtx, false);
+            assert_eq!(lim, None, "bad value {bad:?} must not become Some");
+            assert!(
+                msg.as_deref().is_some_and(|m| m.contains("ignoring unrecognised")),
+                "bad value {bad:?} must warn: {msg:?}"
+            );
+        }
+
+        // Valid on sm_61 hybrid modes (default, first, force): active!
+        for tr in [Translate::WithoutPtx, Translate::First, Translate::Force] {
+            let (lim, msg) = parse_sass_limit(Some("0"), 61, tr, false);
+            assert_eq!(lim, Some(0));
+            assert!(msg.as_deref().is_some_and(|m| m.contains("active on sm_61")));
+            let (lim3, _) = parse_sass_limit(Some("3"), 61, tr, false);
+            assert_eq!(lim3, Some(3));
+        }
+
+        // Volta / non-sm_61: ignored with notice.
+        let (lim, msg) = parse_sass_limit(Some("2"), 70, Translate::WithoutPtx, false);
+        assert_eq!(lim, None);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("ignored on sm_70")));
+
+        // VF_SAFE=1 on sm_61: no effect with notice.
+        let (lim, msg) = parse_sass_limit(Some("2"), 61, Translate::Lift, true);
+        assert_eq!(lim, None);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("VF_SAFE=1")));
+
+        // VF_TRANSLATE=lift / 0 / sass on sm_61: inactive with notice.
+        let (lim, msg) = parse_sass_limit(Some("2"), 61, Translate::Lift, false);
+        assert_eq!(lim, None);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("VF_TRANSLATE=lift")));
+
+        let (lim, msg) = parse_sass_limit(Some("2"), 61, Translate::Never, false);
+        assert_eq!(lim, None);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("VF_TRANSLATE=0")));
+
+        let (lim, msg) = parse_sass_limit(Some("2"), 61, Translate::Sass, false);
+        assert_eq!(lim, None);
+        assert!(msg.as_deref().is_some_and(|m| m.contains("VF_TRANSLATE=sass")));
+    }
+
+    #[test]
+    fn sass_limit_ordinal_gating_redirects_beyond_n_and_is_idempotent() {
+        let kbasic = Arc::new(include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin").to_vec());
+
+        // Case 1: VF_SASS_LIMIT=1 on a translated cubin (all_non_refused_sass = true):
+        //   #1 saxpy -> stays on SASS (repeat lookup stays on SASS without advancing ordinal)
+        //   #2 histo -> redirected to lift, stub-protected, repeat lookup stays lifted
+        //   #3 half_dot -> redirected to lift
+        let owner1 = 0x7004_0001usize;
+        let plan1 = HybridPlan {
+            from_sm: 75,
+            sass_kernels: HashSet::new(),
+            all_non_refused_sass: true,
+            fallback: Vec::new(),
+            original_image: Some(Arc::clone(&kbasic)),
+        };
+        register(owner1, false, plan1, vec![], vec![], vec![], vec![], None, None);
+        let tracker1 = Mutex::new(SassLimitTracker::default());
+
+        assert!(!redirect_with_limit(owner1, "saxpy", 1, &tracker1));
+        assert_eq!(route_of_sass(owner1, "saxpy"), Some(75));
+        assert_eq!(route_of_lifted(owner1, "saxpy"), None);
+        // Repeat lookup of #1 stays SASS and does not consume ordinal #2.
+        assert!(!redirect_with_limit(owner1, "saxpy", 1, &tracker1));
+        assert_eq!(tracker1.lock().unwrap().next_ordinal, 1);
+
+        // #2 histo exceeds limit 1 -> lifted on demand and stub-blocked on M_sass.
+        assert!(redirect_with_limit(owner1, "histo", 1, &tracker1));
+        assert_eq!(route_of_sass(owner1, "histo"), None);
+        let (_, sm, reason) = route_of_lifted(owner1, "histo").expect("histo redirected to lift");
+        assert_eq!(sm, 75);
+        assert!(reason.contains("VF_SASS_LIMIT=1 (#2)"));
+        assert_eq!(is_sass_stub(owner1, 0x9999_0011, "histo"), Some((owner1, false)));
+        // Repeat lookup of #2 remains lifted without incrementing ordinal.
+        assert!(redirect_with_limit(owner1, "histo", 1, &tracker1));
+        assert_eq!(tracker1.lock().unwrap().next_ordinal, 2);
+
+        // #3 half_dot also exceeds limit 1 -> lifted.
+        assert!(redirect_with_limit(owner1, "half_dot", 1, &tracker1));
+        assert!(route_of_lifted(owner1, "half_dot").is_some());
+        dropped(owner1);
+
+        // Case 2: VF_SASS_LIMIT=0 redirects even #1 (including across mixed cubin with const3).
+        let kswitch = Arc::new(include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin").to_vec());
+        let owner2 = 0x7004_0002usize;
+        let plan2 = HybridPlan {
+            from_sm: 75,
+            sass_kernels: ["double_gate".to_string()].into_iter().collect(),
+            all_non_refused_sass: false,
+            fallback: Vec::new(),
+            original_image: Some(kswitch),
+        };
+        register(owner2, true, plan2, vec![], vec![], vec![], vec![], None, None);
+        let tracker0 = Mutex::new(SassLimitTracker::default());
+        assert!(redirect_with_limit(owner2, "double_gate", 0, &tracker0));
+        let (_, _, reason0) = route_of_lifted(owner2, "double_gate").expect("double_gate redirected at N=0");
+        assert!(reason0.contains("VF_SASS_LIMIT=0 (#1)"));
+        // Verify reads_const3 was propagated from lift_one_kernel!
+        assert!(
+            HYBRIDS.0.lock().unwrap().get(&owner2).unwrap().lifted["double_gate"].reads_const3,
+            "double_gate redirected via VF_SASS_LIMIT must retain reads_const3 coherence flag"
+        );
+        dropped(owner2);
     }
 }

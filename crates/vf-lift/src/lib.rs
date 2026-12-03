@@ -92,3 +92,24 @@ pub fn lift_selected(
     let module = Module::parse(data)?;
     emit::emit_selected(&module, opts, only, emit_globals)
 }
+
+/// Lift a single named entry kernel from `data`, returning `Ok(None)` when `data` does not define
+/// `.text.<kernel>`, or `Ok(Some((result, params)))` with its `.nv.info` parameter descriptors.
+pub fn lift_one(
+    data: &[u8],
+    opts: &Options,
+    kernel: &str,
+    emit_globals: bool,
+) -> Result<Option<(LiftResult, Vec<cubin::Param>)>, String> {
+    if !cubin::has_kernel(data, kernel) {
+        return Ok(None);
+    }
+    let module = Module::parse(data)?;
+    let Some(k) = module.kernels.iter().find(|k| k.name == kernel) else {
+        return Ok(None);
+    };
+    let params = k.params.clone();
+    let only: HashSet<String> = [kernel.to_string()].into_iter().collect();
+    let res = emit::emit_selected(&module, opts, Some(&only), emit_globals)?;
+    Ok(Some((res, params)))
+}

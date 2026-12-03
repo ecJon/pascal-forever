@@ -1057,6 +1057,25 @@ cmd_doctor() {
                 echo "NOTICE VF_TRANSLATE='$VF_TRANSLATE' is not recognised (accepted: 0, 1, first, force, sass, lift); using the default" ;;
         esac
     fi
+    if [ -n "${VF_SASS_LIMIT-}" ]; then
+        case $VF_SASS_LIMIT in
+            *[!0-9]*)
+                echo "NOTICE VF_SASS_LIMIT='$VF_SASS_LIMIT' is not recognised (expected a non-negative integer); ignored" ;;
+            *)
+                if [ "$_doctor_target" != 61 ]; then
+                    echo "NOTICE VF_SASS_LIMIT=$VF_SASS_LIMIT ignored on sm_$_doctor_target (applies only to sm_61 hybrid routing)"
+                elif safe_mode; then
+                    echo "NOTICE VF_SASS_LIMIT=$VF_SASS_LIMIT has no effect with VF_SAFE=1 (sm_61 uses pure lift)"
+                else
+                    case ${VF_TRANSLATE-} in
+                        lift|0|sass)
+                            echo "NOTICE VF_SASS_LIMIT=$VF_SASS_LIMIT has no effect with VF_TRANSLATE=$VF_TRANSLATE" ;;
+                        *)
+                            echo "ok    VF_SASS_LIMIT=$VF_SASS_LIMIT active on sm_61: allowing first $VF_SASS_LIMIT SASS-eligible kernels on SASS, routing the rest to lift (hybrid/translation disk cache bypassed)" ;;
+                    esac
+                fi ;;
+        esac
+    fi
 
     # Driver version: of nvidia-smi first, and of the kernel module when it does not answer. Two
     # drivers were measured, each on its GPU: 580.178.04 on a Tesla V100 (the project's),

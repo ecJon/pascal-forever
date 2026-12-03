@@ -552,10 +552,56 @@ for api in module library; do
             echo "  capture check: $cap_files file(s) recorded in $capdir, routes unchanged"
         fi
     fi
+
+    # 7. VF_SASS_LIMIT=0 / 1 / bogus + cache safety (fresh cache and pre-warmed .h cache)
+    c_lim0=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hyb-lim0-XXXXXXXX") && tmps+=("$c_lim0")
+    if run_case "sass-limit0-fresh-$api" "$api" 1 "$c_lim0" env -u VF_TRANSLATE -u VF_SAFE VF_SASS_LIMIT=0; then
+        log=$logs/sass-limit0-fresh-$api.log
+        assert_grep "sass-limit0-fresh-$api active notice" 'VF_SASS_LIMIT=0 active on sm_61' "$log"
+        assert_grep "sass-limit0-fresh-$api ordinal line" 'VF_SASS_LIMIT: #1 k_sass_ok -> lift \(exceeds limit 0\)' "$log"
+        assert_grep "sass-limit0-fresh-$api k1 route lift" 'kernel k_sass_ok: route lift \(sm_75 -> PTX -> sm_61; VF_SASS_LIMIT=0 \(#1\)\)' "$log"
+        assert_grep "sass-limit0-fresh-$api routes summary" 'routes \(sm_61\): 0 kernels given by SASS \(0 launches\), 2 by lift \(2 launches\), 1 refused' "$log"
+        ht_count=$(find "$c_lim0" -type f \( -name '*.h' -o -name '*.t' \) | wc -l)
+        if [ "$ht_count" != 0 ]; then
+            echo "FAIL [sass-limit0-fresh-$api]: expected 0 .h/.t cache files under VF_SASS_LIMIT=0, found $ht_count"
+            fail=1
+        else
+            echo "  cache check: 0 .h/.t files written under VF_SASS_LIMIT=0"
+        fi
+    fi
+
+    # 7b. VF_SASS_LIMIT=0 against pre-warmed .h cache ($c_hyb): bypasses cache and does not poison it.
+    if run_case "sass-limit0-warmcache-$api" "$api" 1 "$c_hyb" env -u VF_TRANSLATE -u VF_SAFE VF_SASS_LIMIT=0; then
+        log=$logs/sass-limit0-warmcache-$api.log
+        assert_grep "sass-limit0-warmcache-$api k1 route lift" 'kernel k_sass_ok: route lift \(sm_75 -> PTX -> sm_61; VF_SASS_LIMIT=0 \(#1\)\)' "$log"
+        assert_grep "sass-limit0-warmcache-$api routes summary" 'routes \(sm_61\): 0 kernels given by SASS \(0 launches\), 2 by lift \(2 launches\), 1 refused' "$log"
+    fi
+    if run_case "hybrid-after-limit-$api" "$api" 1 "$c_hyb" env -u VF_TRANSLATE -u VF_SAFE -u VF_SASS_LIMIT; then
+        log=$logs/hybrid-after-limit-$api.log
+        assert_grep "hybrid-after-limit-$api cache intact" 'timing:.*hybrid adaptation from the cache' "$log"
+        assert_grep "hybrid-after-limit-$api k1 back on sass" 'kernel k_sass_ok: route sass' "$log"
+    fi
+
+    # 7c. VF_SASS_LIMIT=1 allows #1 k_sass_ok on SASS.
+    c_lim1=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hyb-lim1-XXXXXXXX") && tmps+=("$c_lim1")
+    if run_case "sass-limit1-$api" "$api" 1 "$c_lim1" env -u VF_TRANSLATE -u VF_SAFE VF_SASS_LIMIT=1; then
+        log=$logs/sass-limit1-$api.log
+        assert_grep "sass-limit1-$api ordinal line" 'VF_SASS_LIMIT: #1 k_sass_ok -> sass \(limit 1\)' "$log"
+        assert_grep "sass-limit1-$api k1 route sass" 'kernel k_sass_ok: route sass' "$log"
+        assert_grep "sass-limit1-$api routes summary" 'routes \(sm_61\): 1 kernels given by SASS \(1 launches\), 1 by lift \(1 launches\), 1 refused' "$log"
+    fi
+
+    # 7d. Invalid VF_SASS_LIMIT warns and is ignored (not treated as 0).
+    c_limbad=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hyb-limbad-XXXXXXXX") && tmps+=("$c_limbad")
+    if run_case "sass-limit-invalid-$api" "$api" 1 "$c_limbad" env -u VF_TRANSLATE -u VF_SAFE VF_SASS_LIMIT=bogus; then
+        log=$logs/sass-limit-invalid-$api.log
+        assert_grep "sass-limit-invalid-$api warning" 'warning: ignoring unrecognised VF_SASS_LIMIT="bogus"' "$log"
+        assert_grep "sass-limit-invalid-$api k1 stays sass" 'kernel k_sass_ok: route sass' "$log"
+    fi
 done
 
 if [ "$fail" = 0 ]; then
-    echo "PASS pascal_hybrid: mixed sm_75 cubin verified across cuModuleLoadData & cuLibraryLoadData (hybrid cold/warm .h, sass, lift cold/warm .l/.m, VF_SAFE=1, VF_CAPTURE_SM61)"
+    echo "PASS pascal_hybrid: mixed sm_75 cubin verified across cuModuleLoadData & cuLibraryLoadData (hybrid cold/warm .h, sass, lift cold/warm .l/.m, VF_SAFE=1, VF_CAPTURE_SM61, VF_SASS_LIMIT)"
 else
     echo "FAIL pascal_hybrid: one or more checks failed (logs in $logs)"
 fi

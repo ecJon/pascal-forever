@@ -882,7 +882,9 @@ pub unsafe extern "C" fn cuModuleGetFunction(
         lookup(module as usize, name, function, told::Through::Module, || {
             if !name.is_null() {
                 let name_str = CStr::from_ptr(name).to_string_lossy();
-                if hybrid::route_of_lifted(module as usize, &name_str).is_some() {
+                if hybrid::route_of_lifted(module as usize, &name_str).is_some()
+                    || hybrid::redirect_by_sass_limit(module as usize, &name_str)
+                {
                     return hybrid::get_module_function(module as usize, &name_str, name, function);
                 }
             }
@@ -1547,7 +1549,8 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
         }
         if !name.is_null() {
             let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-            if hybrid::route_of_lifted(handle, &name_str).is_some() {
+            if hybrid::route_of_lifted(handle, &name_str).is_some() || hybrid::redirect_by_sass_limit(handle, &name_str)
+            {
                 return unsafe { hybrid::get_library_kernel(handle, &name_str, name, kernel) };
             }
         }
@@ -1685,7 +1688,9 @@ impl Enumeration {
             if kernels::refused(owner, &name) {
                 continue;
             }
-            if is_hybrid && hybrid::route_of_lifted(owner, &name).is_some() {
+            if is_hybrid
+                && (hybrid::route_of_lifted(owner, &name).is_some() || hybrid::redirect_by_sass_limit(owner, &name))
+            {
                 seen_lifted.insert(name.to_string());
                 if let Some(live) = unsafe { hybrid::resolve_for_enumeration(owner, &name, self.library)? } {
                     allowed.push(live);

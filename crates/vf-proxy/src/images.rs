@@ -1331,6 +1331,17 @@ fn finish(
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
             replacement.machine_route = Some((crate::hybrid::Route::Sass, from_sm));
+            if config().sass_limit.is_some()
+                && let Some(orig) = original
+            {
+                replacement.hybrid = Some(crate::hybrid::HybridPlan {
+                    from_sm,
+                    sass_kernels: std::collections::HashSet::new(),
+                    all_non_refused_sass: true,
+                    fallback: Vec::new(),
+                    original_image: Some(Arc::new(orig.to_vec())),
+                });
+            }
         }
         Outcome::Lifted { from_sm, refused, .. } => {
             replacement.refused = refused;
@@ -1350,15 +1361,23 @@ fn finish(
             stubs,
             ..
         } => {
+            let keep_orig = config().sass_limit.is_some();
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
             replacement.hybrid = Some(crate::hybrid::HybridPlan {
                 from_sm,
                 sass_kernels: sass_kernels.into_iter().collect(),
+                all_non_refused_sass: false,
                 fallback: adapted.fallback,
+                original_image: if keep_orig {
+                    original.map(|o| Arc::new(o.to_vec()))
+                } else {
+                    None
+                },
             });
             if crate::cache::enabled()
+                && !keep_orig
                 && let Some(orig) = original
             {
                 replacement.cache_key = Some(crate::cache::key_for(orig));
@@ -1380,21 +1399,26 @@ fn finish(
 /// image was translated by an earlier run of the same build with the same policy.
 fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> Adapted {
     let key = crate::cache::enabled().then(|| crate::cache::key_for(image));
+    // VF_SASS_LIMIT bypasses .h/.t hybrid/translation disk cache read and write so a bisection run
+    // neither gets overridden by a cached split nor poisons the shared cache.
+    let bypass_sass_cache = config().sass_limit.is_some();
     let start = std::time::Instant::now();
     if let Some(key) = &key {
-        if let Some(kept) = crate::cache::load_translation(key) {
-            log::timing(format_args!(
-                "timing: {who}: translation from the cache {:.1} ms",
-                start.elapsed().as_secs_f64() * 1000.0
-            ));
-            return kept;
-        }
-        if let Some(kept) = crate::cache::load_hybrid(key) {
-            log::timing(format_args!(
-                "timing: {who}: hybrid adaptation from the cache {:.1} ms",
-                start.elapsed().as_secs_f64() * 1000.0
-            ));
-            return kept;
+        if !bypass_sass_cache {
+            if let Some(kept) = crate::cache::load_translation(key) {
+                log::timing(format_args!(
+                    "timing: {who}: translation from the cache {:.1} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                ));
+                return kept;
+            }
+            if let Some(kept) = crate::cache::load_hybrid(key) {
+                log::timing(format_args!(
+                    "timing: {who}: hybrid adaptation from the cache {:.1} ms",
+                    start.elapsed().as_secs_f64() * 1000.0
+                ));
+                return kept;
+            }
         }
         if let Some(kept) = crate::cache::load_retargeted(key) {
             log::timing(format_args!(
@@ -1418,7 +1442,7 @@ fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> 
                 "timing: {who}: machine code translated in {:.1} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             ));
-            if let Some(key) = &key {
+            if !bypass_sass_cache && let Some(key) = &key {
                 crate::cache::save_translation(key, &adapted);
             }
         }
@@ -1427,7 +1451,7 @@ fn adapted(who: &dyn Display, image: &[u8], adapt: impl FnOnce() -> Adapted) -> 
                 "timing: {who}: machine code adapted (hybrid) in {:.1} ms",
                 start.elapsed().as_secs_f64() * 1000.0
             ));
-            if let Some(key) = &key {
+            if !bypass_sass_cache && let Some(key) = &key {
                 crate::cache::save_hybrid(key, &adapted);
             }
         }

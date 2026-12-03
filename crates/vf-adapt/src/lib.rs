@@ -357,6 +357,18 @@ pub struct FallbackUnit {
     pub sass_reasons: Vec<(String, String)>,
 }
 
+/// Single-kernel lifted PTX extracted on demand from an original cubin or fatbin (used by
+/// `VF_SASS_LIMIT` bisection and `VF_VERIFY_SASS` differential verification on `sm_61`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiftedKernel {
+    /// NUL-terminated PTX text defining only the requested kernel and its required constant mirrors.
+    pub ptx: Vec<u8>,
+    pub uses_const3: bool,
+    pub uses_device_global: bool,
+    /// Kernel parameter `(bank0_offset, byte_size)` pairs in ordinal order from `.nv.info`.
+    pub params: Vec<(u32, u32)>,
+}
+
 /// What was found in an image and what was done about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -1692,6 +1704,51 @@ impl Policy {
             image: Some(fatbin::build(&sass_entries)),
             fallback: fallbacks,
         })
+    }
+
+    /// Lift a single named entry kernel on demand from an original `sm_75`/`sm_80` cubin or fat
+    /// binary for `sm_61` (`VF_SASS_LIMIT` fallback and `VF_VERIFY_SASS` lifted twin).
+    pub fn lift_one_kernel(&self, original: &[u8], from_sm: u32, kernel: &str) -> Result<LiftedKernel, String> {
+        let lift_from_cubin = |cubin: &[u8]| -> Result<Option<LiftedKernel>, String> {
+            let Some((res, params)) = vf_lift::lift_one(cubin, &vf_lift::Options::default(), kernel, false)? else {
+                return Ok(None);
+            };
+            let Some(f) = res.functions.iter().find(|f| f.entry && f.name == kernel) else {
+                return Err(format!("vf-lift produced no report for {kernel}"));
+            };
+            if let Some(why) = &f.refused {
+                return Err(why.clone());
+            }
+            let mut ptx = res.ptx.into_bytes();
+            if ptx.last() != Some(&0) {
+                ptx.push(0);
+            }
+            Ok(Some(LiftedKernel {
+                ptx,
+                uses_const3: f.uses_const3,
+                uses_device_global: f.uses_device_global,
+                params: params.into_iter().map(|p| (p.offset, p.size)).collect(),
+            }))
+        };
+        if fatbin::is_elf(original) {
+            return lift_from_cubin(original)?
+                .ok_or_else(|| format!("kernel {kernel} not found in sm_{from_sm} cubin"));
+        }
+        if let Ok(fat) = fatbin::parse(original) {
+            for entry in &fat.entries {
+                if entry.kind() != KIND_ELF || entry.sm() != from_sm {
+                    continue;
+                }
+                let payload = entry
+                    .payload()
+                    .map_err(|e| format!("failed to read sm_{from_sm} fatbin entry: {e}"))?;
+                if let Some(lifted) = lift_from_cubin(&payload)? {
+                    return Ok(lifted);
+                }
+            }
+            return Err(format!("kernel {kernel} not found in sm_{from_sm} fatbin entries"));
+        }
+        Err("original image is neither a cubin nor a fat binary".to_string())
     }
 
     /// Translate the machine code for one target, keeping entries for other GPUs. With the
@@ -5046,5 +5103,46 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn lift_one_kernel_extracts_single_kernel_and_params_from_cubin_and_fatbin() {
+        let cubin = include_bytes!("../../../tests/kernels/k_basic.135.sm75.cubin");
+        let policy = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let lifted = policy
+            .lift_one_kernel(cubin, 75, "saxpy")
+            .expect("saxpy lifts from cubin");
+        assert_eq!(lifted.ptx.last(), Some(&0));
+        let ptx_str = std::str::from_utf8(&lifted.ptx[..lifted.ptx.len() - 1]).unwrap();
+        assert!(ptx_str.contains(".visible .entry saxpy("));
+        assert!(!ptx_str.contains(".visible .entry histo("));
+        assert!(!lifted.uses_const3);
+        assert!(!lifted.uses_device_global);
+        // saxpy(float a, const float* x, float* y, int n) -> 4 parameters: (4, 8, 8, 4) bytes
+        assert_eq!(lifted.params.len(), 4);
+        assert_eq!(
+            lifted.params.iter().map(|&(_, sz)| sz).collect::<Vec<_>>(),
+            vec![4, 8, 8, 4]
+        );
+
+        // Also works inside a multi-cubin fatbin.
+        let kswitch = include_bytes!("../../../tests/kernels/k_switch.135.sm75.cubin");
+        let tpl = fatbin::parse(ELF75_PTX75).unwrap();
+        let entry0 = &tpl.entries[0];
+        let fat_bytes = fatbin::build(&[
+            NewEntry::replace(entry0, cubin.to_vec(), 75, entry0.content_version()),
+            NewEntry::replace(entry0, kswitch.to_vec(), 75, entry0.content_version()),
+        ]);
+        let lifted_fat = policy
+            .lift_one_kernel(&fat_bytes, 75, "double_gate")
+            .expect("double_gate lifts from fatbin");
+        assert!(lifted_fat.uses_const3);
+        assert!(!lifted_fat.uses_device_global);
+        let ptx_fat = std::str::from_utf8(&lifted_fat.ptx[..lifted_fat.ptx.len() - 1]).unwrap();
+        assert!(ptx_fat.contains(".visible .entry double_gate("));
+        assert!(!ptx_fat.contains(".visible .entry saxpy("));
     }
 }

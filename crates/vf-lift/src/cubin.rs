@@ -590,3 +590,13 @@ impl Module {
         Ok(Module { sm, kernels, globals })
     }
 }
+
+/// Fast check for whether an ELF cubin defines a `.text.<name>` section (`SHT_PROGBITS`), without
+/// parsing instruction streams or metadata sections.
+pub fn has_kernel(data: &[u8], name: &str) -> bool {
+    let Ok(e) = Elf::parse(data) else {
+        return false;
+    };
+    let target = format!(".text.{name}");
+    e.section(&target).is_some_and(|i| e.sections[i].stype == 1)
+}
