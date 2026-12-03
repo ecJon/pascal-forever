@@ -807,3 +807,58 @@ G2 代理的 Q4_K_M 经 vf(CUDA 13.5 compute_75 PTX 路线)prefill 仅 **6.3 t/s
    - `errbar_`(`ERRBAR`)在 `sm_61` 上的语义(阻塞 `rmsnorm`、`sum`、`amax` 全部 3 个 PyTorch `reduce_kernel` 热点)。
    - 修复 `lower_wide_shift` 在 `lo_dest == ra` 时的潜伏发射顺序缺陷(`pascal.rs:347-363`)。
 
+### 合并 `lift` 与 `sm_61` 默认混合路由轮(`533b6f8`..`fef566f`,已合入 `pascal`):Shape B 逐 kernel SASS 优先 + PTX 回落、两批机械审计与合流门禁
+
+**1. 分支合并与基线统一(`533b6f8`、`50623aa`)。**
+- `533b6f8` 将 `lift` 分支(`0dbd4c3`)并入 `pascal`,完整保留 `lift` 侧既有成果:默认开启的 Pascal BF16→FP32 SGEMM 路径(`f0eace6`/`0395b1c`)、开发期 `VF_CAPTURE_SM61` 采集开关与 `tests/scripts/analyze_sm61_capture.py`(`11adec0`),以及 `vf-lift` 惰性逐 kernel 提升路径。
+- `50623aa` 修复 `sm_61` 下 `VF_TRANSLATE=sass` 的路由判定,并在 `reference/difftab61.py` 与 `tests/scripts/sm61_oracle.py` 中显式透传 `VF_TRANSLATE=sass`,保证离线对照工具始终测到词级直译器。
+
+**2. 前置 `vf-sass` 两批加固与机械审计(成为默认前落地 `pascal`)。**
+- **第一批加固(`0c821cc` 合并 `sass/hygiene` + `017c655`):**
+  - `378284b`:在 `sm_61` 整图与逐函数入口显式拒绝 `sm_80` 机器码,不再静默尝试译码(为后续混合路由把 `sm_80` cubin 直接交由 `vf-lift` 奠定契约)。
+  - `332587e`:清除上一轮记录的潜伏缺陷——`lower_wide_shift_into` 默认先发 `SHR` 再发 `SHL`,修复 `lo_dest == ra` 时 `SHL` 先覆盖源寄存器导致高字算错的问题。
+  - `21c3a3c`:对全部 208 条 `SM61_RULES` 及手写降级完成机械谓词取反(`Pg@not`)审计并修复 7 处,落地常驻机械单测(`guard_inversion_audit_every_sm61_rule` 等)。
+  - `3eb5ebc`:拒绝函数桩由静默 `EXIT` 改为 Maxwell `BPT.TRAP 0x1` + 自跳 `BRA`,确保误入被拒函数体时立刻响停。
+  - `16cba9f` + `017c655`:新增真机套件 `tests/gpu/pascal_sass_hygiene.sh`,并让 `tests/gpu/pascal_g1.sh` 保留外部 `VF_TRANSLATE`。
+- **第二批加固(`e26d0c4`,由 Qwen-Image-2.1 门禁发现并触发全表机械审计):**
+  - **`LDC` 位宽与 bank-0 `-0x20` 重定位(`conv 10`):** 修复 `LDC` 丢位宽(覆盖 `U8`/`S8`/`U16`/`S16`/`32`/`64`、`LDC.64` 偶寄存器对齐、拒绝 `.IS`/`.IL`)与 bank-0 参数区 `-0x20` 重定位(未锚定或动态索引 `< 0x160` 明确拒绝),根治 `CatArrayBatchedCopy_vectorized`(`torch.cat` 报 `700`)与 `FillFunctor<bool>`(静默返回 `0` 而非 `64`)。
+  - **GP104 冷常量缓存下 `LDC` 后的 WAR 竞态:** 真机 `compute-sanitizer --tool memcheck` 抓出冷常量缓存下 `LDC` 之后的写后读竞态;在 `prepare61` 中加入通用读计分板(`read_board`)与 WAW 跟踪,同时覆盖 `STG` 循环回跳。
+  - **类型转换限定符(`conv 11`/`12`):** 修复 `I2F`/`F2I`/`F2F`/`I2I`/`FRND` 的符号位、位宽与舍入,补 64 位偶寄存器检查,拒绝 BF16/`F16.F64` 等未编码形式;顺带使 `cast_f32_f16` 在纯 `vf-sass` 下逐比特通过。
+  - **全表机械审计与常驻单测:** 收紧 `reference/generate_pascal.py`、`AUTO_DROP` 与 `pair_alias`,全量审计 `SM61_RULES` 与手写降级,提前修掉 Qwen `BitwiseAndFunctor<bool>` 的 `ISETP` 丢 `Pp@not` 等多处静默丢位问题;新增常驻机械审计单测 `bank0_constant_rebase_audit_every_sm61_rule` 与 `dropped_qualifier_audit_every_sm61_rule`(全部 fail-first 验证)。同步扩展 `tests/gpu/pascal_sass_hygiene.sh` Item 5;Qwen 全部捕获 cubin 的 `vf-sass` 可译函数数由 `1269` 增至 `1391`(`+122`,共 `7254` 函数)。
+
+**3. 架构决策记录:Shape B 逐 kernel 混合路由、开关契约、缓存 v10 与开发验证工具(`adf10a9`..`fef566f`)。**
+- **决策一 — Shape B(逐 kernel 混合双模块路由,`adf10a9`、`10a0530`、`a2bd3a9`):**
+  - 放弃"整图非 SASS 即 lift"的粗粒度回退,选定按 kernel 粒度的双模块路由:同一 `sm_75` cubin 以 `vf-sass` 翻译产物为主句柄,对其中 `vf-sass` 拒绝但 `vf-lift` 可提升的 kernel,经 `vf_lift::lift_selected` 与 `FallbackUnit`/`Outcome::Hybrid` 在查找时路由到惰性编译的 PTX 子模块(`crates/vf-proxy/src/hybrid.rs`,接入全部模块/库/加载/枚举/启动/卸载钩子);`sm_80` cubin 直接走 `vf-lift`;两侧均拒绝的 kernel 返回 `218`(`CUDA_ERROR_INVALID_PTX`)并同时列出两侧拒绝原因。
+  - **边界守恒:** `adf10a9` 修正 `lazy.rs` 硬编码 `.target sm_70`、`hooks.rs` 链接器 PTX 类型与 `fit.rs` `sm_61` 重试路由,并让 `vf-lift` 拒绝含 `.text.*` 重定位的 kernel(普查 10,779 个真实 kernel 为 0 重定位,零覆盖代价);`a2bd3a9` 处理设备全局变量(`uses_device_global`)与 `const3` 互斥,绝不在双模块之间静默产生两份全局状态;`Policy::single_image` 收敛单一镜像决策。
+- **决策二 — `VF_TRANSLATE`、`VF_SAFE=1` 与磁盘缓存 v10(`10a0530`、`e2077a6`):**
+  - `sm_61` 下 `VF_TRANSLATE` 默认(`1` 或未设)启用逐 kernel 混合路由;`VF_TRANSLATE=lift` 强制纯 `vf-lift` 路径(供回归对照与二分参照,Volta 上提示忽略);`VF_TRANSLATE=sass` 强制纯 `vf-sass` 无回落。
+  - `VF_SAFE=1` 在 `sm_61` 上自动切换至纯 `lift`(绕过词级 SASS 直译)并关闭默认开启的 `VF_BF16_FP32_GEMM`,以保证保守参照一致性。
+  - 磁盘缓存升级至 `FORMAT_VERSION = 10`,引入 `.h`(混合)与 `.l`(纯 lift)条目与旧格式隔离;更新 `scripts/vf`(`vf doctor` 如实报告 `sm_61` 混合路线与 `VF_SAFE=1` 行为)、`INSTALL.md` 与 `tests/launcher/launcher.sh`。
+- **决策三 — 性能收尾与真机回归扩展(`e11bd02`):**
+  - 修复 `cuKernelGetFunction` 路由计数别名;优化 `vf-lift/src/emit.rs` 全局符号扫描由 `O(|vars| * |body|)` 至单趟 `O(|body|)`,实测 Qwen 冷态 `QwenImage21EncodingStage` 由 `528.4 s` 降至 `35.8 s`(提速 `14.8x`)。
+  - 新增 `tests/gpu/pascal_hybrid.sh`,并将 `tests/gpu/pascal_g1.sh` 扩展为三列对照(默认混合 / `VF_TRANSLATE=sass` / `VF_TRANSLATE=lift`,`cubin-129` `mathk` 对齐 `--prec-div=false --prec-sqrt=false`)。
+- **决策四 — 开发期二分开关 `VF_SASS_LIMIT=N`(`642f5f2`):**
+  - 在 `sm_61` 混合路由下按确定性 1-based 序号放行前 `N` 个 SASS 可译 kernel、第 `N+1` 个及之后回落 `lift`,支持对大工作负载 `O(log K)` 定位缺陷 kernel;运行时自动绕过磁盘缓存防命中/污染,且代码内不包含任何 kernel 名称(符合 `AGENTS.md` 通则)。
+- **决策五 — 开发期代理内逐 kernel 比特对照器 `VF_VERIFY_SASS=1|fail`(`35a01ab`、`fef566f`):**
+  - 对每次经 SASS 路由的启动做显存快照、重放 SASS 与同原图按需编译的 `vf-lift` PTX 双份并逐比特比对,结束后恢复现场不干扰主程序输出;对图捕获、不可 lift、设备全局变量等不可安全重放的情形如实记录 skip 而非虚报 verified;`fail` 模式在首次不一致时即刻返回 `218`。
+  - 附永久真机套件 `tests/gpu/pascal_verify_sass.sh`(8 项,含确定性负对照与 `fail` 模式返回 `218`)。在修前树上已实测自动抓出 `FillFunctor<bool>` 静默错算;在修后树上复验 `FillFunctor<bool>` + `BitwiseAndFunctor<bool>`(9 次)与 `torch.cat`(1 次)全部 `10/10 verified (0 mismatches)`。
+
+**4. `fef566f` 最终合流门禁全量实测(GTX 1070,驱动 `580.196.11`,`GPU-3572ae98-8405-97a3-8f42-df9b9dcd44e3`)。**
+- **主机套件(8/8 PASS):** `scripts/build.sh` + `scripts/build-bf16-kernels.sh --check` + 22 个 forwarder + `libvf_cublas_bf16.so`;`cargo fmt --all --check`;`cargo clippy --workspace --all-targets -- -D warnings`;`cargo test --workspace`(**858 passed, 0 failed, 1 ignored**);`tests/sass/compare.sh`(20/20);`reference/difftab61.py --selftest`;`tests/launcher/launcher.sh`(129/129);`tests/scripts/analyze_sm61_capture.py --self-test`;`tests/forward/bf16.sh`。
+- **GPU 回归套件(5/5 PASS):** `tests/gpu/pascal_g1.sh`(默认混合 / `sass` / `lift` 全部通过);`tests/gpu/pascal_sass_hygiene.sh`(Items 2–5);`tests/gpu/pascal_hybrid.sh`(26/26);`tests/gpu/pascal_verify_sass.sh`(8/8);`tests/gpu/pascal_bf16_gemm.sh`(默认开启与 `VF_SAFE=1` 关闭均通过)。
+- **PyTorch `2.14.1+cu130` 16 算子双进程逐比特对照:**
+  - 默认混合:**16/16 PASS**,与 `VF_TRANSLATE=lift` **16/16 逐比特完全一致(`DIFF_N=0, ULP=0`)**(`add_f32`/`mul_f32`/`gelu`/`relu`/`cast_f32_f16`/`cast_f32_bf16` 走 SASS,`rmsnorm` 混合 4 SASS + 1 lift,其余 6 算子回落 lift,3 个 matmul 走 cuBLAS/fp32)。
+  - 纯 `VF_TRANSLATE=sass`:**9 PASS / 7 REFUSED / 0 错值 / 0 故障**(较 `861a628` 的 8/16 提升 1 项:`cast_f32_f16` 已走 SASS 逐比特通过)。
+- **Qwen-Image-2.1(4 步,seed 42,512×512):**
+  - 默认混合(冷):总计 `165.61 s`(Encoding `40.54 s`、Denoising `29.45 s` / 均 `6.75 s/step`、Decoding `38.08 s`)。
+  - 默认混合(热):总计 `98.83 s`(Encoding `2.44 s`、Denoising `17.24 s` / 均 `3.71 s/step`,第 2–4 步 `3.58/3.53/3.50 s/step`、Decoding `24.80 s`)。
+  - 同构建 `VF_TRANSLATE=lift`(热):总计 `98.53 s`(Encoding `1.68 s`、Denoising `17.03 s` / 均 `3.64 s/step`,第 2–4 步 `3.47/3.48/3.47 s/step`、Decoding `24.68 s`)。
+  - 路由实测:**47 个 kernel 走 `vf-sass` 直译(5,272 次启动,占全部 9,446 次启动的 55.8%)+ 59 个 kernel 回落 `vf-lift`(4,174 次启动)+ 198 拒绝**。
+  - 输出一致率:混合冷/热、`lift` 冷/热、既有基线 PNG **全部逐字节一致**(`433,113 B`,SHA-256 `0bf83b54b84854aba2588d45fbc2c4c9e5fdadc541bed741296b05a58610f28d`)。
+- **混合路由下 `VF_CAPTURE_SM61` 冒烟验证:** 在 `rmsnorm`(4 SASS + 1 lift)上仅采集回落的 1 个 `reduce_kernel`(`lifted_ptx=1, sm61_cubins=1, valid_sm61=1, nvdisasm 1/1 OK`),形成"混合路由仅采集剩余 `vf-sass` 拒绝前沿 → 反哺 `vf-sass` 规则/降低 → `VF_VERIFY_SASS` 逐比特验收"的持续闭环。
+
+**5. 已知边界与未验证项(如实记录)。**
+- `G3`(全纯 SASS 无回落)尚未关闭:Qwen-Image-2.1 仍有 59 个热点 kernel 与 PyTorch 16 op 中的 7 个算子暂由 `vf-lift` 承接(主要缺口为三输入谓词 `lop3_lut`、进位谓词对 Maxwell 单 CC、`ERRBAR`、带寄存器符号扩展源的 `LEA` 等)。
+- `uiadd3`/`uiadd3_x`/`umov` 在 `@[!]UPn` 下的修复当前仅覆盖单测(因 `vf-sass` 尚未降级 uniform 谓词产生指令)。
+- 本机非特权环境无法读 `dmesg`/`journalctl -k` 检查 Xid。
+

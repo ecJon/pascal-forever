@@ -17,18 +17,21 @@ against a native RTX 3060 reference at **37.97 dB PSNR**).
 > 580.196.11). While Qwen-Image-2.1 now runs end-to-end with verified output,
 > general op coverage is still partial —
 > [the known limits](#status-what-holds-the-rest) name what still refuses or
-> hangs. Nothing of NVIDIA's is in the repository; the route works by giving the
-> driver what it compiles itself.
+> hangs. Nothing of NVIDIA's is in the repository; the layer translates
+> supported `sm_75` kernels directly to `sm_61` machine code and lifts the rest
+> to PTX for the driver to compile.
 
 ## Which Pascal cards
 
 **Designed for: every sm_61 Pascal card.** The layer keys on the compute
-capability (6.1), never on the chip: it lifts the program's sm_75 machine
-code to PTX, and the driver's own compiler builds each card's machine code
-from it; the forwarding libraries serve CUDA 12.9.2 builds whose sm_61
-machine code runs on every 6.1 card as it is. In that scope: GTX 1050 through
-1080 Ti, TITAN X and Xp, the Quadro P series, Tesla P40. Everything needs the
-R580 driver branch (the last with Pascal support) and Linux x86-64.
+capability (6.1), never on the chip: by default it translates supported `sm_75`
+machine code directly to `sm_61` SASS (`vf-sass`) and falls back per kernel to
+lifting to PTX (`vf-lift`) for the driver's own compiler to build `sm_61` code
+(with `sm_80` cubins routed directly to `vf-lift`); the forwarding libraries
+serve CUDA 12.9.2 builds whose sm_61 machine code runs on every 6.1 card as it
+is. In that scope: GTX 1050 through 1080 Ti, TITAN X and Xp, the Quadro P
+series, Tesla P40. Everything needs the R580 driver branch (the last with
+Pascal support) and Linux x86-64.
 
 **Tested: this project's GTX 1070** (GP104, 8 GB, driver 580.196.11) — every
 number quoted here is that board's run. No other card has run the gates yet,
@@ -38,30 +41,37 @@ project's word for a result ([AGENTS.md](AGENTS.md): refuse rather than
 guess). Bringing a card up is one command:
 
 ```sh
-tests/gpu/pascal_g1.sh          # the gate: native vs lifted, bit for bit
+tests/gpu/pascal_g1.sh          # the gate: native vs hybrid / sass / lift, bit for bit
 ```
 
 Post the summary it prints — with the card's name and driver, and the
 `[volta-forever]` lines of any failure — as an issue.
 
 **Not covered: Tesla P100 (sm_60).** The one Pascal card at compute
-capability 6.0: the launcher refuses it today, and the lift targets sm_61,
-which a 6.0 device's JIT does not compile. Supporting it is future work —
-likely small, untested, and not claimed until it runs. Smaller cards (1050
-Ti, 1060 3 GB) run out of VRAM sooner; that is capacity, not the route.
+capability 6.0: the launcher refuses it today, and both translation and lift
+target sm_61, which a 6.0 device's JIT does not compile. Supporting it is
+future work — likely small, untested, and not claimed until it runs. Smaller
+cards (1050 Ti, 1060 3 GB) run out of VRAM sooner; that is capacity, not the
+route.
 
-## The route: sm_75 SASS lifted to PTX
+## The route: per-kernel SASS-first hybrid (`vf-sass` + `vf-lift` fallback)
 
 A CUDA 13 program carries machine code for sm_75 and later, and CUDA 13's
-compilers refuse Pascal as a target. Pascal-forever takes the sm_75 machine
-code **instruction by instruction, and lifts it to PTX** — raising each SASS
-instruction to the PTX that computes the same thing — and hands the PTX to
-the driver, whose own compiler builds sm_61 code from it:
+compilers refuse Pascal as a target. On `sm_61`, pascal-forever runs a
+**per-kernel SASS-first hybrid route** by default: it tries word-level machine
+code translation (`sm_75 -> sm_61` via `vf-sass`) first, and for any kernel
+`vf-sass` refuses, falls back per kernel to **instruction-by-instruction PTX
+lifting** (`vf-lift`) compiled by the driver's JIT (`sm_80` cubins route
+directly to `vf-lift`):
 
 ```
  program (CUDA 13)
    |  libcuda.so.1 (the proxy) intercepts every module the program loads
-   |     sm_75 cubin -> vf-lift -> PTX (.target sm_61) -> the driver's JIT
+   |     sm_75 cubin -> per-kernel hybrid route:
+   |       - vf-sass (sm_75 -> sm_61 machine code) first
+   |       - per-kernel fallback -> vf-lift -> PTX (.target sm_61) -> driver JIT
+   |     sm_80 cubin -> vf-lift -> PTX (.target sm_61) -> driver JIT
+   |     refused by both -> error 218 naming both reasons
    |  libraries of CUDA 13 names (cuBLAS 13, cuDNN 9.24, ...) are served by
    |     forwarding libraries to their CUDA 12.9.2 builds, which carry sm_61
    |     machine code natively
@@ -69,19 +79,16 @@ the driver, whose own compiler builds sm_61 code from it:
  a Pascal GPU (sm_61 — the tested board is a GTX 1070)
 ```
 
-Why this shape: the word-level machine-code translator (the route the base
-project, [volta-forever](https://github.com/nbald/volta-forever), built for
-Volta) would need Pascal's encodings, control words and scheduling re-derived
-— knowledge that only exists in the GPU. The lift needs none of it: the
-driver's compiler owns encoding, control words, scheduling and register
-allocation. Each SASS instruction is raised to PTX from its recorded
-semantics, and every semantic is anchored — either to what a native sm_61
-build of the same source computes, or to a measured property of the GPU (for
-example, IMAD.HI is the upper half of a product-sum whose addend is the
-64-bit register pair at Rc: proven on all 256 inputs of a source twin). A
-class, a field or a meaning the lift does not know makes its function
-refused, and the program is told at the lookup (error 218) — never silently
-wrong.
+Why this shape: word-level translation (`vf-sass`) avoids driver PTX JIT on
+anchored `sm_75` kernels once their `sm_61` encodings, control words, and
+scoreboard rules are verified on hardware, while per-kernel `vf-lift` fallback
+keeps real CUDA 13 workloads running end-to-end as `vf-sass` coverage grows.
+Both paths anchor every semantic to native `sm_61` builds or measured GPU
+behavior; any class, field, or semantic neither route knows makes that function
+refused at lookup (error 218 naming both reasons) — never silently wrong.
+`VF_TRANSLATE=lift` (also selected automatically by `VF_SAFE=1` on `sm_61`)
+forces pure PTX lifting for reference comparison; `VF_TRANSLATE=sass` forces
+pure word-level translation with no lift fallback.
 
 ## What is verified
 
@@ -98,6 +105,7 @@ toolchains for the builds:
 | The jump-table twin (a BRX switch) and the module-constant twin (a bank-3 compare), from a cubin ptxas 13.5 builds of [k_switch.ptx](tests/kernels/k_switch.ptx), through the layer | **bit-identical** to the same PTX's native sm_61 build (256 words, each kernel) |
 | Pascal BF16→FP32 SGEMM forwarding (`VF_BF16_FP32_GEMM`, default on `sm_61`, disabled by `=0` or `VF_SAFE=1`; `tests/gpu/pascal_bf16_gemm.sh`) | Plain `vf` `torch.mm(4096, 4096)` BF16: **5.23 TFLOPS** vs 2.95 TFLOPS baseline (**1.77×**), 4.72–5.38 TFLOPS across shapes; `max_diff_vs_fp32=0`; all host, launcher, and GPU checks pass |
 | **Qwen-Image-2.1** end-to-end via `sglang-diffusion` (GGUF Q4_K_M DiT + ConvRot INT8 Qwen3-VL-8B text encoder + VAE, 512×512, 40 steps, seed 42) | **verified vs native RTX 3060**: plain `vf` **3.38 s/step** steady / **3.46 s/step** avg (PSNR 36.41 dB, 6556 MB); full optimized stack **2.97 s/step** avg / **2.98 s/step** steady (PSNR **37.97 dB**, RGB corr **0.9986**, 147.0 s E2E, 6664 MB); all 5 fused fast paths pass bit-exact self-checks |
+| Default per-kernel hybrid route (`pascal` @ `fef566f`: `vf-sass` first + `vf-lift` fallback) | `pascal_g1.sh` passes all 3 columns (hybrid / `sass` / `lift`), `pascal_hybrid.sh` 26/26, `pascal_verify_sass.sh` 8/8; PyTorch 2.14.1+cu130 16 ops **16/16 bit-identical** to `VF_TRANSLATE=lift` (pure `sass`: 9 PASS / 7 REFUSED / 0 wrong); Qwen-Image-2.1 4-step (512×512, seed 42): 47 SASS kernels (5,272 launches, 55.8%) + 59 lifted kernels (4,174 launches), warm 98.83 s vs lift 98.53 s, **byte-identical PNG** (`0bf83b54...`) |
 
 The GPU regression (the corpus, the ladder) is re-run after every change and
 has never regressed: bit-identical means bit-identical, every time.
@@ -186,20 +194,23 @@ machine-code translation (sm_75 → sm_70), which is what its
 [architecture](docs/architecture.md), [translator](docs/translator.md) and
 [installation](INSTALL.md) documents describe.
 
-This tree adds the Pascal target and the lift route:
+This tree adds the Pascal (`sm_61`) target, the per-kernel hybrid route, and
+the PTX lift:
 
 | Piece | What it does |
 |---|---|
-| `crates/vf-lift` | The lift: an sm_75 cubin's machine code to PTX, function by function, refusing by function what it does not know |
-| `crates/vf-adapt` (the lift path) | Decides per image: sm_75 machine code without PTX on a Pascal target is lifted (`Outcome::Lifted`) |
-| `crates/vf-proxy` | The `libcuda.so.1` that intercepts module loads and launches (shared with the base) |
+| `crates/vf-sass` (`sm_61` path) | Word-level translator (`sm_75 -> sm_61` SASS, control words, scoreboards), tried first on `sm_61` |
+| `crates/vf-lift` | The lift: an `sm_75`/`sm_80` cubin's machine code to PTX, function by function, serving per-kernel fallbacks and `VF_TRANSLATE=lift` |
+| `crates/vf-adapt` | Decides per image: `sm_75` machine code without PTX on `sm_61` uses `Outcome::Hybrid` by default (`Outcome::Lifted` for `sm_80` or `VF_TRANSLATE=lift`) |
+| `crates/vf-proxy` | The `libcuda.so.1` that intercepts module loads and launches, including per-kernel dual-module routing (`hybrid.rs`) and `VF_VERIFY_SASS` (`verify.rs`) |
 | `crates/vf-audit` | The `LD_AUDIT` library that substitutes libraries by name (shared) |
 | `crates/vf-fwdgen` | The forwarding libraries: CUDA 13 names served by CUDA 12.9.2 builds (shared) |
 | `docs/pascal-plan.md` | The Pascal plan: the route's record, every gate result, every known problem with its coordinates |
 
-`VF_TRANSLATE=sass` asks for the word-level route instead of the lift (the
-base project's own mechanism, retargeted to sm_61 by this branch's earlier
-work) — kept for its own validation.
+`VF_TRANSLATE=lift` (also selected automatically by `VF_SAFE=1` on `sm_61`)
+bypasses `vf-sass` and runs pure PTX lifting for reference comparison;
+`VF_TRANSLATE=sass` runs pure word-level `vf-sass` translation with no lift
+fallback (refused kernels return error 218).
 
 ## Building
 
