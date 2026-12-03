@@ -601,11 +601,13 @@ int main(void)
 
     if (!expect_served) {
         /* the path serves nothing: what it would serve goes to the fp32 path (bf16) or is
-         * forwarded (fp16); no int8 configuration moves */
+         * forwarded (fp16); no int8 configuration moves. Every case's output type matches its
+         * operands', so the forwarded calls are ones 12.9 accepts on this GPU (a bf16-in,
+         * fp16-out GemmEx is refused with NOT_SUPPORTED) */
         Case cases[] = {
             {1, 0, 384, 256, 512, 1, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "safe: TN random fp16"},
-            {1, 0, 384, 256, 512, 0, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "safe: TN random bf16"},
-            {1, 0, 256, 256, 256, 0, 1, 1.0f, 0.0f, 0, 0, 1, 0, 0, "safe: exact data"},
+            {1, 0, 384, 256, 512, 0, 0, 1.0f, 0.0f, 0, 0, 0, 0, 0, "safe: TN random bf16"},
+            {1, 0, 256, 256, 256, 0, 0, 1.0f, 0.0f, 0, 0, 1, 0, 0, "safe: exact data"},
         };
         for (size_t t = 0; t < sizeof cases / sizeof cases[0]; ++t) run_case(h, lth, stream, &cases[t]);
         long long end[16];
