@@ -72,7 +72,7 @@ run() {  # run NAME DIR ENV... -- ARGS... : the test program with LD_LIBRARY_PAT
     shift
     log=$out/$name.log
     env -u VF_CUBLAS_BF16_TC -u VF_CUBLAS_BF16_SKINNY -u VF_BF16_FP32_GEMM -u VF_DEVICE_SM -u VF_SAFE -u VF_BF16_CONTROL -u VF_BF16_INJECT -u STUB_CUBLAS_VERSION \
-        -u VF_BF16_TC_MIN_K -u STUB_LAYER_ADD \
+        -u VF_BF16_TC_MIN_K -u STUB_LAYER_ADD -u VF_INT8_GEMM -u VF_INT8_ERR_BUDGET \
         LD_LIBRARY_PATH="$out/old/lib" "${envs[@]}" "$out/host_test" "$dir" "$@" >"$log" 2>&1
     status=$?
 }
@@ -180,6 +180,10 @@ for step in module alloc scale gemm16 epilogue fallback; do
     run inject-$step "$out/test" VF_CUBLAS_BF16_TC=1 -- inject $step
     pass inject-$step "H1: a failure injected at $step"
 done
+run int8 "$out/test" VF_DEVICE_SM=61 VF_INT8_GEMM=adaptive VF_BF16_FP32_GEMM=0 -- int8
+pass int8 "int8-slice path: the gate (fp16 in, fp32 out refused; k % 4 and k beyond the limit; the rule of speed), one quantization launch + one IGEMM + one combine (the stand-ins' decision is 1x1), a graph capture, the counters"
+control i8-any int8 "int8: below the rule of speed" VF_DEVICE_SM=61 VF_INT8_GEMM=adaptive VF_BF16_FP32_GEMM=0
+
 run noruntime "$out/noruntime" VF_CUBLAS_BF16_TC=1 -- noruntime
 said=$(grep -c "libcublas.so.13: cannot load .*libvf_cublas_bf16.so" "$log")
 if [ "$status" = 0 ] && grep -q '^ok ' "$log" && [ "$said" = 1 ]; then

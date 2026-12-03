@@ -1,9 +1,9 @@
 
 // The bf16 variant of this library (forward/bf16tc/): the functions of vf_icpt_names go to the
-// runtime beside the library (libvf_cublas_bf16.so) when VF_CUBLAS_BF16_TC, VF_CUBLAS_BF16_SKINNY
-// or VF_BF16_FP32_GEMM is enabled (VF_BF16_FP32_GEMM defaults to on when VF_DEVICE_SM=61) and the
-// runtime loads; otherwise, like every other function, to CUDA 12.9 as in the default library. A
-// runtime that cannot be loaded is said once, and everything is forwarded.
+// runtime beside the library (libvf_cublas_bf16.so) when VF_CUBLAS_BF16_TC, VF_CUBLAS_BF16_SKINNY,
+// VF_BF16_FP32_GEMM (defaults to on when VF_DEVICE_SM=61) or VF_INT8_GEMM=adaptive is enabled and
+// the runtime loads; otherwise, like every other function, to CUDA 12.9 as in the default library.
+// A runtime that cannot be loaded is said once, and everything is forwarded.
 HIDDEN void *vf_icpt[VF_NICPT + 1];
 extern const char *const vf_icpt_names[];
 extern const unsigned vf_icpt_slots[];
@@ -32,6 +32,12 @@ static int fp32_enabled(void) {
     return device_sm_is_61();
 }
 
+// VF_INT8_GEMM=adaptive (the runtime takes 0 and 1 as well; off and 0 leave it shut).
+static int i8_enabled(void) {
+    const char *v = getenv("VF_INT8_GEMM");
+    return v && *v && strcmp(v, "0") != 0 && strcmp(v, "off") != 0;
+}
+
 static int runtime_open(void) {
     int s = __atomic_load_n(&runtime_state, __ATOMIC_ACQUIRE);
     if (s) return s;
@@ -41,7 +47,7 @@ static int runtime_open(void) {
         Dl_info info;
         char path[4096];
         if (!switch_set("VF_CUBLAS_BF16_TC") && !switch_set("VF_CUBLAS_BF16_SKINNY") &&
-            !fp32_enabled()) {
+            !fp32_enabled() && !i8_enabled()) {
             // No switch: nothing to load.
         } else if (!dladdr((void *)&runtime_open, &info) || !info.dli_fname) {
             fprintf(stderr, "[volta-forever] %s: cannot find its own file; every function is forwarded to CUDA 12.9\n",

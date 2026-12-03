@@ -226,7 +226,16 @@ Where the GPU scripts write:
   `report-format`, changes; mode `summary-refused`: the stand-in refusing the registration with a code,
   `STUB_LAYER_ADD`, the runtime is not registered, serves its calls, and says so once at
   `VF_LOG_LEVEL=2` with the code, not for `ECHILD` and not at level 1), each control making its test
-  fail.
+  fail. Mode `int8` (VF_INT8_GEMM=adaptive): the int8-slice path's gates on the stand-ins (fp16 in,
+  fp32 out refused; k % 4 and k beyond the limit; the rule of speed; a graph capture; the served
+  call's one quantization launch, one IGEMM and one combine; the path's counters), with the
+  `i8-any` control making the gate's test fail.
+- `tests/gpu/pascal_int8_gemm.sh` (a GTX 1070): the adaptive int8-slice path on the GPU
+  (tests/gpu/forward/bf16-int8.c), every served call compared bit for bit against the host replica
+  of its arithmetic (int8_slice.h's quantization, exact int64 digit sums, the pinned fp64
+  epilogue) and against the bounded-error amendment's per-element bound; the exact policy
+  (VF_INT8_ERR_BUDGET=0), VF_SAFE, a wrong budget value, the negative control (the served-case
+  checks must fail when VF_INT8_GEMM is unset), and the plain-`vf` launcher checks.
 - `torch.sh`: every PyTorch operation on the GPU, computed by translated kernels, gives what
   the CPU gives (within the tolerance of different rounding).
 - `llamacpp.sh`: the next-token distributions of a text are those of the CPU's (mean KL

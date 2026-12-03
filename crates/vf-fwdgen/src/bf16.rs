@@ -67,6 +67,7 @@ const RT_DECLS: &str = include_str!("../bf16tc/decls.h");
 const RT_ABI: &str = include_str!("../bf16tc/abi.h");
 const RT_ASM: &str = include_str!("../bf16tc/kernels.S");
 const RT_KERNELS: &str = include_str!("../bf16tc/kernels.cu");
+const RT_I8_SLICE: &str = include_str!("../../../tests/forward/int8_slice.h");
 pub const FATBIN: &[u8] = include_bytes!("../bf16tc/kernels.fatbin");
 pub const MANIFEST: &str = include_str!("../bf16tc/kernels.manifest");
 
@@ -348,6 +349,8 @@ const STRUCTS: &[(&str, &str)] = &[
     ("cublasLtMatmulDescOpaque_t", "cublasLt.h"),
     ("cublasLtMatrixLayoutOpaque_t", "cublasLt.h"),
     ("cublasLtMatmulAlgo_t", "cublasLt.h"),
+    ("cublasLtMatmulPreferenceOpaque_t", "cublasLt.h"),
+    ("cublasLtMatmulHeuristicResult_t", "cublasLt.h"),
 ];
 
 /// Macros: their values, read by a probe of the headers.
@@ -560,6 +563,7 @@ pub fn check_kernels() -> Vec<String> {
     for (kind, file, bytes) in [
         ("source", "kernels.cu", RT_KERNELS.as_bytes()),
         ("source", "abi.h", RT_ABI.as_bytes()),
+        ("source", "int8_slice.h", RT_I8_SLICE.as_bytes()),
         ("fatbin", "kernels.fatbin", FATBIN),
     ] {
         match manifest_hash(kind, file) {

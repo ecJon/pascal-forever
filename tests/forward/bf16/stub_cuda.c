@@ -297,6 +297,20 @@ EXPORT CUresult cuMemcpyDtoH_v2(void *dst, CUdeviceptr src, size_t bytes)
         memcpy(dst, dtoh_values, bytes < sizeof dtoh_values ? bytes : sizeof dtoh_values);
     return CUDA_SUCCESS;
 }
+/* The int8-slice path's decision block, on the call's stream (recorded like the synchronous copy;
+ * the stand-in has no stream ordering, so the bytes are the same). */
+EXPORT CUresult cuMemcpyDtoHAsync_v2(void *dst, CUdeviceptr src, size_t bytes, CUstream s)
+{
+    const int fail = failing("cuMemcpyDtoHAsync_v2");
+    stub_event("copy to host async ptr=0x%llx bytes=%zu stream=%p%s", src, bytes, (void *)s, fail ? " FAILED" : "");
+    if (fail) return CUDA_ERROR_INVALID_CONTEXT;
+    memset(dst, 0, bytes);
+    if (dtoh_repeat)
+        for (size_t w = 0; (w + 1) * 8 <= bytes; ++w) ((unsigned long long *)dst)[w] = dtoh_values[w % dtoh_repeat];
+    else
+        memcpy(dst, dtoh_values, bytes < sizeof dtoh_values ? bytes : sizeof dtoh_values);
+    return CUDA_SUCCESS;
+}
 /* Verify mode: the runtime's own stream, and memory allocated outside the pool ("memalloc" events). */
 EXPORT CUresult cuStreamCreate(CUstream *s, unsigned flags)
 {

@@ -31,6 +31,19 @@
 //   speed leaves the small and the shallow products to 12.9 (fp32_bounds, below); its scratch is
 //   capped, and a call whose copies do not fit, one in a graph capture, or one whose allocation fails
 //   goes to 12.9.
+// - The adaptive int8-slice path (VF_INT8_GEMM=adaptive, Pascal sm_61; docs/pascal-int8-gemm-design.md,
+//   the bounded-error amendment of 2026-12-04, user-approved): fp16 or bf16 operands whose vectors
+//   (rows of op(A), columns of op(B)) quantize, with round-to-nearest at a power-of-two scale that
+//   fills an 8- or 16-bit window, to a measured per-vector error within VF_INT8_ERR_BUDGET, are
+//   multiplied as int8 digit slices by CUDA 12.9's cuBLASLt COMPUTE_32I IGEMM on a handle of this
+//   runtime's own (1 or 2 slices per side, 2x2 drops the least significant product), and combined by
+//   one epilogue kernel (the pinned fp64 order; alpha, beta, a bias). VF_INT8_ERR_BUDGET=0 restores
+//   the exact policy: only vectors whose quantization residual is exactly zero are served, and their
+//   output is the exact path's bit for bit. The decision reads the measured errors back once per
+//   call; a call where a side has no k in {1, 2} within the budget, whose cuBLASLt IGEMM is refused,
+//   or that is captured in a graph goes to the fp32 path (or is forwarded). The arithmetic core is
+//   int8_slice.h, the same file the host unit tests pin and the independent GPU harness
+//   (tests/gpu/forward/int8_stage0.cu) validates against fp64.
 // docs/emulations.md ("cuBLAS bf16 paths") states the arithmetic; docs/architecture.md the design.
 //
 // Built against decls.h (this project's declarations of the CUDA, cuBLAS and cuBLASLt it uses), so
@@ -148,6 +161,27 @@ extern const unsigned char vf_bf16_fatbin[] __attribute__((visibility("hidden"))
 #define VF_FP32_POOL_KEEP (96ull << 20)
 #define VF_F32_EPI_ROWS 128
 #define VF_F32_EPI_COLS 8
+/* The adaptive int8-slice path (sm_61): the longest k it quantizes (the quantization kernel stages
+ * one vector in dynamic shared memory; 2 * k bytes at k = 16384 leaves its reduction arrays inside
+ * sm_61's 48 KiB). Every longer product stays with the fp32 path. The int32 IGEMM itself would
+ * silently wrap beyond k = 131,071 (the worst digit product 128 * 128; 127 * 127 gives 133,144) and
+ * cuBLASLt does not enforce that (design doc section 3.3), so the shim enforces it; k % 4 == 0 is
+ * what cuBLASLt refuses (status 15) and the shim refuses before it. */
+#define VF_I8_MAX_K 16384
+/* The speed rule of the int8 path, the fp32 path's form and constants (fp32_bounds, above): the
+ * quantization and combine add less memory traffic per product than the fp32 widening does (about
+ * 4 (m n + n k + m k) + 30 m n bytes against the fp32 path's 8 (m k + n k) + 12 m n), so the rule
+ * that keeps the fp32 path ahead of cuBLAS 12.9 keeps this one ahead of the fp32 path wherever it
+ * serves; the constants are not re-measured for int8 (the real workload's shapes are measured
+ * served in the acceptance run). */
+#define VF_I8_MIN_DIM 256
+#define VF_I8_MIN_H 200.0
+/* The scratch of one int8 call: the digit slices of both operands (3 per side, vector-major), the
+ * scales, one chunk's IGEMM outputs and the decision block, from the context's memory pool. */
+#define VF_I8_G_BYTES (64u << 20)      /* one chunk's IGEMM outputs at most */
+#define VF_I8_SLICES_BYTES (384ull << 20) /* both operands' digit slices at most: past it, fp32 */
+#define VF_I8_LT_WS (4u << 20)         /* cuBLASLt's own workspace inside the call's scratch */
+#define VF_I8_HEUR 128                 /* the (m, n, k) -> algorithm cache's entries per context */
 
 #define FWD ((cublasStatus_t)-1) /* "forward this call" */
 
@@ -163,6 +197,11 @@ static struct {
     int measured_build; /* the cuBLAS the skinny path's rule was measured on */
     int tc_min_k;       /* VF_TC_MIN_K (test builds: VF_BF16_TC_MIN_K, for the controls that move it) */
     int verify;         /* VF_CUBLAS_BF16_VERIFY=1: every call a path serves also computed by 12.9, compared */
+    int i8;             /* VF_INT8_GEMM: 0 off, 1 adaptive (the int8-slice path) */
+    int i8_explicit;    /* VF_INT8_GEMM was set in the environment */
+    int i8_budget;      /* VF_INT8_ERR_BUDGET: log2 of the per-vector relative error budget (< 0); -1000: 0,
+                         * the exact policy (only residual-0 vectors served, exact outputs) */
+    int i8_safe;        /* the int8 path turned off by VF_SAFE=1: its calls are counted for safe mode */
 } cfg;
 static int g_on; /* a switch is set and the CUDA 12.9 libraries are there */
 
@@ -254,6 +293,10 @@ static struct {
     FN(cublasLtMatrixLayoutDestroy) LtLayoutDestroy;
     FN(cublasLtMatrixLayoutGetAttribute) LtLayoutGet;
     FN(cublasLtMatrixLayoutSetAttribute) LtLayoutSet;
+    FN(cublasLtMatmulPreferenceCreate) LtPreferenceCreate;
+    FN(cublasLtMatmulPreferenceDestroy) LtPreferenceDestroy;
+    FN(cublasLtMatmulPreferenceSetAttribute) LtPreferenceSet;
+    FN(cublasLtMatmulAlgoGetHeuristic) LtHeuristic;
 } cb;
 static struct {
     FN(cuCtxGetCurrent) CtxGetCurrent;
@@ -276,6 +319,7 @@ static struct {
     FN(cuGetErrorName) GetErrorName;
     FN(cuStreamSynchronize) StreamSynchronize; /* the fallback's counters: zeroed once per context */
     FN(cuMemcpyDtoH_v2) MemcpyDtoH;            /* and read for the exit report */
+    FN(cuMemcpyDtoHAsync_v2) MemcpyDtoHAsync;  /* the int8-slice path's decision block, on the call's stream */
     FN(cuCtxPushCurrent_v2) CtxPushCurrent;
     FN(cuCtxPopCurrent_v2) CtxPopCurrent;
     FN(cuStreamCreate) StreamCreate; /* verify mode: a stream of the runtime's own, and its scratch memory */
@@ -321,7 +365,11 @@ static int bind_libraries(void)
              BIND(l, cb.LtLayoutCreate, "cublasLtMatrixLayoutCreate") &&
              BIND(l, cb.LtLayoutDestroy, "cublasLtMatrixLayoutDestroy") &&
              BIND(l, cb.LtLayoutGet, "cublasLtMatrixLayoutGetAttribute") &&
-             BIND(l, cb.LtLayoutSet, "cublasLtMatrixLayoutSetAttribute");
+             BIND(l, cb.LtLayoutSet, "cublasLtMatrixLayoutSetAttribute") &&
+             BIND(l, cb.LtPreferenceCreate, "cublasLtMatmulPreferenceCreate") &&
+             BIND(l, cb.LtPreferenceDestroy, "cublasLtMatmulPreferenceDestroy") &&
+             BIND(l, cb.LtPreferenceSet, "cublasLtMatmulPreferenceSetAttribute") &&
+             BIND(l, cb.LtHeuristic, "cublasLtMatmulAlgoGetHeuristic");
     if (!ok) say("a function is missing from the CUDA 12.9 cuBLAS libraries");
     return ok;
 }
@@ -357,7 +405,8 @@ static void bind_driver(void)
                 BIND(d, cu.MemAllocFromPoolAsync, "cuMemAllocFromPoolAsync") &&
                 BIND(d, cu.MemFreeAsync, "cuMemFreeAsync") && BIND(d, cu.MemsetD32Async, "cuMemsetD32Async") &&
                 BIND(d, cu.GetErrorName, "cuGetErrorName") && BIND(d, cu.StreamSynchronize, "cuStreamSynchronize") &&
-                BIND(d, cu.MemcpyDtoH, "cuMemcpyDtoH_v2") && BIND(d, cu.CtxPushCurrent, "cuCtxPushCurrent_v2") &&
+                BIND(d, cu.MemcpyDtoH, "cuMemcpyDtoH_v2") && BIND(d, cu.MemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") &&
+                BIND(d, cu.CtxPushCurrent, "cuCtxPushCurrent_v2") &&
                 BIND(d, cu.CtxPopCurrent, "cuCtxPopCurrent_v2") && BIND(d, cu.StreamCreate, "cuStreamCreate") &&
                 BIND(d, cu.MemAlloc, "cuMemAlloc_v2");
     if (!g_cuda_ok) say("a function is missing from libcuda.so.1; every call is forwarded");
@@ -408,6 +457,9 @@ enum {
     R_CAPTURED, /* a tensor-core or fp32 call in a graph capture (its allocation would be a node of the graph) */
     R_ALLOC,   /* the workspace allocation failed */
     R_LAUNCH,  /* a launch or the internal GEMM failed before the output was written */
+    R_I8_DATA, /* the int8-slice path: a side has no k in {1, 2} within the error budget, or a non-finite input */
+    R_I8_LT,   /* the int8-slice path: cuBLASLt refused its int32 IGEMM or gave no algorithm for it */
+    R_I8_SHAPE, /* the int8-slice path: k not a multiple of 4, or beyond VF_I8_MAX_K */
     R_N
 };
 static const char *const reason_name[R_N] = {
@@ -421,11 +473,21 @@ static const char *const reason_name[R_N] = {
     "k > " VF_STR(VF_TC_WIDE_K) " with n > " VF_STR(VF_TC_WIDE_MAX_N) " (the fallback's cost on real activations)",
     "unknown handle",
     "context", "math mode", "pointer mode", "alpha = 0", "aliasing", "cuBLASLt attribute",
-    "no chunking", "tensor-core call in a graph capture", "allocation failed", "launch failed"};
+    "no chunking", "tensor-core call in a graph capture", "allocation failed", "launch failed",
+    "a side has no k in {1, 2} within the error budget (or a non-finite input)",
+    "cuBLASLt refused the int32 GEMM", "k not a multiple of 4 or beyond the int8 path's limit"};
 static atomic_ullong st_calls[API_N], st_bf16[API_N], st_skinny[API_N], st_tc[API_N], st_fp32[API_N], st_failed[API_N];
 static atomic_ullong st_fwd[API_N][R_N];
 static atomic_ullong st_tc_captured[API_N];
 static atomic_ullong st_tc_elems; /* the elements (m * n) of the calls the tensor-core path served, every entry point */
+static atomic_ullong st_i8[API_N];      /* the calls the int8-slice path served */
+static atomic_ullong st_i8_elems;       /* their elements (m * n) */
+enum { I8_CFG_11, I8_CFG_12, I8_CFG_21, I8_CFG_22, I8_CFG_N };
+static atomic_ullong st_i8_cfg[I8_CFG_N]; /* the calls of each configuration (2x2: the drop form) */
+static atomic_ullong st_i8_hist[2][VF_I8_HIST]; /* per call, the side's max row error exponent bucketed */
+static atomic_llong st_i8_maxexp[2][2] = {{-128, -128}, {-128, -128}}; /* [side][window] the max error
+    * exponent over the process (-128: no vector yet had a nonzero residual; the exponents are
+    * negative, so the zero of static storage would never be updated) */
 static int read_stats(unsigned long long out[3], int *made);
 
 /* Text written into a buffer of cap bytes and cut there, as snprintf would cut it, with nothing of the C library
@@ -451,6 +513,8 @@ static void text_u64(Text *t, unsigned long long v)
 }
 
 #define VF_SAY_MAX 511 /* the most of a message that say() prints */
+
+static void i8_line(Text *out);
 
 /* The exit report's line of each entry point that was called, each ended by a newline and cut at VF_SAY_MAX bytes as
  * say() cuts it: one text for what report() prints and for what the summary's fill gives. */
@@ -478,6 +542,11 @@ static void host_lines(Text *out)
             text_str(&l, ", fp32 path ");
             text_u64(&l, fp32);
         }
+        const unsigned long long i8n = atomic_load(&st_i8[a]);
+        if (i8n) {
+            text_str(&l, ", int8 path ");
+            text_u64(&l, i8n);
+        }
         text_str(&l, ", failed after writing ");
         text_u64(&l, atomic_load(&st_failed[a]));
         text_str(&l, "; forwarded:");
@@ -493,6 +562,7 @@ static void host_lines(Text *out)
         text_put(out, buf, l.n);
         text_put(out, "\n", 1);
     }
+    i8_line(out);
 }
 
 static unsigned long long tc_calls(void)
@@ -500,6 +570,60 @@ static unsigned long long tc_calls(void)
     unsigned long long tc = 0;
     for (int a = 0; a < API_N; ++a) tc += atomic_load(&st_tc[a]);
     return tc;
+}
+
+/* The max measured row error exponent of an int8-slice side and window, over the process (maxed
+ * in; the exit report reads them). */
+static void i8_maxexp(int side, int win, int e)
+{
+    long long cur = atomic_load_explicit(&st_i8_maxexp[side][win], memory_order_relaxed);
+    while (e > cur &&
+           !atomic_compare_exchange_weak_explicit(&st_i8_maxexp[side][win], &cur, e, memory_order_relaxed,
+                                                  memory_order_relaxed)) {
+    }
+}
+
+/* The int8-slice path's line for the exit report and the summary's fill: the calls, their
+ * configurations, and the measured error exponents' maxima and where they sit against the budget. */
+static void i8_line(Text *t)
+{
+    unsigned long long served = 0;
+    for (int a = 0; a < API_N; ++a) served += atomic_load(&st_i8[a]);
+    if (!served) return;
+    unsigned long long elems = atomic_load(&st_i8_elems);
+    char buf[VF_SAY_MAX];
+    Text l = {buf, 0, sizeof buf};
+    text_str(&l, "int8 path: ");
+    text_u64(&l, served);
+    text_str(&l, " calls, ");
+    text_u64(&l, elems);
+    text_str(&l, " elements; 1x1 ");
+    text_u64(&l, atomic_load(&st_i8_cfg[I8_CFG_11]));
+    text_str(&l, ", 1x2 ");
+    text_u64(&l, atomic_load(&st_i8_cfg[I8_CFG_12]));
+    text_str(&l, ", 2x1 ");
+    text_u64(&l, atomic_load(&st_i8_cfg[I8_CFG_21]));
+    text_str(&l, ", 2x2 ");
+    text_u64(&l, atomic_load(&st_i8_cfg[I8_CFG_22]));
+    static const char *const side[2] = {"A", "B"};
+    static const char *const seg[2] = {"1-seg", "2-seg"};
+    for (int s = 0; s < 2; ++s)
+        for (int w = 0; w < 2; ++w) {
+            const long long e = atomic_load_explicit(&st_i8_maxexp[s][w], memory_order_relaxed);
+            if (e <= -128) continue;
+            char b2[64];
+            snprintf(b2, sizeof b2, "; %s %s max measured row error 2^%lld", side[s], seg[w], e);
+            text_str(&l, b2);
+        }
+    if (cfg.i8_budget == -1000)
+        text_str(&l, "; budget 0 (the exact policy)");
+    else {
+        char b3[48];
+        snprintf(b3, sizeof b3, "; budget 2^%d", cfg.i8_budget);
+        text_str(&l, b3);
+    }
+    text_put(t, buf, l.n);
+    text_put(t, "\n", 1);
 }
 
 /* What report() said at exit of the fallback's counters, which are on the GPU, for the summary's fill: report_read is
@@ -641,6 +765,40 @@ static void init(void)
     cfg.fp32_explicit = fp32_env && *fp32_env;
     cfg.fp32 = switch_value("VF_BF16_FP32_GEMM", 1); /* default on for sm_61; non-sm_61 contexts ignore it */
     cfg.verify = switch_value("VF_CUBLAS_BF16_VERIFY", 0);
+    /* VF_INT8_GEMM=off|adaptive: the adaptive int8-slice path. A value that is neither is not
+     * guessed at: the path stays off, with a line that says so. */
+    const char *i8_env = getenv("VF_INT8_GEMM");
+    cfg.i8_explicit = i8_env && *i8_env;
+    if (!i8_env || !*i8_env || !strcmp(i8_env, "off") || !strcmp(i8_env, "0"))
+        cfg.i8 = 0;
+    else if (!strcmp(i8_env, "adaptive") || !strcmp(i8_env, "1"))
+        cfg.i8 = 1;
+    else {
+        say("VF_INT8_GEMM=%s is neither off nor adaptive: taken as off", i8_env);
+        cfg.i8 = 0;
+    }
+    /* VF_INT8_ERR_BUDGET: the per-vector relative error budget, 2^-k, or 0 for the exact policy
+     * (only vectors whose quantization residual is exactly zero are served, and their output is
+     * the exact path's bit for bit). Default 2^-14. A value that is neither form is not guessed
+     * at: the int8 path is turned off with a line that says so. */
+    cfg.i8_budget = -14;
+    const char *bud = getenv("VF_INT8_ERR_BUDGET");
+    if (bud && *bud) {
+        if (!strcmp(bud, "0")) {
+            cfg.i8_budget = -1000;
+        } else if (bud[0] == '2' && bud[1] == '^' && bud[2] == '-') {
+            char *end = NULL;
+            const long k = strtol(bud + 3, &end, 10);
+            if (end && !*end && k >= 1 && k <= 60)
+                cfg.i8_budget = (int)-k;
+            else
+                cfg.i8 = 0,
+                say("VF_INT8_ERR_BUDGET=%s is not 0 or 2^-k (k in [1, 60]): VF_INT8_GEMM taken as off", bud);
+        } else {
+            cfg.i8 = 0;
+            say("VF_INT8_ERR_BUDGET=%s is not 0 or 2^-k (k in [1, 60]): VF_INT8_GEMM taken as off", bud);
+        }
+    }
     /* VF_SAFE=1 keeps the conservative paths: the tensor-core and fp32 paths, whose results differ from 12.9's,
      * serve nothing whatever VF_CUBLAS_BF16_TC or VF_BF16_FP32_GEMM says; the skinny path, which gives 12.9's bits,
      * stays. Only the exact value 1 turns safe mode on; any other value (empty, 0, true, yes, " 1", ...) leaves it off. */
@@ -662,8 +820,17 @@ static void init(void)
         cfg.fp32 = 0;
         cfg.fp32_safe = !CONTROL("safe-domain");
     }
-    if (cfg.verify && !cfg.tc && !cfg.skinny && !cfg.fp32) say("VF_CUBLAS_BF16_VERIFY=1 with all paths off: nothing to verify");
-    if (!cfg.tc && !cfg.skinny && !cfg.fp32 && !cfg.tc_safe && !cfg.fp32_safe) return;
+    if (cfg.safe && cfg.i8) {
+        say("VF_SAFE=1: the int8-slice path serves nothing, whatever VF_INT8_GEMM says");
+        cfg.i8 = 0;
+        cfg.i8_safe = !CONTROL("safe-domain");
+    }
+    if (cfg.verify && !cfg.tc && !cfg.skinny && !cfg.fp32 && !cfg.i8)
+        say("VF_CUBLAS_BF16_VERIFY=1 with all paths off: nothing to verify");
+    if (cfg.verify && cfg.i8)
+        say("VF_CUBLAS_BF16_VERIFY=1: the int8-slice path's calls are not verified against cuBLAS 12.9 (its result "
+            "is a measured error away by design; the GPU suite checks it against fp64)");
+    if (!cfg.tc && !cfg.skinny && !cfg.fp32 && !cfg.i8 && !cfg.tc_safe && !cfg.fp32_safe && !cfg.i8_safe) return;
     if (!bind_libraries()) {
         say("every call is forwarded");
         return;
@@ -709,16 +876,28 @@ typedef struct Ctx {
     atomic_int kernels; /* the module and its functions, on sm_61 or sm_70: 0 not tried yet, 1 there, -1 not */
     atomic_int tc;      /* the tensor-core path's memory pool and cuBLASLt handle (sm_70): 0, 1 or -1 */
     atomic_int fp32;    /* the fp32 SGEMM path's memory pool and cuBLAS handle (sm_61): 0, 1 or -1 */
+    atomic_int i8;      /* the int8-slice path's memory pool and cuBLASLt handle (sm_61): 0, 1 or -1 */
     int ordinal, sms, sm;
     CUmodule mod;
     CUfunction scale, epilogue, fb_wide, fb_narrow, fb_tn, skinny[2][SK_N]; /* sm_70: skinny[fast][shape] */
     CUfunction to_f32, f32_epi;                                             /* sm_61: fp32 SGEMM path */
+    CUfunction i8_quant, i8_comb;                                           /* sm_61: the int8-slice path */
     CUmemoryPool pool;
-    cublasLtHandle_t lt; /* sm_70: internal fp16 GEMM's, never the caller's */
+    cublasLtHandle_t lt; /* sm_70: internal fp16 GEMM's; sm_61: the int8-slice path's. Never the caller's */
     cublasHandle_t cb;   /* sm_61: internal fp32 SGEMM's, never the caller's */
     CUstream cb_stream;
     int cb_stream_set;
     pthread_mutex_t cb_mu; /* serializes SetStream + Sgemm on x->cb across threads */
+    /* the int8-slice path's cuBLASLt heuristic answers, keyed by the exact shape (the arrangement
+     * is the path's own): replaced on collision, refused answers kept (a refusal is deterministic
+     * in the cuBLASLt of a context). Read under i8_mu. */
+    pthread_mutex_t i8_mu;
+    struct {
+        int m, n, k;
+        cublasLtMatmulAlgo_t algo;
+        unsigned ws;
+        signed char state; /* 0 empty, 1 an algorithm, -1 refused */
+    } i8_heur[VF_I8_HEUR];
     atomic_int stats_made;  /* the fallback's counters (abi.h, VfFbArgs.stats): 0 not made yet, 1 there, -1 not */
     CUdeviceptr stats;
     CUfunction copy, compare; /* verify mode's */
@@ -728,7 +907,7 @@ typedef struct Ctx {
     struct VScratch *vscr;    /* each stream's scratch buffer: added under g_setup_mu, read without it (vstream) */
 } Ctx;
 
-static Ctx g_no_ctx = {.kernels = -1, .tc = -1, .fp32 = -1}; /* a handle whose context has no state: every call forwarded */
+static Ctx g_no_ctx = {.kernels = -1, .tc = -1, .fp32 = -1, .i8 = -1}; /* a handle whose context has no state: every call forwarded */
 static Ctx *g_ctxs;          /* list, appended under g_ctx_mu */
 static pthread_mutex_t g_ctx_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_setup_mu = PTHREAD_MUTEX_INITIALIZER; /* what ready() makes, once per context */
@@ -827,9 +1006,12 @@ static void setup_kernels(Ctx *x)
                 cfg.skinny ? "on" : "off", cfg.tc ? "on" : "off");
         return;
     }
-    /* sm_61 (Pascal): load the fp32 SGEMM widening and epilogue kernels. */
+    /* sm_61 (Pascal): load the fp32 SGEMM widening and epilogue kernels, and the int8-slice
+     * path's quantization and combine kernels. */
     if (!load_function(x, &x->to_f32, "vf_bf16_to_f32", 256, 0, max_smem) ||
         !load_function(x, &x->f32_epi, "vf_bf16_f32_epi", VF_F32_EPI_ROWS, 0, max_smem) ||
+        !load_function(x, &x->i8_quant, "vf_i8_quant", 256, 2 * VF_I8_MAX_K, max_smem) ||
+        !load_function(x, &x->i8_comb, "vf_i8_combine", 256, 0, max_smem) ||
         (cfg.verify && (!load_function(x, &x->copy, "vf_bf16_copy", 256, 0, max_smem) ||
                         !load_function(x, &x->compare, "vf_bf16_compare", 256, 0, max_smem))))
         goto fail;
@@ -837,12 +1019,13 @@ static void setup_kernels(Ctx *x)
     atomic_store_explicit(&x->kernels, 1, memory_order_release);
     static atomic_int said_fp32;
     if (!atomic_exchange(&said_fp32, 1))
-        SAY(1, "bf16 products served by the fp32 SGEMM path %s (sm_61, outside graph captures)",
-            cfg.fp32 ? "on" : "off");
+        SAY(1, "bf16 products served by the fp32 SGEMM path %s, by the int8-slice path %s (sm_61, outside graph "
+               "captures)", cfg.fp32 ? "on" : "off", cfg.i8 ? "on" : "off");
     return;
 fail:
     atomic_store_explicit(&x->tc, -1, memory_order_release);
     atomic_store_explicit(&x->fp32, -1, memory_order_release);
+    atomic_store_explicit(&x->i8, -1, memory_order_release);
     atomic_store_explicit(&x->kernels, -1, memory_order_release);
 }
 
@@ -892,6 +1075,26 @@ static void setup_tc(Ctx *x)
     atomic_store_explicit(&x->tc, 1, memory_order_release);
 }
 
+/* The context's memory pool, made once for the paths that use one (the tensor-core path on sm_70,
+ * the fp32 and int8-slice paths on sm_61; one pool per context, whatever made it first).
+ * CUDA_SUCCESS when it is there. */
+static CUresult make_pool(Ctx *x, cuuint64_t keep)
+{
+    if (x->pool) return CUDA_SUCCESS;
+    CUmemPoolProps props;
+    memset(&props, 0, sizeof props);
+    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
+    props.handleTypes = CU_MEM_HANDLE_TYPE_NONE;
+    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    props.location.id = x->ordinal;
+    CUresult r = cu.MemPoolCreate(&x->pool, &props);
+#ifdef VF_BF16_TEST
+    if (r == CUDA_SUCCESS) atomic_fetch_add(&test_pools, 1);
+#endif
+    if (r == CUDA_SUCCESS) r = cu.MemPoolSetAttribute(x->pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &keep);
+    return r;
+}
+
 /* The Pascal fp32 SGEMM path's memory pool and internal cuBLAS handle; fp32 set to 1 or -1. */
 static void setup_fp32(Ctx *x)
 {
@@ -899,21 +1102,10 @@ static void setup_fp32(Ctx *x)
         atomic_store_explicit(&x->fp32, -1, memory_order_release);
         return;
     }
-    CUmemPoolProps props;
-    memset(&props, 0, sizeof props);
-    props.allocType = CU_MEM_ALLOCATION_TYPE_PINNED;
-    props.handleTypes = CU_MEM_HANDLE_TYPE_NONE;
-    props.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    props.location.id = x->ordinal;
-    cuuint64_t keep = VF_FP32_POOL_KEEP;
-    CUresult r = cu.MemPoolCreate(&x->pool, &props);
-#ifdef VF_BF16_TEST
-    if (r == CUDA_SUCCESS) atomic_fetch_add(&test_pools, 1);
-#endif
-    if (r == CUDA_SUCCESS) r = cu.MemPoolSetAttribute(x->pool, CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &keep);
-    if (r != CUDA_SUCCESS) {
+    const CUresult pr = make_pool(x, VF_FP32_POOL_KEEP);
+    if (pr != CUDA_SUCCESS) {
         SAY(1, "device %d: no memory pool (%s); fp32 SGEMM calls in this context are forwarded", x->ordinal,
-            cu_error(r));
+            cu_error(pr));
         atomic_store_explicit(&x->fp32, -1, memory_order_release);
         return;
     }
@@ -927,7 +1119,33 @@ static void setup_fp32(Ctx *x)
     atomic_store_explicit(&x->fp32, 1, memory_order_release);
 }
 
-enum { READY_SKINNY = 0, READY_TC = 1, READY_FP32 = 2 };
+/* The int8-slice path's memory pool (the context's, shared) and cuBLASLt handle; i8 set to 1 or -1. */
+static void setup_i8(Ctx *x)
+{
+    if (x->sm != 61) {
+        atomic_store_explicit(&x->i8, -1, memory_order_release);
+        return;
+    }
+    const CUresult pr = make_pool(x, VF_FP32_POOL_KEEP);
+    if (pr != CUDA_SUCCESS) {
+        SAY(1, "device %d: no memory pool (%s); int8-slice calls in this context are forwarded", x->ordinal,
+            cu_error(pr));
+        atomic_store_explicit(&x->i8, -1, memory_order_release);
+        return;
+    }
+    if (!x->lt) {
+        const cublasStatus_t st = cb.LtCreate(&x->lt);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            SAY(1, "device %d: cublasLtCreate returned %d; int8-slice calls in this context are forwarded",
+                x->ordinal, (int)st);
+            atomic_store_explicit(&x->i8, -1, memory_order_release);
+            return;
+        }
+    }
+    atomic_store_explicit(&x->i8, 1, memory_order_release);
+}
+
+enum { READY_SKINNY = 0, READY_TC = 1, READY_FP32 = 2, READY_I8 = 3 };
 
 /* What a path needs in the call's context, made at the first call that path would serve there (the
  * context is current: context_check said so): the module for all paths, and for the tensor-core / fp32
@@ -940,8 +1158,9 @@ static int ready(Ctx *x, int kind)
     const int k = atomic_load_explicit(&x->kernels, memory_order_acquire);
     const int sub = kind == READY_TC ? atomic_load_explicit(&x->tc, memory_order_acquire)
                   : kind == READY_FP32 ? atomic_load_explicit(&x->fp32, memory_order_acquire)
+                  : kind == READY_I8   ? atomic_load_explicit(&x->i8, memory_order_acquire)
                                        : 1;
-    if (k > 0 && sub > 0) return kind == READY_FP32 ? x->sm == 61 : x->sm == 70;
+    if (k > 0 && sub > 0) return kind == READY_FP32 || kind == READY_I8 ? x->sm == 61 : x->sm == 70;
     if (k < 0 || sub < 0) return 0;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     const int relaxed = !CONTROL("setup-not-relaxed") && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
@@ -951,12 +1170,14 @@ static int ready(Ctx *x, int kind)
         if (kind == READY_TC && x->sm == 70 && atomic_load_explicit(&x->tc, memory_order_acquire) == 0) setup_tc(x);
         if (kind == READY_FP32 && x->sm == 61 && atomic_load_explicit(&x->fp32, memory_order_acquire) == 0)
             setup_fp32(x);
+        if (kind == READY_I8 && x->sm == 61 && atomic_load_explicit(&x->i8, memory_order_acquire) == 0) setup_i8(x);
     }
     pthread_mutex_unlock(&g_setup_mu);
     if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode); /* the thread's mode given back */
     if (atomic_load_explicit(&x->kernels, memory_order_acquire) <= 0) return 0;
     if (kind == READY_TC) return x->sm == 70 && atomic_load_explicit(&x->tc, memory_order_acquire) > 0;
     if (kind == READY_FP32) return x->sm == 61 && atomic_load_explicit(&x->fp32, memory_order_acquire) > 0;
+    if (kind == READY_I8) return x->sm == 61 && atomic_load_explicit(&x->i8, memory_order_acquire) > 0;
     return x->sm == 70;
 }
 
@@ -975,6 +1196,7 @@ static Ctx *current_context(void)
         x->id = id;
         x->ctx = c;
         pthread_mutex_init(&x->cb_mu, NULL);
+        pthread_mutex_init(&x->i8_mu, NULL);
         CUdevice d;
         int major = 0, minor = 0;
         if (cu.CtxGetDevice(&d) == CUDA_SUCCESS &&
@@ -1217,13 +1439,16 @@ typedef struct {
     CUstream stream;
     int opA, opB; /* 0: N, 1: T or C (real operands) */
     int m, n, k;
+    int half;  /* the operands: 0 bf16, 1 fp16 (the fp32 path's kernels widen bf16 only) */
+    int okind; /* C and D: 0 fp32, 1 bf16, 2 fp16 (the fp32 path's kernels write the first two) */
+    VfI8Out o_i8; /* the int8-slice path's output side (C, D, bias, scalars; dtype 1 fp16, 2 bf16) */
     const unsigned short *A, *B;
     long long lda, ldb;
     VfOut o;
     const struct VRef *ref; /* verify mode: the call as it came, to make 12.9's (NULL when verify mode is off) */
 } Call;
 
-enum { PATH_NONE, PATH_SKINNY, PATH_TC, PATH_FP32 };
+enum { PATH_NONE, PATH_SKINNY, PATH_TC, PATH_FP32, PATH_I8 };
 
 /* What decides a path, from the call alone. */
 typedef struct {
@@ -1231,6 +1456,7 @@ typedef struct {
     long long m, n, k;
     int aligned;          /* A, B, C at 16-byte addresses; lda, ldb, ldc multiples of 8 */
     int workspace_ok;     /* the workspace is cuBLAS's default or at least VF_SEQ_MIN_WORKSPACE */
+    int half;             /* the operands are fp16 (only the int8-slice path serves fp16) */
 } Shape;
 
 /* The skinny path's bounds: n small enough for one CTA to hold every column, k bounded (the chain
@@ -1278,10 +1504,26 @@ static int fp32_bounds(const Shape *s)
            m * n * k >= VF_FP32_MIN_H * (m * n + n * k + m * k);
 }
 
+/* The int8-slice path's rule of speed: the fp32 path's (i8_shape_ok, below). Its k gates: k a
+ * multiple of 4 (what cuBLASLt refuses otherwise) and within VF_I8_MAX_K (what this shim
+ * quantizes; beyond it the int32 IGEMM would eventually wrap, and cuBLASLt does not enforce that
+ * either). */
+static int i8_speed_ok(const Shape *s)
+{
+    const double m = (double)s->m, n = (double)s->n, k = (double)s->k;
+    return m >= VF_I8_MIN_DIM && n >= VF_I8_MIN_DIM && s->k >= VF_I8_MIN_DIM &&
+           m * n * k >= VF_I8_MIN_H * (m * n + n * k + m * k);
+}
+
+static int i8_shape_ok(const Shape *s)
+{
+    return i8_speed_ok(s) && s->k % 4 == 0 && s->k <= VF_I8_MAX_K;
+}
+
 static int choose_path(const Shape *s, int sm, int *reason)
 {
     int not_sequential = 0;
-    if (sm != 61) {
+    if (sm != 61 && !s->half) { /* fp16 operands: only the int8-slice path (below) serves them */
         if (cfg.skinny && skinny_bounds(s)) {
             if (cfg.measured_build && sequential_kernel_129(s)) return PATH_SKINNY;
             not_sequential = cfg.measured_build ? 1 : 2;
@@ -1315,14 +1557,25 @@ static int choose_path(const Shape *s, int sm, int *reason)
             return PATH_NONE;
         }
     }
-    if ((sm == 61 || (sm == 0 && cfg.fp32_explicit)) && (cfg.fp32 || cfg.fp32_safe)) {
+    int i8_shape = 0; /* in the int8-slice path's class of speed, but refused for its k */
+    if (sm == 61 && (cfg.i8 || cfg.i8_safe)) {
+        if (i8_speed_ok(s) || CONTROL("i8-any")) { /* the control takes every shape, so that the gate's test can fail */
+            if (i8_shape_ok(s)) {
+                if (cfg.i8) return PATH_I8;
+                *reason = R_SAFE; /* VF_SAFE=1 turned the path off: the call it would serve goes to 12.9 */
+                return PATH_NONE;
+            }
+            i8_shape = 1;
+        }
+    }
+    if (!s->half && (sm == 61 || (sm == 0 && cfg.fp32_explicit)) && (cfg.fp32 || cfg.fp32_safe)) {
         if (fp32_bounds(s)) {
             if (cfg.fp32) return PATH_FP32;
             *reason = R_SAFE;
             return PATH_NONE;
         }
     }
-    *reason = not_sequential == 2 ? R_BUILD : not_sequential ? R_SEQ : R_DOMAIN;
+    *reason = i8_shape ? R_I8_SHAPE : not_sequential == 2 ? R_BUILD : not_sequential ? R_SEQ : R_DOMAIN;
     return PATH_NONE;
 }
 
@@ -2657,6 +2910,439 @@ fail:
     return CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
+/* ---- the Pascal (sm_61) adaptive int8-slice path ----------------------------------------- */
+
+/* alpha = (-1)^sign * 2^exp (a float of no mantissa bits, not zero, not subnormal, not inf/nan). */
+static int i8_alpha_pow2(float a, int *exp, int *sign)
+{
+    unsigned u;
+    memcpy(&u, &a, 4);
+    *sign = (int)(u >> 31);
+    const unsigned be = (u >> 23) & 0xffu;
+    if (!(u & 0x7fffffffu) || be == 0xff || be == 0 || (u & 0x7fffffu)) return 0;
+    *exp = (int)be - 127;
+    return 1;
+}
+
+/* The context's cached answer of cuBLASLt's heuristic for the shape (the arrangement is the path's
+ * own): state 1 with its algorithm and workspace, -1 refused, 0 unknown (queried then). */
+static int i8_heur_get(Ctx *x, int m, int n, int k, cublasLtMatmulAlgo_t *algo, unsigned *ws)
+{
+    pthread_mutex_lock(&x->i8_mu);
+    const int b = (int)(((unsigned long long)(unsigned)m * 1000003ull ^ (unsigned long long)(unsigned)n * 2654435761ull ^
+                         (unsigned long long)(unsigned)k) &
+                        (VF_I8_HEUR - 1));
+    int state = 0;
+    for (int i = 0; i < VF_I8_HEUR; ++i) {
+        const int e = (b + i) & (VF_I8_HEUR - 1);
+        if (!x->i8_heur[e].state) break;
+        if (x->i8_heur[e].m == m && x->i8_heur[e].n == n && x->i8_heur[e].k == k) {
+            state = x->i8_heur[e].state;
+            if (state > 0) {
+                *algo = x->i8_heur[e].algo;
+                *ws = x->i8_heur[e].ws;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&x->i8_mu);
+    return state;
+}
+
+static void i8_heur_put(Ctx *x, int m, int n, int k, const cublasLtMatmulAlgo_t *algo, unsigned ws, int state)
+{
+    pthread_mutex_lock(&x->i8_mu);
+    const int b = (int)(((unsigned long long)(unsigned)m * 1000003ull ^ (unsigned long long)(unsigned)n * 2654435761ull ^
+                         (unsigned long long)(unsigned)k) &
+                        (VF_I8_HEUR - 1));
+    for (int i = 0; i < VF_I8_HEUR; ++i) {
+        const int e = (b + i) & (VF_I8_HEUR - 1);
+        if (!x->i8_heur[e].state || (x->i8_heur[e].m == m && x->i8_heur[e].n == n && x->i8_heur[e].k == k)) {
+            x->i8_heur[e].m = m, x->i8_heur[e].n = n, x->i8_heur[e].k = k;
+            if (algo) x->i8_heur[e].algo = *algo;
+            x->i8_heur[e].ws = ws;
+            x->i8_heur[e].state = (signed char)state;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&x->i8_mu);
+}
+
+/* One int32 IGEMM of the slices: A8 (mc vectors of k digits, vector-major with leading dimension
+ * k) as op(A) = A^T, B8 (nc vectors, likewise) as op(B) = B, G (mc x nc int32, leading dimension
+ * mc), on the context's cuBLASLt handle with the call's stream. Descriptors are made here and
+ * destroyed here; the algorithm comes from the context's heuristic cache (queried on a miss, with
+ * the caller's own 4 MiB of workspace offered). Host scalars 1 and 0. */
+static cublasStatus_t i8_igemm(Call *c, int mc, int nc, const unsigned char *A8, const unsigned char *B8, int *G,
+                               void *ws)
+{
+    cublasLtMatmulAlgo_t algo;
+    unsigned hws = 0;
+    int state = i8_heur_get(c->x, mc, nc, c->k, &algo, &hws);
+    cublasLtMatmulDesc_t desc = NULL;
+    cublasLtMatrixLayout_t la = NULL, lb = NULL, lc = NULL;
+    cublasLtMatmulPreference_t pref = NULL;
+    cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
+    if (!state) {
+        st = cb.LtDescCreate(&desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            /* op(A) = A^T, op(B) = B: the slices are vector-major (vector v's digits at slice[v * k
+             * + l]), so A8 is a k x mc matrix of columns and B8 a k x nc one. Without the attrs the
+             * descriptor says N/N: square shapes then compute a scrambled product (Lt refuses
+             * nothing), ragged ones are refused as ill-formed. */
+            const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+            st = cb.LtDescSet(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta);
+            if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtDescSet(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb);
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&la, CUDA_R_8I, (uint64_t)c->k, (uint64_t)mc, c->k);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&lb, CUDA_R_8I, (uint64_t)c->k, (uint64_t)nc, c->k);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&lc, CUDA_R_32I, (uint64_t)mc, (uint64_t)nc, mc);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtPreferenceCreate(&pref);
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            const uint64_t bytes = VF_I8_LT_WS;
+            st = cb.LtPreferenceSet(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &bytes, sizeof bytes);
+        }
+        if (st == CUBLAS_STATUS_SUCCESS) {
+            int returned = 0;
+            cublasLtMatmulHeuristicResult_t heur;
+            memset(&heur, 0, sizeof heur);
+            st = cb.LtHeuristic(c->x->lt, desc, la, lb, lc, lc, pref, 1, &heur, &returned);
+            if (st == CUBLAS_STATUS_SUCCESS && returned < 1) st = CUBLAS_STATUS_NOT_SUPPORTED;
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                algo = heur.algo;
+                hws = (unsigned)(heur.workspaceSize > VF_I8_LT_WS ? VF_I8_LT_WS : heur.workspaceSize);
+                i8_heur_put(c->x, mc, nc, c->k, &algo, hws, 1);
+            } else {
+                i8_heur_put(c->x, mc, nc, c->k, NULL, 0, -1);
+            }
+        }
+        if (desc) cb.LtDescDestroy(desc);
+        if (la) cb.LtLayoutDestroy(la);
+        if (lb) cb.LtLayoutDestroy(lb);
+        if (lc) cb.LtLayoutDestroy(lc);
+        if (pref) cb.LtPreferenceDestroy(pref);
+        if (st != CUBLAS_STATUS_SUCCESS) return st == CUBLAS_STATUS_SUCCESS ? CUBLAS_STATUS_NOT_SUPPORTED : st;
+    } else if (state < 0) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+    st = cb.LtDescCreate(&desc, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+    if (st == CUBLAS_STATUS_SUCCESS) {
+        const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+        st = cb.LtDescSet(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta);
+        if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtDescSet(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb);
+    }
+    if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&la, CUDA_R_8I, (uint64_t)c->k, (uint64_t)mc, c->k);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&lb, CUDA_R_8I, (uint64_t)c->k, (uint64_t)nc, c->k);
+    if (st == CUBLAS_STATUS_SUCCESS) st = cb.LtLayoutCreate(&lc, CUDA_R_32I, (uint64_t)mc, (uint64_t)nc, mc);
+    if (st != CUBLAS_STATUS_SUCCESS) goto done;
+    {
+        static const int32_t one = 1, zero = 0;
+        (void)hws;
+        st = cb.LtMatmul(c->x->lt, desc, &one, (const void *)(uintptr_t)A8, la, (const void *)(uintptr_t)B8, lb,
+                         &zero, (void *)(uintptr_t)G, lc, (void *)(uintptr_t)G, lc, &algo, ws, VF_I8_LT_WS,
+                         (cudaStream_t)c->stream);
+    }
+done:
+    if (lc) cb.LtLayoutDestroy(lc);
+    if (lb) cb.LtLayoutDestroy(lb);
+    if (la) cb.LtLayoutDestroy(la);
+    if (desc) cb.LtDescDestroy(desc);
+    return st;
+}
+
+/* The scratch of one call: the digit slices of both operands (three per side, vector-major with
+ * leading dimension k), their scales, the decision block, and the chunks' IGEMM outputs. */
+typedef struct {
+    int MS, mch;
+    size_t off_rA, off_q0A, off_q1A, off_LA, off_L1A, off_dec, off_rB, off_q0B, off_q1B, off_LB, off_L1B, off_G,
+        off_LTWS, total;
+} I8Plan;
+
+static size_t i8_layout(I8Plan *p, long long m, long long n, long long k, long long MS)
+{
+    const long long kp = k; /* k % 4 == 0 (the gate): the u32 digit stores are aligned */
+    size_t off = 0;
+    size_t r;
+#define TAKE(field, bytes)                \
+    do {                                  \
+        p->field = off;                   \
+        off += (size_t)rup((bytes), 256); \
+    } while (0)
+    TAKE(off_rA, m * kp);
+    TAKE(off_q0A, m * kp);
+    TAKE(off_q1A, m * kp);
+    TAKE(off_LA, 4 * m);
+    TAKE(off_L1A, 4 * m);
+    TAKE(off_dec, 256);
+    TAKE(off_rB, n * kp);
+    TAKE(off_q0B, n * kp);
+    TAKE(off_q1B, n * kp);
+    TAKE(off_LB, 4 * n);
+    TAKE(off_L1B, 4 * n);
+    TAKE(off_G, 4 * (long long)MS * n * 4);
+    TAKE(off_LTWS, (long long)VF_I8_LT_WS);
+#undef TAKE
+    r = off;
+    return r;
+}
+
+/* The Pascal adaptive int8-slice path (VF_INT8_GEMM=adaptive): each operand's vectors (rows of
+ * op(A), columns of op(B)) quantized by vf_i8_quant with round-to-nearest at the window-filling
+ * power-of-two scale of the one- and two-segment windows, each vector's exact max residual measured
+ * by the same launch; one readback of the two sides' failure counts decides k in {1, 2} per side
+ * against VF_INT8_ERR_BUDGET (0: the exact policy, residual exactly zero); cuBLASLt's COMPUTE_32I
+ * IGEMM multiplies the slices (2x2 drops the least significant product); vf_i8_combine applies the
+ * pinned fp64 epilogue per chunk of rows. A call with a side that has no k within the budget, a
+ * refused IGEMM, or one in a graph capture goes to the fp32 path (or is forwarded): never a wrong
+ * answer. The decision's readback is one sync of the call's stream per served-or-declined call. */
+static cublasStatus_t run_int8(const Call *c, int *reason)
+{
+    Ctx *x = c->x;
+    unsigned long long capture = 0;
+    CUgraph graph = NULL;
+    const int capturing = capture_of(c->stream, &capture, &graph);
+    if (capturing < 0) {
+        *reason = R_ARGS;
+        return FWD;
+    }
+    if (capturing) {
+        *reason = R_CAPTURED;
+        return FWD;
+    }
+    /* The first call the path would serve in this context makes its module, pool and cuBLASLt handle. */
+    if (!ready(x, READY_I8)) {
+        *reason = R_CONTEXT;
+        return FWD;
+    }
+    const long long m = c->m, n = c->n, k = c->k;
+    I8Plan p;
+    memset(&p, 0, sizeof p);
+    if (3 * k * (m + n) + 8 * (m + n) > (long long)VF_I8_SLICES_BYTES) {
+        *reason = R_PLAN;
+        return FWD;
+    }
+    /* One chunk's IGEMM outputs at most VF_I8_G_BYTES: the row chunks of the IGEMMs and of the
+     * epilogues (the slices are whole: both operands are quantized once, before the decision). */
+    long long ms = m;
+    if (16 * ms * n > (long long)VF_I8_G_BYTES) {
+        ms = (long long)VF_I8_G_BYTES / (16 * n) & ~3ll;
+        if (ms < 4) {
+            *reason = R_PLAN;
+            return FWD;
+        }
+    }
+    p.MS = (int)ms;
+    p.mch = (int)((m + ms - 1) / ms);
+    p.total = i8_layout(&p, m, n, k, ms);
+    CUdeviceptr base = 0;
+    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+    const int relaxed = !CONTROL("no-relaxed") && cu.ThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
+    CUresult r = INJECT("alloc") ? CUDA_ERROR_OUT_OF_MEMORY : cu.MemAllocFromPoolAsync(&base, p.total, x->pool, c->stream);
+    if (relaxed) cu.ThreadExchangeStreamCaptureMode(&mode);
+    if (r != CUDA_SUCCESS || !base) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "a workspace of %zu bytes could not be allocated (%s): such calls are forwarded", p.total,
+                cu_error(r));
+        *reason = R_ALLOC;
+        return FWD;
+    }
+    int written = 0; /* the output may have been changed */
+    /* 0. the decision block (both sides) to zero, once for the call */
+    r = CONTROL("no-reset") ? CUDA_SUCCESS : cu.MemsetD32Async(base + p.off_dec, 0, 256 / 4, c->stream);
+    if (r != CUDA_SUCCESS) goto fail;
+    /* 1. quantize both operands, one launch */
+    VfI8QuantArgs qa;
+    memset(&qa, 0, sizeof qa);
+    qa.k = (int)k;
+    qa.kp = (int)k;
+    qa.dtype = c->half ? 1 : 2;
+    qa.seg[0].src = c->A;
+    qa.seg[0].vstride = c->opA ? c->lda : 1;
+    qa.seg[0].lstride = c->opA ? 1 : c->lda;
+    qa.seg[0].q0 = (unsigned char *)(uintptr_t)(base + p.off_q0A);
+    qa.seg[0].q1 = (unsigned char *)(uintptr_t)(base + p.off_q1A);
+    qa.seg[0].r0 = (unsigned char *)(uintptr_t)(base + p.off_rA);
+    qa.seg[0].L = (int *)(uintptr_t)(base + p.off_LA);
+    qa.seg[0].L1 = (int *)(uintptr_t)(base + p.off_L1A);
+    qa.seg[0].fails = (int *)(uintptr_t)(base + p.off_dec);
+    qa.seg[0].hist = (unsigned *)(uintptr_t)(base + p.off_dec + 16);
+    qa.seg[0].R = (int)m;
+    qa.seg[0].contig = 1;
+    qa.seg[0].vec = c->opA && (uintptr_t)c->A % 16 == 0 && c->lda % 8 == 0;
+    qa.seg[0].budget = cfg.i8_budget;
+    qa.seg[0].nblocks = (int)m;
+    qa.seg[1].src = c->B;
+    qa.seg[1].vstride = c->opB ? 1 : c->ldb;
+    qa.seg[1].lstride = c->opB ? c->ldb : 1;
+    qa.seg[1].q0 = (unsigned char *)(uintptr_t)(base + p.off_q0B);
+    qa.seg[1].q1 = (unsigned char *)(uintptr_t)(base + p.off_q1B);
+    qa.seg[1].r0 = (unsigned char *)(uintptr_t)(base + p.off_rB);
+    qa.seg[1].L = (int *)(uintptr_t)(base + p.off_LB);
+    qa.seg[1].L1 = (int *)(uintptr_t)(base + p.off_L1B);
+    qa.seg[1].fails = (int *)(uintptr_t)(base + p.off_dec + 128);
+    qa.seg[1].hist = (unsigned *)(uintptr_t)(base + p.off_dec + 128 + 16);
+    qa.seg[1].R = (int)n;
+    qa.seg[1].contig = 1;
+    qa.seg[1].vec = !c->opB && (uintptr_t)c->B % 16 == 0 && c->ldb % 8 == 0;
+    qa.seg[1].budget = cfg.i8_budget;
+    qa.seg[1].nblocks = (int)n;
+    r = INJECT("i8quant") ? CUDA_ERROR_LAUNCH_FAILED
+                          : launch(x, x->i8_quant, (unsigned)(m + n), 1, 256, (unsigned)(2 * k), c->stream, &qa);
+    if (r != CUDA_SUCCESS) goto fail;
+    /* 2. the decision: the sides' failure counts and error figures, read back once (one sync of
+     * the call's stream) */
+    struct {
+        int fails[4];
+        unsigned hist[VF_I8_HIST];
+    } dA, dB; /* 112 bytes of each side's 128-byte half of the decision block */
+    r = INJECT("i8read") ? CUDA_ERROR_LAUNCH_FAILED : cu.MemcpyDtoHAsync(&dA, base + p.off_dec, sizeof dA, c->stream);
+    if (r == CUDA_SUCCESS) r = cu.MemcpyDtoHAsync(&dB, base + p.off_dec + 128, sizeof dB, c->stream);
+    if (r == CUDA_SUCCESS) r = cu.StreamSynchronize(c->stream);
+    if (r != CUDA_SUCCESS) goto fail;
+    for (int b = 0; b < VF_I8_HIST; ++b) {
+        if (dA.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[0][b], dA.hist[b], memory_order_relaxed);
+        if (dB.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[1][b], dB.hist[b], memory_order_relaxed);
+    }
+    /* the max error exponents come back biased by 512 (0: no vector had a nonzero residual) */
+    i8_maxexp(0, 0, dA.fails[2] ? (int)dA.fails[2] - 512 : -128);
+    i8_maxexp(0, 1, dA.fails[3] ? (int)dA.fails[3] - 512 : -128);
+    i8_maxexp(1, 0, dB.fails[2] ? (int)dB.fails[2] - 512 : -128);
+    i8_maxexp(1, 1, dB.fails[3] ? (int)dB.fails[3] - 512 : -128);
+    /* k per side: 1 when every vector's one-segment error is within the budget, else 2 when every
+     * vector's two-segment error is, else the side refuses (and with it the call, to the fp32
+     * path). */
+    const int ka = dA.fails[0] == 0 ? 1 : dA.fails[1] == 0 ? 2 : 0;
+    const int kb = dB.fails[0] == 0 ? 1 : dB.fails[1] == 0 ? 2 : 0;
+    if (!ka || !kb) {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "the int8-slice path: a call has vectors over the error budget on both of a side's windows; "
+                   "such calls go to the fp32 path");
+        free_workspace(base, c->stream, 0);
+        *reason = R_I8_DATA;
+        return FWD;
+    }
+    atomic_fetch_add(&st_i8_cfg[ka == 1 ? (kb == 1 ? I8_CFG_11 : I8_CFG_12) : kb == 1 ? I8_CFG_21 : I8_CFG_22], 1);
+    {
+        static atomic_int said;
+        if (cfg.i8_budget == -1000) {
+            if (!atomic_exchange(&said, 1))
+                SAY(1, "the int8-slice path serves its first call: %dx%d slices, error budget 0 (the exact policy)",
+                    ka, kb);
+        } else if (!atomic_exchange(&said, 1)) {
+            SAY(1, "the int8-slice path serves its first call: %dx%d slices, error budget 2^%d (VF_INT8_ERR_BUDGET)",
+                ka, kb, cfg.i8_budget);
+        }
+    }
+    /* 3. the IGEMMs of the configuration, in the combine's term order, then the combine epilogue
+     * per chunk of rows: (1,1) r0 x r0; (1,2) r0 x q0, r0 x q1; (2,1) q0 x r0, q1 x r0; (2,2)
+     * q0 x q1, q1 x q0, q1 x q1 (the lo-lo product dropped). The slices of the side that serves
+     * with k = 1 are its one-segment ones, with its one-segment scales. */
+    const unsigned char *sa[2], *sb[2];
+    const int *lsla[2], *lslb[2];
+    sa[0] = (const unsigned char *)(uintptr_t)(base + (ka == 1 ? p.off_rA : p.off_q0A));
+    lsla[0] = (const int *)(uintptr_t)(base + (ka == 1 ? p.off_L1A : p.off_LA));
+    sb[0] = (const unsigned char *)(uintptr_t)(base + (kb == 1 ? p.off_rB : p.off_q0B));
+    lslb[0] = (const int *)(uintptr_t)(base + (kb == 1 ? p.off_L1B : p.off_LB));
+    sa[1] = ka == 2 ? (const unsigned char *)(uintptr_t)(base + p.off_q1A) : sa[0];
+    lsla[1] = ka == 2 ? (const int *)(uintptr_t)(base + p.off_L1A) : lsla[0];
+    sb[1] = kb == 2 ? (const unsigned char *)(uintptr_t)(base + p.off_q1B) : sb[0];
+    lslb[1] = kb == 2 ? (const int *)(uintptr_t)(base + p.off_L1B) : lslb[0];
+    int terms[3][2], wexp[3], ng;
+    if (ka == 1 && kb == 1) {
+        ng = 1;
+        terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
+    } else if (ka == 1) {
+        ng = 2;
+        terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
+        terms[1][0] = 0, terms[1][1] = 1, wexp[1] = 8;
+    } else if (kb == 1) {
+        ng = 2;
+        terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
+        terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
+    } else {
+        ng = 3;
+        terms[0][0] = 0, terms[0][1] = 1, wexp[0] = 8;
+        terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
+        terms[2][0] = 1, terms[2][1] = 1, wexp[2] = 16;
+    }
+    for (int ic = 0; ic < p.mch; ++ic) {
+        const int i0 = ic * p.MS;
+        const int mc = (int)((m - i0) < (long long)p.MS ? m - i0 : p.MS);
+        CUdeviceptr gbase = base + p.off_G;
+        for (int t = 0; t < ng; ++t) {
+            const cublasStatus_t st =
+                INJECT("i8gemm") ? CUBLAS_STATUS_EXECUTION_FAILED
+                                 : i8_igemm((Call *)c, mc, (int)n, sa[terms[t][0]] + (long long)i0 * k,
+                                            sb[terms[t][1]], (int *)(uintptr_t)(gbase + (size_t)t * rup((long long)mc * n * 4, 256)),
+                                            (void *)(uintptr_t)(base + p.off_LTWS));
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                free_workspace(base, c->stream, 0);
+                static atomic_int said;
+                if (!atomic_exchange(&said, 1))
+                    SAY(1, "the int8-slice path: cuBLASLt refused the int32 GEMM of the slices (status %d): %s",
+                        (int)st,
+                        written ? "the call returns CUBLAS_STATUS_EXECUTION_FAILED"
+                                : "the call goes to the fp32 path (or is forwarded)");
+                if (written) {
+                    atomic_fetch_add(&st_failed[c->api], 1);
+                    return CUBLAS_STATUS_EXECUTION_FAILED;
+                }
+                *reason = R_I8_LT;
+                return FWD;
+            }
+        }
+        /* the epilogue of the chunk */
+        VfI8CombineArgs ca;
+        memset(&ca, 0, sizeof ca);
+        ca.g0 = (const int *)(uintptr_t)gbase;
+        ca.g1 = (const int *)(uintptr_t)(gbase + rup((long long)mc * n * 4, 256));
+        ca.g2 = (const int *)(uintptr_t)(gbase + 2 * rup((long long)mc * n * 4, 256));
+        ca.m = mc;
+        ca.n = (int)n;
+        ca.ng = ng;
+        ca.w0 = wexp[0], ca.w1 = ng > 1 ? wexp[1] : 0, ca.w2 = ng > 2 ? wexp[2] : 0;
+        ca.La = lsla[0] + i0;
+        ca.Lb = lslb[0];
+        ca.fast = 0;
+        ca.aexp = 0;
+        ca.asign = 0;
+        if (!c->o.alpha_p && c->o.beta_mode == 0 && c->o.btype < 0) {
+            ca.fast = i8_alpha_pow2(c->o.alpha, &ca.aexp, &ca.asign);
+        }
+        /* the kernel's four-elements-per-thread branch runs when this same condition holds (the
+         * grid must cover the branch the kernel takes) */
+        const int vec4 = ca.fast && mc % 4 == 0 && ca.o.ldd % 4 == 0 && (uintptr_t)ca.o.D % 8 == 0;
+        ca.o = c->o_i8;
+        /* this chunk's rows: C and D at their i0th element (both are half types: 2 bytes) */
+        ca.o.C = ca.o.C ? (const char *)ca.o.C + 2 * (size_t)i0 : NULL;
+        ca.o.D = (char *)ca.o.D + 2 * (size_t)i0;
+        if (ca.o.btype >= 0) ca.o.bias = (const char *)c->o_i8.bias + (ca.o.btype == 0 ? 4 : 2) * (size_t)i0;
+        r = INJECT("i8comb") ? CUDA_ERROR_LAUNCH_FAILED
+                             : launch(x, x->i8_comb, (unsigned)(((vec4 ? mc / 4 : mc) + 255) / 256),
+                                      (unsigned)(n < 65535 ? n : 65535), 256, 0, c->stream, &ca);
+        if (r != CUDA_SUCCESS) goto fail;
+        written = 1;
+    }
+    free_workspace(base, c->stream, 0);
+    return CUBLAS_STATUS_SUCCESS;
+fail:
+    free_workspace(base, c->stream, 0);
+    {
+        static atomic_int said;
+        if (!atomic_exchange(&said, 1))
+            SAY(1, "a launch failed (%s) %s", cu_error(r),
+                written ? "after the output was written: the call returns CUBLAS_STATUS_EXECUTION_FAILED"
+                        : "before the output was written: the call is forwarded");
+    }
+    if (!written) {
+        *reason = R_LAUNCH;
+        return FWD;
+    }
+    atomic_fetch_add(&st_failed[c->api], 1);
+    return CUBLAS_STATUS_EXECUTION_FAILED;
+}
 /* ---- checks shared by both APIs --------------------------------------------------------- */
 
 static int op_ok(int op) { return op == CUBLAS_OP_N || op == CUBLAS_OP_T || op == CUBLAS_OP_C; }
@@ -2694,22 +3380,32 @@ static cublasStatus_t serve(Call *c, int path, int *reason)
         s = run_skinny(c, reason);
     else if (path == PATH_TC)
         s = run_tc(c, reason);
+    else if (path == PATH_I8)
+        s = run_int8(c, reason);
     else
         s = run_fp32(c, reason);
-    /* First call on sm_61 when both Volta and Pascal switches are set: ready() above just learned sm == 61. */
-    if (s == FWD && path != PATH_FP32 && c->x->sm == 61 && cfg.fp32) {
-        const Shape sh = {c->opA, c->opB, c->m, c->n, c->k, 0, 0};
+    /* First call on sm_61 when both Volta and Pascal switches are set: ready() above just learned sm == 61.
+     * The int8 path's declines (over budget, cuBLASLt refusal) go to the fp32 path when the call is one it
+     * can take (bf16 operands, fp32 or bf16 output); fp16 operands and fp16 output only the int8 path serves. */
+    if (s == FWD && path != PATH_FP32 && !c->half && c->okind != 2 && c->x->sm == 61 && cfg.fp32) {
+        const Shape sh = {c->opA, c->opB, c->m, c->n, c->k, 0, 0, c->half};
         if (fp32_bounds(&sh)) {
             path = PATH_FP32;
             s = run_fp32(c, reason);
         }
     }
-    if (s != FWD)
-        atomic_fetch_add(path == PATH_SKINNY ? &st_skinny[c->api]
-                                             : path == PATH_TC ? &st_tc[c->api] : &st_fp32[c->api],
-                         1);
-    if (s != FWD && path == PATH_TC)
-        atomic_fetch_add(&st_tc_elems, (unsigned long long)c->m * (unsigned long long)c->n);
+    if (s != FWD) {
+        if (path == PATH_I8) {
+            atomic_fetch_add(&st_i8[c->api], 1);
+            atomic_fetch_add(&st_i8_elems, (unsigned long long)c->m * (unsigned long long)c->n);
+        } else {
+            atomic_fetch_add(path == PATH_SKINNY ? &st_skinny[c->api]
+                                                 : path == PATH_TC ? &st_tc[c->api] : &st_fp32[c->api],
+                             1);
+            if (path == PATH_TC)
+                atomic_fetch_add(&st_tc_elems, (unsigned long long)c->m * (unsigned long long)c->n);
+        }
+    }
     return s;
 }
 
@@ -2723,9 +3419,19 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
 {
     atomic_fetch_add_explicit(&st_calls[api], 1, memory_order_relaxed);
     int reason = R_TYPES, path = PATH_NONE;
-    if (Atype != CUDA_R_16BF || Btype != CUDA_R_16BF || (Ctype != CUDA_R_16BF && Ctype != CUDA_R_32F) ||
-        computeType != CUBLAS_COMPUTE_32F)
+    if (Atype != Btype || (Atype != CUDA_R_16BF && Atype != CUDA_R_16F) || computeType != CUBLAS_COMPUTE_32F)
         goto forward;
+    /* C and D: fp32 or bf16 for the paths that were here, fp16 for the int8-slice path's. fp16
+     * operands or output change nothing when the int8-slice path is off (as before the path, such
+     * calls are forwarded, with this reason). fp16 operands with fp32 output no path serves. */
+    int okind = -1;
+    if (Ctype == CUDA_R_32F)
+        okind = 0;
+    else if (Ctype == CUDA_R_16BF)
+        okind = 1;
+    else if (Ctype == CUDA_R_16F) okind = 2;
+    const int half = Atype == CUDA_R_16F;
+    if (okind < 0 || (half && okind == 0) || ((half || okind == 2) && !cfg.i8 && !cfg.i8_safe)) goto forward;
     atomic_fetch_add_explicit(&st_bf16[api], 1, memory_order_relaxed);
     reason = R_ALGO;
     if (algo != CUBLAS_GEMM_DEFAULT && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP && !CONTROL("algo")) goto forward;
@@ -2745,7 +3451,7 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
     if (!hs) goto forward;
     const Shape shape = {ta, tb, m, n, k,
                          aligned16(A) && aligned16(B) && aligned16(C) && lda % 8 == 0 && ldb % 8 == 0 && ldc % 8 == 0,
-                         atomic_load_explicit(&hs->workspace_ok, memory_order_relaxed)};
+                         atomic_load_explicit(&hs->workspace_ok, memory_order_relaxed), half};
     path = choose_path(&shape, hs->ctx->sm, &reason);
     if (path == PATH_NONE) goto forward;
     cudaStream_t stream = NULL;
@@ -2768,10 +3474,14 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
     c.handle = handle;
     c.stream = (CUstream)stream;
     c.opA = ta, c.opB = tb, c.m = (int)m, c.n = (int)n, c.k = (int)k;
+    c.half = half, c.okind = okind;
     c.A = A, c.B = B, c.lda = lda, c.ldb = ldb;
     c.o.C = C, c.o.ldc = ldc, c.o.D = C, c.o.ldd = ldc;
-    c.o.dtype = Ctype == CUDA_R_16BF;
+    c.o.dtype = okind == 1;
     c.o.btype = -1;
+    c.o_i8.C = C, c.o_i8.ldc = ldc, c.o_i8.D = C, c.o_i8.ldd = ldc;
+    c.o_i8.dtype = okind == 2 ? 1 : 2;
+    c.o_i8.btype = -1;
     reason = R_POINTER;
     cublasPointerMode_t pm;
     if (cb.GetPointerMode(handle, &pm) != CUBLAS_STATUS_SUCCESS) goto forward;
@@ -2782,10 +3492,16 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
         c.o.alpha = a;
         c.o.beta = b;
         c.o.beta_mode = b != 0.0f || CONTROL("beta0-reads-c");
+        c.o_i8.alpha = a;
+        c.o_i8.beta = b;
+        c.o_i8.beta_mode = c.o.beta_mode;
     } else if (pm == CUBLAS_POINTER_MODE_DEVICE) {
         c.o.alpha_p = alpha;
         c.o.beta_p = beta;
         c.o.beta_mode = 2;
+        c.o_i8.alpha_p = alpha;
+        c.o_i8.beta_p = beta;
+        c.o_i8.beta_mode = 2;
     } else {
         goto forward;
     }
@@ -2793,7 +3509,7 @@ static cublasStatus_t legacy(int api, cublasHandle_t handle, cublasOperation_t t
     uintptr_t a0, a1, b0, b1, c0, c1;
     mat_range(A, ta ? k : m, ta ? m : k, lda, 2, &a0, &a1);
     mat_range(B, tb ? n : k, tb ? k : n, ldb, 2, &b0, &b1);
-    mat_range(C, m, n, ldc, c.o.dtype ? 2 : 4, &c0, &c1);
+    mat_range(C, m, n, ldc, okind == 0 ? 4 : 2, &c0, &c1);
     if (overlap(c0, c1, a0, a1) || overlap(c0, c1, b0, b1)) goto forward;
     VRef ref;
     if (cfg.verify) {
@@ -3075,10 +3791,21 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     if (!desc_read(desc, CUBLASLT_MATMUL_DESC_COMPUTE_TYPE, sizeof compute, &compute) ||
         compute != CUBLAS_COMPUTE_32F || !desc_read(desc, CUBLASLT_MATMUL_DESC_SCALE_TYPE, sizeof scale, &scale) ||
         scale != CUDA_R_32F || !layout_read(Adesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof la.type, &la.type) ||
-        la.type != CUDA_R_16BF || !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof lb.type, &lb.type) ||
-        lb.type != CUDA_R_16BF || !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ld.type, &ld.type) ||
-        (ld.type != CUDA_R_16BF && ld.type != CUDA_R_32F))
+        (la.type != CUDA_R_16BF && la.type != CUDA_R_16F) ||
+        !layout_read(Bdesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof lb.type, &lb.type) || lb.type != la.type ||
+        !layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_TYPE, sizeof ld.type, &ld.type) ||
+        (ld.type != CUDA_R_16BF && ld.type != CUDA_R_32F && ld.type != CUDA_R_16F))
         goto forward;
+    /* fp16 operands or output: only the int8-slice path serves them (and fp16 operands with fp32
+     * output no path serves); with the path off, such calls are forwarded as before it. */
+    const int half_lt = la.type == CUDA_R_16F;
+    int okind_lt = -1;
+    if (ld.type == CUDA_R_32F)
+        okind_lt = 0;
+    else if (ld.type == CUDA_R_16BF)
+        okind_lt = 1;
+    else if (ld.type == CUDA_R_16F) okind_lt = 2;
+    if ((half_lt && okind_lt == 0) || ((half_lt || okind_lt == 2) && !cfg.i8 && !cfg.i8_safe)) goto forward;
     atomic_fetch_add_explicit(&st_bf16[api], 1, memory_order_relaxed);
     reason = R_ARGS;
     if (!layout_read(Ddesc, CUBLASLT_MATRIX_LAYOUT_ROWS, sizeof ld.rows, &ld.rows) ||
@@ -3094,8 +3821,9 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     const int fp32_on = (sm_lt == 61 || (sm_lt == 0 && cfg.fp32_explicit)) && (cfg.fp32 || cfg.fp32_safe);
     reason = R_DOMAIN; /* n >= 32: wider than the skinny path's widest, and neither the tensor-core nor the fp32
                         * path is on (with VF_SAFE=1 the call goes on, to be counted under safe mode's reason, as
-                        * in the legacy entry) */
-    if (!cfg.tc && !cfg.tc_safe && !fp32_on && n >= 32) goto forward;
+                        * in the legacy entry); a fp16 call only the int8-slice path would serve goes on too */
+    if (!cfg.tc && !cfg.tc_safe && !fp32_on && !cfg.i8 && !cfg.i8_safe && n >= 32) goto forward;
+    if (half_lt && sm_lt == 70) goto forward; /* fp16 operands on a Volta: no path of this runtime serves them */
     int32_t transa = 0, transb = 0, pmode = 0, btype = -1;
     uint32_t epilogue = 0;
     const void *bias = NULL;
@@ -3113,7 +3841,8 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     reason = R_SHAPE;
     if (k < VF_MIN_K) goto forward;
     /* The decision at its best case (every operand aligned: the alignment can only take a path away). */
-    const Shape best = {ta, tb, (long long)m, (long long)n, (long long)k, 1, workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE};
+    const Shape best = {ta, tb, (long long)m, (long long)n, (long long)k, 1,
+                        workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE, half_lt};
     if (choose_path(&best, sm_lt, &reason) == PATH_NONE) goto forward;
     /* The rest of what decides a path. */
     reason = R_ARGS;
@@ -3144,7 +3873,7 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     const Shape shape = {ta, tb, (long long)m, (long long)n, (long long)k,
                          aligned16(A) && aligned16(B) && aligned16(D) && (!C || aligned16(C)) && la.ld % 8 == 0 &&
                              lb.ld % 8 == 0 && lc.ld % 8 == 0 && ld.ld % 8 == 0,
-                         workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE};
+                         workspaceSizeInBytes >= VF_SEQ_MIN_WORKSPACE, half_lt};
     path = choose_path(&shape, sm_lt, &reason);
     if (path == PATH_NONE) goto forward;
     /* A path would take the call: every other attribute must be at its default (the allowlist). */
@@ -3162,7 +3891,11 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
         !desc_read(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, sizeof btype, &btype))
         goto forward;
     if (epilogue != CUBLASLT_EPILOGUE_DEFAULT && epilogue != CUBLASLT_EPILOGUE_BIAS) goto forward;
-    if (epilogue == CUBLASLT_EPILOGUE_BIAS && (!bias || (btype != -1 && btype != ld.type))) goto forward;
+    /* The bias's type: -1 (the default) or the output's type, read in the output's type (cublasLt.h),
+     * or CUDA_R_32F, read in fp32 (the documented exception). Anything else is 12.9's to refuse. */
+    if (epilogue == CUBLASLT_EPILOGUE_BIAS &&
+        (!bias || (btype != -1 && btype != ld.type && btype != (int32_t)CUDA_R_32F)))
+        goto forward;
     reason = R_POINTER;
     if (pmode != CUBLASLT_POINTER_MODE_HOST && pmode != CUBLASLT_POINTER_MODE_DEVICE) goto forward;
     /* An explicit algorithm: 12.9 runs it, and only the one its heuristic picks on these shapes (id 16 as
@@ -3180,11 +3913,16 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
     c.handle = handle;
     c.stream = (CUstream)stream;
     c.opA = ta, c.opB = tb, c.m = (int)m, c.n = (int)n, c.k = (int)k;
+    c.half = half_lt, c.okind = okind_lt;
     c.A = A, c.B = B, c.lda = la.ld, c.ldb = lb.ld;
     c.o.C = C, c.o.ldc = lc.ld, c.o.D = D, c.o.ldd = ld.ld;
     c.o.dtype = ld.type == CUDA_R_16BF;
     c.o.bias = bias;
-    c.o.btype = epilogue == CUBLASLT_EPILOGUE_BIAS ? c.o.dtype : -1;
+    c.o.btype = epilogue == CUBLASLT_EPILOGUE_BIAS ? (btype == (int32_t)CUDA_R_32F ? 0 : c.o.dtype) : -1;
+    c.o_i8.C = C, c.o_i8.ldc = lc.ld, c.o_i8.D = D, c.o_i8.ldd = ld.ld;
+    c.o_i8.dtype = okind_lt == 2 ? 1 : 2;
+    c.o_i8.bias = bias;
+    c.o_i8.btype = epilogue == CUBLASLT_EPILOGUE_BIAS ? (btype == (int32_t)CUDA_R_32F ? 0 : 1) : -1;
     if (pmode == CUBLASLT_POINTER_MODE_HOST) {
         const float a = *(const float *)alpha, b = *(const float *)beta;
         reason = R_ALPHA0;
@@ -3194,15 +3932,21 @@ EXPORT cublasStatus_t vf_bf16_cublasLtMatmul(cublasLtHandle_t handle, cublasLtMa
         c.o.alpha = a;
         c.o.beta = b;
         c.o.beta_mode = b != 0.0f || CONTROL("beta0-reads-c");
+        c.o_i8.alpha = a;
+        c.o_i8.beta = b;
+        c.o_i8.beta_mode = c.o.beta_mode;
     } else {
         reason = R_ARGS;
         if (!C) goto forward;
         c.o.alpha_p = alpha;
         c.o.beta_p = beta;
         c.o.beta_mode = 2;
+        c.o_i8.alpha_p = alpha;
+        c.o_i8.beta_p = beta;
+        c.o_i8.beta_mode = 2;
     }
     reason = R_ALIAS;
-    const long long es = c.o.dtype ? 2 : 4;
+    const long long es = okind_lt == 0 ? 4 : 2;
     uintptr_t a0, a1, b0, b1, c0, c1, d0, d1;
     mat_range(A, (long long)la.rows, (long long)la.cols, la.ld, 2, &a0, &a1);
     mat_range(B, (long long)lb.rows, (long long)lb.cols, lb.ld, 2, &b0, &b1);
@@ -3326,7 +4070,8 @@ EXPORT size_t vf_bf16_test_summary_text(char *buf, size_t cap) { return summary_
 
 /* Test builds: the counters of one entry point (calls, skinny, tensor-core, failed, then forwarded
  * by reason; with room for two more, the calls with bf16 operands and the tensor-core calls in graph
- * captures). Returns the number of values written. */
+ * captures; with room for one more, the calls the int8-slice path served). Returns the number of
+ * values written. */
 EXPORT int vf_bf16_test_counters(int api, unsigned long long *out, int n)
 {
     if (api < 0 || api >= API_N || n < 4 + R_N) return 0;
@@ -3340,6 +4085,23 @@ EXPORT int vf_bf16_test_counters(int api, unsigned long long *out, int n)
     out[5 + R_N] = atomic_load(&st_tc_captured[api]);
     if (n < 7 + R_N) return 6 + R_N;
     out[6 + R_N] = atomic_load(&st_fp32[api]);
-    return 7 + R_N;
+    if (n < 8 + R_N) return 7 + R_N;
+    out[7 + R_N] = atomic_load(&st_i8[api]);
+    return 8 + R_N;
+}
+
+/* Test builds: the int8-slice path's state: out[0] the budget (log2, or -1000 for the exact policy),
+ * out[1..4] the configuration counts (1x1, 1x2, 2x1, 2x2), out[5] and out[6] the max measured error
+ * exponent of A's and B's one-segment window (-128: none), out[7] and out[8] the two-segment ones,
+ * out[9..9+VF_I8_HIST-1] A's one-segment error histogram. Returns the number of values written. */
+EXPORT int vf_bf16_test_i8(long long *out, int n)
+{
+    if (n < 9 + VF_I8_HIST) return 0;
+    out[0] = cfg.i8_budget;
+    for (int i = 0; i < 4; ++i) out[1 + i] = (long long)atomic_load(&st_i8_cfg[i]);
+    for (int s = 0; s < 2; ++s)
+        for (int w = 0; w < 2; ++w) out[5 + 2 * w + s] = atomic_load_explicit(&st_i8_maxexp[s][w], memory_order_relaxed);
+    for (int b = 0; b < VF_I8_HIST; ++b) out[9 + b] = (long long)atomic_load(&st_i8_hist[0][b]);
+    return 9 + VF_I8_HIST;
 }
 #endif

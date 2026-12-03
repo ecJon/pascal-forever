@@ -25,10 +25,13 @@ nvcc_host_args "$nvcc"
 flags=(-gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets -O3 -fmad=false --compress-mode=none -frandom-seed=vf-bf16 -std=c++17)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$src/kernels.cu" "$src/abi.h" "$work/"
-# The source includes nothing but its own header (nvcc adds cuda_runtime.h by itself).
-if grep -n '^[[:space:]]*#[[:space:]]*include' "$src/kernels.cu" "$src/abi.h" | grep -v '"abi.h"'; then
-    echo "build-bf16-kernels: the kernels include a header other than abi.h" >&2
+i8slice=$root/tests/forward/int8_slice.h
+cp "$src/kernels.cu" "$src/abi.h" "$i8slice" "$work/"
+# The source includes nothing but its own headers (nvcc adds cuda_runtime.h by itself): abi.h, and
+# int8_slice.h, the pinned arithmetic core shared with the host unit tests and the independent
+# GPU harness.
+if grep -n '^[[:space:]]*#[[:space:]]*include' "$src/kernels.cu" "$src/abi.h" | grep -v '"abi.h"' | grep -v '"int8_slice.h"'; then
+    echo "build-bf16-kernels: the kernels include a header other than abi.h and int8_slice.h" >&2
     exit 1
 fi
 # Relative names in a directory of its own: nothing of the checkout's path reaches the output.
@@ -62,6 +65,7 @@ hash() { sha256sum "$1" | cut -d' ' -f1; }
     echo "flags ${flags[*]}"
     echo "source kernels.cu $(hash "$work/kernels.cu")"
     echo "source abi.h $(hash "$work/abi.h")"
+    echo "source int8_slice.h $(hash "$i8slice")"
     echo "fatbin kernels.fatbin $(hash "$work/kernels.fatbin")"
 } > "$work/kernels.manifest"
 if [ "$check" = 1 ]; then

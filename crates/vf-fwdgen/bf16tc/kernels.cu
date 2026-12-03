@@ -3,17 +3,26 @@
 // for the rows and columns that fail the check, and the skinny path. docs/emulations.md, "cuBLAS
 // bf16 paths", states the arithmetic.
 //
-// Built by scripts/build-bf16-kernels.sh into kernels.fatbin (sm_70 machine code only), which is
-// checked in with kernels.manifest. The source uses no routine of NVIDIA's headers: conversions are
-// written here, and every rounding operation is an explicitly rounded one (__fmaf_rn, __fmul_rn,
-// __fadd_rn, cvt.rn), so that no rounding is the compiler's choice (the build adds -fmad=false).
-// What nvcc's forced cuda_runtime.h provides and is used here is one instruction each: __ldg,
-// __shfl_xor_sync, __any_sync, atomicAdd (to append to the lists of failed vectors, whose order
-// does not matter, to add a call's figures to the counters of the exit report, and in verify mode
-// to count the elements that differ), atomicCAS and __threadfence (verify mode: the first element
-// that differs, the last block of a comparison), __uint_as_float, __float_as_uint. No module
-// variable: the counters are the runtime's memory, passed with the call.
+// The adaptive int8-slice path (VF_INT8_GEMM=adaptive, docs/pascal-int8-gemm-design.md) adds two
+// kernels at the end: vf_i8_quant (rounding quantization of both operands with the measured
+// per-vector residual) and vf_i8_combine (the pinned fp64 epilogue over the cuBLASLt IGEMM
+// outputs). Their arithmetic core is int8_slice.h, the same file the host unit tests
+// (tests/forward/int8_stage1.sh) and the independent GPU harness (tests/gpu/forward/int8_stage0.cu)
+// pin: one implementation of the scales, digits, residuals and the integer rounders everywhere.
+//
+// Built by scripts/build-bf16-kernels.sh into kernels.fatbin (sm_61 and sm_70 machine code only),
+// which is checked in with kernels.manifest. The source uses no routine of NVIDIA's headers:
+// conversions are written here, and every rounding operation is an explicitly rounded one
+// (__fmaf_rn, __fmul_rn, __fadd_rn, cvt.rn), so that no rounding is the compiler's choice (the
+// build adds -fmad=false). What nvcc's forced cuda_runtime.h provides and is used here is one
+// instruction each: __ldg, __shfl_xor_sync, __any_sync, atomicAdd (to append to the lists of
+// failed vectors, whose order does not matter, to add a call's figures to the counters of the exit
+// report, and in verify mode to count the elements that differ), atomicCAS, atomicMax and
+// __threadfence (verify mode: the first element that differs, the last block of a comparison),
+// __uint_as_float, __float_as_uint. No module variable: the counters are the runtime's memory,
+// passed with the call.
 #include "abi.h"
+#include "int8_slice.h"
 
 // Controls (tests/gpu/forward-bf16.sh builds them apart, never into kernels.fatbin): each breaks one
 // property so that the test of that property can be seen to fail.
@@ -1199,6 +1208,283 @@ extern "C" __global__ void __launch_bounds__(128, 8) vf_bf16_f32_epi(VfF32EpiArg
                 v = finalize(p.o, sc, v, i0 + r, coff + r);
                 wr_d(p.o, doff + r, v);
             }
+        }
+    }
+}
+
+// ---- the adaptive int8-slice path (VF_INT8_GEMM=adaptive, docs/pascal-int8-gemm-design.md) ------
+
+// The dtype dispatchers of int8_slice.h (the file's functions come in an fp16 and a bf16 form).
+static __device__ __forceinline__ int i8_rq_scale(unsigned maxbits, int W, int is_f16)
+{
+    return is_f16 ? i8_rq_scale_f16(maxbits, W) : i8_rq_scale_bf16(maxbits, W);
+}
+static __device__ __forceinline__ int i8_rq_digits(unsigned b, int Lp, int W, int is_f16, int *q0, int *q1, int *rm,
+                                                   int *re)
+{
+    return is_f16 ? i8_rq_digits_f16(b, Lp, W, q0, q1, rm, re) : i8_rq_digits_bf16(b, Lp, W, q0, q1, rm, re);
+}
+
+// The key of a vector's amax (its mantissa and exponent from the max-magnitude bit pattern): the
+// comparison key(r) <= key(amax) - (|budget| << 30) is r <= 2^budget * amax exactly (both keys
+// normalized by i8_rq_reskey, whose +1024 bias keeps the shifted exponents positive, and whose
+// mantissa occupies the low 30 bits, so the subtraction cannot borrow into the exponent).
+static __device__ __forceinline__ unsigned long long i8_amax_key(unsigned maxbits, int is_f16)
+{
+    unsigned M;
+    int ex;
+    if (is_f16) {
+        const unsigned e = (maxbits >> 10) & 0x1fu;
+        M = e ? (1024u | (maxbits & 0x3ffu)) : (maxbits & 0x3ffu);
+        ex = e ? (int)e - 25 : -24;
+    } else {
+        const unsigned e = (maxbits >> 7) & 0xffu;
+        M = e ? (128u | (maxbits & 0x7fu)) : (maxbits & 0x7fu);
+        ex = e ? (int)e - 134 : -133;
+    }
+    return i8_rq_reskey((int)M, ex);
+}
+
+// Bucket of an error exponent for seg.hist (exponents outside [-16, 7] clamp to the ends). The
+// exponent of a ratio of two keyed values is the difference of their key exponents: both
+// mantissas are normalized into [2^29, 2^30).
+static __device__ __forceinline__ int i8_hist_bucket(int exp)
+{
+    int b = exp + 16;
+    return b < 0 ? 0 : b > VF_I8_HIST - 1 ? VF_I8_HIST - 1 : b;
+}
+
+// Quantization of one vector (one block): the staged vector's max-magnitude bit pattern and finite
+// flag folded, both windows' rounding scales computed once, then the RNE digits of both windows
+// (q0, q1 at the two-segment window, r0 at the one-segment one) and every element's exact residual
+// (its key) per element; the vector's max residual keys, against seg.budget, decide whether the
+// vector is served for each window. A refused vector (measured error over the budget, a nonzero
+// residual under the exact policy, a non-finite pattern, or the defensive digit refusal) gets zero
+// slices and is counted in seg.fails; its one-segment error exponent goes to seg.hist, and the
+// per-side maxima to seg.fails[2..3].
+static __device__ __forceinline__ void i8_quant_seg(const VfI8Seg &s, int v, const VfI8QuantArgs &a)
+{
+    extern __shared__ __align__(16) unsigned char smraw[];
+    unsigned short *sm = reinterpret_cast<unsigned short *>(smraw);
+    __shared__ unsigned smaxb[256];
+    __shared__ unsigned sok[256];
+    __shared__ unsigned long long skey[8][2];
+    __shared__ int sL2, sL1, sserved1, sserved2;
+    __shared__ unsigned long long sAK;
+    const int k = a.k;
+    const int is_f16 = a.dtype == 1;
+    const unsigned short *src = s.src + (long long)v * s.vstride;
+    const int k8 = s.vec ? (k & ~7) : 0;
+    if (s.vec) {
+        const uint4 *p4 = reinterpret_cast<const uint4 *>(src);
+        uint4 *sv = reinterpret_cast<uint4 *>(sm);
+        for (int i = threadIdx.x; i < (k8 >> 3); i += 256) sv[i] = __ldg(p4 + i);
+    }
+    for (int l = k8 + threadIdx.x; l < k; l += 256) sm[l] = __ldg(src + (long long)l * s.lstride);
+    __syncthreads();
+    unsigned lmaxb = 0, lok = 1u;
+    const unsigned *sm32 = reinterpret_cast<const unsigned *>(sm);
+    for (int i = threadIdx.x; i < (k >> 1); i += 256) {
+        const unsigned u = sm32[i];
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            const unsigned b = t ? (u >> 16) : (u & 0xffffu);
+            const unsigned m = b & 0x7fffu;
+            if (m) {
+                lok &= is_f16 ? (unsigned)finite_f16(b) : (unsigned)finite_bf16(b);
+                if (m > lmaxb) lmaxb = m;
+            }
+        }
+    }
+    smaxb[threadIdx.x] = lmaxb;
+    sok[threadIdx.x] = lok;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+        if (threadIdx.x < off) {
+            if (smaxb[threadIdx.x + off] > smaxb[threadIdx.x]) smaxb[threadIdx.x] = smaxb[threadIdx.x + off];
+            sok[threadIdx.x] &= sok[threadIdx.x + off];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const unsigned mx = smaxb[0];
+        sL2 = mx ? i8_rq_scale(mx, I8_W_SEG2, is_f16) : 0;
+        sL1 = mx ? i8_rq_scale(mx, I8_W_SEG1, is_f16) : 0;
+        sAK = i8_amax_key(mx, is_f16);
+    }
+    __syncthreads();
+    const int L2 = sL2, L1 = sL1;
+    const unsigned long long amaxk = sAK;
+    unsigned qfail = 0;
+    unsigned long long key1 = 0ull, key2 = 0ull;
+    const int nq = k >> 2; /* k % 4 == 0 (the gate): four digit bytes per u32 store */
+    unsigned *q0r = reinterpret_cast<unsigned *>(s.q0 + (long long)v * a.kp);
+    unsigned *q1r = reinterpret_cast<unsigned *>(s.q1 + (long long)v * a.kp);
+    unsigned *r0r = reinterpret_cast<unsigned *>(s.r0 + (long long)v * a.kp);
+    for (int i = threadIdx.x; i < nq; i += 256) {
+        const unsigned lo = sm32[2 * i], hi = sm32[2 * i + 1];
+        const unsigned w[4] = {lo & 0xffffu, lo >> 16, hi & 0xffffu, hi >> 16};
+        unsigned o2lo = 0, o2hi = 0, o1 = 0;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            int d0, d1, rm2, re2, s0, s1, rm1, re1;
+            qfail |= (unsigned)i8_rq_digits(w[t], L2, I8_W_SEG2, is_f16, &d0, &d1, &rm2, &re2);
+            qfail |= (unsigned)i8_rq_digits(w[t], L1, I8_W_SEG1, is_f16, &s0, &s1, &rm1, &re1);
+            const unsigned long long k2 = i8_rq_reskey(rm2, re2);
+            const unsigned long long k1 = i8_rq_reskey(rm1, re1);
+            if (k2 > key2) key2 = k2;
+            if (k1 > key1) key1 = k1;
+            o2lo |= (unsigned)(d0 & 0xff) << (8 * t);
+            o2hi |= (unsigned)(d1 & 0xff) << (8 * t);
+            o1 |= (unsigned)(s0 & 0xff) << (8 * t);
+        }
+        q0r[i] = o2lo;
+        q1r[i] = o2hi;
+        r0r[i] = o1;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const unsigned long long o1 = __shfl_xor_sync(0xffffffffu, key1, off);
+        const unsigned long long o2 = __shfl_xor_sync(0xffffffffu, key2, off);
+        if (o1 > key1) key1 = o1;
+        if (o2 > key2) key2 = o2;
+    }
+    if ((threadIdx.x & 31) == 0) {
+        skey[threadIdx.x >> 5][0] = key1;
+        skey[threadIdx.x >> 5][1] = key2;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < 8; ++w) {
+            if (skey[w][0] > skey[0][0]) skey[0][0] = skey[w][0];
+            if (skey[w][1] > skey[0][1]) skey[0][1] = skey[w][1];
+        }
+        const unsigned long long key1m = skey[0][0], key2m = skey[0][1];
+        const unsigned ok = sok[0];
+        const unsigned long long lim =
+            amaxk - ((unsigned long long)(unsigned)(-s.budget) << 30); /* budget < 0; exact: -1000 */
+        const int served1 = (int)ok && (s.budget <= -1000 ? key1m == 0ull : key1m <= lim);
+        const int served2 = (int)ok && !qfail && (s.budget <= -1000 ? key2m == 0ull : key2m <= lim);
+        atomicAdd(&s.fails[0], served1 ? 0 : 1);
+        atomicAdd(&s.fails[1], served2 ? 0 : 1);
+        if (key1m) {
+            const int e1 = (int)(key1m >> 30) - 1024;
+            atomicMax(&s.fails[2], e1 + 512); /* biased: 0 means no nonzero residual (the block is memset 0) */
+            atomicAdd(&s.hist[i8_hist_bucket(e1 - ((int)(amaxk >> 30) - 1024))], 1u);
+        }
+        if (key2m) {
+            const int e2 = (int)(key2m >> 30) - 1024;
+            atomicMax(&s.fails[3], e2 + 512);
+        }
+        s.L[v] = L2;
+        s.L1[v] = L1;
+        sserved1 = served1;
+        sserved2 = served2;
+    }
+    __syncthreads();
+    /* a refused vector's slices are zeroed whole (what the host expects of it: its digits never
+     * reach an IGEMM, because a side with a refused vector serves only through its other window) */
+    if (!sserved2)
+        for (int i = threadIdx.x; i < nq; i += 256) q0r[i] = q1r[i] = 0;
+    if (!sserved1)
+        for (int i = threadIdx.x; i < nq; i += 256) r0r[i] = 0;
+}
+
+extern "C" __global__ void __launch_bounds__(256) vf_i8_quant(VfI8QuantArgs a)
+{
+    const int blk = (int)blockIdx.x;
+    if (blk < a.seg[0].R)
+        i8_quant_seg(a.seg[0], blk, a);
+    else if (blk - a.seg[0].R < a.seg[1].R)
+        i8_quant_seg(a.seg[1], blk - a.seg[0].R, a);
+}
+
+// The output rounding of the fast path (alpha a power of two, beta 0, no bias): one rounding from
+// the integer D_int by the pinned packers. D_int == 0 gives +0: the pinned order adds +0 (no bias)
+// to alpha * (scale * 0) = -0^sgn, and -0 + 0 = +0. A nonzero value keeps the packers' sign (a
+// tiny negative rounds to -0, as the fp64 order's round-to-nearest does).
+static __device__ __forceinline__ unsigned short i8_out_bits(long long D, int f, int sgn, int is_f16)
+{
+    if (D == 0) return (unsigned short)0u;
+    return is_f16 ? i8_rne_f16_scaled(D, f, sgn) : i8_rne_bf16_scaled(D, f, sgn);
+}
+
+// Combine epilogue: out(i, j) = rne(alpha * 2^(La[i] + Lb[j]) * D_int(i, j) (+ beta * C + bias)),
+// the pinned fp64 order (design doc section 3.4; k_combine_f64 of the stage-0 harness is the same
+// arithmetic). Terms in p.g0..g2 with weights 256^w. Fast (alpha a power of two, beta 0, no bias):
+// the integer packers, four elements per thread with 16-byte loads of the terms and a 8-byte store
+// when the chunk's m and the output's leading dimension are multiples of 4 and D is 8-byte
+// aligned. Else the fp64 order, one element per thread.
+extern "C" __global__ void __launch_bounds__(256) vf_i8_combine(VfI8CombineArgs p)
+{
+    const int is_f16 = p.o.dtype == 1;
+    const long long m = p.m;
+    const int vec4 = p.fast && m % 4 == 0 && p.o.ldd % 4 == 0 &&
+                     (reinterpret_cast<unsigned long long>(p.o.D) % 8 == 0);
+    const long long wgt[3] = {1ll << p.w0, 1ll << p.w1, 1ll << p.w2};
+    const int4 *gs[3];
+    gs[0] = reinterpret_cast<const int4 *>(p.g0);
+    gs[1] = reinterpret_cast<const int4 *>(p.g1);
+    gs[2] = reinterpret_cast<const int4 *>(p.g2);
+    for (int j = blockIdx.y; j < p.n; j += gridDim.y) {
+        if (vec4) {
+            const int i4 = (int)blockIdx.x * 256 + (int)threadIdx.x;
+            const int m4 = (int)(m >> 2);
+            if (i4 >= m4) continue;
+            const long long idx = (long long)j * m4 + i4;
+            long long D[4] = {0, 0, 0, 0};
+            for (int t = 0; t < p.ng; ++t) {
+                const int4 g = __ldg(gs[t] + idx);
+                D[0] += (long long)g.x * wgt[t];
+                D[1] += (long long)g.y * wgt[t];
+                D[2] += (long long)g.z * wgt[t];
+                D[3] += (long long)g.w * wgt[t];
+            }
+            const int i = i4 * 4;
+            const int fbase = p.Lb[j] + p.aexp;
+            uint2 out;
+            out.x = (unsigned)i8_out_bits(D[0], p.La[i + 0] + fbase, p.asign, is_f16) |
+                    ((unsigned)i8_out_bits(D[1], p.La[i + 1] + fbase, p.asign, is_f16) << 16);
+            out.y = (unsigned)i8_out_bits(D[2], p.La[i + 2] + fbase, p.asign, is_f16) |
+                    ((unsigned)i8_out_bits(D[3], p.La[i + 3] + fbase, p.asign, is_f16) << 16);
+            *reinterpret_cast<uint2 *>(reinterpret_cast<unsigned short *>(p.o.D) +
+                                       (long long)j * p.o.ldd + i) = out;
+        } else {
+            const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
+            if (i >= (int)m) continue;
+            const long long idx = (long long)j * m + i;
+            const int *gsrc[3] = {p.g0, p.g1, p.g2};
+            long long D = 0;
+            for (int t = 0; t < p.ng; ++t) D += (long long)gsrc[t][idx] * wgt[t];
+            unsigned short bits;
+            if (p.fast) {
+                bits = i8_out_bits(D, p.La[i] + p.Lb[j] + p.aexp, p.asign, is_f16);
+            } else {
+                const double sc = ldexp(1.0, p.La[i] + p.Lb[j]);
+                const double alpha = p.o.alpha_p ? (double)*p.o.alpha_p : (double)p.o.alpha;
+                double v = alpha * (sc * (double)D);
+                if (p.o.btype < 0) v += 0.0; /* -0 + 0 = +0, as cuBLAS's bias-less epilogue adds */
+                float beta;
+                int readc;
+                if (p.o.beta_mode == 2) {
+                    beta = *p.o.beta_p;
+                    readc = beta != 0.0f;
+                } else {
+                    beta = p.o.beta;
+                    readc = p.o.beta_mode == 1;
+                }
+                if (readc) {
+                    v += (double)beta * (is_f16 ? f64_f16(reinterpret_cast<const unsigned short *>(p.o.C)[idx])
+                                                : f64_bf16(reinterpret_cast<const unsigned short *>(p.o.C)[idx]));
+                }
+                if (p.o.btype >= 0) {
+                    v += p.o.btype == 0 ? (double)reinterpret_cast<const float *>(p.o.bias)[i]
+                                        : (is_f16 ? f64_f16(reinterpret_cast<const unsigned short *>(p.o.bias)[i])
+                                                  : f64_bf16(reinterpret_cast<const unsigned short *>(p.o.bias)[i]));
+                }
+                bits = is_f16 ? (unsigned short)rne_f16(v) : (unsigned short)rne_bf16(v);
+            }
+            reinterpret_cast<unsigned short *>(p.o.D)[(long long)j * p.o.ldd + i] = bits;
         }
     }
 }

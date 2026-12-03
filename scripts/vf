@@ -312,13 +312,24 @@ bf16_files="libcublas.so.13 libcublasLt.so.13 libvf_cublas_bf16.so"
 bf16_select() {
     _bf16_said= _bf16_on= _bf16_absent= _bf16_absent_n=0 _bf16_use=0 _bf16_fp32_default=0 _bf16_refusal= _bf16_doctor=
     _bf16_sel=selects
-    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_BF16_FP32_GEMM; do
+    for _var in VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_BF16_FP32_GEMM VF_INT8_GEMM; do
         eval "_isset=\${$_var+set} _val=\${$_var-}"
         [ "$_isset" = set ] || continue
         _bf16_said="${_bf16_said:+$_bf16_said and }$_var=$_val"
-        case $_val in
-            0) ;;
-            1)
+        case $_var:$_val in
+            VF_INT8_GEMM:off) ;;
+            VF_INT8_GEMM:adaptive)
+                # (The int8-slice switch takes off|adaptive; adaptive selects the variants like a 1,
+                # so that the runtime that reads it is the one the map swaps in.)
+                if [ -n "$_bf16_on" ]; then _bf16_sel=select; fi
+                _bf16_on="${_bf16_on:+$_bf16_on and }$_var=adaptive" ;;
+            VF_INT8_GEMM:*)
+                if [ -z "$_bf16_refusal" ]; then
+                    _bf16_refusal="$_var is '$_val': the accepted values are off and adaptive (unset: off)"
+                    _bf16_doctor="MISSING a value of $_var that the launcher takes: it is '$_val', and the accepted values are off and adaptive (unset: off); the launcher refuses to run"
+                fi ;;
+            *:0) ;;
+            *:1)
                 # (The verb of the messages: one switch selects, two select.)
                 if [ -n "$_bf16_on" ]; then _bf16_sel=select; fi
                 _bf16_on="${_bf16_on:+$_bf16_on and }$_var=1" ;;
@@ -1287,7 +1298,7 @@ cmd_doctor() {
     if safe_mode; then
         _safe_off=
         for _var in VF_BF16_TC_GROUPS VF_BF16_TC_TILES VF_BF16_COLUMN VF_BF16_ROW VF_TRANSLATE VF_PAIRS VF_CUBLAS_BF16_TC \
-            VF_BF16_FP32_GEMM; do
+            VF_BF16_FP32_GEMM VF_INT8_GEMM; do
             eval "_isset=\${$_var+set} _val=\${$_var-}"
             case $_var=$_val in
                 VF_PAIRS=0) ;;
@@ -1306,6 +1317,8 @@ cmd_doctor() {
                 VF_BF16_TC_GROUPS=1 | VF_BF16_TC_TILES=1 | VF_BF16_COLUMN=tree | VF_BF16_ROW=tree | \
                     VF_CUBLAS_BF16_TC=1 | VF_BF16_FP32_GEMM=1)
                     _safe_off="${_safe_off:+$_safe_off, }$_var=$_val" ;;
+                VF_INT8_GEMM=adaptive)
+                    _safe_off="${_safe_off:+$_safe_off, }VF_INT8_GEMM=adaptive (the bf16 cuBLAS variants' int8-slice path)" ;;
             esac
         done
         case $_py_doc in

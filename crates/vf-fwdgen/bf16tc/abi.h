@@ -131,4 +131,68 @@ typedef struct {
     VfOut o;
 } VfF32EpiArgs;
 
+/* ---- the adaptive int8-slice path (VF_INT8_GEMM=adaptive, docs/pascal-int8-gemm-design.md) ----
+ * One launch quantizes both operands: per vector (a row of op(A), a column of op(B)), the
+ * window-filling rounding scales of the one- and two-segment windows (2^127 and 2^32511 capacity,
+ * int8_slice.h's i8_rq_scale_*), the RNE digits at both windows (q0q1 the two-segment slices, r0
+ * the one-segment one), and each vector's exact max residual as a 64-bit key (i8_rq_reskey), from
+ * which the kernel folds the side's failure counts and a histogram of the per-vector error
+ * exponents. The runtime reads the counts back once per call, chooses k in {1, 2} per side by the
+ * measured error against VF_INT8_ERR_BUDGET, and refuses the call to the fp32 path when a side has
+ * no k (or non-finite input). */
+#define VF_I8_HIST 24 /* error exponent buckets, -16 .. +7: one per vector, both windows */
+
+typedef struct {
+    const unsigned short *src; /* bits; element l of vector v at src[v * vstride + l * lstride] */
+    long long vstride, lstride;
+    unsigned char *q0, *q1; /* the two-segment digit slices, vector-major, kp bytes per vector */
+    unsigned char *r0;      /* the one-segment digit slice, likewise */
+    int *L, *L1;            /* the two-/one-segment scale exponent per vector */
+    int *fails;             /* [0] vectors failing the one-segment budget, [1] the two-segment one,
+                             * [2] max one-segment error exponent, [3] max two-segment one (INT_MIN
+                             * init; atomicMax) */
+    unsigned *hist;         /* VF_I8_HIST buckets: the one-segment per-vector error exponent */
+    int R;                  /* vectors (0: segment absent) */
+    int contig;             /* lstride == 1: the vector staged with 16-byte loads when vec */
+    int vec;                /* contig and the base of every vector 16-byte aligned, kp % 8 == 0 */
+    int budget;             /* log2 of the error budget (< 0), or -1000 for the exact policy */
+    int nblocks;            /* blocks of the launch that serve this segment */
+} VfI8Seg;
+
+typedef struct {
+    VfI8Seg seg[2]; /* 0: rows of op(A), 1: columns of op(B) */
+    int k, kp;
+    int dtype; /* the bits' type, both segments: 1 fp16, 2 bf16 */
+    int pad_;
+} VfI8QuantArgs;
+
+/* Output side of the int8 path: D(i, j) = rne(alpha * 2^(La[i] + Lb[j]) * D_int + beta * C + bias),
+ * the pinned fp64 order. dtype: 1 fp16, 2 bf16 (C and D). */
+typedef struct {
+    const void *C;
+    long long ldc;
+    void *D;
+    long long ldd;
+    const void *bias;
+    const float *alpha_p, *beta_p;
+    float alpha, beta;
+    int dtype;     /* 1 fp16, 2 bf16 */
+    int btype;     /* bias: -1 none, 0 fp32, 1 dtype */
+    int beta_mode; /* 0: host beta == 0, 1: host beta != 0, 2: device */
+    int pad_;
+} VfI8Out;
+
+/* The combine epilogue: the IGEMM outputs of one chunk of rows, summed by the configuration's
+ * weights 256^w (fast: alpha a power of two, beta 0, no bias; else the pinned fp64 order). */
+typedef struct {
+    const int *g0, *g1, *g2; /* terms in the pinned order, element (i, j) at gt[j * m + i] */
+    long long m;             /* rows of the chunk */
+    int n, ng;               /* columns, terms */
+    int w0, w1, w2;          /* the weight exponents of terms 0..ng-1 */
+    const int *La, *Lb;      /* scale exponents of the chunk's rows, and of every column */
+    int aexp, asign;         /* alpha = (-1)^asign * 2^aexp when fast (asign 0 otherwise) */
+    int fast, pad_;
+    VfI8Out o;
+} VfI8CombineArgs;
+
 #endif

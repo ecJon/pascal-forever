@@ -377,6 +377,78 @@ cuda-12.9.2`,flock 下复跑):
 - **合并门**:用户对速度与图像的复核(图像噪声回归仍是常设前提,§7)。本块的账是判定
   输入,不是结论。
 
+stage 2 已落地(2026-12-04,分支 `ecjon/dp4a-adaptive-fp16-emulation`;B2 = 真实 shim 集成 +
+端到端验收材料)。shim 轨进 `crates/vf-fwdgen/bf16tc/`(§5 的表逐行落位;Q1 照推荐扩现库,
+Q2 照已答的 heuristic 缓存):
+
+- **运行时路径**:`choose_path` 的 `PATH_I8` 臂(形状规则 = fp32_bounds 同形同常数,见
+  `i8_speed_ok` 的注释:int8 的量化+合并流量严格低于 fp32 加宽的,k 门另算);`run_int8()`
+  = 一趟量化 kernel(双侧、双窗口、实测残差,§3.7)→ 决策块一次读回(每调用一次流同步,
+  这是 v1 的诚实代价,验收实测其值)→ 每 k ∈ {1,2} 按 IGEMM 数最小取(2×2 即 drop 形,
+  3 次 IGEMM)→ 每行块 cuBLASLt COMPUTE_32I IGEMM(描述符每调用建毁,heuristic 按
+  (m, n, k) 每上下文缓存 128 项,拒绝也缓存)→ 合并 epilogue(alpha 为 2 的幂、beta 0、
+  无 bias 时走整数打包快路,否则钉死的 fp64 序)。类型门加 16F(16BF 照旧;16F 进 + 32F
+  出无路径服务,照旧转发)。K 门:K%4、K ≤ 16384(VF_I8_MAX_K;smem 一趟量化的界,也在
+  int32 环绕界 131,071 之下——Lt 不强制,shim 强制,§3.3)。图捕获、对齐/别名检查同
+  fp32 路径;任何拒绝 → 现有 FP32 路径(16F 调用除外:其回落即转发,12.9 自己算)。
+  `VF_SAFE=1` 关整条(R_SAFE 模式)。
+- **kernel**:`vf_i8_quant`(每向量一块,动态共享内存暂存,统计+数字+残差一趟;拒绝向量
+  整行置零)与 `vf_i8_combine`(快的 int4 路 + 一般 fp64 路),算术核心 `#include
+  "int8_slice.h"`——与主机单测、独立 harness 同一份源(build-bf16-kernels.sh 把它拷进构建,
+  manifest 多哈希一份;vf-fwdgen 的 check_kernels 同验)。fatbin 仍是 sm_61+sm_70 双机器码、
+  无 PTX(仓库规则不变;PTX 留存只用于测试二进制,stage-0 的既定)。类型(16F)与残差键
+  进 abi.h(`VfI8Seg`/`VfI8QuantArgs`/`VfI8Out`/`VfI8CombineArgs`)。
+- **计数器**:st_i8(按入口)、配置直方(1x1/1x2/2x1/2x2)、逐调用每侧误差指数直方与两侧
+  两窗口的实测最大指数(atexit 行 + VF_SUMMARY 常驻);首服务/首拒绝各一条节流行。
+- **环境**:`VF_INT8_GEMM=off|adaptive`(off 默认;非两者取值 → off + 一行说明,不猜)、
+  `VF_INT8_ERR_BUDGET`(默认 2^-14,收 0 与 2^-k;其他取值 → 整条路径 off + 一行说明)。
+  启动器:`scripts/vf` 的 bf16_select 收 VF_INT8_GEMM(adaptive 照 1 选路,off 照 0),
+  doctor 的 safe-off 清单收它。
+- **测试**:`tests/forward/bf16.sh` 新 `int8` 模式 + `i8-any` 控制(门在桩上钉住:类型、
+  k 门、速度规则、图捕获、1x1 服务、计数器;控制使门失效必须使模式失败)。`tests/gpu/
+  forward/bf16-int8.c` + `tests/gpu/pascal_int8_gemm.sh`:每个被服务调用与**主机复算**
+  (同一 int8_slice.h 的量化、int64 数字积、钉死 fp64 序)逐位对拍,再对修订的逐元素界
+  (§3.7,含 2×2-drop 丢项界)对拍;`VF_INT8_ERR_BUDGET=0`(精确策略:精确数据 1×1 逐位、
+  随机数据全回落)、EXPECT_SERVED=0/VF_SAFE、坏预算值、vf 启动器端到端各有用例。
+- **声明**:cuBLASLt 的 heuristic 一族(cublasLtMatmulAlgoGetHeuristic、Preference 三件、
+  `cublasLtMatmulHeuristicResult_t`、`CUBLAS_COMPUTE_32I`、`CUDA_R_8I/32I`)进 decls.h,
+  照自有文本模式,vf-fwdgen 的对拍(12.9 全量 + 13.5 共有名)把它们对到工具包头。
+  默认开启与否(stage 3)以本块的验收实测与用户对图像的复核为准,不在本卡内定。
+
+**上卡第一轮(2026-12-04,GTX 1070)修掉的四处集成错误**,各有一条先失败后通过的用例,
+按"测试必须能失败"的规则入档:
+
+1. **内部 IGEMM 的描述符没有设 TRANSA=T/TRANSB=N**(新代码与 stage-0 harness 脱节):
+   立方形状(mc = k)维度恰好合法,Lt 不拒绝而算出乱序积——数值量级正确、
+   与真实积无关,正是最容易混过"打印出了数"式验收的错法;ragged(mc ≠ k)被 Lt 以
+   INVALID_VALUE 拒绝,伪报成 "launch failed"。修复 = 两处描述符(heuristic 查询与
+   matmul)都照 harness 的既有形式设 op;拒绝回落如实计 R_I8_LT(带 cublas 状态号),
+   已写过部分行块的多块调用按 EXECUTION_FAILED 返回,不静默重跑。
+2. **实测误差指数的原子初值是 0**,而指数全为负,永不更新,atexit 行恒印 2^0——
+   初值改 -128(i8_line 以 ≤ -128 为"无数据")。
+3. **Lt bias 类型硬编码为输出的类型**:CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE(默认
+   -1 = 按 D 的类型读,与输出一致)显式给 CUDA_R_32F 时此前被拒;现在被接受并按 fp32
+   读(cublasLt.h 记载的例外条款)。其余显式类型仍拒绝,照旧转发。
+4. **测试侧四处**:精确积的 B 索引反置(tb 分支互换),界校验整批失真;复算的 C/bias
+   按操作数类型而非输出类型读(in ≠ out 的用例全错);精确数据 ±99 在 k=640 下超出
+   fp16 表示域,其界(与逐位对拍不同,对照的是精确积)空洞——值域缩到 ±9;B 的 stored
+   行数在 run_case 里写反(tb ? k : n 应为 tb ? n : k),642×644×636 的用例两侧都越界读。
+   图捕获用例改回 fp32 套件已验证的 Global 模式,并改为 bf16 进出(见 6)。
+5. **GemmEx 的 C 语义**:beta ≠ 0 时 GemmEx 的 C 实参就是输出缓冲(12.9 原地读改)。
+   测试先把 dD 毒化 0xae 再调用,运行时按语义读 C = dD 的旧内容(f64_f16(0xaeae) =
+   -0.1045),输出"恰好差一个 -0.1 项"——运行时无错,测试改为 beta ≠ 0 时把 C 图样
+   预先放入 dD。此例由合并 kernel 之外的首元素诊断行(逐项假设对拍)定位。
+6. **被转发的调用以 12.9 的可接受性为准**:图捕获用例原为 bf16 进、fp16 出——捕获门
+   如实拒绝(R_CAPTURED)后转发,而 12.9 的 GemmEx 拒绝 16BF 进/16F 出的混合类型
+   (NOT_SUPPORTED = 15),测试对 status == SUCCESS 的预期不成立。用例改为 bf16 进出
+   (全部 16BF,12.9 接受,probe 验证);混合类型调用被捕获拒绝后转发的结局是 12.9 的
+   拒绝,这是回退语义的诚实边界。
+
+修复后的快速路(量化 + IGEMM + 合并)在全部 fast-path 形状上与主机复算**逐位一致**
+(第一轮上卡已见:每个"与复算不符"的失败行消失,只剩界与捕获两项,均溯因如上)。
+数值与界的终局、计数器直方与实测误差指数,以 `tests/gpu/pascal_int8_gemm.sh` 在 1070
+的运行为准。
+
 ## 9. 风险与开放问题
 
 风险:

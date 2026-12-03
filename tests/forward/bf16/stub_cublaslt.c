@@ -187,6 +187,41 @@ static void layout_text(char *out, size_t n, cublasLtMatrixLayout_t l)
  * ids are 16-bit). Host tests build them, or cublasLtMatmulAlgoInit does: the id, one split of k, and
  * zeros elsewhere. */
 static const int algo_size[9] = {4, 4, 4, 4, 4, 4, 4, 2, 2};
+/* The heuristic of the stand-in: one algorithm (cublasLtMatmulAlgoInit's, id 16, k in one split)
+ * for every shape whose int32 IGEMM the stand-in accepts (every shape: nothing is refused), with
+ * the workspace the preference asked for. Recorded like the rest. */
+EXPORT cublasStatus_t cublasLtMatmulPreferenceCreate(cublasLtMatmulPreference_t *p)
+{
+    *p = calloc(1, sizeof(cublasLtMatmulPreferenceOpaque_t));
+    return CUBLAS_STATUS_SUCCESS;
+}
+EXPORT cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPreference_t p)
+{
+    free(p);
+    return CUBLAS_STATUS_SUCCESS;
+}
+EXPORT cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t p,
+                                                           cublasLtMatmulPreferenceAttributes_t a, const void *buf,
+                                                           size_t size)
+{
+    (void)p, (void)a, (void)buf, (void)size;
+    return CUBLAS_STATUS_SUCCESS;
+}
+EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristic(cublasLtHandle_t h, cublasLtMatmulDesc_t op,
+                                                     cublasLtMatrixLayout_t a, cublasLtMatrixLayout_t b,
+                                                     cublasLtMatrixLayout_t c, cublasLtMatrixLayout_t d,
+                                                     cublasLtMatmulPreference_t pref, int requested,
+                                                     cublasLtMatmulHeuristicResult_t *results, int *returned)
+{
+    (void)h, (void)op, (void)a, (void)b, (void)c, (void)d, (void)pref;
+    if (!results || !returned || requested < 1) return CUBLAS_STATUS_INVALID_VALUE;
+    memset(results, 0, sizeof *results);
+    results->algo.data[CUBLASLT_ALGO_CONFIG_ID] = 16;
+    results->algo.data[CUBLASLT_ALGO_CONFIG_SPLITK_NUM] = 1;
+    results->workspaceSize = 1 << 20;
+    *returned = 1;
+    return CUBLAS_STATUS_SUCCESS;
+}
 EXPORT cublasStatus_t cublasLtMatmulAlgoInit(cublasLtHandle_t h, cublasComputeType_t c, cudaDataType_t s,
                                              cudaDataType_t at, cudaDataType_t bt, cudaDataType_t ct,
                                              cudaDataType_t dt, int id, cublasLtMatmulAlgo_t *algo)

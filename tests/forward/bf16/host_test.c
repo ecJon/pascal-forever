@@ -57,6 +57,7 @@ static struct {
     __typeof__(cublasLtMatrixLayoutDestroy) *LayoutDestroy;
 } v;
 static int (*rt_counters)(int, unsigned long long *, int);
+static int (*rt_i8)(long long *, int);
 
 static void open_variants(const char *dir)
 {
@@ -93,7 +94,10 @@ static void open_variants(const char *dir)
 static void open_runtime(void)
 {
     void *rt = dlopen("libvf_cublas_bf16.so", RTLD_NOW | RTLD_NOLOAD);
-    if (rt) *(void **)&rt_counters = dlsym(rt, "vf_bf16_test_counters");
+    if (rt) {
+        *(void **)&rt_counters = dlsym(rt, "vf_bf16_test_counters");
+        *(void **)&rt_i8 = dlsym(rt, "vf_bf16_test_i8");
+    }
 }
 
 /* ---- the event log ---- */
@@ -166,16 +170,16 @@ static void launch_args(const char *l, void *out, size_t size)
 /* ---- counters ---- */
 enum { R_TYPES, R_ALGO, R_BATCH, R_RANGE, R_SHAPE, R_ARGS, R_DOMAIN, R_SEQ, R_BUILD, R_K, R_SHORT_K, R_SAFE, R_LAYOUT,
        R_TALL, R_WIDE, R_HANDLE, R_CONTEXT, R_MATH, R_POINTER, R_ALPHA0, R_ALIAS, R_LTATTR, R_PLAN, R_CAPTURED, R_ALLOC,
-       R_LAUNCH, R_N };
+       R_LAUNCH, R_I8_DATA, R_I8_LT, R_I8_SHAPE, R_N };
 enum { API_GEMMEX, API_GEMMEX64, API_SB, API_SB64, API_LT };
 typedef struct {
-    unsigned long long v[4 + R_N];
+    unsigned long long v[8 + R_N];
 } Counts;
 static Counts counts(int api)
 {
     Counts c;
     memset(&c, 0, sizeof c);
-    if (rt_counters) rt_counters(api, c.v, 4 + R_N);
+    if (rt_counters) rt_counters(api, c.v, 8 + R_N);
     return c;
 }
 
@@ -1698,6 +1702,64 @@ int main(int argc, char **argv)
         H = h61;
         G g1 = gemm(1, 0, 4096, 1024, 4096);
         expect_forwarded("fp32-safe: forwarded under VF_SAFE=1", &g1, R_SAFE);
+        H = prev_h;
+        v.Destroy(h61);
+        stub_set_context(0);
+    } else if (!strcmp(mode, "int8")) { /* VF_INT8_GEMM=adaptive: the int8-slice path's gates on sm_61, and
+                                         * its launches with the stand-ins (the decision block reads back
+                                         * zeros: both sides serve with k = 1, one IGEMM per chunk). The
+                                         * output side of the path is the GPU suite's (tests/gpu/forward/
+                                         * bf16-int8.c against the fp64 replica); this mode pins the gates. */
+        stub_set_device(1, 6, 1);
+        stub_set_context(1);
+        cublasHandle_t h61 = NULL;
+        v.Create(&h61);
+        v.SetStream(h61, S1);
+        cublasHandle_t prev_h = H;
+        H = h61;
+        /* In the gate: one quantization launch, one IGEMM, one combine (1x1), the scratch freed. */
+        G g1 = gemm(1, 0, 4096, 1024, 4096);
+        take();
+        cublasStatus_t st = call(&g1);
+        take();
+        CHECK(st == 0 && count("gemmex ") == 0 && count("launch vf_i8_quant") == 1 && count("ltmatmul ") == 1 &&
+                  count("launch vf_i8_combine") == 1 && count("free ") == 1 && count("launch vf_bf16_to_f32") == 0,
+              "int8 TN 4096x1024x4096 not served as 1x1:\n%s", ev);
+        CHECK(count("launch vf_i8_quant") == 1, "int8: the quantization launch missing");
+        /* fp16 operands with fp16 output: served the same way. */
+        G g16 = gemm(1, 0, 4096, 1024, 4096);
+        g16.at = CUDA_R_16F, g16.bt = CUDA_R_16F, g16.ct = CUDA_R_16F;
+        take();
+        st = call(&g16);
+        take();
+        CHECK(st == 0 && count("gemmex ") == 0 && count("launch vf_i8_quant") == 1 && count("ltmatmul ") == 1 &&
+                  count("launch vf_i8_combine") == 1,
+              "int8 fp16 TN not served:\n%s", ev);
+        /* fp16 operands with fp32 output: no path serves them. */
+        G g16f32 = gemm(1, 0, 4096, 1024, 4096);
+        g16f32.at = CUDA_R_16F, g16f32.bt = CUDA_R_16F;
+        expect_forwarded("int8: fp16 operands with fp32 output", &g16f32, R_TYPES);
+        /* the k gates: k % 4 and k beyond the path's limit are not its calls (fp32 off here: the
+         * shape reason, or forwarded to 12.9 with it) */
+        G gk = gemm(1, 0, 4096, 1024, 4098);
+        expect_forwarded("int8: k % 4 != 0", &gk, R_I8_SHAPE);
+        G gk2 = gemm(1, 0, 4096, 1024, 16640);
+        expect_forwarded("int8: k over the limit", &gk2, R_I8_SHAPE);
+        /* below the rule of speed: outside the paths' domains */
+        G gs = gemm(1, 0, 128, 128, 128);
+        expect_forwarded("int8: below the rule of speed", &gs, R_DOMAIN);
+        /* a graph capture: forwarded, as the fp32 path's */
+        stub_set_stream(S1, 1, 1, (CUgraph)1);
+        expect_forwarded("int8 in graph capture", &g1, R_CAPTURED);
+        stub_set_stream(S1, 1, 0, NULL);
+        /* the counters: two served, the 1x1 configuration once */
+        if (rt_counters) {
+            const Counts c = counts(API_GEMMEX);
+            CHECK(c.v[7 + R_N] == 2, "int8: st_i8 is %llu, expected 2", c.v[7 + R_N]);
+            long long i8s[9 + 24];
+            CHECK(rt_i8 && rt_i8(i8s, 9 + 24) == 9 + 24, "int8: the test export missing");
+            CHECK(i8s[1] == 2, "int8: the 1x1 configuration counted %lld times, expected 2", i8s[1]);
+        }
         H = prev_h;
         v.Destroy(h61);
         stub_set_context(0);
