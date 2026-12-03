@@ -1,0 +1,704 @@
+/* host_test.c — stage-1 host unit tests of the int8-slice predicate/split/rounding core
+ * (tests/forward/int8_slice.h — the same header the stage-1 device kernels in
+ * tests/gpu/forward/int8_stage0.cu call, so what is pinned here is what the GPU runs).
+ * No GPU, no NVIDIA files: plain C, gcc -O2 -std=gnu11 -Wall -Wextra -Werror, -lm.
+ *
+ * One mode per process (tests/forward/bf16.sh house style):
+ *   window   the §3.2 one-pass statistic (amax, L, finite) and the window predicate against
+ *            an independent numerical brute force: exhaustively over every fp16 and every
+ *            bf16 bit pattern in one row, plus random adversarial rows and hand-picked
+ *            boundary rows (amax*2^-L == W and == W+1, all-zero, L = 0, amax exactly 2^k)
+ *   split    convention B: exhaustive round-trip over [-33000, 33000] (gap-free, q0 = -128 in
+ *            play, n = ±32640 the last rejected endpoints), pinned digits from an independent
+ *            mod-arithmetic formulation, and the bit-pattern digits vs an independent fp64
+ *            (ldexp) path over adversarial bits x every L of the scan range, both windows
+ *   oneseg   the 1-seg boundary: |n| <= 127 serves, 128 refuses, with the scale pinned by an
+ *            odd anchor at several octaves (row {±128, ±127} * 2^-k), q0 = -128 digits
+ *   bf16sub  bf16 subnormals: value == M*2^-133, statistic L == brute force, digits, and the
+ *            1-seg service of every subnormal (odd part <= 127); fp16 subnormals likewise
+ *   scales   scale edges: amax exactly a power of two, rows whose L is pinned by the smallest
+ *            element, the window-top refusals (n_max = 32752 > 32511), all-zero rows (L = 0
+ *            pinned), L = 0 rows
+ *   rne      the integer round-to-nearest-even packers i8_rne_f16_int/_bf16_int bit for bit
+ *            against the fp64 rne_f16/rne_bf16 over exhaustive low grids, random wide grids,
+ *            exact ties, and the subnormal/overflow boundaries — the fast epilogue's rounding
+ *   all      everything above
+ *
+ * Each test can fail (fail-first convention): tests/forward/int8_stage1.sh builds one binary
+ * per INT8_CTRL_* compile-time control (defined in int8_slice.h, each corrupting exactly one
+ * function) and requires the mode that function feeds to fail at the check it breaks:
+ *   L_LOW -> "window: stat vs brute", W_OFF -> "window: window decision",
+ *   SPLIT_Q0 -> "split: round-trip", BF16_SUBEXP -> "bf16 subnormal",
+ *   ZERO_L -> "scales: all-zero row", RNE_TIE -> "rne: int vs fp64".
+ * The fp64 converters rne_f16/rne_bf16 and the brute force stay uncorrupted in every control
+ * build: they are the references.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#include "../int8_slice.h"
+
+static int g_bad = 0;
+
+static void fail_at(const char* what) {
+    printf("FAIL %s\n", what);
+    ++g_bad;
+}
+
+/* ------------------------------ rng (the stage-0 splitmix) ------------------------------ */
+static unsigned long long rng_state = 0x243F6A8885A308D3ull;
+static unsigned long long rng(void) {
+    rng_state += 0x9E3779B97F4A7C15ull;
+    unsigned long long z = rng_state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+static double rnd01(void) { return (double)(rng() >> 11) * (1.0 / 9007199254740992.0); }
+static int rng_sign(void) { return (rng() & 1ull) ? -1 : 1; }
+
+/* ------------------------------ dtype dispatch (0 = fp16, 1 = bf16) ------------------------------ */
+static double V(unsigned b, int dt) { return dt ? f64_bf16(b) : f64_f16(b); }
+static int FIN(unsigned b, int dt) { return dt ? finite_bf16(b) : finite_f16(b); }
+static int ISZ(unsigned b, int dt) { return dt ? iszero_bf16(b) : iszero_f16(b); }
+static unsigned RNEc(double v, int dt) { return dt ? rne_bf16(v) : rne_f16(v); }
+static int DIGITS(unsigned b, int L, int W, int* q0, int* q1, int dt) {
+    return dt ? i8_digits_bf16(b, L, W, q0, q1) : i8_digits_f16(b, L, W, q0, q1);
+}
+static i8_acc ACC(i8_acc a, unsigned b, int dt) {
+    return dt ? i8_acc_bf16(a, b) : i8_acc_f16(a, b);
+}
+static void ACCF(const i8_acc* a, float* amax, int* L, unsigned char* ok, int dt) {
+    if (dt)
+        i8_acc_finish_bf16(a, amax, L, ok);
+    else
+        i8_acc_finish_f16(a, amax, L, ok);
+}
+static int SMIN(int dt) { return dt ? I8_BF16_SCAN_MIN : I8_F16_SCAN_MIN; }
+static int SMAX(int dt) { return dt ? I8_BF16_SCAN_MAX : I8_F16_SCAN_MAX; }
+
+/* ------------------------------ independent brute force ------------------------------ */
+struct BR {
+    double amax;
+    int L;
+    int finite;
+    int anynonzero;
+};
+
+/* L from the numerical integrality scan (no bit counting — independent of nu2), amax from
+ * the fp64 values. Mirrors the device statistic's semantics: zero elements and non-finite
+ * patterns are skipped (non-finite only sets the finite flag, which refuses the row); an
+ * all-zero row pins L = 0. */
+static struct BR brute_row(const unsigned* bits, int len, int dt) {
+    struct BR br;
+    br.amax = 0.0;
+    br.L = SMIN(dt) - 1;
+    br.finite = 1;
+    br.anynonzero = 0;
+    for (int i = 0; i < len; ++i) {
+        unsigned b = bits[i];
+        if (ISZ(b, dt)) continue;
+        if (!FIN(b, dt)) {
+            br.finite = 0;
+            continue;
+        }
+        double v = fabs(V(b, dt));
+        if (v > br.amax) br.amax = v;
+        br.anynonzero = 1;
+    }
+    if (!br.anynonzero) {
+        br.L = 0;
+        return br;
+    }
+    for (int e = SMIN(dt); e <= SMAX(dt); ++e) {
+        int all = 1;
+        for (int i = 0; i < len; ++i) {
+            unsigned b = bits[i];
+            if (ISZ(b, dt) || !FIN(b, dt)) continue;
+            double t = ldexp(V(b, dt), -e);
+            if (t != floor(t)) {
+                all = 0;
+                break;
+            }
+        }
+        if (all)
+            br.L = e;
+        else
+            break;
+    }
+    return br;
+}
+
+/* one-pass statistic through the shared header (the code the device kernels run) */
+static void row_stat(const unsigned* bits, int len, int dt, float* amax, int* L,
+                     unsigned char* ok) {
+    i8_acc acc = i8_acc_init();
+    for (int i = 0; i < len; ++i) acc = ACC(acc, bits[i], dt);
+    ACCF(&acc, amax, L, ok, dt);
+}
+
+/* independent convention-B expectation (mod arithmetic, no shifts, no shared header) */
+static int expected_digits(double v, int L, int W, int* q0, int* q1) {
+    *q0 = 0;
+    *q1 = 0;
+    if (v == 0.0) return 0;
+    if (!isfinite(v)) return 1;
+    double n = ldexp(v, -L);
+    if (n != floor(n)) return 1;
+    long long ni = (long long)n;
+    if (ni > (long long)W || ni < -(long long)W) return 1;
+    long long r = ((ni + 128) % 256 + 256) % 256;
+    long long q0v = r - 128;
+    long long q1v = (ni - q0v) / 256;
+    if (q0v < -128 || q0v > 127 || q1v < -127 || q1v > 127) return 1;
+    *q0 = (int)q0v;
+    *q1 = (int)q1v;
+    return 0;
+}
+
+/* ------------------------------ adversarial row generators ------------------------------ */
+/* fills bits[0..len) with one of the §3.6 classes plus boundary shapes */
+static void gen_row(unsigned* bits, int len, int kind, int dt) {
+    for (int i = 0; i < len; ++i) {
+        double v = 0.0;
+        switch (kind) {
+        case 0: { /* power-of-two-scaled int8 rows */
+            long long q = (long long)(rng() % 255ull) - 127;
+            v = ldexp((double)q, (int)(rng() % 5ull) - 2);
+            break;
+        }
+        case 1: { /* near-constant odd rows */
+            long long c = 2 * (long long)(rng() % 49ull) + 1;
+            v = (double)(c + 2 * (long long)(rng() % 3ull) - 1);
+            break;
+        }
+        case 2: { /* integers including 128*odd (the convention-B gap cases) */
+            static const long long tab[] = {128,  384,  640,  -128, -384, 1152, 3,  5,
+                                            127,  -1,   1024, 1280, -640, 9,    256, 127};
+            v = (double)tab[rng() % (sizeof tab / sizeof tab[0])];
+            break;
+        }
+        case 3: { /* subnormals mixed with normals */
+            if (rng() & 1ull) {
+                v = ldexp((double)(rng() % 128ull), dt ? -133 : -24);
+            } else {
+                v = ldexp((double)(rng() % 255ull) + 1.0, (int)(rng() % 21ull) - 10);
+            }
+            break;
+        }
+        case 4: { /* extremes and zeros */
+            static const double tab[] = {0.0,    -0.0,   65504.0,  -65504.0, 127.0,  -127.0,
+                                         128.0,  -128.0, 32512.0,  -32512.0, 1.0,    -1.0,
+                                         0.5,    2.0,    32752.0,  2048.0,   254.0};
+            v = tab[rng() % (sizeof tab / sizeof tab[0])];
+            break;
+        }
+        case 5: { /* random magnitudes (wide spread) */
+            v = (double)rng_sign() * ldexp(rnd01() + 0.5, (int)(rng() % 30ull) - 15);
+            break;
+        }
+        default:
+            v = 0.0;
+        }
+        bits[i] = RNEc(v, dt);
+    }
+}
+
+/* ------------------------------ mode: window ------------------------------ */
+
+static void check_row_window(const unsigned* bits, int len, int dt, long long* stat_bad,
+                             long long* win_bad, long long* checked) {
+    struct BR br = brute_row(bits, len, dt);
+    float amax = -1.0f;
+    int L = -99999;
+    unsigned char ok = 2;
+    row_stat(bits, len, dt, &amax, &L, &ok);
+    ++*checked;
+    if ((double)amax != br.amax || L != br.L || (ok != 0) != (br.finite != 0)) {
+        if (*stat_bad < 3)
+            printf("      %s stat mismatch: kernel (amax=%.17g L=%d ok=%u) brute (amax=%.17g "
+                   "L=%d finite=%d)\n",
+                   dt ? "bf16" : "fp16", (double)amax, L, ok, br.amax, br.L, br.finite);
+        ++*stat_bad;
+    }
+    for (int wi = 0; wi < 2; ++wi) {
+        int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+        int pred_stat = ok && i8_window_ok((double)amax, L, W);
+        int pred_brute = br.finite &&
+                         (!br.anynonzero || br.amax * ldexp(1.0, -(double)br.L) <= (double)W);
+        if (pred_stat != pred_brute) {
+            if (*win_bad < 3)
+                printf("      %s window W=%d mismatch: pred=%d brute=%d (amax=%.17g L=%d)\n",
+                       dt ? "bf16" : "fp16", W, pred_stat, pred_brute, (double)amax, L);
+            ++*win_bad;
+        }
+    }
+}
+
+static void mode_window(void) {
+    long long stat_bad = 0, win_bad = 0, checked = 0;
+    static unsigned bits[65536];
+    for (int dt = 0; dt < 2; ++dt) {
+        /* every bit pattern of the dtype in one row (non-finite patterns included: the row
+         * must be refused, its statistic must still match the brute force) */
+        for (unsigned b = 0; b < 0x10000u; ++b) bits[b] = b;
+        check_row_window(bits, 65536, dt, &stat_bad, &win_bad, &checked);
+        /* finite patterns only: the statistic itself (amax, L) gets real work */
+        int len = 0;
+        for (unsigned b = 0; b < 0x10000u; ++b)
+            if (FIN(b, dt)) bits[len++] = b;
+        check_row_window(bits, len, dt, &stat_bad, &win_bad, &checked);
+        /* random adversarial rows */
+        for (int r = 0; r < 2000; ++r) {
+            gen_row(bits, 512, (int)(rng() % 6ull), dt);
+            check_row_window(bits, 512, dt, &stat_bad, &win_bad, &checked);
+        }
+        /* hand-picked boundary rows: amax*2^-L == W (serve) and == W+1 (refuse) */
+        {
+            static const double rows[][8] = {
+                {127.0},                       /* 1-seg == W exactly: serves              */
+                {128.0, 1.0},                  /* L = 0 pinned by the 1; n_max = 128 = W+1 */
+                {254.0, ldexp(1.0, -7)},       /* L = -7; n_max = 32512 = W2+1            */
+                {65504.0, 2.0},                /* L = 1; n_max = 32752: 2-seg refuses     */
+                {32512.0, 2.0},                /* L = 1; n_max = 16256: 2-seg serves      */
+                {ldexp(1.0, 40)},              /* amax exactly 2^40 (bf16); L = 40, n = 1 */
+            };
+            const int NR = (int)(sizeof rows / sizeof rows[0]);
+            for (int r = 0; r < NR; ++r) {
+                int l = 0;
+                for (; l < 8 && rows[r][l] != 0.0; ++l) bits[l] = RNEc(rows[r][l], dt);
+                if (r == 4 && !FIN(bits[0], dt)) continue; /* 32512 not representable: skip */
+                check_row_window(bits, l, dt, &stat_bad, &win_bad, &checked);
+            }
+        }
+    }
+    printf("window: %lld rows checked (exhaustive bit patterns, adversarial, boundary), "
+           "%lld stat mismatches, %lld window-decision mismatches\n",
+           checked, stat_bad, win_bad);
+    if (stat_bad) fail_at("window: stat vs brute mismatch");
+    if (win_bad) fail_at("window: window decision vs brute mismatch");
+}
+
+/* ------------------------------ mode: split ------------------------------ */
+
+static void mode_split(void) {
+    long long rt_bad = 0, range_bad = 0, pinned_bad = 0, cov_bad = 0, digits_bad = 0;
+    long long checked = 0, saw_q0_minus128 = 0, saw_q0_127 = 0;
+    /* exhaustive round-trip over the split domain and beyond (gap-free coverage) */
+    for (long long n = -33000; n <= 33000; ++n) {
+        int q0 = -999, q1 = -999;
+        int ret = i8_split_b(n, &q0, &q1);
+        ++checked;
+        /* the split domain is [-32640, 32639]: symmetric |n| <= 32639 plus n = -32640, whose
+         * digits (-128, -127) are both int8; +32640 needs q1 = +128 and is refused */
+        int want_ret = (n > I8_SPLIT_MAX || n < -I8_SPLIT_MAX - 1) ? 1 : 0;
+        if (ret != want_ret) {
+            if (range_bad < 3)
+                printf("      split validity n=%lld: ret %d, want %d\n", n, ret, want_ret);
+            ++range_bad;
+            continue;
+        }
+        if (ret) continue;
+        if (q0 < -128 || q0 > 127 || q1 < -127 || q1 > 127 || q0 + 256 * (long long)q1 != n) {
+            if (rt_bad < 3)
+                printf("      split round-trip n=%lld: q0=%d q1=%d\n", n, q0, q1);
+            ++rt_bad;
+        }
+        if (q0 == -128) saw_q0_minus128 = 1;
+        if (q0 == 127) saw_q0_127 = 1;
+    }
+    if (!saw_q0_minus128 || !saw_q0_127) {
+        printf("      digit coverage: q0=-128 seen %lld, q0=127 seen %lld\n", saw_q0_minus128,
+               saw_q0_127);
+        ++cov_bad;
+    }
+    /* pinned digits from the independent mod formulation (includes n = 128*odd -> q0 = -128,
+     * the last accepted endpoints -32640 and +32639, and the first rejected +32640) */
+    static const long long pins[] = {0,        1,       -1,      127,     -127,    128,
+                                     -128,     129,     255,     256,     -256,    383,
+                                     384,      -384,    1024,    1280,    -640,    32511,
+                                     32512,    32639,   -32639,  32640,   -32640,  32752};
+    const int NP = (int)(sizeof pins / sizeof pins[0]);
+    for (int i = 0; i < NP; ++i) {
+        long long n = pins[i];
+        int q0 = -999, q1 = -999;
+        int ret = i8_split_b(n, &q0, &q1);
+        int e0 = -999, e1 = -999;
+        /* the mod-arithmetic oracle over the split's own validity window */
+        (void)expected_digits((double)n, 0, I8_SPLIT_MAX + 1, &e0, &e1);
+        int want_ret = (n > I8_SPLIT_MAX || n < -I8_SPLIT_MAX - 1) ? 1 : 0;
+        ++checked;
+        if (ret != want_ret || (ret == 0 && (q0 != e0 || q1 != e1))) {
+            printf("      split pinned n=%lld: got (%d,%d) ret %d, want (%d,%d) ret %d\n", n, q0,
+                   q1, ret, e0, e1, want_ret);
+            ++pinned_bad;
+        }
+    }
+    /* digit-from-bits vs the independent fp64 path: adversarial bits x every L, both windows */
+    static unsigned bits[4096];
+    for (int dt = 0; dt < 2; ++dt) {
+        int nb = 0;
+        for (unsigned b = 0; b < 0x10000u && nb < 4096; ++b) {
+            /* structured sweep: mantissa extremes and every 8th pattern (exponent and
+             * subnormal coverage), then random finite patterns to fill */
+            unsigned m = b & (dt ? 0x7fu : 0x3ffu);
+            if ((m == 0 || m == (dt ? 0x7fu : 0x3ffu) || (b & 7u) == 0) && nb < 4096)
+                bits[nb++] = b;
+        }
+        while (nb < 2048) { /* plus random finite patterns */
+            unsigned b = (unsigned)(rng() & 0xffffu);
+            if (FIN(b, dt)) bits[nb++] = b;
+        }
+        int Lstep = dt ? 1 : 1;
+        for (int L = SMIN(dt); L <= SMAX(dt); L += Lstep) {
+            for (int wi = 0; wi < 2; ++wi) {
+                int W = wi ? I8_W_SEG2 : I8_W_SEG1;
+                for (int i = 0; i < nb; ++i) {
+                    unsigned b = bits[i];
+                    if (!FIN(b, dt)) continue; /* the fp64 oracle cannot model inf patterns */
+                    int g0 = -999, g1 = -999;
+                    int gret = DIGITS(b, L, W, &g0, &g1, dt);
+                    int e0 = -999, e1 = -999;
+                    int eret = expected_digits(V(b, dt), L, W, &e0, &e1);
+                    ++checked;
+                    if (gret != eret || (gret == 0 && (g0 != e0 || g1 != e1))) {
+                        if (digits_bad < 5)
+                            printf("      %s digits mismatch bits=%04x L=%d W=%d: got (%d,%d) "
+                                   "ret %d, want (%d,%d) ret %d (v=%.17g)\n",
+                                   dt ? "bf16" : "fp16", b, L, W, g0, g1, gret, e0, e1, eret,
+                                   V(b, dt));
+                        ++digits_bad;
+                    }
+                }
+            }
+        }
+    }
+    printf("split: %lld checks, %lld round-trip, %lld validity-range, %lld pinned, %lld digit "
+           "coverage, %lld digits-vs-fp64 mismatches\n",
+           checked, rt_bad, range_bad, pinned_bad, cov_bad, digits_bad);
+    if (rt_bad) fail_at("split: round-trip");
+    if (range_bad) fail_at("split: validity range");
+    if (pinned_bad) fail_at("split: pinned values");
+    if (cov_bad) fail_at("split: digit coverage");
+    if (digits_bad) fail_at("split: digits vs fp64 path mismatch");
+}
+
+/* ------------------------------ mode: oneseg ------------------------------ */
+
+static void mode_oneseg(void) {
+    long long bad = 0, checked = 0;
+    static unsigned bits[2];
+    for (int dt = 0; dt < 2; ++dt) {
+        /* exact small integers. A single-element row shrinks n to its odd part (the scale is
+         * the element's own nu2), so the pinned facts here are: odd n has L = 0 and then
+         * |n| <= 127 serves with q0 = n, |n| = 129..255 refuses; even n serves with the odd
+         * part's digits. All compared against the independent fp64 oracle. */
+        for (int n = -256; n <= 256; ++n) {
+            unsigned b = RNEc((double)n, dt);
+            if ((double)n != V(b, dt)) continue; /* bf16 rounds odd values above 255 */
+            if (n == 0) continue;
+            bits[0] = b;
+            struct BR br = brute_row(bits, 1, dt);
+            int q0 = -999, q1 = -999;
+            int ret = DIGITS(b, br.L, I8_W_SEG1, &q0, &q1, dt);
+            int e0 = -999, e1 = -999;
+            int eret = expected_digits(V(b, dt), br.L, I8_W_SEG1, &e0, &e1);
+            ++checked;
+            if (ret != eret || (ret == 0 && (q0 != e0 || q1 != e1))) {
+                if (bad < 5)
+                    printf("      %s 1-seg n=%d: ret %d q0=%d q1=%d, want ret %d (%d,%d)\n",
+                           dt ? "bf16" : "fp16", n, ret, q0, q1, eret, e0, e1);
+                ++bad;
+            }
+            if (n % 2) { /* L = 0 pinned: the exact ±127/±128 boundary lives here */
+                int want = (n <= I8_W_SEG1 && n >= -I8_W_SEG1) ? 0 : 1;
+                if (ret != want || (ret == 0 && (q0 != n || q1 != 0))) {
+                    if (bad < 8)
+                        printf("      %s 1-seg boundary n=%d: ret %d q0=%d q1=%d, want ret %d "
+                               "q0=n q1=0\n",
+                               dt ? "bf16" : "fp16", n, ret, q0, q1, want);
+                    ++bad;
+                }
+            }
+        }
+        /* the scale pinned by an odd anchor at several octaves: row {±128, ±127} * 2^-k must
+         * refuse 1-seg (n_max = 128) and serve 2-seg with q0 = -128 (convention B in play) */
+        for (int k = 0; k <= 10; ++k) {
+            for (int sgn = 0; sgn < 2; ++sgn) {
+                double s = sgn ? -1.0 : 1.0;
+                bits[0] = RNEc(s * ldexp(128.0, -k), dt);
+                bits[1] = RNEc(s * ldexp(127.0, -k), dt);
+                if (V(bits[0], dt) != s * ldexp(128.0, -k)) continue; /* not representable */
+                struct BR br = brute_row(bits, 2, dt);
+                int one = br.finite && br.amax * ldexp(1.0, -(double)br.L) <= (double)I8_W_SEG1;
+                int q0a = -999, q1a = -999, q0b = -999, q1b = -999;
+                int ra = DIGITS(bits[0], br.L, I8_W_SEG2, &q0a, &q1a, dt);
+                int rb = DIGITS(bits[1], br.L, I8_W_SEG2, &q0b, &q1b, dt);
+                int e0a = -999, e1a = -999, e0b = -999, e1b = -999;
+                int era = expected_digits(V(bits[0], dt), br.L, I8_W_SEG2, &e0a, &e1a);
+                int erb = expected_digits(V(bits[1], dt), br.L, I8_W_SEG2, &e0b, &e1b);
+                ++checked;
+                int ok_case = (!one) && ra == era && rb == erb && era == 0 && erb == 0 &&
+                              q0a == e0a && q1a == e1a && q0b == e0b && q1b == e1b &&
+                              q0a == -128; /* n = ±128: the q0 = -128 digit, either octave */
+                if (!ok_case) {
+                    if (bad < 10)
+                        printf("      %s anchored octave k=%d sgn=%d: one=%d digits "
+                               "(%d,%d)/(%d,%d) want (%d,%d)/(%d,%d)\n",
+                               dt ? "bf16" : "fp16", k, sgn, one, q0a, q1a, q0b, q1b, e0a, e1a,
+                               e0b, e1b);
+                    ++bad;
+                }
+            }
+        }
+    }
+    printf("oneseg: %lld boundary checks, %lld mismatches\n", checked, bad);
+    if (bad) fail_at("1-seg boundary");
+}
+
+/* ------------------------------ mode: bf16sub ------------------------------ */
+
+static void mode_bf16sub(void) {
+    long long bad = 0, checked = 0;
+    /* bf16 subnormals: e_field == 0, value = M * 2^-133 (M in [1, 127]) */
+    for (unsigned m = 1; m <= 127; ++m) {
+        unsigned b = m; /* e_field 0, sign 0 */
+        double v = (double)m * ldexp(1.0, -133);
+        if (V(b, 1) != v) {
+            printf("      bf16 subnormal value M=%u: %.17g != %.17g\n", m, V(b, 1), v);
+            ++bad;
+        }
+        static unsigned bits[1];
+        bits[0] = b;
+        struct BR br = brute_row(bits, 1, 1);
+        float amax = -1.0f;
+        int L = -99999;
+        unsigned char ok = 2;
+        row_stat(bits, 1, 1, &amax, &L, &ok);
+        ++checked;
+        if (L != br.L || (double)amax != br.amax || !ok) {
+            if (bad < 5)
+                printf("      bf16 subnormal stat M=%u: L=%d amax=%.17g ok=%u, brute L=%d "
+                       "amax=%.17g\n",
+                       m, L, (double)amax, ok, br.L, br.amax);
+            ++bad;
+        }
+        int q0 = -999, q1 = -999;
+        int ret = i8_digits_bf16(b, L, I8_W_SEG1, &q0, &q1);
+        int e0 = -999, e1 = -999;
+        int eret = expected_digits(v, L, I8_W_SEG1, &e0, &e1);
+        /* every bf16 subnormal must serve 1-seg: its odd part is <= 127 */
+        if (ret != 0 || eret != 0 || q0 != e0 || q1 != e1 || q0 + 256 * (long long)q1 != (long long)(m >> __builtin_ctz(m))) {
+            if (bad < 5)
+                printf("      bf16 subnormal digits M=%u: ret %d (%d,%d), want ret %d (%d,%d)\n",
+                       m, ret, q0, q1, eret, e0, e1);
+            ++bad;
+        }
+    }
+    /* fp16 subnormals: value = M * 2^-24 (M in [1, 1023]); odd parts above 127 correctly
+     * refuse 1-seg, so the pin here is the oracle agreement, not service */
+    for (unsigned m = 1; m <= 1023; ++m) {
+        unsigned b = m;
+        double v = (double)m * ldexp(1.0, -24);
+        if (V(b, 0) != v) {
+            printf("      fp16 subnormal value M=%u wrong\n", m);
+            ++bad;
+        }
+        static unsigned bits[1];
+        bits[0] = b;
+        struct BR br = brute_row(bits, 1, 0);
+        float amax = -1.0f;
+        int L = -99999;
+        unsigned char ok = 2;
+        row_stat(bits, 1, 0, &amax, &L, &ok);
+        ++checked;
+        if (L != br.L || (double)amax != br.amax || !ok) ++bad;
+        int q0 = -999, q1 = -999;
+        int ret = i8_digits_f16(b, L, I8_W_SEG1, &q0, &q1);
+        int e0 = -999, e1 = -999;
+        int eret = expected_digits(v, L, I8_W_SEG1, &e0, &e1);
+        if (ret != eret || (ret == 0 && (q0 != e0 || q1 != e1))) {
+            if (bad < 8)
+                printf("      fp16 subnormal digits M=%u: ret %d (%d,%d), want ret %d (%d,%d)\n",
+                       m, ret, q0, q1, eret, e0, e1);
+            ++bad;
+        }
+    }
+    /* a subnormal in a row with a normal pins L low: {5*2^-133, 1.0} must refuse (n = 2^133) */
+    {
+        static unsigned bits[2];
+        bits[0] = 5;
+        bits[1] = RNEc(1.0, 1);
+        struct BR br = brute_row(bits, 2, 1);
+        float amax;
+        int L;
+        unsigned char ok;
+        row_stat(bits, 2, 1, &amax, &L, &ok);
+        ++checked;
+        int pred = ok && i8_window_ok((double)amax, L, I8_W_SEG2);
+        int want = br.finite && br.amax * ldexp(1.0, -(double)br.L) <= (double)I8_W_SEG2;
+        if (pred != want || want != 0) {
+            printf("      bf16 subnormal mixed row: pred %d want %d (must refuse)\n", pred, want);
+            ++bad;
+        }
+    }
+    printf("bf16sub: %lld subnormal checks, %lld mismatches\n", checked, bad);
+    if (bad) fail_at("bf16 subnormal");
+}
+
+/* ------------------------------ mode: scales ------------------------------ */
+
+static void mode_scales(void) {
+    long long bad = 0, bad_zero = 0, checked = 0;
+    static unsigned bits[128];
+    for (int dt = 0; dt < 2; ++dt) {
+        /* amax exactly a power of two: row {256, 128, ..., 1} (L = 0), row without the odd
+         * element {256, ..., 2} (L = 1, n_max = 128 > 127: 1-seg refuses) */
+        for (int drop_one = 0; drop_one < 2; ++drop_one) {
+            int len = 0;
+            for (int e2 = 8; e2 >= (drop_one ? 1 : 0); --e2) bits[len++] = RNEc(ldexp(1.0, e2), dt);
+            struct BR br = brute_row(bits, len, dt);
+            float amax;
+            int L;
+            unsigned char ok;
+            row_stat(bits, len, dt, &amax, &L, &ok);
+            ++checked;
+            int one_seg = ok && i8_window_ok((double)amax, L, I8_W_SEG1);
+            int one_want = br.finite && br.amax * ldexp(1.0, -(double)br.L) <= (double)I8_W_SEG1;
+            int amax_is_pow2 = (br.amax == ldexp(1.0, 8));
+            if ((double)amax != br.amax || L != br.L || !amax_is_pow2 || one_seg != one_want) {
+                if (bad < 5)
+                    printf("      %s pow2 row (drop_one=%d): amax=%.17g L=%d, brute amax=%.17g "
+                           "L=%d, 1seg %d/%d\n",
+                           dt ? "bf16" : "fp16", drop_one, (double)amax, L, br.amax, br.L,
+                           one_seg, one_want);
+                ++bad;
+            }
+        }
+        /* L = 0 rows: every element odd */
+        {
+            int len = 8;
+            static const double odds[8] = {1.0,  3.0,  5.0,  -127.0, 127.0, 97.0, 63.0, -1.0};
+            for (int i = 0; i < len; ++i) bits[i] = RNEc(odds[i], dt);
+            struct BR br = brute_row(bits, len, dt);
+            float amax;
+            int L;
+            unsigned char ok;
+            row_stat(bits, len, dt, &amax, &L, &ok);
+            ++checked;
+            if (L != 0 || br.L != 0 || (double)amax != br.amax) {
+                printf("      %s L0 row: L=%d brute L=%d (want 0)\n", dt ? "bf16" : "fp16", L,
+                       br.L);
+                ++bad;
+            }
+        }
+    }
+    /* all-zero rows: L pinned to 0, amax 0, finite, window passes, digits all zero */
+    for (int dt = 0; dt < 2; ++dt) {
+        int len = 64;
+        for (int i = 0; i < len; ++i) bits[i] = 0u;
+        bits[3] = 0x8000u; /* -0.0 is still zero */
+        float amax;
+        int L;
+        unsigned char ok;
+        row_stat(bits, len, dt, &amax, &L, &ok);
+        ++checked;
+        int w1 = i8_window_ok((double)amax, L, I8_W_SEG1);
+        int q0 = -999, q1 = -999;
+        int ret = DIGITS(bits[5], L, I8_W_SEG1, &q0, &q1, dt);
+        if (L != 0 || (double)amax != 0.0 || !ok || !w1 || ret != 0 || q0 != 0 || q1 != 0) {
+            printf("      %s all-zero row: L=%d amax=%.17g ok=%u w1=%d digits ret %d (%d,%d)\n",
+                   dt ? "bf16" : "fp16", L, (double)amax, ok, w1, ret, q0, q1);
+            ++bad_zero;
+        }
+    }
+    printf("scales: %lld scale-edge checks, %lld scale-edge mismatches, %lld all-zero "
+           "mismatches\n",
+           checked, bad, bad_zero);
+    if (bad) fail_at("scales: scale-edge");
+    if (bad_zero) fail_at("scales: all-zero row");
+}
+
+/* ------------------------------ mode: rne ------------------------------ */
+
+static void check_rne_pair(int dt, unsigned long long a, int f, int s, long long* bad,
+                           long long* checked) {
+    double v = ldexp((double)a * (s ? -1.0 : 1.0), f);
+    unsigned want = RNEc(v, dt);
+    unsigned got = dt ? i8_rne_bf16_int(a, f, s) : i8_rne_f16_int(a, f, s);
+    ++*checked;
+    if (want != got) {
+        if (*bad < 5)
+            printf("      %s rne mismatch a=%llu f=%d s=%d: int %04x, fp64 %04x (v=%.17g)\n",
+                   dt ? "bf16" : "fp16", a, f, s, got, want, v);
+        ++*bad;
+    }
+}
+
+static void mode_rne(void) {
+    long long bad = 0, checked = 0;
+    for (int dt = 0; dt < 2; ++dt) {
+        int flo = dt ? -140 : -60, fhi = dt ? 130 : 20;
+        int alo = dt ? 1024 : 4096;
+        /* exhaustive small-a grid (includes every tie and carry at the 11/8-bit grids) */
+        for (unsigned long long a = 1; a <= (unsigned long long)alo; ++a)
+            for (int f = flo; f <= fhi; ++f)
+                for (int s = 0; s < 2; ++s) check_rne_pair(dt, a, f, s, &bad, &checked);
+        /* random wide-a grid (the combine's D_int range and beyond) */
+        for (int i = 0; i < 500000; ++i) {
+            unsigned long long a = 1ull + (rng() >> 20); /* < 2^44 */
+            int f = flo - 5 + (int)(rng() % (unsigned)(fhi - flo + 11));
+            int s = (int)(rng() & 1ull);
+            check_rne_pair(dt, a, f, s, &bad, &checked);
+        }
+        /* exact ties at the rounding grid: a = 2^k + 2^(k-w) with w the kept-bit width */
+        for (int k = 12; k <= 44; ++k) {
+            unsigned long long a = (1ull << k) + (1ull << (k - (dt ? 8 : 11)));
+            for (int f = -3; f <= 3; ++f)
+                for (int s = 0; s < 2; ++s) check_rne_pair(dt, a, f, s, &bad, &checked);
+            a = (1ull << k) - (1ull << (k - (dt ? 8 : 11))); /* one under the tie */
+            for (int f = -1; f <= 1; ++f) check_rne_pair(dt, a, f, 0, &bad, &checked);
+        }
+        /* subnormal and overflow boundaries */
+        for (int f = -30; f <= -14; ++f)
+            for (unsigned a = 1; a <= 8192u; a += (a < 600 ? 1 : 137))
+                for (int s = 0; s < 2; ++s) check_rne_pair(dt, a, f, s, &bad, &checked);
+        for (int f = dt ? 118 : 12; f <= (dt ? 132 : 22); ++f)
+            for (unsigned a = 1000u; a <= 4096u; a += 7)
+                for (int s = 0; s < 2; ++s) check_rne_pair(dt, a, f, s, &bad, &checked);
+        /* signed scaled wrappers */
+        for (int i = 0; i < 20000; ++i) {
+            long long D = (long long)(1 + rng() % 1000000000ull) * ((rng() & 1ull) ? -1 : 1);
+            int f = (int)(rng() % 31ull) - 15;
+            int sgn = (int)(rng() & 1ull);
+            double v = ldexp((double)D, f) * (sgn ? -1.0 : 1.0);
+            unsigned want = RNEc(v, dt);
+            unsigned got = dt ? i8_rne_bf16_scaled(D, f, sgn) : i8_rne_f16_scaled(D, f, sgn);
+            ++checked;
+            if (want != got) ++bad;
+        }
+    }
+    printf("rne: %lld point checks, %lld mismatches\n", checked, bad);
+    if (bad) fail_at("rne: int vs fp64 mismatch");
+}
+
+/* ------------------------------ main: one mode per process ------------------------------ */
+
+int main(int argc, char** argv) {
+    const char* mode = argc > 1 ? argv[1] : "all";
+    int all = !strcmp(mode, "all");
+    if (all || !strcmp(mode, "window")) mode_window();
+    if (all || !strcmp(mode, "split")) mode_split();
+    if (all || !strcmp(mode, "oneseg")) mode_oneseg();
+    if (all || !strcmp(mode, "bf16sub")) mode_bf16sub();
+    if (all || !strcmp(mode, "scales")) mode_scales();
+    if (all || !strcmp(mode, "rne")) mode_rne();
+    if (g_bad) {
+        printf("FAIL int8-stage1 %s (%d failing checks)\n", mode, g_bad);
+        return 1;
+    }
+    printf("ok int8-stage1 %s\n", mode);
+    return 0;
+}
