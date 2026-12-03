@@ -1938,6 +1938,21 @@ case "$_sl_61/$_sl_bad/$_sl_70/$_sl_safe/$_sl_sass" in
         fail "$name" "61=$_sl_61 | bad=$_sl_bad | 70=$_sl_70 | safe=$_sl_safe | sass=$_sl_sass" ;;
 esac
 
+# VF_VERIFY_SASS doctor lines: active on sm_61 (hybrid & sass), fail mode, invalid warned, ignored on sm_70 / VF_SAFE=1 / lift.
+name="doctor-verify-sass"
+_vs_61=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=61 VF_VERIFY_SASS=1 "$vf" doctor 2>&1 || true)
+_vs_fail=$(env -u VF_SAFE VF_DEVICE_SM=61 VF_TRANSLATE=sass VF_VERIFY_SASS=fail "$vf" doctor 2>&1 || true)
+_vs_bad=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=61 VF_VERIFY_SASS=yes "$vf" doctor 2>&1 || true)
+_vs_70=$(env -u VF_SAFE -u VF_TRANSLATE VF_DEVICE_SM=70 VF_VERIFY_SASS=1 "$vf" doctor 2>&1 || true)
+_vs_safe=$(env -u VF_TRANSLATE VF_DEVICE_SM=61 VF_SAFE=1 VF_VERIFY_SASS=1 "$vf" doctor 2>&1 || true)
+_vs_lift=$(env -u VF_SAFE VF_DEVICE_SM=61 VF_TRANSLATE=lift VF_VERIFY_SASS=1 "$vf" doctor 2>&1 || true)
+case "$_vs_61/$_vs_fail/$_vs_bad/$_vs_70/$_vs_safe/$_vs_lift" in
+    *"ok    VF_VERIFY_SASS=1 active on sm_61:"*/*"ok    VF_VERIFY_SASS=fail active on sm_61:"*/*"NOTICE VF_VERIFY_SASS='yes' is not recognised"*/*"NOTICE VF_VERIFY_SASS=1 ignored on sm_70"*/*"NOTICE VF_VERIFY_SASS=1 has no effect with VF_SAFE=1"*/*"NOTICE VF_VERIFY_SASS=1 has no effect with VF_TRANSLATE=lift"*)
+        pass "$name" ;;
+    *)
+        fail "$name" "61=$_vs_61 | fail=$_vs_fail | bad=$_vs_bad | 70=$_vs_70 | safe=$_vs_safe | lift=$_vs_lift" ;;
+esac
+
 # Safe mode is decided by safe_mode alone (scripts/vf): the launcher tests the value of VF_SAFE in
 # that function and nowhere else; setup_python and vf doctor ask it for VF_TRITON_TC.
 name="safe mode: decided by safe_mode alone"

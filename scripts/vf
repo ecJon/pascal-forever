@@ -1076,6 +1076,25 @@ cmd_doctor() {
                 fi ;;
         esac
     fi
+    if [ -n "${VF_VERIFY_SASS-}" ] && [ "$VF_VERIFY_SASS" != 0 ]; then
+        case $VF_VERIFY_SASS in
+            1|fail)
+                if [ "$_doctor_target" != 61 ]; then
+                    echo "NOTICE VF_VERIFY_SASS=$VF_VERIFY_SASS ignored on sm_$_doctor_target (applies only to sm_61)"
+                elif safe_mode; then
+                    echo "NOTICE VF_VERIFY_SASS=$VF_VERIFY_SASS has no effect with VF_SAFE=1 (sm_61 uses pure lift; no SASS kernels run)"
+                else
+                    case ${VF_TRANSLATE-} in
+                        lift|0)
+                            echo "NOTICE VF_VERIFY_SASS=$VF_VERIFY_SASS has no effect with VF_TRANSLATE=$VF_TRANSLATE (no SASS kernels run)" ;;
+                        *)
+                            echo "ok    VF_VERIFY_SASS=$VF_VERIFY_SASS active on sm_61: comparing SASS kernel launches bit-for-bit against on-demand lifted PTX twins" ;;
+                    esac
+                fi ;;
+            *)
+                echo "NOTICE VF_VERIFY_SASS='$VF_VERIFY_SASS' is not recognised (accepted: 0, 1, fail); ignored" ;;
+        esac
+    fi
 
     # Driver version: of nvidia-smi first, and of the kernel module when it does not answer. Two
     # drivers were measured, each on its GPU: 580.178.04 on a Tesla V100 (the project's),

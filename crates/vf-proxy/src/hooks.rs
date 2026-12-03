@@ -12,7 +12,7 @@ use crate::guard;
 use crate::images::{CUDA_ERROR_INVALID_PTX, Replacement};
 use crate::{
     COUNTS, REALS, callers, capture, config, contexts, fault, fit, hybrid, idx, images, kernels, lazy, log, own_entry,
-    profile, told,
+    profile, told, verify,
 };
 
 type CUresult = c_int;
@@ -443,6 +443,7 @@ unsafe fn load_adapted(
         let mod_handle = (!handle.is_null()).then(|| unsafe { *handle } as usize);
         let hybrid_plan = replacement.hybrid.take();
         let hybrid_cache_key = replacement.cache_key;
+        let verify_source = replacement.verify_source.take();
         let lifted_capture = if hybrid_plan.is_some() {
             replacement.lifted_capture.take()
         } else {
@@ -455,6 +456,9 @@ unsafe fn load_adapted(
         }
         if let Some(mod_handle) = mod_handle {
             images::keep(mod_handle, replacement);
+            if let Some((orig, from_sm)) = verify_source {
+                verify::register_owner(mod_handle, orig, from_sm);
+            }
             if let Some(plan) = hybrid_plan {
                 hybrid::register(
                     mod_handle,
@@ -897,6 +901,9 @@ pub unsafe extern "C" fn cuModuleGetFunction(
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         if !hybrid::is_lifted_handle(func_handle) {
             fit::register_kernel(func_handle, module as usize, &name_str, false);
+            if verify::enabled() && hybrid::route_of_lifted(module as usize, &name_str).is_none() {
+                verify::register_sass_handle(func_handle, module as usize, &name_str);
+            }
         }
         record_lookup_route(module as usize, func_handle, &name_str);
         if capture::enabled() && !hybrid::is_hybrid(module as usize) {
@@ -921,6 +928,9 @@ pub unsafe extern "C" fn cuModuleUnload(module: *mut c_void) -> CUresult {
         } else {
             hybrid::restore(hybrid_taken);
         }
+    }
+    if result == CUDA_SUCCESS {
+        verify::unload_owner(module as usize);
     }
     result
 }
@@ -1371,6 +1381,7 @@ unsafe fn load_library(
     unsafe { *library = handle as *mut c_void };
     let hybrid_plan = replacement.hybrid.take();
     let hybrid_cache_key = cache_key.or(replacement.cache_key);
+    let verify_source = replacement.verify_source.take();
     let lifted_capture = if hybrid_plan.is_some() {
         replacement.lifted_capture.take()
     } else {
@@ -1382,6 +1393,9 @@ unsafe fn load_library(
         capture::on_eager_loaded(Some(handle), source, "cuLibraryLoadData", &image);
     }
     images::keep(handle, replacement.loaded_as(image, refused));
+    if let Some((orig, from_sm)) = verify_source {
+        verify::register_owner(handle, orig, from_sm);
+    }
     if let Some(plan) = hybrid_plan {
         let (jit_opts, jit_vals) = unsafe { lazy::filter_jit_options(jit_options, jit_values, jit_count) };
         let (lib_opts, lib_vals) =
@@ -1503,6 +1517,9 @@ pub unsafe extern "C" fn cuLibraryUnload(library: *mut c_void) -> CUresult {
             hybrid::restore(hybrid_taken);
         }
     }
+    if result == CUDA_SUCCESS {
+        verify::unload_owner(library as usize);
+    }
     result
 }
 
@@ -1564,6 +1581,9 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
         let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         if !hybrid::is_lifted_handle(kernel_handle) {
             fit::register_kernel(kernel_handle, handle, &name_str, true);
+            if verify::enabled() && hybrid::route_of_lifted(handle, &name_str).is_none() {
+                verify::register_sass_handle(kernel_handle, handle, &name_str);
+            }
         }
         record_lookup_route(handle, kernel_handle, &name_str);
         if capture::enabled() && !hybrid::is_hybrid(handle) {
@@ -1942,6 +1962,7 @@ unsafe fn share_kernels(result: CUresult, module: *mut *mut c_void, library: usi
         share_on_this_device(module_handle, library);
         fit::share_module(module_handle, library);
         hybrid::share_module(module_handle, library);
+        verify::share_module(module_handle, library);
     }
 }
 
@@ -2097,6 +2118,7 @@ pub unsafe extern "C" fn cuKernelGetFunction(function: *mut *mut c_void, kernel:
     // (The module first: `contexts` gives the context of the function from it.)
     fault::alias(unsafe { *function } as usize, kernel as usize, mod_opt);
     hybrid::alias_handle_route(unsafe { *function } as usize, kernel as usize);
+    verify::alias_handle(unsafe { *function } as usize, kernel as usize);
     if hybrid::is_lifted_handle(kernel as usize) {
         hybrid::register_lifted_function(unsafe { *function } as usize, kernel as usize, mod_opt);
         if found {
@@ -2609,6 +2631,11 @@ pub unsafe extern "C" fn cuLaunchKernel(
     if config().stats {
         unsafe { count_launch(function) };
     }
+    let pending_verify = if verify::enabled() {
+        unsafe { verify::before_launch(function as usize, stream, parameters, extra) }
+    } else {
+        None
+    };
     let result = unsafe {
         real(
             function,
@@ -2649,6 +2676,27 @@ pub unsafe extern "C" fn cuLaunchKernel(
             )
         }
     {
+        let fit_result = if let Some(pending) = pending_verify {
+            unsafe {
+                verify::after_launch(pending, fit_result, stream, |twin| {
+                    real(
+                        twin,
+                        grid_x,
+                        grid_y,
+                        grid_z,
+                        block_x,
+                        block_y,
+                        block_z,
+                        shared_memory,
+                        stream,
+                        parameters,
+                        extra,
+                    )
+                })
+            }
+        } else {
+            fit_result
+        };
         return unsafe {
             launched(
                 fit_result,
@@ -2662,6 +2710,27 @@ pub unsafe extern "C" fn cuLaunchKernel(
             )
         };
     }
+    let result = if let Some(pending) = pending_verify {
+        unsafe {
+            verify::after_launch(pending, result, stream, |twin| {
+                real(
+                    twin,
+                    grid_x,
+                    grid_y,
+                    grid_z,
+                    block_x,
+                    block_y,
+                    block_z,
+                    shared_memory,
+                    stream,
+                    parameters,
+                    extra,
+                )
+            })
+        }
+    } else {
+        result
+    };
     if result != CUDA_SUCCESS && config().trace_launch {
         unsafe {
             report_launch(
@@ -2703,13 +2772,18 @@ pub unsafe extern "C" fn cuLaunchKernelEx(
     if config().stats {
         unsafe { count_launch(function) };
     }
-    let result = unsafe { real(launch, function, parameters, extra) };
     let (grid, block, stream, profiled) = if launch.is_null() {
         ([0; 3], [0; 3], std::ptr::null_mut(), None)
     } else {
         let launch = unsafe { &*launch };
         (launch.grid, launch.block, launch.stream, Some(launch.shared_memory))
     };
+    let pending_verify = if verify::enabled() && !launch.is_null() {
+        unsafe { verify::before_launch(function as usize, stream, parameters, extra) }
+    } else {
+        None
+    };
+    let result = unsafe { real(launch, function, parameters, extra) };
     // Refused for its registers: from a second translation, as in `cuLaunchKernel`.
     if result == fit::OUT_OF_RESOURCES
         && !launch.is_null()
@@ -2722,6 +2796,15 @@ pub unsafe extern "C" fn cuLaunchKernelEx(
             )
         }
     {
+        let fit_result = if let Some(pending) = pending_verify {
+            unsafe {
+                verify::after_launch(pending, fit_result, stream, |twin| {
+                    real(launch, twin, parameters, extra)
+                })
+            }
+        } else {
+            fit_result
+        };
         return unsafe {
             launched(
                 fit_result,
@@ -2735,6 +2818,11 @@ pub unsafe extern "C" fn cuLaunchKernelEx(
             )
         };
     }
+    let result = if let Some(pending) = pending_verify {
+        unsafe { verify::after_launch(pending, result, stream, |twin| real(launch, twin, parameters, extra)) }
+    } else {
+        result
+    };
     if result != CUDA_SUCCESS && config().trace_launch && !launch.is_null() {
         let launch_ref = unsafe { &*launch };
         let attributes: Vec<c_int> = if launch_ref.attributes.is_null() {
@@ -2813,6 +2901,11 @@ pub unsafe extern "C" fn cuLaunchKernel_ptsz(
     if config().stats {
         unsafe { count_launch(function) };
     }
+    let pending_verify = if verify::enabled() {
+        unsafe { verify::before_launch(function as usize, stream, parameters, extra) }
+    } else {
+        None
+    };
     let result = unsafe {
         real(
             function,
@@ -2851,6 +2944,27 @@ pub unsafe extern "C" fn cuLaunchKernel_ptsz(
             )
         }
     {
+        let fit_result = if let Some(pending) = pending_verify {
+            unsafe {
+                verify::after_launch(pending, fit_result, stream, |twin| {
+                    real(
+                        twin,
+                        grid_x,
+                        grid_y,
+                        grid_z,
+                        block_x,
+                        block_y,
+                        block_z,
+                        shared_memory,
+                        stream,
+                        parameters,
+                        extra,
+                    )
+                })
+            }
+        } else {
+            fit_result
+        };
         return unsafe {
             launched(
                 fit_result,
@@ -2864,6 +2978,27 @@ pub unsafe extern "C" fn cuLaunchKernel_ptsz(
             )
         };
     }
+    let result = if let Some(pending) = pending_verify {
+        unsafe {
+            verify::after_launch(pending, result, stream, |twin| {
+                real(
+                    twin,
+                    grid_x,
+                    grid_y,
+                    grid_z,
+                    block_x,
+                    block_y,
+                    block_z,
+                    shared_memory,
+                    stream,
+                    parameters,
+                    extra,
+                )
+            })
+        }
+    } else {
+        result
+    };
     if result != CUDA_SUCCESS && config().trace_launch {
         unsafe {
             report_launch(
@@ -2904,13 +3039,18 @@ pub unsafe extern "C" fn cuLaunchKernelEx_ptsz(
     if config().stats {
         unsafe { count_launch(function) };
     }
-    let result = unsafe { real(launch, function, parameters, extra) };
     let (grid, block, stream, profiled) = if launch.is_null() {
         ([0; 3], [0; 3], std::ptr::null_mut(), None)
     } else {
         let launch = unsafe { &*launch };
         (launch.grid, launch.block, launch.stream, Some(launch.shared_memory))
     };
+    let pending_verify = if verify::enabled() && !launch.is_null() {
+        unsafe { verify::before_launch(function as usize, stream, parameters, extra) }
+    } else {
+        None
+    };
+    let result = unsafe { real(launch, function, parameters, extra) };
     if result == fit::OUT_OF_RESOURCES
         && !launch.is_null()
         && let Some(fit_result) = unsafe {
@@ -2922,6 +3062,15 @@ pub unsafe extern "C" fn cuLaunchKernelEx_ptsz(
             )
         }
     {
+        let fit_result = if let Some(pending) = pending_verify {
+            unsafe {
+                verify::after_launch(pending, fit_result, stream, |twin| {
+                    real(launch, twin, parameters, extra)
+                })
+            }
+        } else {
+            fit_result
+        };
         return unsafe {
             launched(
                 fit_result,
@@ -2935,6 +3084,11 @@ pub unsafe extern "C" fn cuLaunchKernelEx_ptsz(
             )
         };
     }
+    let result = if let Some(pending) = pending_verify {
+        unsafe { verify::after_launch(pending, result, stream, |twin| real(launch, twin, parameters, extra)) }
+    } else {
+        result
+    };
     if result != CUDA_SUCCESS && config().trace_launch && !launch.is_null() {
         let launch_ref = unsafe { &*launch };
         let attributes: Vec<c_int> = if launch_ref.attributes.is_null() {

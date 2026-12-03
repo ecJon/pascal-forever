@@ -142,6 +142,7 @@ pub fn of(context: usize) -> Modules {
 pub fn destroyed(modules: Modules) {
     if let Some(context) = modules.context {
         crate::fault::context_gone(context);
+        crate::verify::context_gone(context);
     }
     let mut known = self::modules();
     for (module, record) in modules.records {

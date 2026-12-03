@@ -69,6 +69,10 @@
 //!   SASS-eligible kernels (deterministic 1-based per-process ordinal) on the SASS route and route
 //!   the `(N+1)`-th and subsequent SASS-eligible kernels to `vf-lift` fallback (`0` routes all to
 //!   lift). Bypasses `.h`/`.t` hybrid/translation disk cache. Unset/empty: disabled.
+//! - `VF_VERIFY_SASS=1|fail`: dev-time differential verifier on `sm_61`: for each SASS-routed
+//!   launch, snapshot referenced device allocations, run SASS, restore modified buffers, replay an
+//!   on-demand lifted PTX twin, compare outputs bit-for-bit, restore live SASS state on mismatch,
+//!   and report mismatches loudly (`fail` returns error 218 on mismatch). Unset/`0`: disabled.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -96,6 +100,7 @@ pub mod marker;
 mod profile;
 mod summary;
 mod told;
+mod verify;
 
 pub use generated::{HOOKED, NAMES, NSYM, idx};
 
@@ -162,6 +167,10 @@ pub struct Config {
     /// One-time level-1 message about `VF_SASS_LIMIT` (active notice, no-op notice, or invalid
     /// value warning).
     pub sass_limit_said: Option<String>,
+    /// `VF_VERIFY_SASS=1|fail`: in-proxy per-kernel differential verifier on `sm_61`.
+    pub verify_sass: verify::VerifyMode,
+    /// One-time level-1 message about `VF_VERIFY_SASS`.
+    pub verify_sass_said: Option<String>,
 }
 
 /// Parse and resolve `VF_SASS_LIMIT` against the active policy. Invalid values warn and resolve to
@@ -241,6 +250,9 @@ pub fn config() -> &'static Config {
         let raw_limit = var("VF_SASS_LIMIT");
         let (sass_limit, sass_limit_said) =
             parse_sass_limit(raw_limit.as_deref(), policy.device_sm, policy.translate, policy.safe);
+        let raw_verify = var("VF_VERIFY_SASS");
+        let (verify_sass, verify_sass_said) =
+            verify::parse_verify_sass(raw_verify.as_deref(), policy.device_sm, policy.translate, policy.safe);
         Config {
             adapt: var("VF_ADAPT").is_none_or(|v| v != "0"),
             lazy: var("VF_LAZY").is_none_or(|v| v != "0"),
@@ -261,6 +273,8 @@ pub fn config() -> &'static Config {
             safe_said,
             sass_limit,
             sass_limit_said,
+            verify_sass,
+            verify_sass_said,
         }
     })
 }
@@ -406,6 +420,9 @@ extern "C" fn init() {
     if let Some(said) = &config.sass_limit_said {
         log::warn(format_args!("{said}"));
     }
+    if let Some(said) = &config.verify_sass_said {
+        log::warn(format_args!("{said}"));
+    }
     profile::open();
     let path = real_library();
     let handle = match &path {
@@ -453,6 +470,7 @@ extern "C" fn init() {
                     || config.profile
                     || config.fit
                     || config.fault_trace
+                    || config.verify_sass.is_active()
             } else if FAULT_ONLY.contains(&i) {
                 config.fault_report || config.stats
             } else {
@@ -516,6 +534,9 @@ fn report_lines() -> Vec<(u8, String)> {
     }
     if let Some((level, line)) = hybrid::summary_line() {
         lines.push((level, line));
+    }
+    if let Some(line) = verify::summary_line() {
+        lines.push((1, line));
     }
     if !config().stats {
         return lines;

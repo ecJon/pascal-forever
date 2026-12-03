@@ -644,6 +644,21 @@ pub fn name_global(handle: usize, global_name: &str) -> bool {
     true
 }
 
+/// Whether the program has previously named a global symbol on `handle` (used by `verify` to
+/// enforce `.nv.constant3` coherence when checking a SASS kernel against a lifted twin).
+pub fn global_was_named(handle: usize) -> bool {
+    if !has_active() {
+        return false;
+    }
+    let owner = module_owner(handle).unwrap_or(handle);
+    HYBRIDS
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&owner)
+        .is_some_and(|s| s.global_named)
+}
+
 fn warn_const3_global_once(name: &str) {
     static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     if !SAID

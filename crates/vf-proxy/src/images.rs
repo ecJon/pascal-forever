@@ -102,6 +102,9 @@ pub struct Replacement {
     /// Proxy cache key for the original image (so eager `cuModuleLoad*` hybrid modules can also
     /// reuse per-kernel `.s*` sub-modules across runs).
     pub(crate) cache_key: Option<crate::cache::CacheKey>,
+    /// Original machine-code bytes + source SM retained for `VF_VERIFY_SASS` on-demand lifted twin
+    /// compilation (`None` when `VF_VERIFY_SASS` is off).
+    pub(crate) verify_source: Option<(Arc<Vec<u8>>, u32)>,
 }
 
 // SAFETY: the wrapper points at owned, immutable data. Its fourth word is either the program
@@ -145,6 +148,7 @@ impl Replacement {
             hybrid: None,
             machine_route: None,
             cache_key: None,
+            verify_source: None,
         }
     }
 
@@ -310,6 +314,7 @@ impl Replacement {
         loaded.hybrid = self.hybrid;
         loaded.machine_route = self.machine_route;
         loaded.cache_key = self.cache_key;
+        loaded.verify_source = self.verify_source;
         loaded
     }
 
@@ -491,6 +496,7 @@ pub fn dropped(handle: usize) {
     // (What the layer loaded beside it was a module of the same context: it went too.)
     drop(crate::told::take(handle));
     crate::hybrid::dropped(handle);
+    crate::verify::drop_owner(handle);
     kernels::forget(handle);
 }
 
@@ -1331,16 +1337,24 @@ fn finish(
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
             replacement.machine_route = Some((crate::hybrid::Route::Sass, from_sm));
-            if config().sass_limit.is_some()
+            let need_limit = config().sass_limit.is_some();
+            let need_verify = config().verify_sass.is_active();
+            if (need_limit || need_verify)
                 && let Some(orig) = original
             {
-                replacement.hybrid = Some(crate::hybrid::HybridPlan {
-                    from_sm,
-                    sass_kernels: std::collections::HashSet::new(),
-                    all_non_refused_sass: true,
-                    fallback: Vec::new(),
-                    original_image: Some(Arc::new(orig.to_vec())),
-                });
+                let shared = Arc::new(orig.to_vec());
+                if need_limit {
+                    replacement.hybrid = Some(crate::hybrid::HybridPlan {
+                        from_sm,
+                        sass_kernels: std::collections::HashSet::new(),
+                        all_non_refused_sass: true,
+                        fallback: Vec::new(),
+                        original_image: Some(Arc::clone(&shared)),
+                    });
+                }
+                if need_verify {
+                    replacement.verify_source = Some((shared, from_sm));
+                }
             }
         }
         Outcome::Lifted { from_sm, refused, .. } => {
@@ -1361,7 +1375,13 @@ fn finish(
             stubs,
             ..
         } => {
-            let keep_orig = config().sass_limit.is_some();
+            let need_limit = config().sass_limit.is_some();
+            let need_verify = config().verify_sass.is_active();
+            let shared_orig = if need_limit || need_verify {
+                original.map(|o| Arc::new(o.to_vec()))
+            } else {
+                None
+            };
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
@@ -1370,14 +1390,13 @@ fn finish(
                 sass_kernels: sass_kernels.into_iter().collect(),
                 all_non_refused_sass: false,
                 fallback: adapted.fallback,
-                original_image: if keep_orig {
-                    original.map(|o| Arc::new(o.to_vec()))
-                } else {
-                    None
-                },
+                original_image: if need_limit { shared_orig.clone() } else { None },
             });
+            if need_verify && let Some(shared) = shared_orig {
+                replacement.verify_source = Some((shared, from_sm));
+            }
             if crate::cache::enabled()
-                && !keep_orig
+                && !need_limit
                 && let Some(orig) = original
             {
                 replacement.cache_key = Some(crate::cache::key_for(orig));
