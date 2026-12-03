@@ -88,6 +88,44 @@ pub fn cbank_addr61(bank: u32, off: u64) -> u64 {
     }
 }
 
+/// Rebase a Turing `LDC` signed 16-bit byte offset (`ConstBankAddress0`) to Maxwell/Pascal:
+/// - Non-zero banks (`c[0x2]`, `c[0x3]`, `c[0x4]`, ...) hold compiler/user constant pools and
+///   pass unchanged as signed 16-bit byte offsets (`-0x8000..=0x7fff`).
+/// - Bank 0 kernel parameters (`off >= 0x160`) rebase down by `-0x20` (`0x160 -> 0x140`,
+///   `0x168 -> 0x148`, `0x960 -> 0x940`), for both static (`Ra == RZ`) and indexed (`Ra != RZ`,
+///   where `Ra` is a relative struct/array byte index added to the parameter's base offset).
+/// - Bank 0 static (`!is_indexed`) accesses strictly inside anchored system slots (`0x00..0x18`
+///   `blockDim..gridDim` -> `+0x08`; `0x28..0x2c` stack setup -> `-0x08`) rebase accordingly.
+/// - Bank 0 indexed accesses with `off < 0x160` (cannot statically distinguish a Turing parameter
+///   base in `Ra` from a system offset) and static unanchored/negative `< 0x160` offsets refuse
+///   (`None`) rather than guess.
+pub fn ldc_cbank_offset61(bank: u32, off: i64, is_indexed: bool, sz: u32) -> Option<u16> {
+    if bank != 0 {
+        return (-0x8000..=0x7fff).contains(&off).then_some(off as i16 as u16);
+    }
+    if off >= 0x160 {
+        let rebased = off - 0x20;
+        return (rebased <= 0x7fff).then_some(rebased as i16 as u16);
+    }
+    if is_indexed {
+        return None;
+    }
+    let width: i64 = match sz {
+        0 | 1 => 1,
+        2 | 3 => 2,
+        4 => 4,
+        5 => 8,
+        _ => return None,
+    };
+    if off >= 0 && off + width <= 0x18 {
+        Some((off + 8) as i16 as u16)
+    } else if off >= 0x28 && off + width <= 0x2c {
+        Some((off - 8) as i16 as u16)
+    } else {
+        None
+    }
+}
+
 /// The Maxwell constant-bank MOV (`Rd = c[bank][word]`, the kernel-parameter loads). `word`
 /// is the const-bank offset in words, the unit the Turing `Sb_addr` names it in; the
 /// parameter bank's address shifts to the Maxwell's own (cbank_addr61). `pg_not` is the
@@ -496,10 +534,21 @@ fn control_word(name: &str) -> bool {
 /// the exact-tie inputs (x = 2^31, where 1.5*log2(m) lands on .5) came out with the
 /// exponent one high, the result exactly double the native's. The modifiers the corpus
 /// words carry 0 of refuse at the caller.
+#[cfg(test)]
 pub fn lower_frnd(dest: u32, src: u32, pg: u32) -> u64 {
-    // F2F.F32.F32.ROUND dest, src: the anchor with its register fields cleared, the
-    // source at Rb [20..27], the guard at Pg [16..18]
-    0x5ca8_0400_0000_0a00u64 | (((pg as u64) & 7) << 16) | (src as u64) << 20 | dest as u64
+    lower_frnd_full(dest, src, pg, 0, 0)
+}
+
+/// Maxwell `F2F[.FTZ].F32.F32.{ROUND,FLOOR,CEIL,TRUNC}` (`F2F_1`, anchored against `ptxas -arch=sm_61`
+/// and `nvdisasm -b SM61`): `rnd` (`0=ROUND, 1=FLOOR, 2=CEIL, 3=TRUNC`) sits at `[40..39]` with bit 42
+/// set (`0x400_0000_0000`), and `ftz` sits at bit 44.
+pub fn lower_frnd_full(dest: u32, src: u32, pg: u32, rnd: u64, ftz: u64) -> u64 {
+    0x5ca8_0400_0000_0a00u64
+        | (((pg as u64) & 7) << 16)
+        | (src as u64) << 20
+        | dest as u64
+        | ((rnd & 3) << 39)
+        | ((ftz & 1) << 44)
 }
 
 /// The register-amount shift of a 32-bit word: `dir` 0 is `value << amount` (the SHL with
@@ -594,15 +643,36 @@ pub fn lower_fadd_imm(rd: u32, ra: u32, pg: u32, imm: u32, ftz: u64, rnd: u64, s
 /// out as 0xc and its 0x10 as 0x14, and the layer's output of the blk54 fixture's guarded
 /// product differed from the native run in 20 of 20 launches (its `t & 1` compared with 5).
 /// The word-level test had the anchor's own 4 as its only immediate.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // the compare's own fields, each its own parameter
 pub fn lower_isetp_imm(pd: u32, npd: u32, pg: u32, ra: u32, imm: u32, icomp: u32, bop: u32, signed: bool) -> u64 {
+    lower_isetp_imm_chain(pd, npd, pg, ra, imm, icomp, bop, signed, 7, 0)
+}
+
+/// Immediate `Imm_ISETP` with full predicate-chain operands `npd` (`[2..0]`), `pa` (`[41..39]`),
+/// and `pa_not` (`[42]`), verified with `nvdisasm -b SM61` (`ISETP.NE.AND P1, P2, R10, 0x4, !P3`
+/// = `0x366b058000470a0a`).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_isetp_imm_chain(
+    pd: u32,
+    npd: u32,
+    pg: u32,
+    ra: u32,
+    imm: u32,
+    icomp: u32,
+    bop: u32,
+    signed: bool,
+    pa: u32,
+    pa_not: u32,
+) -> u64 {
     const BASE: u64 = 0x3660_0000_0000_0000;
-    BASE | npd as u64
-        | (pd as u64) << 3
+    BASE | (npd as u64 & 7)
+        | ((pd as u64 & 7) << 3)
         | (ra as u64) << 8
         | (((pg as u64) & 7) << 16)
         | (((imm as u64) & 0x7_ffff) << 20)
-        | (7u64 << 39) // Pa = PT (the second source's predicate, unused)
+        | (((pa as u64) & 7) << 39)
+        | (((pa_not as u64) & 1) << 42)
         | ((bop as u64) << 45)
         | ((signed as u64) << 48)
         | ((icomp as u64) << 49)
@@ -822,15 +892,30 @@ pub fn lower_ffma_mod(
     // is spent in the copy - the anchor twin 0x5c5960000ff70911 - and the FFMA reads the
     // addend plain).
     let mut copies: Vec<(u32, u64, u32)> = Vec::new();
-    if ra_abs != 0 {
-        copies.push((ra, 0, temp));
-    }
-    if rb_abs != 0 {
-        copies.push((rb, 0, temp + 1));
-    }
-    if rc_abs != 0 {
-        copies.push((rc, rc_neg, temp + ra_abs as u32 + rb_abs as u32));
-    }
+    let mut next_tmp = temp;
+    let eff_ra = if ra_abs != 0 {
+        let t = next_tmp;
+        next_tmp += 1;
+        copies.push((ra, 0, t));
+        t
+    } else {
+        ra
+    };
+    let eff_rb = if rb_abs != 0 {
+        let t = next_tmp;
+        next_tmp += 1;
+        copies.push((rb, 0, t));
+        t
+    } else {
+        rb
+    };
+    let addend = if rc_abs != 0 {
+        let t = next_tmp;
+        copies.push((rc, rc_neg, t));
+        t
+    } else {
+        rc
+    };
     let mut words = Vec::with_capacity(copies.len() + 1);
     for (source, negated, home) in &copies {
         words.push(
@@ -847,17 +932,12 @@ pub fn lower_ffma_mod(
     // The product negate: the XOR of the two negates (the twins' truth table); the addend's
     // plain negate rides its own bit - an absolute addend's went into the copy.
     let nab = ra_neg ^ rb_neg;
-    let addend = if rc_abs != 0 {
-        temp + ra_abs as u32 + rb_abs as u32
-    } else {
-        rc
-    };
     words.push(
         0x5980_0000_0000_0000u64
             | rd as u64
-            | (ra as u64) << 8
+            | (eff_ra as u64) << 8
             | guard
-            | (rb as u64) << 20
+            | (eff_rb as u64) << 20
             | (addend as u64) << 39
             | (nab << 48)
             | ((rc_neg & (1 - rc_abs)) << 49)

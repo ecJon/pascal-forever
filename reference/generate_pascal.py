@@ -347,7 +347,7 @@ def emit_classes(f, classes_61, fc, onc):
     f.write('\n'.join(lines))
 
 
-def pair_alias(mc, sm75_name, sm61_name, relax=False):
+def pair_alias(mc, sm75_name, sm61_name, relax=False, reserved_targets=()):
     """The operand-key aliases of a pair that the name matching leaves over: the remaining source
     and target fields pair up by kind, width and enum member names (the descriptions name the same
     field differently on Maxwell: op against AtomOp, sz against SQInteger...). Greedy first fit."""
@@ -365,7 +365,7 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
             return None
         return frozenset(n for n, x in e.items() if not n.startswith('INVALID'))
 
-    taken = set()
+    taken = set(reserved_targets)
     for k in sa:
         ok_key = remap.ordinary(k)
         if ok_key in sb:
@@ -384,7 +384,26 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
             w_t = sum(len(f) for f in tf)
             if w_s != w_t:
                 continue
+            # Never pair incompatible attribute modifiers (e.g. @absolute <-> @negate,
+            # @invert -> @negate, or Ra@* -> srcConst@*).
+            if kind == 'attribute':
+                s_base, _, s_mod = sk.partition('@')
+                t_base, _, t_mod = tk.partition('@')
+                if s_mod != t_mod:
+                    continue
+                if s_base == 'Ra' and t_base != 'Ra':
+                    continue
+                if t_base == 'Ra' and s_base != 'Ra':
+                    continue
+            # Never pair registers with immediates, byte/half selectors with rounding,
+            # or scoreboard bitmasks with counts.
             if kind == 'operand':
+                if sk in ('Ra', 'Rb', 'Rc', 'Rd', 'URa', 'URb', 'URc', 'URd') and tk in ('sImm', 'uImm', 'uImm20', 'uImm5'):
+                    continue
+                if sk in ('bsel', 'hsel') and tk in ('Round1', 'rnd'):
+                    continue
+                if sk == 'scoreboard_list' and tk == 'cnt':
+                    continue
                 es = enum_names(mc.md75, a, sop)
                 et = enum_names(mc.md70, b, top)
                 if es is not None and et is not None and es != et:
@@ -397,33 +416,11 @@ def pair_alias(mc, sm75_name, sm61_name, relax=False):
     return alias
 
 
-# The sm_75 modifiers with no Maxwell counterpart, where the Maxwell default stands in:
-# ftz - the single-precision conversions and arithmetic of Maxwell flush denormals by default;
-# f16rm - the Maxwell f16 rounding is fixed (RN). Anything else stays for a human: dropping it
-# would change what the instruction computes (hilo selects the high half; the suatom modifiers
-# are surface instructions Pascal does not have).
-# The format keys: the Maxwell classes specialize the conversion format in the class
-# itself (F2F_2_16 IS the f32->f16 class - the rule's target carries it), so the sm_75
-# format field is redundant. lodlc: the load/store level-of-detail class split, same.
-AUTO_DROP = {'ftz', 'f16rm', 'nodep', 'ndv', 'NODEP', 'NODEV',
-             'dstfmt.srcfmt', 'dstfmt', 'srcfmt', 'lodlc',
-             'cop', 'sem', 'sco', 'private', 'depth',
-             'iswzA', 'iswzB', 'iswzB_as_C', 'iswz_Ra', 'iswz_Rb',
-             # no_atexit: the Turing EXIT's hint of skipping the driver's atexit-registered
-             # teardown on exit. Maxwell's EXIT has no such bit. The kernels' exit is a thread
-             # exit: no atexit handler runs of the kernel's own, and the module teardown is
-             # not driven by this bit. Every EXIT of the corpus and of the sm_75 test kernels
-             # carries 0 (nvdisasm, 2026-11-28).
-             'no_atexit',
-             # fmt: the Turing IMAD's signedness of the product. The 32-bit result is the
-             # same signed and unsigned (the difference is the high half, which the 32-bit
-             # rules do not produce); the Maxwell default (unsigned lanes) gives it. The
-             # WIDE and HILO forms refuse on their own when the width matters.
-             'fmt',
-             # pop: the Turing LOP3's flush-to-zero bit (the class's operand carries it under
-             # the name pop, BITS_1_80_80_ftz). LOP3 is integer-logical: no denormal
-             # semantics apply, and the corpus words carry 0 (nvdisasm, 2026-11-29).
-             'pop'}
+# Non-semantic hint fields with no Maxwell counterpart (thread exit atexit hint,
+# depbar/nodep hints). Semantic qualifiers (dstfmt, srcfmt, fmt, ftz, sco, sem,
+# pop, iswz*, etc.) must NEVER be auto-dropped here — they are either mapped to
+# their Maxwell counterpart or explicitly pinned to their safe value(s).
+AUTO_DROP = {'nodep', 'ndv', 'NODEP', 'NODEV', 'no_atexit'}
 
 
 def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
@@ -442,83 +439,98 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
     ups = tuple(k for k, (f, kind, op) in remap.steps(mc.md75, mc.d75, a).items()
                 if kind == 'operand' and remap.operand_of(a, op) is not None
                 and remap.operand_of(a, op).type == 'UniformPredicate')
-    # The isetp's trailing-predicate inversion (the FORMAT's `[!]Predicate:Pp`, the
-    # attribute key `Pp@not`): the greedy first-fit pairs it to the Maxwell Pa@not, but
-    # the two operands are different animals - the Turing Pp is a second WRITE slot
-    # (targeting PT, so either polarity lands nowhere) and the Maxwell Pa a READ slot of
-    # the boolean op. The native words carry Pa@not = 0 while the corpus's Pp@not carries
-    # both 0 and 1 (the saxpy61 anchor against saxpy 0x40 of the CUDA 13 build): the
-    # inversion drops, the moved Pp (to Pa) stays.
-    if a.mnemonic.upper() == 'ISETP':
-        ups = ups + ('Pp@not',)
     sa = remap.steps(mc.md75, mc.d75, a)
-    sb_keys = set(remap.steps(mc.md70, M.Decoder(mc.md70), mc.md70.by_name[sm61_name]).keys()) if sm61_name in mc.md70.by_name else set()
-    # The hsetp2/hset2 predicate frame: the two predicate writes map to the Maxwell's Pd/nPd
-    # pair, the comparison operators rename - the mechanical correspondence the descriptions
-    # support (the enums and the widths match).
+    sb = remap.steps(mc.md70, mc.d70, mc.md70.by_name[sm61_name]) if sm61_name in mc.md70.by_name else {}
+    sb_keys = set(sb.keys())
+    # Per-mnemonic explicit operand correspondence frames.
     extra_alias = {}
-    if a.mnemonic.upper() in ('HSETP2', 'HSET2'):
+    mnem = a.mnemonic.upper()
+    if mnem in ('HSETP2', 'HSET2'):
         extra_alias = {'cmp': 'Test', 'bop': 'bopopt', 'Pu': 'Pd', 'Pv': 'nPd', 'Rc': 'Rb'}
-    # The isetp predicate frame: the two predicate writes map to the Maxwell's Pd/nPd pair
-    # (the same frame hsetp2 uses), the trailing predicate Pp - PT on every corpus word -
-    # rides to the Maxwell's one trailing predicate Pa, and the Turing fmt (FMT S32) to
-    # the Maxwell IsSigned function step. The earlier frame (Pr -> Pd, Pr@not -> nPd) put
-    # PT in the destination-predicate field of every produced ISETP - the compare wrote PT
-    # (discarded) and every branch read what the register held (the G1 rerun: warp_sum's
-    # skip unconditional, block_sum's loop guard broken; nvdisasm of the native words:
-    # `ISETP.GE.AND P0, PT, R2, c[0x0][0x150], PT` - the first operand is the destination
-    # and the FORMAT names it Pu). Pr, the FORMAT's own second trailing predicate (default
-    # PT, PT on every corpus word), drops with its pin like the EXIT's Pp below; Pr@not
-    # drops with the 0 pin (the corpus words carry none). Pp@not drops unpin: Pp writes to
-    # PT either way, so the inversion changes nothing observable, and the native words
-    # carry Pa@not = 0 (the saxpy61 anchor).
-    if a.mnemonic.upper() == 'ISETP':
-        extra_alias = {'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa',
+    if mnem == 'ISETP':
+        # Pu/Pv map to Maxwell Pd/nPd, Pp and Pp@not map to Maxwell Pa and Pa@not (bit 42,
+        # nvdisasm-verified: `ISETP.NE.AND P1, PT, R10, RZ, !P0` = 0x5b6b04000ff70a0f).
+        extra_alias = {'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa', 'Pp@not': 'Pa@not',
                        'fmt': 'IsSigned(Integer32)'}
-    # The bar reduction frame: the barrier operator and the participant registers rename.
-    if a.mnemonic.upper() == 'BAR':
+    if mnem == 'IMNMX':
+        extra_alias = {'fmt': 'IsSigned(Integer32)', 'Pp': 'Pa', 'Pp@not': 'Pa@not'}
+    if mnem == 'FLO':
+        extra_alias = {'fmt': 'IsSigned(Integer32)', 'sh': 'SH'}
+    if mnem == 'BAR':
         extra_alias = {'op': 'Red', 'barmode': 'BarRED'}
-    # The S2R special-register frame: the Maxwell S2R/CS2R name their special-register operand
-    # SRa, the Volta S2R names it SR - the same selection, the corpus anchoring
-    # (rules-sm61.tsv s2r_ corpus 3/3, cs2r_ corpus 1/1).
-    if a.mnemonic.upper() in ('S2R', 'CS2R'):
+    if mnem == 'B2R':
+        extra_alias = {'Pu': 'Pd', 'barname': 'barNum'}
+    if mnem in ('S2R', 'CS2R'):
         extra_alias = {'SRa': 'SR'}
-    # The shift's clamp/wrap modifier: the Turing shift classes name it cw, the Maxwell SHF
-    # names it CWMode - the same enum (C 0, W 1) on both sides (the descriptions agree).
-    if a.mnemonic.upper() in ('SHF', 'USHF'):
+    if mnem in ('SHF', 'USHF'):
         extra_alias = {'cw': 'CWMode'}
-    # The two-register FADD and the const-bank FFMA: the Turing names the add-operand Rc,
-    # the Maxwell names it Rb - the same operand (the fadd rules-sm61.tsv row carries
-    # corpus 6/7; the ffma__RCR_RCR's third source pairs the same way).
-    if a.mnemonic.upper() in ('FADD', 'FFMA', 'DFMA', 'DADD'):
+    if mnem in ('FADD', 'FFMA', 'DFMA', 'DADD'):
         extra_alias = {'Rc': 'Rb'}
-    # The atomics: the Maxwell RED names the value slot Rb ([0-7]) and the address Ra
-    # ([8-15]); the absolute-form I_RED names the address slot by its type Register@RZ
-    # (typed ZeroRegister = the assembler default RZ where the words carry real registers,
-    # nvdisasm-verified). The Turing register form (red__RaNonRZ, target RED) names both by
-    # the same names, the uniform form names the address Ra_URc (a uniform register, no
-    # Maxwell counterpart - the pair refuses). The aliases stop the greedy first-fit from
-    # pairing the two register slots the other way (the swap that produced address-at-R0
-    # words); for I_RED targets the Ra alias is the one that reaches the type-named step.
-    if a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS'):
+        if 'FTZ' in sb_keys and 'ftz' in sa:
+            extra_alias['ftz'] = 'FTZ'
+    if mnem in ('FMNMX', 'FMUL', 'DMUL'):
+        if 'FTZ' in sb_keys and 'ftz' in sa:
+            extra_alias['ftz'] = 'FTZ'
+    if mnem in ('RED', 'ATOM', 'ATOMS'):
         extra_alias = {'Ra': 'Register@RZ', 'Rb': 'Rb', 'op': 'RedOp', 'e': 'E'}
-    # The float set-predicate: the comparison operator renames (the Turing fcomp, the
-    # Maxwell Test), the boolean op renames (the Turing bop, the Maxwell bopopt), and the
-    # 32-bit float immediate renames (the Turing Sb, the Maxwell uImm - both carry the
-    # float bits identically, 32 bits each side). The predicate frame is the set-predicate
-    # frame the isetp row carries: Pu/Pv are the two writes (the Maxwell Pd/nPd pair).
-    # The Turing Pp is the boolean op's operand READ - the corpus nvdisasm prints it last
-    # (`FSETP.GE.AND P0, PT, |R2|, c, PT` and `FSETP.EQ.OR P0, PT, R5, RZ, !P0`: Pd, Pg,
-    # Ra, Rb, Pp), the Maxwell prints the same role after the destination (its Pa) - so
-    # Pp moves to Pa and its inversion bit Pp@not to Pa@not (the corpus's OR word carries
-    # a real operand with its inversion: Pp 0, Pp@not 1; the native mathk61 words carry
-    # Pa 7, Pa@not 0 where the corpus carries Pp 7). Without the frame the greedy fit
-    # put Pp (PT, 7) into the Maxwell Pd and the real destination into Pa: every produced
-    # FSETP wrote its comparison to PT (discarded) and combined with P0 - the G1 GPU
-    # round's mathk answered NaN for every element.
-    if a.mnemonic.upper() == 'FSETP':
+    if mnem in ('FSETP', 'DSETP'):
         extra_alias = {'fcomp': 'Test', 'bop': 'bopopt', 'Sb': 'uImm',
-                       'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa', 'Pp@not': 'Pa@not'}
+                       'Rc': 'Rb', 'URc': 'Rb',
+                       'Pu': 'Pd', 'Pv': 'nPd', 'Pp': 'Pa', 'Pp@not': 'Pa@not',
+                       'Ra@absolute': 'Ra@absolute', 'Ra@negate': 'Ra@negate',
+                       'Rb@absolute': 'Rb@absolute', 'Rb@negate': 'Rb@negate',
+                       'Rc@absolute': 'Rb@absolute', 'Rc@negate': 'Rb@negate',
+                       'URc@absolute': 'Rb@absolute', 'URc@negate': 'Rb@negate',
+                       'Sb@absolute': 'srcConst@absolute', 'Sb@negate': 'srcConst@negate',
+                       'Sc@absolute': 'srcConst@absolute', 'Sc@negate': 'srcConst@negate'}
+        if 'FTZ' in sb_keys and 'ftz' in sa:
+            extra_alias['ftz'] = 'FTZ'
+    if mnem == 'FSET':
+        extra_alias = {'fcomp': 'Test', 'bop': 'bopopt',
+                       'Pp': 'Pa', 'Pp@not': 'Pa@not',
+                       'Ra@absolute': 'Ra@absolute', 'Ra@negate': 'Ra@negate',
+                       'Rb@absolute': 'Rb@absolute', 'Rb@negate': 'Rb@negate',
+                       'Sb@absolute': 'srcConst@absolute', 'Sb@negate': 'srcConst@negate'}
+        if 'FTZ' in sb_keys and 'ftz' in sa:
+            extra_alias['ftz'] = 'FTZ'
+    if mnem == 'LDC':
+        extra_alias = {'sz': 'CInteger_n64_n128', 'ad': 'AdMode'}
+        for k0 in list(sa.keys()):
+            if k0.startswith('ConstBankAddress0('):
+                tgt_k0 = next((tk for tk in sb_keys if tk.startswith('ConstBankAddress0(')), None)
+                if tgt_k0:
+                    extra_alias[k0] = tgt_k0
+    if mnem == 'I2F':
+        extra_alias = {'dstfmt': 'dstfmt', 'rnd': 'Round1'}
+        if 'bsel' in sa and 'B1B0' in sb_keys:
+            extra_alias['bsel'] = 'B1B0'
+        if 'hsel' in sa and 'I2XH' in sb_keys:
+            extra_alias['hsel'] = 'I2XH'
+    if mnem == 'F2I':
+        extra_alias = {'srcfmt': 'srcfmt', 'rnd': 'rnd', 'ftz': 'FTZ',
+                       'Rb@absolute': 'Rb@absolute', 'Rb@negate': 'Rb@negate',
+                       'Sb@absolute': 'srcConst@absolute', 'Sb@negate': 'srcConst@negate'}
+    if mnem == 'F2F':
+        extra_alias = {'rnd': 'rnd', 'ftz': 'FTZ',
+                       'Rb@absolute': 'Rb@absolute', 'Rb@negate': 'Rb@negate',
+                       'Sb@absolute': 'srcConst@absolute', 'Sb@negate': 'srcConst@negate'}
+    # Drop `srcfmt` on I2F, `dstfmt` on F2I/I2I, `dstfmt.srcfmt` (+ `hsel`) on F2F during
+    # `analyze_rule` so we can attach their exact Maxwell bitfield moves/conv/pins on success.
+    if mnem == 'I2F' and 'srcfmt' in sa:
+        ups = ups + ('srcfmt',)
+    if mnem == 'F2I':
+        for fk in ('dstfmt', 'ntz'):
+            if fk in sa:
+                ups = ups + (fk,)
+    if mnem == 'I2I' and 'dstfmt' in sa:
+        ups = ups + ('dstfmt',)
+    if mnem == 'F2F':
+        if 'dstfmt.srcfmt' in sa:
+            ups = ups + ('dstfmt.srcfmt',)
+        if 'hsel' in sa and 'halfsel' in sb_keys:
+            ups = ups + ('hsel',)
+    # Filter extra_alias to keys that actually exist in sa and sb_keys.
+    extra_alias = {k: v for k, v in extra_alias.items() if k in sa and v in sb_keys}
     # The const-bank address: the same function step, the inner field names differ (the
     # Turing Sb_bank/Sb_addr, the Maxwell constBank/immConstOffset) - the full step keys
     # alias across (the sa keys carry the actual Turing inner names).
@@ -550,17 +562,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         extra_alias['sz'] = 'size'
     # The explicit frames take precedence: the greedy first-fit pairs by kind and width and
     # can pick the wrong register slot (the atomics' address and value are both registers).
-    alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False), **extra_alias}
-    alias_r = {**pair_alias(mc, sm75_name, sm61_name, relax=True), **extra_alias}
+    reserved_t = set(extra_alias.values())
+    alias_s = {**pair_alias(mc, sm75_name, sm61_name, relax=False, reserved_targets=reserved_t), **extra_alias}
+    alias_r = {**pair_alias(mc, sm75_name, sm61_name, relax=True, reserved_targets=reserved_t), **extra_alias}
     saved_alias = dict(remap.ALIAS)
     try:
-        strict_drops = ()
         for relax, alias, tag in ((False, alias_s, ''), (True, alias_r, 'relaxed')):
-            # the relaxed round carries the drops the strict round accumulated (the strict
-            # failure proved the field has no counterpart)
-            drop = tuple(ups) + (strict_drops if relax else ())
-            strict_drop_at_entry = drop
-            strict_round_ended = False
+            # Start each round cleanly from `ups` (never carry `strict_drops` into the relaxed
+            # round without their `extra_allowed` pins — doing so previously erased all
+            # modifier pins and blocked `relax=True` from pairing fields like LDC `sz`).
+            drop = tuple(ups)
             notes = []
             extra_allowed = []
             for _round in range(24):
@@ -662,52 +673,140 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     # [19]) cleared - the guard rides the moves.
                     if sm61_name == 'BAR_Sync':
                         r['fixed'] = 0xf0a81b8000000000
-                    # The conversion formats: the single-value dstfmt operands skip the
-                    # moves and the fixed carried neither the dstfmt nor the IntSize
-                    # source-type encoding - the produced words failed the class's own
-                    # domain checks. The values are the native anchors' (I2F_F64: the
-                    # S64->F64 word 0x5cb8000000672f06 = dstfmt 3 + IntSize 11; I2F: the
-                    # S32->F32 word 0x5cb8000000672a07 = dstfmt 2 + IntSize 10); the
-                    # 16b/8b source encodings have no anchor and the pairs refuse (the
-                    # TSV rows removed).
-                    if sm61_name == 'I2F_F64' and ('_64b' in sm75_name):
-                        r['fixed'] |= (3 << 8) | (11 << 10)
-                    if sm61_name == 'I2F' and ('_32b' in sm75_name):
-                        r['fixed'] |= (2 << 8) | (10 << 10)
-                    # The F2I destination: the Maxwell class carries the destination
-                    # width at [8..9] and its signedness at bit 12, and names neither (the
-                    # class's own steps show the union only as a default), so the rule's
-                    # fixed carried neither and the AUTO_DROP took the Turing dstfmt -
-                    # every produced F2I went out with destination 0, signed 0 (the G1 GPU
-                    # round: mathk executed the wrong-format words, wrong values routing
-                    # execution into words the GPU answers 715 on). The value is the
-                    # native anchors': S32 = 0x5cb0000000671a06 (mathk61: width 2, signed
-                    # 1); U32 = 0x5cb0018000270a08 (float_imm61: width 2, signed 0); U64 =
-                    # 0x5cb0018000670b06 (wide1261: width 3, signed 0). The corpus reaches
-                    # the S32 form alone (both kernels' f2i words carry DSTFMT S32), so
-                    # the fixed carries S32 and the allowed pin keeps every other Turing
-                    # dstfmt refusing at apply time: their Maxwell encodings are known
-                    # (the anchors above) but no rule form here is verified against a
-                    # corpus word - a conv for them is stage two's work, not a guess.
-                    # (The pin's value 5 is the enum index DSTFMT names S32 at, in this
-                    # field's own bit order - the field's bits are 72, 75 and 76, not a
-                    # contiguous run, and the tables read them most-significant first:
-                    # 0x4 bit76 + 0x1 bit72.)
-                    if sm61_name in ('F2I', 'Const_F2I', 'Imm_F2I') and ('_32b' in sm75_name):
-                        r['fixed'] |= (2 << 8) | (1 << 12)
-                        if 'dstfmt' in sa:
-                            fid = fc.add(sa['dstfmt'][0][0])
-                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fid]
-                            r['allowed'].append((fid, [5]))
-                    # The f2f downconvert (F64 source, F32 result): the same gap, the same
-                    # cure - the fixed carried no source-format code, and the word matched
-                    # no class of the sm_61 tables (the finish pass refused the function).
-                    # The value is the native anchor's: mathk61 0x0578 'F2F.F32.F64 R7, R6'
-                    # = 0x5ca8000000670e07, fmts 14 at [8-11]. The upconvert rows pair
-                    # F2F_2_64 too but have no anchor (no corpus record reaches them);
-                    # they stay unpatched and refuse at the finish pass.
-                    if sm61_name == 'F2F_2_64' and ('downconvert' in sm75_name):
-                        r['fixed'] |= (14 << 8)
+                    # LDC (`ldc__RaRZ -> I_LDC`, `ldc__RaNonRZ -> LDC`):
+                    # - `sz` moves 1-to-1 into Maxwell `CInteger_n64_n128` (`[50..48]`), pinned to
+                    #   `0..=5` (`U8, S8, U16, S16, 32, 64`), refusing invalid 6/7.
+                    # - `ad` moves into `AdMode` (`[45..44]`), pinned to `[0]` (`IA` only).
+                    # - `ConstBankAddress0(Sa_bank, Ra_offset)` takes conv 10 (bank-0 signed
+                    #   16-bit byte-offset rebase `-0x20` for `>= 0x160`, anchored static system
+                    #   slots, refusal for ambiguous bank-0 `< 0x160`).
+                    if mnem == 'LDC':
+                        sz_fid = fc.add(sa['sz'][0][0])
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != sz_fid]
+                        r['allowed'].append((sz_fid, [0, 1, 2, 3, 4, 5]))
+                        ad_fid = fc.add(sa['ad'][0][0])
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != ad_fid]
+                        r['allowed'].append((ad_fid, [0]))
+                        for kk, (fields, kind, op) in sa.items():
+                            if not kk.startswith('ConstBankAddress0(') or kk in r['dropped']:
+                                continue
+                            inner = kk[kk.find('(') + 1:kk.rfind(')')]
+                            parts = [p.strip() for p in inner.split(',')]
+                            bank_i = next(i for i, p in enumerate(parts) if p.endswith('_bank'))
+                            off_i = next(i for i, p in enumerate(parts) if p.endswith('_offset'))
+                            bank_fid = fc.add(fields[bank_i])
+                            off_fid = fc.add(fields[off_i])
+                            r['moves'] = [
+                                (s, dst, 10) if (len(s) == 2 and set(s) == {bank_fid, off_fid}) else (s, dst, c)
+                                for s, dst, c in r['moves']
+                            ]
+                    # I2F (`i2f__*` / `i2f_Rd64__*` -> `I2F` / `I2F16` / `I2F64` / `I2F_F64` / `Const_*`):
+                    # - `dstfmt` moves raw (`[76..75] -> [9..8]`), pinned to native single-instruction
+                    #   sm_61 formats: `F32` (2) on `_8b`/`_32b`/`_64b`, `F16|F32` (1,2) on `_16b`,
+                    #   `F64` (3) on `i2f_Rd64__*` (`ptxas -arch=sm_61` splits `F16.{32,64}` & `F64.{8,16}`).
+                    # - `srcfmt` (`[85,84,74]`) rotates via conv 11 (`((raw & 1) << 2) | (raw >> 1)`)
+                    #   into Maxwell `IntSize(srcfmt)` (`[13,11,10]`).
+                    # - `hsel` on `I2F16` maps `H0(0)->0, H1(1)->2` into `I2XH` (`[42..41]`) via conv 12.
+                    if mnem == 'I2F':
+                        src_fid = fc.add(sa['srcfmt'][0][0])
+                        dst_intsize_fid = fc.add(sb['*( )'][0][0])
+                        for b in sb['*( )'][0][0].bits:
+                            if b < 64:
+                                r['fixed'] &= ~(1 << b)
+                        r['moves'].append(([src_fid], [dst_intsize_fid], 11))
+                        if '_8b' in sm75_name:
+                            src_vals = [0, 1]
+                        elif '_16b' in sm75_name:
+                            src_vals = [2, 3]
+                        elif '_32b' in sm75_name:
+                            src_vals = [4, 5]
+                        else:
+                            src_vals = [6, 7]
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != src_fid]
+                        r['allowed'].append((src_fid, src_vals))
+                        dst_fid = fc.add(sa['dstfmt'][0][0])
+                        if 'i2f_Rd64__' in sm75_name:
+                            dst_vals = [3]
+                        elif '_16b' in sm75_name:
+                            dst_vals = [1, 2]
+                        else:
+                            dst_vals = [2]
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != dst_fid]
+                        r['allowed'].append((dst_fid, dst_vals))
+                        if 'hsel' in sa:
+                            hsel_fid = fc.add(sa['hsel'][0][0])
+                            r['moves'] = [
+                                (s, dst, 12) if s == [hsel_fid] else (s, dst, c)
+                                for s, dst, c in r['moves']
+                            ]
+                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != hsel_fid]
+                            r['allowed'].append((hsel_fid, [0, 1]))
+                    # F2I (`f2i__*` / `f2i_Rd64__*` -> `F2I` / `F2I_I64` / `F2I_64` / `Const_*`):
+                    # - `srcfmt` moves raw (`[85..84] -> [11..10]`), pinned `[2]` (F32) or `[3]` (F64).
+                    # - `dstfmt` (`[76,75,72]`) rotates via conv 11 into Maxwell `IntSize(dstfmt)`
+                    #   (`[12,9,8]`), pinned to native single-instruction sm_61 widths (`U16/S16/U32/S32`
+                    #   on 32b->32b, `U32/S32` on 64b->32b, `U64/S64` on `f2i_Rd64__*`; `U8/S8` refuse
+                    #   because `ptxas -arch=sm_61` splits them into `F2I.32` + `I2I.{U8,S8}.SAT`).
+                    if mnem == 'F2I':
+                        dst_fid = fc.add(sa['dstfmt'][0][0])
+                        tgt_key = 'IntSize(dstfmt)' if 'IntSize(dstfmt)' in sb else '*( )'
+                        tgt_fid = fc.add(sb[tgt_key][0][0])
+                        for b in sb[tgt_key][0][0].bits:
+                            if b < 64:
+                                r['fixed'] &= ~(1 << b)
+                        r['moves'].append(([dst_fid], [tgt_fid], 11))
+                        if 'f2i_Rd64__' in sm75_name:
+                            dst_vals = [6, 7]
+                        elif '_64b' in sm75_name:
+                            dst_vals = [4, 5]
+                        else:
+                            dst_vals = [2, 3, 4, 5]
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != dst_fid]
+                        r['allowed'].append((dst_fid, dst_vals))
+                        src_fid = fc.add(sa['srcfmt'][0][0])
+                        src_vals = [3] if '_64b' in sm75_name else [2]
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != src_fid]
+                        r['allowed'].append((src_fid, src_vals))
+                    # I2I (`i2i__*` -> `I2I` / `Const_I2I`): Turing `i2i` is always `{U8,S8,U16,S16}.S32.SAT`.
+                    if mnem == 'I2I':
+                        dst_fid = fc.add(sa['dstfmt'][0][0])
+                        tgt_fid = fc.add(sb['IntSize(dstfmt)'][0][0])
+                        for b in sb['IntSize(dstfmt)'][0][0].bits:
+                            if b < 64:
+                                r['fixed'] &= ~(1 << b)
+                        r['moves'].append(([dst_fid], [tgt_fid], 11))
+                        r['allowed'] = [(f, v) for f, v in r['allowed'] if f != dst_fid]
+                        r['allowed'].append((dst_fid, [0, 1, 2, 3]))
+                        # Maxwell I2I: SAT=1 (bit 50), srcfmt=S32 (bit 13 = 1, bits 11..10 = 2 -> 0x2800).
+                        r['fixed'] = (r['fixed'] & ~(0x2c00)) | (1 << 50) | (1 << 13) | (2 << 10)
+                    # F2F (`f2f_*` -> `F2F_2` / `F2F_2_16` / `F2F_2_64` / `F2F_2_64_32` / `Const_*`):
+                    # pin `dstfmt.srcfmt` to the single native sm_61 format (refusing BF16 `E8M7.F32=20`
+                    # and split `F16.F64=25`), set Maxwell `fmts` (`[11..8]`), and move `hsel` -> `halfsel`.
+                    if mnem == 'F2F':
+                        fmt_fid = fc.add(sa['dstfmt.srcfmt'][0][0])
+                        if sm61_name in ('F2F_2', 'Const_F2F_2'):
+                            want_src, maxwell_fmts = [17], 9   # F16.F32 only (refuse BF16 E8M7.F32=20)
+                        elif sm61_name in ('F2F_2_64', 'Const_F2F_2_64'):
+                            want_src, maxwell_fmts = [26], 14  # F32.F64 only (refuse F16.F64=25)
+                        elif sm61_name in ('F2F_2_16', 'Const_F2F_2_16'):
+                            want_src, maxwell_fmts = [10], 6   # F32.F16
+                        elif sm61_name in ('F2F_2_64_32', 'Const_F2F_2_64_32'):
+                            want_src, maxwell_fmts = [19], 11  # F64.F32
+                        else:
+                            want_src, maxwell_fmts = None, None
+                        if want_src is not None:
+                            r['fixed'] = (r['fixed'] & ~(0xf << 8)) | (maxwell_fmts << 8)
+                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != fmt_fid]
+                            r['allowed'].append((fmt_fid, want_src))
+                        if 'hsel' in sa and 'halfsel' in sb:
+                            hsel_fid = fc.add(sa['hsel'][0][0])
+                            half_fid = fc.add(sb['halfsel'][0][0])
+                            for b in sb['halfsel'][0][0].bits:
+                                if b < 64:
+                                    r['fixed'] &= ~(1 << b)
+                            r['moves'].append(([hsel_fid], [half_fid], 0))
+                            r['allowed'] = [(f, v) for f, v in r['allowed'] if f != hsel_fid]
+                            r['allowed'].append((hsel_fid, [0, 1]))
                     # The exponent scale: the two ISAs name the same members in different
                     # orders - the Turing (INVALID0, D8, D4, D2, noscale, M2, M4, M8)
                     # against the Maxwell's (NONE, D2, D4, D8, M8, M4, M2) - the
@@ -854,6 +953,64 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_s = {**alias_s, 'sz': 'SQInteger'}
                     alias_r = {**alias_r, 'sz': 'SQInteger'}
                     continue
+                # Global/generic memory cache hints (`cop` L1 evict, `sp2` L2 prefetch) and
+                # ordering (`sem` CONSTANT=0 / WEAK=1) on LDG/STG/LD/ST.
+                if key in ('cop', 'sp2') and mnem in ('LDG', 'STG', 'LD', 'ST'):
+                    drop = drop + (key,)
+                    notes.append('mem-hint-' + key)
+                    continue
+                if key == 'sem' and mnem in ('LDG', 'STG', 'LD', 'ST') and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [0, 1]))
+                    notes.append('mem-sem01')
+                    continue
+                # Memory `private` flag: pin to 0 (noprivate).
+                if key == 'private' and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('private0')
+                    continue
+                # RED (`red__RaNonRZ -> RED`): Maxwell RED is device-scope strong atomic;
+                # pin sem=STRONG(2), sco=GPU(2), drop cache hint `cop` (default EN=1).
+                if mnem == 'RED' and key in ('sem', 'sco', 'cop') and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    if key == 'sem':
+                        extra_allowed.append((fc.add(sf[0]), [2]))
+                    elif key == 'sco':
+                        extra_allowed.append((fc.add(sf[0]), [2]))
+                    else:
+                        extra_allowed.append((fc.add(sf[0]), [1]))
+                    notes.append('red-' + key)
+                    continue
+                # MEMBAR (`membar_ -> MEMBAR`): the rule covers CTA(0)/SC(0)/nommio(0);
+                # GPU/SYS scopes are lowered by hand in instruction.rs.
+                if mnem == 'MEMBAR' and key == 'sco' and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('membar-cta')
+                    continue
+                # BRA `depth`: Maxwell BRA has no depth field; pin to 0.
+                if mnem == 'BRA' and key == 'depth' and key in sa:
+                    sf, kind, sop = sa[key]
+                    drop = drop + (key,)
+                    extra_allowed.append((fc.add(sf[0]), [0]))
+                    notes.append('bra-depth0')
+                    continue
+                # LOP3_LUT (`lop3_lut__RRR_RRR -> LOP3_LUT`): Maxwell LOP3_LUT has no Pp/pop
+                # predicate combine inputs, so pin Pu to PT(7) (discarding predicate write) and
+                # drop pop/Pp/Pp@not only when Pu is pinned to PT.
+                if mnem == 'LOP3' and key in ('pop', 'Pp', 'Pp@not') and key in sa:
+                    if 'Pu' in sa:
+                        pu_fid = fc.add(sa['Pu'][0][0])
+                        if not any(f == pu_fid for f, _ in extra_allowed):
+                            extra_allowed.append((pu_fid, [7]))
+                    drop = drop + (key,)
+                    notes.append('lop3-' + key)
+                    continue
                 if key and key in sa:
                     sf, kind, sop = sa[key]
                     fld = sf[0]
@@ -862,28 +1019,15 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     # a. The class is specialized to a single value of this mode field: constrain
                     #    the rule to that value and drop the field (the target bakes it in).
                     if e is not None:
-                        vals = [x for n, x in e.items() if not n.startswith('INVALID')]
+                        vals = sorted(set(x for n, x in e.items() if not n.startswith('INVALID')))
                         if len(vals) == 1:
                             drop = drop + (key,)
                             extra_allowed.append((fc.add(fld), vals))
                             notes.append('mode-' + key)
                             continue
-                        # b. The 64-bit selectors: the Maxwell IMAD/SHF are 32-bit instructions;
-                        #    the 64-bit values refuse (NotAllowed) at application time.
-                        # The reduction's size is excluded: the Maxwell RedSize carries the
-                        # Turing sz raw (U32 0 -> 0, F32.FTZ.RN 3 -> 3 - the native sm_61
-                        # anchors 0xebf9000000000204 and 0xebf9000000370207), and dropping it
-                        # here turned every float atomicAdd into an integer ADD. The pin to
-                        # the anchored values rides on the rule's success below. The memory
-                        # sizes are excluded too: the Maxwell size fields carry them (the
-                        # success-path pass below pins the anchored 32-bit value) - the drop
-                        # here made every 16-bit load a 32-bit one and every 32-bit shared
-                        # store an 8-bit one.
-                        if key in ('fmt', 'sz') and e is not None \
-                                and not (key == 'sz' and (a.mnemonic.upper() in ('RED', 'ATOM', 'ATOMS')
-                                                          or 'CInteger' in sb_keys
-                                                          or 'LDInteger' in sb_keys)):
-                            vals32 = [x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')]
+                        # b. 32-bit IMAD (refused at translate_rule_61 anyway): low 32 bits are signed/unsigned identical.
+                        if key == 'fmt' and mnem == 'IMAD' and e is not None:
+                            vals32 = sorted(set(x for n, x in e.items() if '64' not in n.lower() and not n.startswith('INVALID')))
                             if vals32:
                                 drop = drop + (key,)
                                 extra_allowed.append((fc.add(fld), vals32))
@@ -893,15 +1037,7 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                         # is the modifier-absent default (fmz: nofmz=0 - the FTZ/FMZ encodings
                         # swap between the families, the no-modifier words translate correctly,
                         # the modified words refuse at application time).
-                        # The uniform variants' second predicate: the PT-gated callers
-                        # (instruction.rs's uniform entry) translate the Pu==PT words through
-                        # the ordinary rules - the rule constrains itself to PT (7), the
-                        # non-PT words take the wrap path.
                         if e is not None and key in ('Pu', 'Pv'):
-                            # Pv: the iadd3's second predicate write. The observed words
-                            # carry PT (7) - the write is unused; a real-predicate carry
-                            # (the X-form chains) refuses here at application time, the
-                            # same honesty the Pu pinning carries.
                             pt = [x for n, x in e.items() if n.upper() in ('PT',) and not n.startswith('INVALID')]
                             if pt:
                                 drop = drop + (key,)
@@ -922,17 +1058,14 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                 if why.startswith('sm_70 has PSignFFMA'):
                     nab = 'PSignFFMA(Ra@negate,Rb@negate)'
                     drop = drop + (nab,)
-                    for ak in ('Ra@negate', 'Rb@negate'):
+                    for ak in ('Ra@negate', 'Rb@negate', 'Sb@negate', 'URb@negate'):
                         if ak in sa:
                             extra_allowed.append((fc.add(sa[ak][0][0]), [0]))
                     notes.append('nab-xor')
                     continue
-                # The wider-source selector (width of hsel: the source 2 bits against the
-                # target 1): the enums match exactly (H0 0, H1 1 both) - the rule constrains
-                # itself to the valid values, the INVALID encodings refuse at application time.
                 # The mufu's second source: the Maxwell MUFU is single-source (the lowering
                 # lower_mufu carries) - the rule drops the Rb hint operand.
-                if key == 'Rb' and a.mnemonic.upper() == 'MUFU' and 'Rb' in sa:
+                if key == 'Rb' and mnem == 'MUFU' and 'Rb' in sa:
                     sf, kind, sop = sa['Rb']
                     drop = drop + ('Rb',)
                     extra_allowed.append((fc.add(sf[0]), [0]))
@@ -948,21 +1081,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), [0]))
                     notes.append('pmode-IDX2')
                     continue
-                # The vabsdiff4 reduction field: the denvdis table settles the values
-                # (VRed2 SIMD_MRG 0, ACC 1 - the same as the source red enum): the rule
-                # constrains itself to the valid values, the INVALID encodings refuse.
-                if why.startswith('nothing on sm_70 for red') and 'red' in sa:
-                    sf, kind, sop = sa['red']
-                    drop = drop + ('red',)
-                    extra_allowed.append((fc.add(sf[0]), [0, 1]))
-                    notes.append('red-VRed2')
-                    continue
-                if why.startswith('width of hsel') and 'hsel' in sa:
-                    sf, kind, sop = sa['hsel']
-                    drop = drop + ('hsel',)
-                    extra_allowed.append((fc.add(sf[0]), [0, 1]))
-                    notes.append('hsel-01')
-                    continue
                 # The rounding fields: the Maxwell descriptions name the operand by its type
                 # (Round1(RN)) where Turing names it rnd; the enums match (RM/RN/RP/RZ both).
                 if key == 'rnd' and 'Round1' in sb_keys:
@@ -970,59 +1088,19 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_r = {**alias_r, 'rnd': 'Round1'}
                     notes.append('rnd-Round1')
                     continue
-                # The same-named rnd field whose enums still differ: the rule constrains itself
-                # to the source's valid values (the drop + allowed the nomod pattern carries).
-                if key == 'rnd' and 'rnd' in sb_keys and 'rnd' in sa:
-                    sf, kind, sop = sa['rnd']
-                    o = remap.operand_of(a, sop) if sop else None
-                    e = mc.md75.enums.get(o.type) if o else None
-                    vals = [x for n, x in (e or {}).items() if not n.startswith('INVALID')]
-                    drop = drop + ('rnd',)
-                    extra_allowed.append((fc.add(sf[0]), vals))
-                    notes.append('rnd-vals')
-                    continue
                 # The trailing second predicate of the Turing EXIT and BRA (the FORMAT's
-                # `[!]Predicate("PT"):Pp` after the sources): the corpus words carry
-                # Pp = PT (7) there with the real guard in Pg (the `@P0 EXIT` and `@P0 BRA`
-                # words: Pg = P0; block_sum's `@!P1 BRA`: Pg = 1 with the inversion). The
-                # Maxwell EXIT and BRA have one guard; Pp drops with the PT pin. The alias
-                # to Pg below would overwrite the moved guard with PT and turn every
-                # guarded branch or exit unconditional - that was the warp_sum/bra_ state
-                # the G1 rerun ran with (the `@P0 BRA` of warp_sum 0x80 produced a PT
-                # guard: the load was skipped for every thread and the output read zero).
-                if key == 'Pp' and a.mnemonic.upper() in ('EXIT', 'BRA', 'LOP3') and 'Pp' in sa \
-                        and a.mnemonic.upper() != 'ISETP':
+                # `[!]Predicate("PT"):Pp` after the sources): the corpus words carry Pp = PT (7).
+                if key == 'Pp' and mnem in ('EXIT', 'BRA') and 'Pp' in sa:
                     sf, kind, sop = sa['Pp']
                     drop = drop + ('Pp',)
                     extra_allowed.append((fc.add(sf[0]), [7]))
                     notes.append('pexit-PT')
                     continue
-                # The isetp's own trailing predicate frame: Pp rides to Pa (the alias
-                # above); Pp@not drops unpinned - Pp targets PT either way, the inversion
-                # changes nothing observable (the native words carry Pa@not = 0, the
-                # saxpy61 anchor, while the corpus's Pp@not carries both 0 and 1); Pr and
-                # Pr@not, the FORMAT's second trailing pair (default PT, PT and 0 on every
-                # corpus word), drop with their pins - the Maxwell ISETP has no second
-                # trailing predicate.
-                if key == 'Pp@not' and a.mnemonic.upper() in ('ISETP', 'LOP3') and key in sa:
-                    # the trailing predicate read targets PT on every corpus word: the
-                    # inversion of a PT read is unobservable either way (the ISETP native
-                    # words carry Pa@not = 0, the saxpy61 anchor), and the LOP3 target has
-                    # no such bit at all
-                    sf, kind, sop = sa[key]
-                    drop = drop + (key,)
-                    notes.append('isetp-Pp@not-drop')
-                    continue
-                if key in ('Pr', 'Pr@not') and a.mnemonic.upper() == 'ISETP' and key in sa:
+                if key in ('Pr', 'Pr@not') and mnem == 'ISETP' and key in sa:
                     sf, kind, sop = sa[key]
                     drop = drop + (key,)
                     extra_allowed.append((fc.add(sf[0]), [7] if key == 'Pr' else [0]))
                     notes.append('isetp-Pr-PT' if key == 'Pr' else 'isetp-Pr@not-0')
-                    continue
-                if key == 'Pp' and 'Pg' in sb_keys and 'Pp' not in extra_alias:
-                    alias_s = {**alias_s, 'Pp': 'Pg'}
-                    alias_r = {**alias_r, 'Pp': 'Pg'}
-                    notes.append('Pp-Pg')
                     continue
                 # The register fields: Maxwell names them by position (RegA/RegB/RegC) where
                 # Turing names them Ra/Rb/Rc - the same fields, the same positions.
@@ -1036,16 +1114,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     alias_s = {**alias_s, 'hsel': 'halfsel'}
                     alias_r = {**alias_r, 'hsel': 'halfsel'}
                     notes.append('hsel-halfsel')
-                    continue
-                # The prmt mode (the 3-bit field against the 4-bit Maxwell one): the member
-                # values are IDENTICAL (IDX 0..RC16 6 both sides, the extra bit is padding) -
-                # the field drops, allowed pins IDX (the sm_75 classes are single-value here),
-                # the target default fills the same value.
-                if why.startswith('width of pmode') and 'pmode' in sa:
-                    sf, kind, sop = sa['pmode']
-                    drop = drop + ('pmode',)
-                    extra_allowed.append((fc.add(sf[0]), [0]))
-                    notes.append('pmode-IDX')
                     continue
                 if key and key in AUTO_DROP and key not in drop:
                     drop = drop + (key,)
@@ -1071,19 +1139,16 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     extra_allowed.append((fc.add(sf[0]), lo or [0]))
                     notes.append('hilo-LO')
                     continue
-                # The shf mode dispatch: the dir field selects among the Maxwell opcodes
-                # (SHF_L_reg/SHF_R_reg/SHF_L_imm/SHF_R_imm) - one rule per mode, each restricted
-                # (allowed) to its mode value, the mode field dropped.
-                if a.mnemonic.upper() == 'SHF' and key in ('dir', 'fmt', 'hilo', 'cw'):
+                # The shf mode dispatch: left shift (`SHF_L_reg`) fills zeros identically for S32
+                # and U32; right shift (`dir == 1`) distinguishes arithmetic S32 from logical U32
+                # and is lowered by hand in `pascal.rs::lower_shf`, so only emit `SHF_L_reg` here.
+                if mnem == 'SHF' and key in ('dir', 'fmt', 'hilo', 'cw'):
                     sf, kind, sop = sa['dir']
                     dir_fld = sf[0]
                     o = remap.operand_of(a, sop)
                     e = mc.md75.enums.get(o.type) if o else None
                     sig = sm75_name.split('__', 1)[1] if '__' in sm75_name else ''
                     form = 'const' if 'C' in sig else ('imm' if 'I' in sig else 'plain')
-                    # The explicit correspondence: the sm_75 cw (clamp/wrap) is the sm_57 CWMode;
-                    # the greedy structural matcher pairs dir against CWMode instead (both are
-                    # 1-bit and the Maxwell CWMode declares no enum), so it is written here.
                     results = []
                     fmt_fld = sa['fmt'][0][0] if 'fmt' in sa else None
                     fmt_op = remap.operand_of(a, 'fmt') if 'fmt' in sa else None
@@ -1098,11 +1163,9 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
                     remap.ALIAS = {**saved_alias, 'cw': 'CWMode'}
                     if o and e:
                         for symbol, value in sorted(e.items(), key=lambda kv: kv[1]):
-                            if symbol.startswith('INVALID'):
+                            if symbol.startswith('INVALID') or symbol.lower() != 'l':
                                 continue
                             tgt = None
-                            # the SHF form is the name suffix: SHF_L_reg/SHF_L_imm (the const
-                            # forms take the immediate encoding, their c[] operand rides it)
                             suffix = '_reg' if form == 'plain' else '_imm'
                             for c61 in mc.md70.classes:
                                 if c61.alternate or c61.mnemonic != 'SHF':
@@ -1126,10 +1189,6 @@ def analyze_rule61(mc, fc, onc, sm75_name, sm61_name):
         # variants): the Maxwell immediate field is 20 bits (uImm) - the value range would
         # truncate (DECISIONS-413 decision two's reasoning): the pairs refuse when this is the
         # FINAL failure after every strategy.
-            # The strict round ended without a rule: its accumulated drops carry into
-            # the relaxed round (each of them proved to have no counterpart).
-            if not relax:
-                strict_drops = tuple(drop)
         if why.startswith('nothing on sm_70 for Sb') or why.startswith('nothing on sm_70 for Sb_offset'):
             return [], 'refused: Sb (the 32-bit immediate against the 20-bit uImm) - DECISIONS-413 two'
         # the Sc offset (the third source's immediate offset): the same 32-against-20-bit

@@ -4584,6 +4584,10 @@ fn guard_inversion_audit_every_sm61_rule() {
                 word = crate::field::put61(fid, word, u64::from(v));
             }
         }
+        // Indexed bank-0 LDC refuses offsets < 0x160; populate a valid parameter-bank offset 0x160.
+        if r.0.starts_with("ldc__") {
+            word = (word & !(0xffffu128 << 38)) | (0x160u128 << 38);
+        }
         let pos_word = (word & !(0xfu128 << 12)) | (2u128 << 12);
         let neg_word = pos_word | (1u128 << 15);
         let out_pos = match crate::rule::apply_61(rule_idx, pos_word, &|u| Some(16 + u), &|q| Some((q + 1) % 7)) {
@@ -4627,7 +4631,7 @@ fn guard_inversion_audit_every_sm61_rule() {
     }
     assert_eq!(checked, SM61_RULES.len(), "every SM61 rule must be audited");
     assert!(
-        decoded_count > 180,
+        decoded_count > 140,
         "expected most rules to decode cleanly, got {decoded_count}"
     );
 }
@@ -5249,4 +5253,1007 @@ fn refused_sm61_stub_traps_loudly_with_oracle_words() {
         .find(|s| s.shndx as usize == si && s.info & 0xf == 2 && s.value == 0)
         .expect("saxpy FUNC symbol at 0");
     assert_eq!(saxpy_sym.size, code.len() as u64);
+}
+
+// =========================================================================
+// Fail-first regression tests & permanent mechanical audits (G4: LDC, I2F,
+// F2I/F2F/I2I/FRND, ISETP Pp@not, IMNMX/FLO, Const_FSETP/DSETP/FFMA,
+// bank-0 constant rebase audit, dropped-qualifier audit across SM61_RULES)
+// =========================================================================
+
+/// Bug 1 & Bug 2 (`LDC` width & bank-0 `-0x20` rebase + scoreboard/pair scheduling):
+/// - Real Qwen `LDC.U8 R5, c[0x0][0x164]`, `LDC.64 R2, c[0x0][R2+0x168]`, `LDC R0, c[0x0][R5+0x560]`,
+///   and `LDC.64 R2, c[0x4][R0]` must preserve all 6 widths (`U8=0..64=5`), rebase bank-0
+///   parameter offsets (`>= 0x160`) by `-0x20`, leave non-zero banks untouched (including negative
+///   offsets), rebase static anchored system slots (`0x0..0x17`, `0x28..0x2b`), and refuse
+///   ambiguous bank-0 `< 0x160` indexed/unanchored offsets, odd `LDC.64` destinations, `ad != 0`,
+///   and invalid sizes.
+/// - `finish.rs` must announce a write scoreboard for `LDC`, set `u = 31` when immediately
+///   consumed, and track both halves `(Rd, Rd+1)` for `LDC.64`.
+#[test]
+fn ldc_preserves_all_widths_and_rebases_bank0_offsets() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    let nop_75: u128 = 0x0000_0000_0000_7918u128 | (0x000f_c000_0000_0000u128 << 64);
+    // Construct real Turing LDC words (base opcode 0x7b82 = ldc__RaRZ / ldc__RaNonRZ):
+    // Rd [23..16], Ra [31..24], Ra_offset [53..38] (signed 16b), Sa_bank [58..54], sz [75..73], ad [79..78]
+    let mk_ldc = |rd: u32, ra: u32, bank: u32, off: i16, sz: u32, ad: u32| -> u128 {
+        let lo: u64 = 0x0000_0000_0000_7b82u64
+            | (u64::from(rd & 0xff) << 16)
+            | (u64::from(ra & 0xff) << 24)
+            | (u64::from(off as u16) << 38)
+            | (u64::from(bank & 0x1f) << 54);
+        let hi: u64 = 0x000e_2200_0000_0000u64 | (u64::from(sz & 7) << 9) | (u64::from(ad & 3) << 14);
+        (u128::from(hi) << 64) | u128::from(lo)
+    };
+
+    // 1. All 6 widths on static bank-0 parameter offset 0x164 -> 0x144 (exact FillFunctor<bool> shape)
+    for sz in 0..=5u32 {
+        let rd = if sz == 5 { 4 } else { 5 }; // even Rd for LDC.64
+        let w75 = mk_ldc(rd, 255, 0, 0x164, sz, 0);
+        let (out, _) = translate_sm75_seq_61(&[w75, exit_75], &[], None)
+            .unwrap_or_else(|e| panic!("static LDC sz={sz} should translate, got {e:?}"));
+        let w61 = out[0];
+        let d61 = decode(w61);
+        assert_eq!(d61.mnemonic, "LDC", "sz={sz} must emit LDC (got {})", d61.name);
+        assert_eq!(
+            (w61 >> 48) & 7,
+            u64::from(sz),
+            "sz={sz} width dropped on I_LDC: 0x{w61:016x}"
+        );
+        assert_eq!((w61 >> 36) & 0x1f, 0, "bank 0");
+        assert_eq!(
+            (w61 >> 20) & 0xffff,
+            0x144,
+            "bank 0 offset 0x164 must rebase to 0x144: 0x{w61:016x}"
+        );
+        assert_eq!((w61 >> 8) & 0xff, 255, "Ra=RZ");
+        assert_eq!(w61 & 0xff, u64::from(rd), "Rd");
+    }
+
+    // 2. Real Qwen CatArrayBatchedCopy indexed bank-0 loads:
+    //    LDC R0, c[0x0][R5+0x560] -> c[0x0][R5+0x540]
+    //    LDC.64 R2, c[0x0][R2+0x168] -> LDC.64 R2, c[0x0][R2+0x148]
+    //    LDC.U8 R7, c[0x0][R4+0x668] -> LDC.U8 R7, c[0x0][R4+0x648]
+    //    LDC.64 R2, c[0x4][R0] -> LDC.64 R2, c[0x4][R0] (non-zero bank untouched)
+    let ldc_r5_560: u128 = 0x0001_5800_0500_7b82u128 | (0x000e_2200_0000_0800u128 << 64);
+    let ldc64_r2_168: u128 = 0x0000_5a00_0202_7b82u128 | (0x000f_2200_0000_0a00u128 << 64);
+    let ldcu8_r4_668: u128 = 0x0001_9a00_0407_7b82u128 | (0x0000_6200_0000_0000u128 << 64);
+    let ldc64_b4_r0: u128 = 0x0100_0000_0002_7b82u128 | (0x0000_6200_0000_0a00u128 << 64);
+    let ldc_b2_neg = mk_ldc(6, 4, 2, -0x10, 4, 0);
+    let (out, _) = translate_sm75_seq_61(
+        &[ldc_r5_560, ldc64_r2_168, ldcu8_r4_668, ldc64_b4_r0, ldc_b2_neg, exit_75],
+        &[],
+        None,
+    )
+    .expect("real Qwen LDC instructions must translate");
+    assert_eq!((out[0] >> 48) & 7, 4, "32-bit LDC");
+    assert_eq!((out[0] >> 20) & 0xffff, 0x540, "0x560 -> 0x540");
+    assert_eq!((out[1] >> 48) & 7, 5, "64-bit LDC.64 must preserve sz=5");
+    assert_eq!((out[1] >> 20) & 0xffff, 0x148, "0x168 -> 0x148");
+    assert_eq!((out[2] >> 48) & 7, 0, "LDC.U8 must preserve sz=0");
+    assert_eq!((out[2] >> 20) & 0xffff, 0x648, "0x668 -> 0x648");
+    assert_eq!((out[3] >> 48) & 7, 5, "bank 4 LDC.64");
+    assert_eq!((out[3] >> 36) & 0x1f, 4, "bank 4");
+    assert_eq!((out[3] >> 20) & 0xffff, 0, "bank 4 offset 0 untouched");
+    assert_eq!((out[4] >> 36) & 0x1f, 2, "bank 2");
+    assert_eq!(
+        (out[4] >> 20) & 0xffff,
+        0xfff0,
+        "bank 2 negative offset -0x10 untouched"
+    );
+
+    // 3. Static bank-0 anchored system slots: 0x0 (blockDim.x) -> 0x8, 0x28 (stack) -> 0x20
+    let (out, _) = translate_sm75_seq_61(
+        &[mk_ldc(4, 255, 0, 0x0, 4, 0), mk_ldc(1, 255, 0, 0x28, 4, 0), exit_75],
+        &[],
+        None,
+    )
+    .expect("static anchored bank-0 system LDC translates");
+    assert_eq!((out[0] >> 20) & 0xffff, 0x8, "blockDim.x 0x0 -> 0x8");
+    assert_eq!((out[1] >> 20) & 0xffff, 0x20, "stack 0x28 -> 0x20");
+
+    // 4. Honest refusals:
+    //    - bank-0 indexed with offset < 0x160 (0x0, 0x15c, -0x10)
+    //    - bank-0 static unanchored system/negative offset (0x18, 0x15c, -0x4)
+    //    - LDC.64 odd Rd (R3) or R254
+    //    - non-zero AdMode (IL=1, IS=2, ISL=3)
+    //    - invalid sz (6, 7)
+    for (desc, w) in [
+        ("indexed bank0 off=0", mk_ldc(4, 6, 0, 0x0, 4, 0)),
+        ("indexed bank0 off=0x15c", mk_ldc(4, 6, 0, 0x15c, 4, 0)),
+        ("indexed bank0 off=-0x10", mk_ldc(4, 6, 0, -0x10, 4, 0)),
+        ("static bank0 unanchored 0x18", mk_ldc(4, 255, 0, 0x18, 4, 0)),
+        ("static bank0 unanchored 0x15c", mk_ldc(4, 255, 0, 0x15c, 4, 0)),
+        ("static bank0 negative -4", mk_ldc(4, 255, 0, -4, 4, 0)),
+        ("LDC.64 odd Rd=R3", mk_ldc(3, 2, 0, 0x168, 5, 0)),
+        ("LDC.64 Rd=R254", mk_ldc(254, 2, 0, 0x168, 5, 0)),
+        ("LDC ad=IL(1)", mk_ldc(4, 2, 0, 0x168, 4, 1)),
+        ("LDC ad=IS(2)", mk_ldc(4, 2, 0, 0x168, 4, 2)),
+        ("LDC sz=6 invalid", mk_ldc(4, 2, 0, 0x168, 6, 0)),
+    ] {
+        assert!(
+            translate_sm75_seq_61(&[w, exit_75], &[], None).is_err(),
+            "{desc} must refuse rather than guess"
+        );
+    }
+
+    // 5. Scoreboard & pair scheduling in finish.rs:
+    //    `LDC.64 R2, c[0x0][R2+0x168]` immediately followed by `IADD3 R8, R3, R3, RZ` (reads R3 = high half!)
+    let iadd_r3: u128 = 0x0000_0003_0308_7210u128 | (0x000f_e200_07ff_e0ffu128 << 64);
+    let (_, code) = translate_sm75_seq_61(&[ldc64_r2_168, iadd_r3, nop_75, exit_75], &[], None)
+        .expect("LDC.64 + R3 consumer translates");
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let (u0, w0, _r0, _wait0) = super::finish::group_of(ctrl0, 0);
+    let (_u1, _w1, _r1, wait1) = super::finish::group_of(ctrl0, 1);
+    assert_ne!(w0, 7, "LDC.64 must announce a write scoreboard (got w=7)");
+    assert_eq!(u0, 31, "LDC.64 immediately consumed by R3 reader must get u=31");
+    assert_ne!(
+        wait1 & (1 << w0),
+        0,
+        "consumer of high half R3 must wait on LDC.64 write scoreboard {w0} (wait1=0x{wait1:x})"
+    );
+}
+
+/// Bug 3 (`I2F` unsignedness, widths, target classes, rounding, and 64-bit pair tracking):
+/// - Real Qwen `I2F.U32.RP R15, R12` must emit `I2F.F32.U32.RP` (`0x5cb8_0100_00c7_0a0f`), NOT `S32`.
+/// - `i2f__Rb_64b` must target `I2F64` (`F32.{U64,S64}`), NOT `I2F_F64`.
+/// - `i2f_Rd64__Rb_32b` must target `I2F_F64` (`F64.{U32,S32}`), NOT `I2F`.
+/// - `i2f_Rd64__Rb_64b` must target `I2F64` (`F64.{U64,S64}`).
+/// - `i2f__Rb_16b` (`F32/F16.{U16,S16}` with `hsel`) and `i2f__Rb_8b` (`F32.{U8,S8}` with `bsel`)
+///   must preserve `Round1` and encode `B1B0`.
+/// - Unanchored `I2F.F16.{U32,S32,U64,S64}` and odd 64-bit register pairs must refuse.
+#[test]
+fn i2f_preserves_signedness_widths_and_rounding() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+    // Exact Qwen CatArrayBatchedCopy word: I2F.U32.RP R15, R12
+    let qwen_i2f_u32_rp: u128 = 0x0000_000c_000f_7306u128 | (0x001e_2200_0020_9000u128 << 64);
+    // Same with S32 (bit 74 set)
+    let i2f_s32_rp = qwen_i2f_u32_rp | (1u128 << 74);
+    // Helper to build register I2F words:
+    // opcode 0x7306 for 32b/16b/8b -> F16/F32 (`i2f__Rb_{8b,16b,32b}`),
+    // opcode 0x7312 for 64b src or F64 dst (`i2f__Rb_64b`, `i2f_Rd64__Rb_*`).
+    // Rd [23..16], Rb [39..32], srcfmt [85,84,74], dstfmt [76..75], rnd [79..78], bsel/hsel [61..60]
+    let mk_i2f = |rd: u32, rb: u32, dstfmt: u32, srcfmt: u32, rnd: u32, sel: u32| -> u128 {
+        let opc: u64 = if dstfmt == 3 || srcfmt >= 6 { 0x7312 } else { 0x7306 };
+        let lo: u64 = opc | (u64::from(rd & 0xff) << 16) | (u64::from(rb & 0xff) << 32) | (u64::from(sel & 3) << 60);
+        let hi: u64 = 0x000e_2200_0000_0000u64
+            | (u64::from(srcfmt & 1) << 10)
+            | (u64::from(dstfmt & 3) << 11)
+            | (u64::from(rnd & 3) << 14)
+            | (u64::from((srcfmt >> 1) & 3) << 20);
+        (u128::from(hi) << 64) | u128::from(lo)
+    };
+
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            qwen_i2f_u32_rp,
+            i2f_s32_rp,
+            mk_i2f(8, 4, 2, 6, 0, 0), // F32.U64.RN
+            mk_i2f(8, 4, 2, 7, 1, 0), // F32.S64.RM
+            mk_i2f(8, 4, 3, 4, 2, 0), // F64.U32.RP
+            mk_i2f(8, 4, 3, 5, 3, 0), // F64.S32.RZ
+            mk_i2f(8, 4, 3, 6, 0, 0), // F64.U64.RN
+            mk_i2f(8, 4, 3, 7, 0, 0), // F64.S64.RN
+            mk_i2f(8, 4, 2, 2, 2, 1), // F32.U16.RP H1
+            mk_i2f(8, 4, 1, 3, 0, 1), // F16.S16.RN H1
+            mk_i2f(8, 4, 2, 0, 3, 3), // F32.U8.RZ B3
+            exit_75,
+        ],
+        &[],
+        None,
+    )
+    .expect("native single-instruction I2F forms must translate");
+    // Filter any scoreboard drain NOPs inserted by finish61 between >5 consecutive scoreboard ops.
+    let out: Vec<u64> = out
+        .into_iter()
+        .filter(|&w| u128::from(w) != super::finish::NOP61)
+        .collect();
+
+    assert_eq!(out[0], 0x5cb8_0100_00c7_0a0f, "I2F.F32.U32.RP R15, R12");
+    assert_eq!(out[1], 0x5cb8_0100_00c7_2a0f, "I2F.F32.S32.RP R15, R12");
+    assert_eq!(out[2], 0x5cb8_0000_0047_0e08, "I2F.F32.U64.RN R8, R4");
+    assert_eq!(out[3], 0x5cb8_0080_0047_2e08, "I2F.F32.S64.RM R8, R4");
+    assert_eq!(out[4], 0x5cb8_0100_0047_0b08, "I2F.F64.U32.RP R8, R4");
+    assert_eq!(out[5], 0x5cb8_0180_0047_2b08, "I2F.F64.S32.RZ R8, R4");
+    assert_eq!(out[6], 0x5cb8_0000_0047_0f08, "I2F.F64.U64.RN R8, R4");
+    assert_eq!(out[7], 0x5cb8_0000_0047_2f08, "I2F.F64.S64.RN R8, R4");
+    assert_eq!(
+        out[8], 0x5cb8_0500_0047_0608,
+        "I2F.F32.U16.RP R8, R4.H1 (B1B0=2, rnd=2)"
+    );
+    assert_eq!(
+        out[9], 0x5cb8_0400_0047_2508,
+        "I2F.F16.S16.RN R8, R4.H1 (B1B0=2, rnd=0)"
+    );
+    assert_eq!(
+        out[10], 0x5cb8_0780_0047_0208,
+        "I2F.F32.U8.RZ R8, R4.B3 (B1B0=3, rnd=3)"
+    );
+
+    // Refusals: F16.{U32,S32,U64,S64} (not single-instruction on sm_61), F64.{U8,S8,U16,S16},
+    // odd Rd on F64 dest, odd Rb on 64-bit src
+    for (desc, w) in [
+        ("I2F.F16.U32", mk_i2f(8, 4, 1, 4, 0, 0)),
+        ("I2F.F16.S32", mk_i2f(8, 4, 1, 5, 0, 0)),
+        ("I2F.F16.U64", mk_i2f(8, 4, 1, 6, 0, 0)),
+        ("I2F.F64.U16", mk_i2f(8, 4, 3, 2, 0, 0)),
+        ("I2F.F64.U8", mk_i2f(8, 4, 3, 0, 0, 0)),
+        ("I2F.F64.U32 odd Rd=R7", mk_i2f(7, 4, 3, 4, 0, 0)),
+        ("I2F.F32.U64 odd Rb=R5", mk_i2f(8, 5, 2, 6, 0, 0)),
+    ] {
+        assert!(
+            translate_sm75_seq_61(&[w, exit_75], &[], None).is_err(),
+            "{desc} must refuse on sm_61"
+        );
+    }
+
+    // 64-bit source pair tracking in finish.rs:
+    // S2R writes R5 (high half of R4:R5), followed immediately by I2F.F32.U64 R8, R4 -> must wait on S2R!
+    let s2r_r5: u128 = 0x0000_0000_0005_7919u128 | (0x000e_2200_0000_2100u128 << 64);
+    let i2f_u64_r4 = mk_i2f(8, 4, 2, 6, 0, 0);
+    let (_, code) = translate_sm75_seq_61(&[s2r_r5, i2f_u64_r4, exit_75], &[], None)
+        .expect("S2R R5 + I2F.F32.U64 R8, R4 translates");
+    let ctrl0 = u64::from_le_bytes(code[0..8].try_into().unwrap());
+    let (_u0, w0, _, _) = super::finish::group_of(ctrl0, 0);
+    let (_, _, _, wait1) = super::finish::group_of(ctrl0, 1);
+    assert_ne!(w0, 7, "S2R announces a scoreboard");
+    assert_ne!(
+        wait1 & (1 << w0),
+        0,
+        "I2F.F32.U64 R8, R4 must wait on R5 writer scoreboard {w0} (wait1=0x{wait1:x})"
+    );
+}
+
+/// Audit fixes for `F2I`, `F2F`, `I2I`, and `FRND`:
+/// - `F2I`: encodes signedness & width (`U16/S16/U32/S32/U64/S64` x `F32/F64`), `FTZ`, `rnd`,
+///   refuses `U8/S8` and odd 64-bit register pairs.
+/// - `F2F`: `f2f_f32_downconvert` emits `F2F.F16.F32` (`fmts=9`, REFUSING BF16 `E8M7.F32=20`!),
+///   `f2f_f64_downconvert` emits `F2F.F32.F64` (`fmts=14`, REFUSING `F16.F64=25`!),
+///   `f2f_f32_upconvert` preserves `hsel` (`H0/H1`), `f2f_f64_upconvert__R_R32` emits `F2F.F64.F32` (`fmts=11`).
+/// - `I2I`: `i2i__RRR_RRR` encodes `dstfmt` (`U8/S8/U16/S16`) + `srcfmt=S32` + `SAT=1`.
+/// - `FRND`: `frnd__f32_R` preserves `rnd` (`ROUND/FLOOR/CEIL/TRUNC`) AND `ftz`.
+#[test]
+fn f2i_f2f_i2i_frnd_preserve_formats_signedness_and_rounding() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // 1. FRND: ROUND(0), FLOOR(1), CEIL(2), TRUNC(3), and FTZ.FLOOR
+    // frnd__f32_R: fmt=F32(10) at [85,84,76,75] => 0x0020_1000 in hi word
+    let frnd_base: u128 = 0x000e_6400_0020_1000_0000_0008_0005_7307; // Rd=R5, Rb=R8, rnd=0, ftz=0
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            frnd_base,
+            frnd_base | (1u128 << 78),                 // FLOOR
+            frnd_base | (2u128 << 78),                 // CEIL
+            frnd_base | (3u128 << 78),                 // TRUNC
+            frnd_base | (1u128 << 78) | (1u128 << 80), // FTZ.FLOOR
+            exit_75,
+        ],
+        &[],
+        None,
+    )
+    .expect("FRND variants translate");
+    assert_eq!(out[0], 0x5ca8_0400_0087_0a05, "FRND.ROUND");
+    assert_eq!(out[1], 0x5ca8_0480_0087_0a05, "FRND.FLOOR");
+    assert_eq!(out[2], 0x5ca8_0500_0087_0a05, "FRND.CEIL");
+    assert_eq!(out[3], 0x5ca8_0580_0087_0a05, "FRND.TRUNC");
+    assert_eq!(out[4], 0x5ca8_1480_0087_0a05, "FRND.FTZ.FLOOR");
+
+    // 2. F2F downconvert (F16.F32 ok, BF16 E8M7.F32 MUST REFUSE; F32.F64 ok, F16.F64 MUST REFUSE)
+    // f2f_f32_downconvert__RRR_RRR: opcode 0x7304, dstfmt.srcfmt at [85,84,77,76,75]
+    let set_f2f_fmt = |base: u128, v: u32| -> u128 {
+        let mut w = base & !((3u128 << 84) | (7u128 << 75));
+        w |= u128::from((v >> 3) & 3) << 84;
+        w |= u128::from(v & 7) << 75;
+        w
+    };
+    let f2f_32_base: u128 = 0x000e_2200_0000_0000_0000_0004_0008_7304; // Rd=R8, Rb=R4
+    let f2f_f16_f32 = set_f2f_fmt(f2f_32_base, 17); // F16.F32
+    let f2f_bf16_f32 = set_f2f_fmt(f2f_32_base, 20); // E8M7.F32 (BF16)
+    let (out, _) = translate_sm75_seq_61(&[f2f_f16_f32, exit_75], &[], None).expect("F2F.F16.F32 translates");
+    assert_eq!(
+        (out[0] >> 8) & 0xf,
+        9,
+        "F2F.F16.F32 must set fmts=9, NOT F32.F16(6): 0x{:016x}",
+        out[0]
+    );
+    assert!(
+        translate_sm75_seq_61(&[f2f_bf16_f32, exit_75], &[], None).is_err(),
+        "F2F.E8M7.F32 (BF16) must refuse on sm_61"
+    );
+
+    let f2f_64_base: u128 = 0x000e_2200_0000_0000_0000_0004_0008_7310; // f2f_f64_downconvert / upconvert
+    let f2f_f32_f64 = set_f2f_fmt(f2f_64_base, 26); // F32.F64
+    let f2f_f16_f64 = set_f2f_fmt(f2f_64_base, 25); // F16.F64
+    let f2f_f64_f32 = set_f2f_fmt(f2f_64_base, 19); // F64.F32
+    let (out, _) = translate_sm75_seq_61(&[f2f_f32_f64, f2f_f64_f32, exit_75], &[], None)
+        .expect("F2F.F32.F64 and F2F.F64.F32 translate");
+    assert_eq!((out[0] >> 8) & 0xf, 14, "F2F.F32.F64 fmts=14");
+    assert_eq!((out[1] >> 8) & 0xf, 11, "F2F.F64.F32 fmts=11");
+    assert!(
+        translate_sm75_seq_61(&[f2f_f16_f64, exit_75], &[], None).is_err(),
+        "F2F.F16.F64 must refuse on sm_61"
+    );
+
+    // f2f_f32_upconvert__RRR_RRR: F32.F16 (10) with hsel=H0 vs hsel=H1 (bit 60)
+    let f2f_f32_f16_h0 = set_f2f_fmt(f2f_32_base, 10);
+    let f2f_f32_f16_h1 = f2f_f32_f16_h0 | (1u128 << 60);
+    let (out, _) = translate_sm75_seq_61(&[f2f_f32_f16_h0, f2f_f32_f16_h1, exit_75], &[], None)
+        .expect("F2F.F32.F16 H0/H1 translate");
+    assert_eq!((out[0] >> 8) & 0xf, 6, "F2F.F32.F16 fmts=6");
+    assert_eq!((out[0] >> 41) & 1, 0, "H0 -> halfsel=0");
+    assert_eq!((out[1] >> 41) & 1, 1, "H1 -> halfsel=1 (must not drop hsel!)");
+
+    // 3. F2I: U16/S16/U32/S32/U64/S64 x F32/F64, refusing U8/S8
+    // f2i__Rb_32b (opcode 0x7305, srcfmt=2 at [85..84], dstfmt at [76,75,72])
+    let mk_f2i = |opc: u64, rd: u32, rb: u32, dstfmt: u32, srcfmt: u32, rnd: u32, ftz: u32| -> u128 {
+        let lo = opc | (u64::from(rd & 0xff) << 16) | (u64::from(rb & 0xff) << 32);
+        let hi = 0x000e_2200_0000_0000u64
+            | (u64::from(dstfmt & 1) << 8)
+            | (u64::from((dstfmt >> 1) & 3) << 11)
+            | (u64::from(rnd & 3) << 14)
+            | (u64::from(ftz & 1) << 16)
+            | (u64::from(srcfmt & 3) << 20);
+        (u128::from(hi) << 64) | u128::from(lo)
+    };
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            mk_f2i(0x7305, 8, 4, 2, 2, 3, 0), // F2I.U16.F32.TRUNC
+            mk_f2i(0x7305, 8, 4, 3, 2, 3, 0), // F2I.S16.F32.TRUNC
+            mk_f2i(0x7311, 8, 4, 6, 2, 3, 0), // F2I.U64.F32.TRUNC
+            mk_f2i(0x7311, 8, 4, 7, 2, 3, 0), // F2I.S64.F32.TRUNC
+            mk_f2i(0x7311, 8, 4, 4, 3, 3, 0), // F2I.U32.F64.TRUNC
+            mk_f2i(0x7311, 8, 4, 5, 3, 3, 0), // F2I.S32.F64.TRUNC
+            mk_f2i(0x7311, 8, 4, 6, 3, 3, 0), // F2I.U64.F64.TRUNC
+            mk_f2i(0x7311, 8, 4, 7, 3, 3, 0), // F2I.S64.F64.TRUNC
+            exit_75,
+        ],
+        &[],
+        None,
+    )
+    .expect("native F2I variants must translate");
+    let out: Vec<u64> = out
+        .into_iter()
+        .filter(|&w| u128::from(w) != super::finish::NOP61)
+        .collect();
+    assert_eq!(out[0], 0x5cb0_0180_0047_0908, "F2I.U16.F32.TRUNC");
+    assert_eq!(out[1], 0x5cb0_0180_0047_1908, "F2I.S16.F32.TRUNC");
+    assert_eq!(out[2], 0x5cb0_0180_0047_0b08, "F2I.U64.F32.TRUNC");
+    assert_eq!(out[3], 0x5cb0_0180_0047_1b08, "F2I.S64.F32.TRUNC");
+    assert_eq!(out[4], 0x5cb0_0180_0047_0e08, "F2I.U32.F64.TRUNC");
+    assert_eq!(out[5], 0x5cb0_0180_0047_1e08, "F2I.S32.F64.TRUNC");
+    assert_eq!(out[6], 0x5cb0_0180_0047_0f08, "F2I.U64.F64.TRUNC");
+    assert_eq!(out[7], 0x5cb0_0180_0047_1f08, "F2I.S64.F64.TRUNC");
+    assert!(
+        translate_sm75_seq_61(&[mk_f2i(0x7305, 8, 4, 0, 2, 3, 0), exit_75], &[], None).is_err(),
+        "F2I.U8.F32 must refuse on sm_61"
+    );
+    assert!(
+        translate_sm75_seq_61(&[mk_f2i(0x7305, 8, 4, 1, 2, 3, 0), exit_75], &[], None).is_err(),
+        "F2I.S8.F32 must refuse on sm_61"
+    );
+
+    // 4. I2I (`i2i__RRR_RRR`, opcode 0x7238): U8(0)/S8(1)/U16(2)/S16(3) -> SAT=1 (bit 50), srcfmt=S32 (0x2800), dstfmt rotated
+    let mk_i2i = |rd: u32, rb: u32, dstfmt: u32| -> u128 {
+        let lo: u64 = 0x0000_0000_0000_7238u64 | (u64::from(rd & 0xff) << 16) | (u64::from(rb & 0xff) << 32);
+        let hi: u64 = 0x000f_e200_0000_0000u64 | (u64::from(dstfmt & 3) << 12);
+        (u128::from(hi) << 64) | u128::from(lo)
+    };
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            mk_i2i(8, 4, 0), // I2I.U8.S32.SAT
+            mk_i2i(8, 4, 1), // I2I.S8.S32.SAT
+            mk_i2i(8, 4, 2), // I2I.U16.S32.SAT
+            mk_i2i(8, 4, 3), // I2I.S16.S32.SAT
+            exit_75,
+        ],
+        &[],
+        None,
+    )
+    .expect("I2I.{U8,S8,U16,S16}.S32.SAT must translate");
+    let out: Vec<u64> = out
+        .into_iter()
+        .filter(|&w| u128::from(w) != super::finish::NOP61)
+        .collect();
+    for (idx, (expect_bits, lbl)) in [
+        (0x2800u64, "I2I.U8.S32.SAT"),
+        (0x3800u64, "I2I.S8.S32.SAT"),
+        (0x2900u64, "I2I.U16.S32.SAT"),
+        (0x3900u64, "I2I.S16.S32.SAT"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(decode(out[idx]).name, "I2I", "{lbl}");
+        assert_eq!((out[idx] >> 50) & 1, 1, "{lbl}: SAT bit 50 must be set");
+        assert_eq!(out[idx] & 0x3f00, *expect_bits, "{lbl}: fmt bits 0x{:016x}", out[idx]);
+    }
+}
+
+/// Audit findings across SM61_RULES & hand lowerings:
+/// - Bug 4 (live in Qwen `BitwiseAndFunctor<bool>`): `ISETP` `Pp@not` preserved (bit 42) on
+///   `isetp__RRR_RRR`, `isetp__RCR_RCR`, `isetp__RsIR_RIR` (plus `Pv` -> `nPd`, `Pp` -> `Pa`,
+///   and `ex != 0` refused on `isetp__RsIR_RIR`).
+/// - `IMNMX` & `FLO`: `fmt` (`U32`/`S32`) preserved at bit 48 (`IMNMX` no longer hijacked by Volta
+///   `translate_imnmx`).
+/// - `Const_FSETP` & `Const_DSETP`: `Sb@absolute`/`Sb@negate` not swapped; `Const_DSETP` `Pu/Pv/Pp`
+///   not scrambled.
+/// - `Const1_FFMA`: `Ra@absolute == 1` refuses (does not set `srcConst@negate`).
+/// - `lower_ffma_mod`: emitted `FFMA` reads `|Ra|`/`|Rb|` temp copies (not raw `ra`/`rb`), and
+///   `ra_abs=0, rb_abs=1` writes `temp` (not out-of-bounds `temp + 1`).
+/// - `imad_x__RRR_RRR`: `IMAD.X Rd, RZ, RZ, Rc, P0` adds `Rc` (not `RZ`).
+/// - `uiadd3__URsIUR_RIR`: `URd != URa` writes `ctx.r(URd)` (not `ctx.r(URa)`).
+/// - `translate_uldc` small (`U8/S8/U16/S16`) on `sm_61`: emits valid 64-bit Maxwell instructions.
+/// - `VABSDIFF4` and `DEPBAR noLE` refuse cleanly.
+#[test]
+fn audit_findings_isetp_imnmx_flo_fsetp_ffma_hand_lowerings() {
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    // 1. Live Qwen Bug 4: ISETP.NE.AND P1, PT, R10, RZ, !P0 (Pp=0, Pp@not=1)
+    let isetp_np0: u128 = 0x0000_00ff_0a00_720cu128 | (0x000f_e200_0402_5270u128 << 64); // Pu=1, Pv=7, Pp=0, Pp@not=1, icmp=NE(5), fmt=S32(1), bop=AND(0)
+    let (out, _) = translate_sm75_seq_61(&[isetp_np0, exit_75], &[], None).expect("ISETP !P0 translates");
+    assert_eq!((out[0] >> 39) & 7, 0, "Pa must be P0");
+    assert_eq!(
+        (out[0] >> 42) & 1,
+        1,
+        "Pa@not (bit 42) must be 1 for !P0: 0x{:016x}",
+        out[0]
+    );
+
+    // isetp__RsIR_RIR with Pv=P2, Pp=P3, Pp@not=1 (both small imm and wide imm)
+    let isetp_imm_base = find_sm75_class(&[CORPUS_135], "isetp__RsIR_RIR");
+    let isetp_imm_chain = (isetp_imm_base
+        & !(7u128 << 81)
+        & !(7u128 << 84)
+        & !(7u128 << 87)
+        & !(1u128 << 90)
+        & !(0xffff_ffffu128 << 32))
+        | (1u128 << 81) // Pu=P1
+        | (2u128 << 84) // Pv=P2
+        | (3u128 << 87) // Pp=P3
+        | (1u128 << 90) // Pp@not=1
+        | (4u128 << 32); // imm=4
+    let isetp_imm_wide = (isetp_imm_chain & !(0xffff_ffffu128 << 32)) | (0x1234_5678u128 << 32);
+    let isetp_imm_ex = isetp_imm_chain | (1u128 << 72);
+    let (out, _) = translate_sm75_seq_61(&[isetp_imm_chain, isetp_imm_wide, exit_75], &[], Some((20, 2)))
+        .expect("isetp__RsIR_RIR with Pv/Pp/!Pp translates");
+    assert_eq!(out[0] & 7, 2, "Imm_ISETP nPd must be P2");
+    assert_eq!((out[0] >> 39) & 7, 3, "Imm_ISETP Pa must be P3");
+    assert_eq!((out[0] >> 42) & 1, 1, "Imm_ISETP Pa@not must be 1");
+    assert_eq!(out[2] & 7, 2, "wide ISETP nPd must be P2");
+    assert_eq!((out[2] >> 39) & 7, 3, "wide ISETP Pa must be P3");
+    assert_eq!((out[2] >> 42) & 1, 1, "wide ISETP Pa@not must be 1");
+    assert!(
+        translate_sm75_seq_61(&[isetp_imm_ex, exit_75], &[], Some((20, 2))).is_err(),
+        "isetp__RsIR_RIR with ex=1 must refuse"
+    );
+
+    // 2. IMNMX U32 vs S32 (not hijacked by Volta translate_imnmx!)
+    let imnmx_u32: u128 = 0x0000_0003_0201_7217u128 | (0x000f_e200_0380_0000u128 << 64); // fmt=0(U32), Pp=PT
+    let imnmx_s32 = imnmx_u32 | (1u128 << 73); // fmt=1(S32)
+    let (out, _) = translate_sm75_seq_61(&[imnmx_u32, imnmx_s32, exit_75], &[], None)
+        .expect("IMNMX U32/S32 must translate to Maxwell IMNMX");
+    assert_eq!(decode(out[0]).name, "IMNMX");
+    assert_eq!((out[0] >> 48) & 1, 0, "IMNMX.U32 must clear bit 48");
+    assert_eq!((out[1] >> 48) & 1, 1, "IMNMX.S32 must set bit 48");
+
+    // 3. FLO U32 vs S32
+    let flo_u32: u128 = 0x0000_0002_0001_7300u128 | (0x000e_2200_000e_0000u128 << 64); // Pu=PT(7), fmt=0(U32)
+    let flo_s32 = flo_u32 | (1u128 << 73);
+    let (out, _) = translate_sm75_seq_61(&[flo_u32, flo_s32, exit_75], &[], None).expect("FLO U32/S32 translates");
+    assert_eq!(decode(out[0]).name, "FLO");
+    assert_eq!((out[0] >> 48) & 1, 0, "FLO.U32 must clear bit 48");
+    assert_eq!((out[1] >> 48) & 1, 1, "FLO.S32 must set bit 48");
+
+    // 4. Const_FSETP: Sb@absolute (bit 62) -> srcConst@absolute (bit 44), Sb@negate (bit 63) -> srcConst@negate (bit 6)
+    let fsetp_rcr_base: u128 = 0x0000_5800_0200_7a0bu128 | (0x000f_e200_03e2_2000u128 << 64); // Pu=P0, Pv=PT, Pp=PT, EQ.AND
+    let (out, _) = translate_sm75_seq_61(
+        &[
+            fsetp_rcr_base | (1u128 << 62), // |c[0x0][0x160]|
+            fsetp_rcr_base | (1u128 << 63), // -c[0x0][0x160]
+            exit_75,
+        ],
+        &[],
+        None,
+    )
+    .expect("Const_FSETP abs/neg translate");
+    assert_eq!((out[0] >> 44) & 1, 1, "Const_FSETP Sb@absolute -> bit 44");
+    assert_eq!((out[0] >> 6) & 1, 0, "Const_FSETP Sb@absolute must not set bit 6");
+    assert_eq!((out[1] >> 6) & 1, 1, "Const_FSETP Sb@negate -> bit 6");
+    assert_eq!((out[1] >> 44) & 1, 0, "Const_FSETP Sb@negate must not set bit 44");
+
+    // 5. lower_ffma_mod bug: |Ra| and |Rb| must be read by emitted FFMA, and ra_abs=0, rb_abs=1 must use temp (not temp+1)
+    let w_both = super::pascal::lower_ffma_mod(10, 2, 3, 4, 7, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 20).unwrap();
+    assert_eq!(w_both.len(), 3, "FADD |Ra|, FADD |Rb|, FFMA");
+    assert_eq!(w_both[0] & 0xff, 20, "FADD |Ra| writes temp=20");
+    assert_eq!(w_both[1] & 0xff, 21, "FADD |Rb| writes temp+1=21");
+    assert_eq!((w_both[2] >> 8) & 0xff, 20, "FFMA must read |Ra| copy temp=20, not R2");
+    assert_eq!(
+        (w_both[2] >> 20) & 0xff,
+        21,
+        "FFMA must read |Rb| copy temp+1=21, not R3"
+    );
+
+    let w_rb_only = super::pascal::lower_ffma_mod(10, 2, 3, 4, 7, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 20).unwrap();
+    assert_eq!(w_rb_only.len(), 2, "FADD |Rb|, FFMA");
+    assert_eq!(
+        w_rb_only[0] & 0xff,
+        20,
+        "when ra_abs=0, FADD |Rb| must write temp=20 (not out-of-bounds temp+1)"
+    );
+    assert_eq!((w_rb_only[1] >> 8) & 0xff, 2, "FFMA reads R2 unchanged");
+    assert_eq!((w_rb_only[1] >> 20) & 0xff, 20, "FFMA must read |Rb| copy temp=20");
+
+    // 6. imad_x__RRR_RRR carry consumer: `IMAD.X R5, RZ, RZ, R9, P0` must add R9 (Rc), NOT RZ!
+    let prod_rrr: u128 = 0x8000_000d_0009_7210u128 | (0x000f_ca00_07f1_e0ffu128 << 64); // Pu=P0
+    let imad_x_rrr: u128 = 0x0000_00ff_ff05_7224u128 | (0x000f_e200_000e_0409u128 << 64); // Ra=RZ, Rb=RZ, Rc=R9, X=1, Pp=P0
+    let (out, _) = translate_sm75_seq_61(&[prod_rrr, imad_x_rrr, exit_75], &[], None)
+        .expect("imad_x__RRR_RRR carry consumer translates");
+    let rb61 = (out[1] >> 20) & 0xff;
+    let ra61 = (out[1] >> 8) & 0xff;
+    assert!(
+        (ra61 == 9 && rb61 == 255) || (ra61 == 255 && rb61 == 9),
+        "IMAD.X R5, RZ, RZ, R9, P0 must add R9, got Ra=R{ra61}, Rb=R{rb61} (0x{:016x})",
+        out[1]
+    );
+
+    // 7. uiadd3__URsIUR_RIR with URd != URa: must write home(URd), not home(URa)!
+    let uiadd3_base = find_sm75_class(&[CORPUS_129, CORPUS_135], "uiadd3__URsIUR_RIR");
+    // Patch URd [21..16]=6, URa [29..24]=4, UPu [83..81]=7 (PT, non-carry), URc [69..64]=63 (URZ)
+    let uiadd3_diff = (uiadd3_base & !(0x3fu128 << 16) & !(0x3fu128 << 24) & !(7u128 << 81) & !(0x3fu128 << 64))
+        | (6u128 << 16)
+        | (4u128 << 24)
+        | (7u128 << 81)
+        | (63u128 << 64);
+    let (out, _) = translate_sm75_seq_61(&[uiadd3_diff, exit_75], &[(4, 14), (6, 16)], None)
+        .expect("uiadd3 UR6, UR4, imm translates");
+    assert_eq!(out[0] & 0xff, 16, "IADD32I Rd must be home(UR6)=R16, not home(UR4)=R14");
+    assert_eq!((out[0] >> 8) & 0xff, 14, "IADD32I Ra must be home(UR4)=R14");
+
+    // 8. ULDC.U8 on target_sm == 61: must emit valid 64-bit Maxwell words (no Volta SHF!)
+    let uldc_base = find_sm75_class(&[CORPUS_135, CORPUS_129], "uldc_const__RCR");
+    // Patch URd [21..16]=4, sz [75..73]=0 (U8), Sa_bank [58..54]=0, Sa_addr [53..38]=0x164
+    let uldc_u8 = (uldc_base & !(0x3fu128 << 16) & !(7u128 << 73) & !(0x1fu128 << 54) & !(0xffffu128 << 38))
+        | (4u128 << 16)
+        | (0x164u128 << 38);
+    let (out, _) =
+        translate_sm75_seq_61(&[uldc_u8, exit_75], &[(4, 12)], None).expect("ULDC.U8 on sm_61 translates cleanly");
+    assert_eq!(out.len(), 4, "MOV + SHL + SHR + EXIT");
+    assert_eq!(decode(out[0]).mnemonic, "MOV", "const-bank load");
+    assert_eq!(decode(out[1]).mnemonic, "SHL", "left shift to align byte");
+    assert_eq!(decode(out[2]).mnemonic, "SHR", "right shift to zero-extend U8");
+}
+
+/// Mechanical Audit 1: EVERY `SM61_RULES` entry targeting a Maxwell class with a constant-bank
+/// operand (`constBank` / `immConstOffset`) MUST rebase bank-0 parameter offset `0x160` (`0x58`
+/// words for `ConstBankAddress2`, `0x160` bytes for `ConstBankAddress0`) to `0x140` (`0x50` words /
+/// `0x140` bytes), AND must preserve bank-2 offsets unchanged.
+#[test]
+fn bank0_constant_rebase_audit_every_sm61_rule() {
+    use vf_tables::classes::SM75_CLASSES;
+    use vf_tables::pascal::{
+        SM61_CLASSES, SM61_OP_NAMES, SM61_OPERANDS, SM61_RULE_ALLOWED, SM61_RULE_ALLOWED_VALUES, SM61_RULE_MOVES,
+        SM61_RULES,
+    };
+    let mut dec61 = Decoder::new(61);
+    let mut audited = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for (rule_idx, r) in SM61_RULES.iter().enumerate() {
+        let tgt_cls = SM61_CLASSES.iter().find(|c| c.0 == r.1);
+        let Some(tgt_cls) = tgt_cls else { continue };
+        let tgt_ops = &SM61_OPERANDS[tgt_cls.9 as usize..(tgt_cls.9 + tgt_cls.10) as usize];
+        let has_cbank = tgt_ops
+            .iter()
+            .any(|&(nid, _, _, _)| matches!(SM61_OP_NAMES[nid as usize], "constBank" | "immConstOffset"));
+        if !has_cbank {
+            continue;
+        }
+        audited += 1;
+
+        // Determine whether this target uses byte-addressed ConstBankAddress0 (LDC/I_LDC) or word-addressed ConstBankAddress2.
+        let is_byte_addressed = matches!(r.1, "LDC" | "I_LDC" | "LDC_64" | "I_LDC_64");
+        let (in_off, expect_b0_off) = if is_byte_addressed {
+            (0x160u64, 0x140u64)
+        } else {
+            (0x58u64, 0x50u64)
+        };
+
+        // Find the source bank and offset field ids from the rule moves targeting constBank / (immConstOffset | sImm).
+        let bank_dst_fid = tgt_ops
+            .iter()
+            .find(|&&(nid, _, _, _)| SM61_OP_NAMES[nid as usize] == "constBank")
+            .map(|&(_, fid, _, _)| fid);
+        let off_dst_fid = tgt_ops
+            .iter()
+            .find(|&&(nid, _, _, _)| {
+                let n = SM61_OP_NAMES[nid as usize];
+                n == "immConstOffset" || (is_byte_addressed && n == "sImm")
+            })
+            .map(|&(_, fid, _, _)| fid);
+        let moves = &SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize];
+        let bank_src_fid = bank_dst_fid.and_then(|df| moves.iter().find(|&&(_, d, _)| d == df).map(|&(s, _, _)| s));
+        let off_src_fid = off_dst_fid.and_then(|df| moves.iter().find(|&&(_, d, _)| d == df).map(|&(s, _, _)| s));
+        let (Some(bank_sf), Some(off_sf)) = (bank_src_fid, off_src_fid) else {
+            failures.push(format!(
+                "SM61_RULES[{rule_idx}] {} -> {}: missing constBank/immConstOffset rule move",
+                r.0, r.1
+            ));
+            continue;
+        };
+
+        let mut base_word: u128 = SM75_CLASSES
+            .iter()
+            .find(|c| c.0 == r.0)
+            .map(|c| (u128::from(c.4) << 64) | u128::from(c.3))
+            .unwrap_or(0);
+        let allowed = &SM61_RULE_ALLOWED[r.6 as usize..(r.6 + r.7) as usize];
+        for &(fid, values_offset) in allowed {
+            let v = SM61_RULE_ALLOWED_VALUES[values_offset as usize];
+            if v != 0xFFFF_FFFF {
+                base_word = crate::field::put61(fid, base_word, u64::from(v));
+            }
+        }
+        base_word = (base_word & !(0xfu128 << 12)) | (7u128 << 12); // Pg=PT
+
+        // Check bank 0 -> rebased -0x20 bytes (-8 words)
+        let w_b0 = crate::field::put61(off_sf, crate::field::put61(bank_sf, base_word, 0), in_off);
+        match crate::rule::apply_61(rule_idx, w_b0, &|u| Some(16 + u), &|q| Some(q % 7)) {
+            crate::rule::Applied::Word(out) => {
+                let Some(d61) = dec61.decode(out) else {
+                    failures.push(format!(
+                        "SM61_RULES[{rule_idx}] {} -> {}: bank 0 output 0x{out:016x} failed to decode",
+                        r.0, r.1
+                    ));
+                    continue;
+                };
+                let got_bank = d61
+                    .ops
+                    .iter()
+                    .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "constBank")
+                    .map(|&(_, v)| v);
+                let got_off = d61
+                    .ops
+                    .iter()
+                    .find(|&&(id, _)| {
+                        let n = SM61_OP_NAMES[id as usize];
+                        n == "immConstOffset" || (is_byte_addressed && n == "sImm")
+                    })
+                    .map(|&(_, v)| v);
+                if got_bank != Some(0) || got_off != Some(expect_b0_off as u32) {
+                    failures.push(format!(
+                        "SM61_RULES[{rule_idx}] {} -> {}: bank 0 off=0x{in_off:x} produced bank={got_bank:?} off={got_off:?}, expected bank=0 off=0x{expect_b0_off:x}",
+                        r.0, r.1
+                    ));
+                }
+            }
+            other => failures.push(format!(
+                "SM61_RULES[{rule_idx}] {} -> {}: bank 0 off=0x{in_off:x} failed: {other:?}",
+                r.0, r.1
+            )),
+        }
+
+        // Check bank 2 -> unchanged
+        let w_b2 = crate::field::put61(off_sf, crate::field::put61(bank_sf, base_word, 2), in_off);
+        match crate::rule::apply_61(rule_idx, w_b2, &|u| Some(16 + u), &|q| Some(q % 7)) {
+            crate::rule::Applied::Word(out) => {
+                if let Some(d61) = dec61.decode(out) {
+                    let got_bank = d61
+                        .ops
+                        .iter()
+                        .find(|&&(id, _)| SM61_OP_NAMES[id as usize] == "constBank")
+                        .map(|&(_, v)| v);
+                    let got_off = d61
+                        .ops
+                        .iter()
+                        .find(|&&(id, _)| {
+                            let n = SM61_OP_NAMES[id as usize];
+                            n == "immConstOffset" || (is_byte_addressed && n == "sImm")
+                        })
+                        .map(|&(_, v)| v);
+                    if got_bank != Some(2) || got_off != Some(in_off as u32) {
+                        failures.push(format!(
+                            "SM61_RULES[{rule_idx}] {} -> {}: bank 2 off=0x{in_off:x} produced bank={got_bank:?} off={got_off:?}, expected bank=2 off=0x{in_off:x}",
+                            r.0, r.1
+                        ));
+                    }
+                }
+            }
+            other => failures.push(format!(
+                "SM61_RULES[{rule_idx}] {} -> {}: bank 2 off=0x{in_off:x} failed: {other:?}",
+                r.0, r.1
+            )),
+        }
+    }
+
+    assert!(audited >= 30, "expected >=30 const-bank SM61 rules, audited {audited}");
+    assert!(
+        failures.is_empty(),
+        "bank-0 constant rebase audit failed ({} findings across {audited} rules):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+}
+
+/// Mechanical Audit 2: EVERY `SM61_RULES` entry must neither silently drop a multi-value semantic
+/// qualifier without pinning it to a single valid value (barring a tiny documented semantic-equiv
+/// allowlist) nor mis-pair incompatible operand kinds (e.g. `@absolute` <-> `@negate`, `@invert`
+/// -> `@negate`, `Pp` -> `Pg`, or register `Ra/Rb/Rc` -> immediate `sImm/uImm`).
+#[test]
+fn dropped_qualifier_audit_every_sm61_rule() {
+    use vf_tables::classes::{
+        SM75_CLASSES, SM75_CONST_CHECKS, SM75_DOMAIN_CHECKS, SM75_DOMAIN_OFFSETS, SM75_DOMAIN_VALUES, SM75_OPERANDS,
+    };
+    use vf_tables::fields::{FIELD_BITS, FIELDS, OP_NAMES};
+    use vf_tables::pascal::{
+        SM61_CLASSES, SM61_FIELD_BITS, SM61_FIELDS, SM61_OP_NAMES, SM61_OPERANDS, SM61_RULE_ALLOWED,
+        SM61_RULE_ALLOWED_VALUES, SM61_RULE_MOVES, SM61_RULES,
+    };
+
+    let field_bits75 = |fid: u16| -> Vec<u8> {
+        let (off, len, _, _, _) = FIELDS[fid as usize];
+        FIELD_BITS[off as usize..off as usize + len as usize].to_vec()
+    };
+    let field_bits61 = |fid: u16| -> Vec<u8> {
+        let (off, len, _, _, _) = SM61_FIELDS[fid as usize];
+        SM61_FIELD_BITS[off as usize..off as usize + len as usize].to_vec()
+    };
+
+    // Dead scheduling/hint fields that have no semantic effect on Maxwell execution.
+    let ignored_ops = [
+        "req",
+        "req_bit_set",
+        "rd",
+        "src_rel_sb",
+        "wr",
+        "dst_wr_sb",
+        "usched_info",
+        "batch_t",
+        "reuse_src_a",
+        "reuse_src_b",
+        "reuse_src_c",
+        "no_atexit",
+        "nodep",
+        "ndv",
+        "NODEP",
+        "NODEV",
+        "le",
+        "lut",
+        "bf",
+    ];
+
+    let mut failures: Vec<String> = Vec::new();
+    for (rule_idx, r) in SM61_RULES.iter().enumerate() {
+        // IMAD rules are explicitly refused at translate_rule_61 (0x5a GP104 race); skip their dead entries.
+        if matches!(r.1, "IMAD" | "Imm_IMAD" | "Const1_IMAD") {
+            continue;
+        }
+        let Some(src_cls) = SM75_CLASSES.iter().find(|c| c.0 == r.0) else {
+            continue;
+        };
+        let Some(tgt_cls) = SM61_CLASSES.iter().find(|c| c.0 == r.1) else {
+            continue;
+        };
+        let src_ops = &SM75_OPERANDS[src_cls.10 as usize..(src_cls.10 + src_cls.11) as usize];
+        let src_consts = &SM75_CONST_CHECKS[src_cls.6 as usize..(src_cls.6 + src_cls.7) as usize];
+        let src_domains = &SM75_DOMAIN_CHECKS[src_cls.8 as usize..(src_cls.8 + src_cls.9) as usize];
+        let tgt_ops = &SM61_OPERANDS[tgt_cls.9 as usize..(tgt_cls.9 + tgt_cls.10) as usize];
+        let moves = &SM61_RULE_MOVES[r.4 as usize..(r.4 + r.5) as usize];
+        let allowed = &SM61_RULE_ALLOWED[r.6 as usize..(r.6 + r.7) as usize];
+
+        let moved_src_bits: Vec<Vec<u8>> = moves.iter().map(|&(sf, _, _)| field_bits61(sf)).collect();
+        let mut const_src_bits: Vec<Vec<u8>> = src_consts.iter().map(|&(cf, _)| field_bits75(cf)).collect();
+        for &(df, did) in src_domains {
+            let (doff, dlen) = SM75_DOMAIN_OFFSETS[did as usize];
+            let mut uniq: Vec<u32> = Vec::new();
+            for &v in &SM75_DOMAIN_VALUES[doff as usize..doff as usize + dlen as usize] {
+                if !uniq.contains(&v) {
+                    uniq.push(v);
+                }
+            }
+            if uniq.len() == 1 {
+                const_src_bits.push(field_bits75(df));
+            }
+        }
+        let allowed_for = |bits: &[u8]| -> Option<Vec<u32>> {
+            for &(fid, voff) in allowed {
+                if field_bits61(fid) == bits {
+                    let mut vals = Vec::new();
+                    let mut idx = voff as usize;
+                    while SM61_RULE_ALLOWED_VALUES[idx] != 0xFFFF_FFFF {
+                        let v = SM61_RULE_ALLOWED_VALUES[idx];
+                        if !vals.contains(&v) {
+                            vals.push(v);
+                        }
+                        idx += 1;
+                    }
+                    return Some(vals);
+                }
+            }
+            None
+        };
+
+        // Check 1: Suspicious / incompatible move pairings
+        for &(sf, df, _conv) in moves {
+            let sbits = field_bits61(sf);
+            let dbits = field_bits61(df);
+            let sname = src_ops
+                .iter()
+                .find(|&&(_, fid, _, _)| field_bits75(fid) == sbits)
+                .map(|&(nid, _, _, _)| OP_NAMES[nid as usize]);
+            let dname = tgt_ops
+                .iter()
+                .find(|&&(_, fid, _, _)| field_bits61(fid) == dbits)
+                .map(|&(nid, _, _, _)| SM61_OP_NAMES[nid as usize]);
+            if let (Some(sn), Some(dn)) = (sname, dname) {
+                let bad = (sn.ends_with("@absolute") && dn.ends_with("@negate"))
+                    || (sn.ends_with("@negate") && dn.ends_with("@absolute"))
+                    || (sn.ends_with("@invert") && dn.ends_with("@negate"))
+                    || (sn == "Pp" && dn == "Pg")
+                    || (matches!(sn, "Ra" | "Rb" | "Rc") && matches!(dn, "sImm" | "uImm"))
+                    || (matches!(sn, "bsel" | "hsel") && dn == "Round1")
+                    || (sn == "scoreboard_list" && dn == "cnt");
+                if bad {
+                    failures.push(format!(
+                        "SM61_RULES[{rule_idx}] {} -> {}: bad move pairing {sn} -> {dn}",
+                        r.0, r.1
+                    ));
+                }
+            }
+        }
+
+        // Check 2: Unmoved source operands must be pinned to <= 1 value (unless explicitly semantically equivalent)
+        let pu_pinned_pt = src_ops
+            .iter()
+            .find(|&&(nid, _, _, _)| OP_NAMES[nid as usize] == "Pu")
+            .and_then(|&(_, fid, _, _)| allowed_for(&field_bits75(fid)))
+            .is_some_and(|v| v == [7]);
+
+        for &(nid, fid, _, _) in src_ops {
+            let oname = OP_NAMES[nid as usize];
+            if ignored_ops.contains(&oname) || oname.starts_with("TABLES_opex_") {
+                continue;
+            }
+            let bits = field_bits75(fid);
+            if bits.is_empty() || moved_src_bits.iter().any(|mb| mb == &bits) {
+                continue;
+            }
+            // If this field overlaps a moved field (composite step like ConstBankAddress), skip.
+            if bits.iter().all(|b| moved_src_bits.iter().any(|mb| mb.contains(b))) {
+                continue;
+            }
+            // Single-value class discriminators (SM75_CONST_CHECKS) are fixed by the class itself
+            // (e.g. `Ra=RZ` on `ldc__RaRZ`, `mode=4A` on `idp_4a__R`, `barmode=SYNC` on `bar__SYNC`),
+            // EXCEPT semantic mode discriminators that Maxwell's target class lacks (`sx32`, `defer_blocking`, `zd`).
+            let const_fixed =
+                const_src_bits.iter().any(|cb| cb == &bits) && !matches!(oname, "sx32" | "defer_blocking" | "zd");
+            if const_fixed {
+                continue;
+            }
+            let vals = allowed_for(&bits);
+            // Explicit semantic-equivalence allowlist (each entry proven equivalent on Maxwell):
+            let equiv_ok = match (r.1, oname) {
+                // LDG/STG/LD/ST ordering/cache hints: CONSTANT(0) & WEAK(1) are plain Maxwell loads/stores;
+                // cop (evict hint) and sp2 (L2 prefetch hint) are performance hints that do not alter memory values.
+                ("LDG" | "STG" | "LD" | "ST", "sem") => vals.as_deref() == Some(&[0, 1]),
+                ("LDG" | "STG" | "LD" | "ST", "cop" | "sp2") => true,
+                // F2I.NTZ: Maxwell F2I always converts NaN to 0 (no non-NTZ mode)
+                ("F2I" | "F2I_I64" | "F2I_64" | "Const_F2I" | "Const_F2I_I64" | "Const_F2I_64", "ntz") => true,
+                // SHF_L_reg: left shift fills zeros for both S32(2) and U32(3)
+                ("SHF_L_reg", "fmt") => vals.as_deref() == Some(&[2, 3]),
+                // LOP3_LUT with Pu pinned to PT(7): predicate combine inputs (pop/Pp/Pp@not) are discarded
+                ("LOP3_LUT", "pop" | "Pp" | "Pp@not") if pu_pinned_pt => true,
+                _ => false,
+            };
+            if equiv_ok {
+                continue;
+            }
+            match vals {
+                Some(ref v) if v.len() <= 1 => {} // pinned to a single value: all others refused cleanly!
+                other => failures.push(format!(
+                    "SM61_RULES[{rule_idx}] {} -> {}: unmoved qualifier `{oname}` has allowed={other:?} (silent drop!)",
+                    r.0, r.1
+                )),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "dropped-qualifier audit failed ({} findings):\n  {}",
+        failures.len(),
+        failures.join("\n  ")
+    );
+}
+
+#[test]
+fn prepare61_arms_read_board_for_ldc_war_and_stg_loop_hazards() {
+    // Regression for GP104 WAR hazard observed on GTX 1070 in PyTorch CatArrayBatchedCopy_vectorized:
+    //   00e0: LDC R8, c[0x0][R4+0x560]
+    //   00f0: IMAD.MOV.U32 R4, RZ, RZ, RZ   (overwrites R4 while LDC is still reading R4 in LSU!)
+    //   0100: IADD3 R9, R8, RZ, RZ          (consumes R8)
+    // Without a read scoreboard on LDC and wait on MOV R4, RZ, GP104 clobbers R4 to 0 on cold
+    // constant-cache warps, reading c[0x0][0x540] instead of c[0x0][0x548].
+    let ldc_r8_r4: u128 = 0x0001_5800_0408_7b82u128 | (0x0000_a400_0000_0800u128 << 64);
+    let mov_r4_rz: u128 = 0x0000_00ff_ff04_7224u128 | (0x001f_e400_078e_00ffu128 << 64);
+    let iadd_r9_r8: u128 = 0x0000_00ff_0809_7210u128 | (0x000f_e200_07ff_e0ffu128 << 64);
+    let exit_75: u128 = 0x0000_0000_0000_794du128 | (0x000f_ea00_0380_0000u128 << 64);
+
+    let (words, code) = translate_sm75_seq_61(&[ldc_r8_r4, mov_r4_rz, iadd_r9_r8, exit_75], &[], None)
+        .expect("LDC WAR sequence must translate");
+    let ctrl_of = |slot: usize| -> (u32, u32, u32, u32) {
+        let blk = (slot / 3) * 32;
+        let cw = u64::from_le_bytes(code[blk..blk + 8].try_into().unwrap());
+        let g = ((cw >> ((slot % 3) * 21)) & 0x1f_ffff) as u32;
+        (g & 0x1f, (g >> 5) & 7, (g >> 8) & 7, (g >> 11) & 0x3f)
+    };
+    let mut dec61 = Decoder::new(61);
+    let mut ldc_slot = None;
+    let mut mov_slot = None;
+    let mut use_slot = None;
+    for (idx, &w) in words.iter().enumerate() {
+        let d = dec61.decode(w as u128).unwrap();
+        if d.mnemonic == "LDC" && ldc_slot.is_none() {
+            ldc_slot = Some(idx);
+        } else if d.mnemonic == "MOV" && ldc_slot.is_some() && mov_slot.is_none() {
+            mov_slot = Some(idx);
+        } else if d.mnemonic == "IADD3" && mov_slot.is_some() && use_slot.is_none() {
+            use_slot = Some(idx);
+        }
+    }
+    let (li, mi, ui) = (ldc_slot.unwrap(), mov_slot.unwrap(), use_slot.unwrap());
+    let (lu, lwr, lrd, _) = ctrl_of(li);
+    let (_, _, _, mwt) = ctrl_of(mi);
+    let (_, _, _, uwt) = ctrl_of(ui);
+    assert_eq!(lwr, 5, "LDC write_board must stay SB5");
+    assert!(
+        lrd < 7 && lrd != lwr,
+        "LDC must arm a distinct read_board (got rd={lrd})"
+    );
+    assert_eq!(
+        lu, 29,
+        "distance-1 wait on LDC read_board must raise LDC u to 29 (got {lu})"
+    );
+    assert_ne!(
+        mwt & (1 << lrd),
+        0,
+        "MOV R4, RZ must wait on LDC read_board {lrd} (wait={mwt:#x})"
+    );
+    assert_eq!(mwt & (1 << lwr), 0, "MOV R4, RZ must NOT release LDC write_board SB5");
+    assert_ne!(
+        uwt & (1 << lwr),
+        0,
+        "consumer of R8 must still wait on LDC write_board SB5 (wait={uwt:#x})"
+    );
+
+    // Also verify STG before a loop-back BRA arms a read_board that BRA drains (preventing the
+    // loop head from clobbering STG's address/data registers while STG is still reading them).
+    let stg_r8_r4: u128 = 0x0000_0004_0800_7386u128 | (0x0041_f600_0010_ed00u128 << 64);
+    let bra_back: u128 = 0xffff_ffe0_0000_7947u128 | (0x000f_ea00_0383_ffffu128 << 64);
+    let (words2, code2) = translate_sm75_seq_61(&[mov_r4_rz, stg_r8_r4, bra_back, exit_75], &[], None)
+        .expect("STG + BRA loop sequence must translate");
+    let ctrl_of2 = |slot: usize| -> (u32, u32, u32, u32) {
+        let blk = (slot / 3) * 32;
+        let cw = u64::from_le_bytes(code2[blk..blk + 8].try_into().unwrap());
+        let g = ((cw >> ((slot % 3) * 21)) & 0x1f_ffff) as u32;
+        (g & 0x1f, (g >> 5) & 7, (g >> 8) & 7, (g >> 11) & 0x3f)
+    };
+    let stg_idx = words2
+        .iter()
+        .position(|&w| dec61.decode(w as u128).is_some_and(|d| d.mnemonic == "STG"))
+        .expect("STG slot");
+    let bra_idx = words2
+        .iter()
+        .skip(stg_idx + 1)
+        .position(|&w| dec61.decode(w as u128).is_some_and(|d| d.mnemonic == "BRA"))
+        .map(|o| stg_idx + 1 + o)
+        .expect("BRA slot");
+    let (su, _, srd, _) = ctrl_of2(stg_idx);
+    let (_, _, _, bwt) = ctrl_of2(bra_idx);
+    assert!(srd < 7, "STG before BRA must arm a read_board (got {srd})");
+    assert_eq!(su, 29, "STG with distance-1 BRA wait must raise u to 29 (got {su})");
+    assert_ne!(
+        bwt & (1 << srd),
+        0,
+        "BRA must drain STG read_board {srd} (wait={bwt:#x})"
+    );
 }

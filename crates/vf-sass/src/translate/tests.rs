@@ -1818,7 +1818,7 @@ fn the_register_address_red_rule_moves_the_slots_the_anchor_names() {
     // is 0x000fe20000114100000000070400798e, and the rule reads the instruction word).
     // nvdisasm -c tests/kernels/k_basic.135.sm75.cubin names the address R4 at [24-31] and
     // the value R7 at [32-39]. The same record occurs at histo 0xe0 of k_basic.129 too.
-    let word = 0x000000070400798eu64 as u128;
+    let word = 0x000f_e200_0011_4100_0000_0007_0400_798e_u128;
     let rule_idx = crate::rule::find_rule_61("red__RaNonRZ", "RED").expect("the red__RaNonRZ rule is pre-computed");
     let out = match crate::rule::apply_61(rule_idx, word, &|u| Some(u), &Some) {
         crate::rule::Applied::Word(w) => w,

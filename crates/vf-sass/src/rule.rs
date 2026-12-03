@@ -194,6 +194,9 @@ pub fn apply_61(
     let mut conv8_fids = moves.iter().filter(|&&(_, _, c)| c == 8).map(|&(f, _, _)| f);
     let bank_fid = conv8_fids.next();
     let addr_fid = conv8_fids.next();
+    let mut conv10_fids = moves.iter().filter(|&&(_, _, c)| c == 10).map(|&(f, _, _)| f);
+    let c10_bank_fid = conv10_fids.next();
+    let c10_off_fid = conv10_fids.next();
     for &(src_fid, dst_fid, conv) in moves {
         let raw = crate::field::get61(src_fid, word);
         let v: u64 = match conv {
@@ -236,20 +239,8 @@ pub fn apply_61(
                 7 => 4,
                 _ => return Applied::NotAllowed,
             },
-            // 8: the const-bank's parameter and system areas for the sm_61 target. The
-            // Turing words read the kernel parameters at c[0x0][0x160..], the Maxwell at
-            // 0x140 (the G1 bisect: the sm_61 driver takes 0x140 in EIATTR_PARAM_CBANK and
-            // refuses the sm_75 0x160 with 801), so a parameter-area address shifts down 8
-            // words = 0x20 bytes; below it is the system area, whose anchored entries the
-            // shared helper moves (the six dimensions a word higher, the stack setup a
-            // word lower - translate/pascal.rs's cbank_addr61, where the anchors are
-            // named). The field unit is words on both sides. The conv rides both halves
-            // of the move: the address half is shifted by what the word's bank makes it -
-            // a pool of another bank (dbl's DFMA c[0x2][0x0], k_fit's c[0x4][0x0]) passes
-            // whole, its addresses the cubin's own; the bank half passes as it is (a bank
-            // number of 2 is 2 - through the helper it would be taken for an address of
-            // the bank 0 and the output would name another bank). The hand lowerings,
-            // which see the bank, go through the same helper's bank argument.
+            // 8: the const-bank's parameter and system areas for the sm_61 target (ConstBankAddress2,
+            // word-addressed).
             8 => {
                 if Some(src_fid) == addr_fid {
                     let bank = bank_fid.map(|f| crate::field::get61(f, word) as u32).unwrap_or(0);
@@ -259,16 +250,7 @@ pub fn apply_61(
                     raw
                 }
             }
-            // 9: the shared load's size. The two LDSInteger enums number the same widths
-            // differently - the Turing puts the U. forms above the plain ones (U.32 = 12,
-            // 32 = 4), the Maxwell interleaves them with the U bit low (U.32 = 9, 32 = 8).
-            // The native anchor `LDS.U.32 R2, [R5]` = 0xef4c100000090502 (the k_basic.sm61
-            // block_sum words at 0xf0 and 0x110, and I_LDS 0xef4c10000007ff00 at 0x1a8)
-            // carries 9; the earlier default ('32' = 8, the sz drop) and the earlier
-            // scale-by-4 (12/4 = 3 = S16) both produced forms nvdisasm cannot name. The
-            // map is the full correspondence of the two enums' descriptions; the rule's
-            // pin keeps every value no native anchor covers out until it is anchored
-            // (12 only today).
+            // 9: the shared load's size (LDSInteger).
             9 => match crate::field::get61(src_fid, word) {
                 0 => 0,   // U8 -> U8
                 1 => 2,   // S8 -> S8
@@ -286,9 +268,82 @@ pub fn apply_61(
                 14 => 13, // U.128 -> U.128
                 _ => return Applied::NotAllowed,
             },
+            // 10: LDC `ConstBankAddress0(Sa_bank, Ra_offset)` (byte-addressed signed 16-bit offset):
+            // bank half passes unchanged; offset half rebases bank-0 parameter area (`>= 0x160`) by
+            // `-0x20` and refuses ambiguous indexed/unanchored bank-0 `< 0x160` offsets.
+            10 => {
+                if Some(src_fid) == c10_off_fid {
+                    let bank = c10_bank_fid.map(|f| crate::field::get61(f, word) as u32).unwrap_or(0);
+                    let off = crate::field::signed61(src_fid, word);
+                    let is_indexed = ((word >> 24) & 0xff) != 255;
+                    let sz = ((word >> 73) & 7) as u32;
+                    match crate::translate::ldc_cbank_offset61(bank, off, is_indexed, sz) {
+                        Some(rebased) => u64::from(rebased),
+                        None => return Applied::NotAllowed,
+                    }
+                } else {
+                    raw
+                }
+            }
+            // 11: 3-bit integer format rotation from Turing `(width[1:0], signed)` (`U8=0, S8=1,
+            // U16=2, S16=3, U32=4, S32=5, U64=6, S64=7`) to Maxwell `IntSize` `(signed, width[1:0])`
+            // (`I2F` `[13,11,10]`, `F2I` `[12,9,8]`, `I2I` `[12,9,8]`).
+            11 => ((raw & 1) << 2) | ((raw >> 1) & 3),
+            // 12: `I2F16` half selector (`H0=0 -> 0`, `H1=1 -> 2` in Maxwell `I2XH` `[42..41]`).
+            12 => match raw {
+                0 => 0,
+                1 => 2,
+                _ => return Applied::NotAllowed,
+            },
             _ => raw,
         };
         out = crate::field::put61(dst_fid, out, v);
+    }
+
+    // Maxwell 64-bit register operands require even-aligned register pairs (`reg == RZ || (reg % 2 == 0 && reg < 254)`):
+    // refuse odd/overflowing pairs rather than silently reading/writing the wrong adjacent register.
+    let out64 = out as u64;
+    let even_pair = |reg: u64| reg == 255 || (reg.is_multiple_of(2) && reg < 254);
+    match r.1 {
+        "LDC" | "I_LDC" | "LDC_64" | "I_LDC_64" if ((out64 >> 48) & 7) == 5 => {
+            if !even_pair(out64 & 0xff) {
+                return Applied::NotAllowed;
+            }
+        }
+        "I2F" | "I2F_F64" | "I2F64" | "I2F16" | "Const_I2F" | "Const_I2F_F64" | "Const_I2F64" | "Const_I2F16" => {
+            let rd = out64 & 0xff;
+            let dst_is_64 = ((out64 >> 8) & 3) == 3;
+            let src_is_64 = ((out64 >> 10) & 3) == 3;
+            if dst_is_64 && !even_pair(rd) {
+                return Applied::NotAllowed;
+            }
+            if src_is_64 && !r.1.starts_with("Const_") && !even_pair((out64 >> 20) & 0xff) {
+                return Applied::NotAllowed;
+            }
+        }
+        "F2I" | "F2I_I64" | "F2I_64" | "Const_F2I" | "Const_F2I_I64" | "Const_F2I_64" => {
+            let rd = out64 & 0xff;
+            let dst_is_64 = ((out64 >> 8) & 3) == 3;
+            let src_is_64 = ((out64 >> 10) & 3) == 3;
+            if dst_is_64 && !even_pair(rd) {
+                return Applied::NotAllowed;
+            }
+            if src_is_64 && !r.1.starts_with("Const_") && !even_pair((out64 >> 20) & 0xff) {
+                return Applied::NotAllowed;
+            }
+        }
+        "F2F_2_64" | "F2F_2_64_32" | "Const_F2F_2_64" | "Const_F2F_2_64_32" => {
+            let rd = out64 & 0xff;
+            let dst_is_64 = ((out64 >> 8) & 3) == 3;
+            let src_is_64 = ((out64 >> 10) & 3) == 3;
+            if dst_is_64 && !even_pair(rd) {
+                return Applied::NotAllowed;
+            }
+            if src_is_64 && !r.1.starts_with("Const_") && !even_pair((out64 >> 20) & 0xff) {
+                return Applied::NotAllowed;
+            }
+        }
+        _ => {}
     }
 
     Applied::Word(out)

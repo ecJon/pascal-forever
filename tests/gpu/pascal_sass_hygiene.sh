@@ -7,6 +7,9 @@
 #   - Item 4: refused sm_61 function stub stops loudly (lookup refusal 218 via vf; direct launch
 #     returns 719 CUDA_ERROR_LAUNCH_FAILED with nothing after it in the stream executed; subsequent
 #     fresh process runs native kernel cleanly).
+#   - Item 5: LDC widths (U8/S8/U16/S16/32/64) + bank-0 indexed/static rebasing, I2F unsignedness
+#     (u32 >= 2^31 + RN/RM/RP/RZ vs s32, u64/s64, f64), ISETP !P0, IMNMX U32/S32, FRND rounding,
+#     bit-identical to native nvcc 12.9 -arch=sm_61.
 #
 # Usage: tests/gpu/pascal_sass_hygiene.sh [UUID-OR-PCI-INDEX]
 # Exit status: 0 PASS, 1 FAIL, 2 missing prerequisite or wrong GPU.
@@ -448,24 +451,367 @@ int main(int argc, char **argv) {
 }
 EOF
 
+# ---- Item 5: LDC widths & bank-0 rebase, I2F signedness/rounding, ISETP !P, IMNMX, FRND ---------
+cat <<'EOF' > "$work/k_ldc_i2f_audit.cu"
+#include <stdint.h>
+
+struct ParamBankTable {
+    uint64_t ptrs[16];
+    uint32_t u32s[16];
+    uint16_t u16s[16];
+    int16_t  s16s[16];
+    uint8_t  u8s[16];
+    int8_t   s8s[16];
+};
+
+extern "C" __global__ void test_ldc_widths_and_rebase(
+    uint64_t *out_ptrs,
+    int32_t  *out_vals,
+    uint8_t  *out_bool,
+    bool      fill_val,
+    ParamBankTable tbl,
+    int n
+) {
+    int tid = threadIdx.x;
+    if (tid >= n) return;
+    int idx = tid & 15;
+    // Indexed LDC.64 into bank-0 parameter table + dereference pointer (exact CatArrayBatchedCopy shape)
+    const uint32_t *p = (const uint32_t *)tbl.ptrs[idx];
+    uint32_t loaded = p[tid & 3];
+    out_ptrs[tid] = tbl.ptrs[idx] ^ (uint64_t)loaded;
+    // Indexed LDC.{32,U16,S16,U8,S8} into bank-0 parameter table (stored separately so every width is checked directly)
+    int b = tid * 5;
+    out_vals[b + 0] = (int32_t)tbl.u32s[idx];
+    out_vals[b + 1] = (int32_t)tbl.u16s[idx];
+    out_vals[b + 2] = (int32_t)tbl.s16s[idx];
+    out_vals[b + 3] = (int32_t)tbl.u8s[idx];
+    out_vals[b + 4] = (int32_t)tbl.s8s[idx];
+    // Static scalar bool parameter (exact FillFunctor<bool> LDC.U8 c[0x0][0x164..] shape)
+    out_bool[tid] = fill_val ? 1u : 0u;
+}
+
+extern "C" __global__ void test_i2f_and_audit_ops(
+    const uint32_t *in_u32,
+    const uint64_t *in_u64,
+    const float    *in_f32,
+    float          *out_f32,
+    double         *out_f64,
+    uint32_t       *out_u32,
+    int n
+) {
+    int tid = threadIdx.x;
+    if (tid >= n) return;
+    uint32_t u = in_u32[tid];
+    int32_t  s = (int32_t)u;
+    uint64_t u64 = in_u64[tid];
+    int64_t  s64 = (int64_t)u64;
+    float f = in_f32[tid];
+
+    float fu_rn, fu_rm, fu_rp, fu_rz, fs_rn, fs_rp, fu64, fs64;
+    double du_rn, ds_rn;
+    asm("cvt.rn.f32.u32 %0, %1;" : "=f"(fu_rn) : "r"(u));
+    asm("cvt.rm.f32.u32 %0, %1;" : "=f"(fu_rm) : "r"(u));
+    asm("cvt.rp.f32.u32 %0, %1;" : "=f"(fu_rp) : "r"(u));
+    asm("cvt.rz.f32.u32 %0, %1;" : "=f"(fu_rz) : "r"(u));
+    asm("cvt.rn.f32.s32 %0, %1;" : "=f"(fs_rn) : "r"(s));
+    asm("cvt.rp.f32.s32 %0, %1;" : "=f"(fs_rp) : "r"(s));
+    asm("cvt.rn.f32.u64 %0, %1;" : "=f"(fu64)  : "l"(u64));
+    asm("cvt.rn.f32.s64 %0, %1;" : "=f"(fs64)  : "l"(s64));
+    asm("cvt.rn.f64.u32 %0, %1;" : "=d"(du_rn) : "r"(u));
+    asm("cvt.rn.f64.s32 %0, %1;" : "=d"(ds_rn) : "r"(s));
+
+    // FRND: ROUND, FLOOR, CEIL, TRUNC
+    float fr_rn, fr_fl, fr_cl, fr_tr;
+    asm("cvt.rni.f32.f32 %0, %1;" : "=f"(fr_rn) : "f"(f));
+    asm("cvt.rmi.f32.f32 %0, %1;" : "=f"(fr_fl) : "f"(f));
+    asm("cvt.rpi.f32.f32 %0, %1;" : "=f"(fr_cl) : "f"(f));
+    asm("cvt.rzi.f32.f32 %0, %1;" : "=f"(fr_tr) : "f"(f));
+
+    // F2I: U32, S32, U64, S64 + F2F: F16.F32, F64.F32, F32.F64
+    uint32_t f2i_u32;
+    int32_t  f2i_s32;
+    uint64_t f2i_u64;
+    int64_t  f2i_s64;
+    uint16_t h16;
+    double   f64_from_f32;
+    float    f32_from_f64;
+    float    f_pos = f * 100.0f + 500.25f;
+    asm("cvt.rzi.u32.f32 %0, %1;" : "=r"(f2i_u32)      : "f"(f_pos));
+    asm("cvt.rzi.s32.f32 %0, %1;" : "=r"(f2i_s32)      : "f"(f * 100.0f));
+    asm("cvt.rzi.u64.f32 %0, %1;" : "=l"(f2i_u64)      : "f"(f_pos));
+    asm("cvt.rzi.s64.f32 %0, %1;" : "=l"(f2i_s64)      : "f"(f * 100.0f));
+    asm("cvt.rn.f16.f32 %0, %1;"  : "=h"(h16)          : "f"(f));
+    asm("cvt.f64.f32 %0, %1;"     : "=d"(f64_from_f32) : "f"(f));
+    asm("cvt.rn.f32.f64 %0, %1;"  : "=f"(f32_from_f64) : "d"(du_rn));
+
+    int base = tid * 13;
+    out_f32[base + 0]  = fu_rn;
+    out_f32[base + 1]  = fu_rm;
+    out_f32[base + 2]  = fu_rp;
+    out_f32[base + 3]  = fu_rz;
+    out_f32[base + 4]  = fs_rn;
+    out_f32[base + 5]  = fs_rp;
+    out_f32[base + 6]  = fu64;
+    out_f32[base + 7]  = fs64;
+    out_f32[base + 8]  = fr_rn;
+    out_f32[base + 9]  = fr_fl;
+    out_f32[base + 10] = fr_cl;
+    out_f32[base + 11] = fr_tr;
+    out_f32[base + 12] = f32_from_f64;
+
+    out_f64[tid * 3 + 0] = du_rn;
+    out_f64[tid * 3 + 1] = ds_rn;
+    out_f64[tid * 3 + 2] = f64_from_f32;
+
+    // IMNMX U32 vs S32 + ISETP chained !P0 (exact BitwiseAndFunctor<bool> !Pp pattern)
+    uint32_t partner = in_u32[(tid + 1) & 63];
+    uint32_t umin = (u < partner) ? u : partner;
+    uint32_t umax = (u > partner) ? u : partner;
+    int32_t  smin = (s < (int32_t)partner) ? s : (int32_t)partner;
+    int32_t  smax = (s > (int32_t)partner) ? s : (int32_t)partner;
+    uint32_t p_and_not;
+    asm("{\n\t"
+        ".reg .pred %%pa, %%pb, %%pc;\n\t"
+        ".reg .u32 %%rb, %%rc;\n\t"
+        "setp.ne.u32 %%pa, %1, 0;\n\t"
+        "setp.ne.and.u32 %%pb, %2, 0, %%pa;\n\t"
+        "setp.ne.and.u32 %%pc, %3, 0, !%%pa;\n\t"
+        "selp.u32 %%rb, 2, 0, %%pb;\n\t"
+        "selp.u32 %%rc, 1, 0, %%pc;\n\t"
+        "or.b32 %0, %%rb, %%rc;\n\t"
+        "}" : "=r"(p_and_not) : "r"(u & 1u), "r"(partner & 1u), "r"((u >> 1) & 1u));
+    out_u32[tid * 12 + 0]  = umin;
+    out_u32[tid * 12 + 1]  = umax;
+    out_u32[tid * 12 + 2]  = (uint32_t)smin;
+    out_u32[tid * 12 + 3]  = (uint32_t)smax;
+    out_u32[tid * 12 + 4]  = p_and_not;
+    out_u32[tid * 12 + 5]  = f2i_u32;
+    out_u32[tid * 12 + 6]  = (uint32_t)f2i_s32;
+    out_u32[tid * 12 + 7]  = (uint32_t)(f2i_u64 & 0xffffffffu);
+    out_u32[tid * 12 + 8]  = (uint32_t)(f2i_u64 >> 32);
+    out_u32[tid * 12 + 9]  = (uint32_t)((uint64_t)f2i_s64 & 0xffffffffu);
+    out_u32[tid * 12 + 10] = (uint32_t)((uint64_t)f2i_s64 >> 32);
+    out_u32[tid * 12 + 11] = (uint32_t)h16;
+}
+EOF
+
+cat <<'EOF' > "$work/run_item5.c"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef int CUresult;
+typedef int CUdevice;
+typedef void *CUcontext;
+typedef void *CUmodule;
+typedef void *CUfunction;
+typedef unsigned long long CUdeviceptr;
+
+#define CHECK(expr) do { CUresult _r = (expr); if (_r != 0) { fprintf(stderr, "FAIL %s -> %d\n", #expr, _r); return 1; } } while (0)
+
+struct ParamBankTable {
+    uint64_t ptrs[16];
+    uint32_t u32s[16];
+    uint16_t u16s[16];
+    int16_t  s16s[16];
+    uint8_t  u8s[16];
+    int8_t   s8s[16];
+};
+
+int main(int argc, char **argv) {
+    if (argc != 4) return 2;
+    int compare = strcmp(argv[3], "compare") == 0;
+    void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!lib) return 2;
+    CUresult (*cuInit)(unsigned) = dlsym(lib, "cuInit");
+    CUresult (*cuDeviceGet)(CUdevice *, int) = dlsym(lib, "cuDeviceGet");
+    CUresult (*cuDeviceGetName)(char *, int, CUdevice) = dlsym(lib, "cuDeviceGetName");
+    CUresult (*cuCtxCreate)(CUcontext *, unsigned, CUdevice) = dlsym(lib, "cuCtxCreate_v2");
+    CUresult (*cuModuleLoad)(CUmodule *, const char *) = dlsym(lib, "cuModuleLoad");
+    CUresult (*cuModuleGetFunction)(CUfunction *, CUmodule, const char *) = dlsym(lib, "cuModuleGetFunction");
+    CUresult (*cuMemAlloc)(CUdeviceptr *, size_t) = dlsym(lib, "cuMemAlloc_v2");
+    CUresult (*cuMemFree)(CUdeviceptr) = dlsym(lib, "cuMemFree_v2");
+    CUresult (*cuMemcpyHtoD)(CUdeviceptr, const void *, size_t) = dlsym(lib, "cuMemcpyHtoD_v2");
+    CUresult (*cuMemcpyDtoH)(void *, CUdeviceptr, size_t) = dlsym(lib, "cuMemcpyDtoH_v2");
+    CUresult (*cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void *, void **, void **) = dlsym(lib, "cuLaunchKernel");
+    CUresult (*cuCtxSynchronize)(void) = dlsym(lib, "cuCtxSynchronize");
+
+    CHECK(cuInit(0));
+    CUdevice dev;
+    CHECK(cuDeviceGet(&dev, 0));
+    char name[128] = {0};
+    CHECK(cuDeviceGetName(name, sizeof(name), dev));
+    if (!strstr(name, "GTX 1070")) return 3;
+
+    CUcontext ctx;
+    CHECK(cuCtxCreate(&ctx, 0, dev));
+    CUmodule mod;
+    CHECK(cuModuleLoad(&mod, argv[1]));
+    CUfunction f_ldc, f_i2f;
+    CHECK(cuModuleGetFunction(&f_ldc, mod, "test_ldc_widths_and_rebase"));
+    CHECK(cuModuleGetFunction(&f_i2f, mod, "test_i2f_and_audit_ops"));
+
+    const int n = 64;
+    CUdeviceptr d_pool, d_out_ptrs, d_out_vals, d_out_bool;
+    CHECK(cuMemAlloc(&d_pool, 64 * sizeof(uint32_t)));
+    CHECK(cuMemAlloc(&d_out_ptrs, (size_t)n * sizeof(uint64_t)));
+    CHECK(cuMemAlloc(&d_out_vals, (size_t)(n * 5) * sizeof(int32_t)));
+    CHECK(cuMemAlloc(&d_out_bool, (size_t)n * sizeof(uint8_t)));
+
+    uint32_t h_pool[64];
+    for (int i = 0; i < 64; i++) h_pool[i] = 0xa5000000u ^ (uint32_t)(i * 0x10101u + 17);
+    CHECK(cuMemcpyHtoD(d_pool, h_pool, sizeof(h_pool)));
+
+    struct ParamBankTable tbl;
+    memset(&tbl, 0, sizeof(tbl));
+    for (int i = 0; i < 16; i++) {
+        tbl.ptrs[i] = (uint64_t)(d_pool + (size_t)(i * 4) * sizeof(uint32_t));
+        tbl.u32s[i] = 0x10000000u + (uint32_t)i * 0x1111u;
+        tbl.u16s[i] = (uint16_t)(0x8000u + (uint16_t)(i * 137));
+        tbl.s16s[i] = (int16_t)((i & 1) ? -(i * 211 + 5) : (i * 173 + 3));
+        tbl.u8s[i]  = (uint8_t)(0x80u + (uint8_t)(i * 7));
+        tbl.s8s[i]  = (int8_t)((i & 1) ? -(i * 5 + 3) : (i * 6 + 1));
+    }
+
+    struct {
+        uint64_t ptr_xor[64];
+        int32_t  vals[64 * 5];
+        uint8_t  b_true[64];
+        uint8_t  b_false[64];
+        uint32_t f32_bits[64 * 13];
+        uint64_t f64_bits[64 * 3];
+        uint32_t u32_out[64 * 12];
+    } got;
+    memset(&got, 0, sizeof(got));
+
+    // Launch 1: fill_val = 1 (true) — check LDC.64 pointer deref, LDC.{32,U16,S16,U8,S8}, scalar bool=true
+    {
+        uint8_t fill_true = 1;
+        int nn = n;
+        void *args[] = { &d_out_ptrs, &d_out_vals, &d_out_bool, &fill_true, &tbl, &nn };
+        CHECK(cuLaunchKernel(f_ldc, 1, 1, 1, (unsigned)n, 1, 1, 0, NULL, args, NULL));
+        CHECK(cuCtxSynchronize());
+        uint64_t raw_ptrs[64];
+        CHECK(cuMemcpyDtoH(raw_ptrs, d_out_ptrs, sizeof(raw_ptrs)));
+        // Normalize device address base so cross-process comparison is deterministic
+        for (int i = 0; i < n; i++) got.ptr_xor[i] = raw_ptrs[i] ^ tbl.ptrs[i & 15];
+        CHECK(cuMemcpyDtoH(got.vals, d_out_vals, sizeof(got.vals)));
+        CHECK(cuMemcpyDtoH(got.b_true, d_out_bool, sizeof(got.b_true)));
+    }
+    // Launch 2: fill_val = 0 (false)
+    {
+        uint8_t fill_false = 0;
+        int nn = n;
+        void *args[] = { &d_out_ptrs, &d_out_vals, &d_out_bool, &fill_false, &tbl, &nn };
+        CHECK(cuLaunchKernel(f_ldc, 1, 1, 1, (unsigned)n, 1, 1, 0, NULL, args, NULL));
+        CHECK(cuCtxSynchronize());
+        CHECK(cuMemcpyDtoH(got.b_false, d_out_bool, sizeof(got.b_false)));
+    }
+
+    // Launch 3: I2F (u32 >= 2^31 + rounding, u64/s64, f64), FRND, IMNMX U32/S32, ISETP !P0
+    CUdeviceptr d_in_u32, d_in_u64, d_in_f32, d_out_f32, d_out_f64, d_out_u32;
+    CHECK(cuMemAlloc(&d_in_u32, (size_t)n * sizeof(uint32_t)));
+    CHECK(cuMemAlloc(&d_in_u64, (size_t)n * sizeof(uint64_t)));
+    CHECK(cuMemAlloc(&d_in_f32, (size_t)n * sizeof(float)));
+    CHECK(cuMemAlloc(&d_out_f32, (size_t)(n * 13) * sizeof(float)));
+    CHECK(cuMemAlloc(&d_out_f64, (size_t)(n * 3) * sizeof(double)));
+    CHECK(cuMemAlloc(&d_out_u32, (size_t)(n * 12) * sizeof(uint32_t)));
+
+    uint32_t h_u32[64];
+    uint64_t h_u64[64];
+    float h_f32[64];
+    uint32_t special_u32[16] = {
+        0x00000000u, 0x00000001u, 0x00ffffffu, 0x01000001u,
+        0x7fffff00u, 0x7fffffffu, 0x80000000u, 0x80000001u,
+        0x8000007fu, 0x80000080u, 0x80000081u, 0xc0000001u,
+        0xdeadbeefu, 0xffffff00u, 0xfffffffeu, 0xffffffffu,
+    };
+    float special_f32[16] = {
+        -3.5f, -2.5f, -1.5f, -0.5f, -0.25f, -0.0f, 0.0f, 0.25f,
+         0.5f,  1.5f,  2.5f,  3.5f, -2.75f, 2.75f, -1.25f, 1.25f,
+    };
+    for (int i = 0; i < n; i++) {
+        h_u32[i] = (i < 16) ? special_u32[i] : (0x80000000u ^ (uint32_t)(i * 0x04010003u));
+        h_u64[i] = ((uint64_t)h_u32[i] << 32) | (uint64_t)(h_u32[(i + 7) & 63]);
+        h_f32[i] = special_f32[i & 15] + (float)(i / 16) * 10.0f;
+    }
+    CHECK(cuMemcpyHtoD(d_in_u32, h_u32, sizeof(h_u32)));
+    CHECK(cuMemcpyHtoD(d_in_u64, h_u64, sizeof(h_u64)));
+    CHECK(cuMemcpyHtoD(d_in_f32, h_f32, sizeof(h_f32)));
+
+    {
+        int nn = n;
+        void *args[] = { &d_in_u32, &d_in_u64, &d_in_f32, &d_out_f32, &d_out_f64, &d_out_u32, &nn };
+        CHECK(cuLaunchKernel(f_i2f, 1, 1, 1, (unsigned)n, 1, 1, 0, NULL, args, NULL));
+        CHECK(cuCtxSynchronize());
+        CHECK(cuMemcpyDtoH(got.f32_bits, d_out_f32, sizeof(got.f32_bits)));
+        CHECK(cuMemcpyDtoH(got.f64_bits, d_out_f64, sizeof(got.f64_bits)));
+        CHECK(cuMemcpyDtoH(got.u32_out, d_out_u32, sizeof(got.u32_out)));
+    }
+
+    // Sanity check FillFunctor<bool> outputs directly (true->1, false->0)
+    int sum_true = 0, sum_false = 0;
+    for (int i = 0; i < n; i++) { sum_true += got.b_true[i]; sum_false += got.b_false[i]; }
+    if (sum_true != n || sum_false != 0) {
+        fprintf(stderr, "Item 5 bool fill mismatch: sum_true=%d (want %d), sum_false=%d (want 0)\n", sum_true, n, sum_false);
+        return 1;
+    }
+
+    cuMemFree(d_pool); cuMemFree(d_out_ptrs); cuMemFree(d_out_vals); cuMemFree(d_out_bool);
+    cuMemFree(d_in_u32); cuMemFree(d_in_u64); cuMemFree(d_in_f32);
+    cuMemFree(d_out_f32); cuMemFree(d_out_f64); cuMemFree(d_out_u32);
+
+    if (!compare) {
+        FILE *fp = fopen(argv[2], "wb");
+        if (!fp || fwrite(&got, sizeof(got), 1, fp) != 1) return 2;
+        fclose(fp);
+    } else {
+        char *ref = malloc(sizeof(got));
+        FILE *fp = fopen(argv[2], "rb");
+        if (!fp || fread(ref, sizeof(got), 1, fp) != 1) return 2;
+        fclose(fp);
+        int diff = memcmp(ref, &got, sizeof(got));
+        free(ref);
+        if (diff != 0) { fprintf(stderr, "Item 5 DIFFERENT from native sm_61\n"); return 1; }
+        printf("PASS item5: LDC(U8/S8/U16/S16/32/64 + bank0 rebase) + I2F(U32>=2^31/S32/U64/S64/F64 + RN/RM/RP/RZ) + FRND + IMNMX + ISETP!P IDENTICAL to native sm_61 (%zu bytes)\n", sizeof(got));
+    }
+    return 0;
+}
+EOF
+
 # ---- Build everything ---------------------------------------------------------------------------
 {
     gcc -O2 -Wall -Wextra -o "$work/run_item2" "$work/run_item2.c" -ldl &&
     gcc -O2 -Wall -Wextra -o "$work/run_item3" "$work/run_item3.c" -ldl &&
     gcc -O2 -Wall -Wextra -o "$work/run_item4" "$work/run_item4.c" -ldl &&
+    gcc -O2 -Wall -Wextra -o "$work/run_item5" "$work/run_item5.c" -ldl &&
     nvcc_host "$nvcc" -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -o "$work/k_wide_shift.sm61.cubin" "$work/k_wide_shift.cu" &&
     nvcc_host "$nvcc" -arch=sm_75 -cubin -Wno-deprecated-gpu-targets -o "$work/k_wide_shift.sm75.cubin" "$work/k_wide_shift.cu" &&
     nvcc_host "$nvcc" -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -o "$work/k_guard_inv.sm61.cubin" "$work/k_guard_inv.cu" &&
     nvcc_host "$nvcc" -arch=sm_75 -cubin -Wno-deprecated-gpu-targets -o "$work/k_guard_inv.sm75.cubin" "$work/k_guard_inv.cu" &&
     nvcc_host "$nvcc" -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -o "$work/k_stub_trap.sm61.cubin" "$work/k_stub_trap.cu" &&
     nvcc_host "$nvcc" -arch=sm_75 -cubin -Wno-deprecated-gpu-targets -o "$work/k_stub_trap.sm75.cubin" "$work/k_stub_trap.cu" &&
+    nvcc_host "$nvcc" -arch=sm_61 -cubin -Wno-deprecated-gpu-targets -o "$work/k_ldc_i2f_audit.sm61.cubin" "$work/k_ldc_i2f_audit.cu" &&
+    nvcc_host "$nvcc" -arch=sm_75 -cubin -Wno-deprecated-gpu-targets -o "$work/k_ldc_i2f_audit.sm75.cubin" "$work/k_ldc_i2f_audit.cu" &&
     VF_DEVICE_SM=61 "$W/dist/bin/vf-translate" adapt "$work/k_stub_trap.sm75.cubin" "$work/k_stub_trap.trans61.cubin"
 } > "$work/build.log" 2>&1 || { echo "build failed ($work/build.log):"; cat "$work/build.log"; exit 2; }
 
-# ---- Run Item 2, Item 3, Item 4 -----------------------------------------------------------------
+# Verify k_ldc_i2f_audit.sm75.cubin actually exercises LDC.64, LDC.U8, I2F.U32.RP, and FRND.FLOOR
+nvdisasm=$T/cuda-12.9.2/bin/nvdisasm
+if [ -x "$nvdisasm" ]; then
+    dis=$("$nvdisasm" "$work/k_ldc_i2f_audit.sm75.cubin" 2>/dev/null)
+    for pat in "LDC\.64" "LDC\.U8" "I2F\.U32\.RP" "FRND\.FLOOR" "ISETP\..*!P[0-6]"; do
+        echo "$dis" | grep -qE "$pat" || { echo "FAIL item5: sm75 cubin missing expected instruction /$pat/"; exit 1; }
+    done
+fi
+
+# ---- Run Item 2, Item 3, Item 4, Item 5 ---------------------------------------------------------
 c2=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hygiene-c2-XXXXXXXX") && caches+=("$c2")
 c3=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hygiene-c3-XXXXXXXX") && caches+=("$c3")
 c4=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hygiene-c4-XXXXXXXX") && caches+=("$c4")
+c5=$(mktemp -d "${TMPDIR:-/tmp}/pascal-hygiene-c5-XXXXXXXX") && caches+=("$c5")
 
 env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$work/run_item2" "$work/k_wide_shift.sm61.cubin" "$work/item2.ref" write || exit 1
 VF_PROXY_CACHE="$c2" timeout 60 "$W/scripts/vf" "$work/run_item2" "$work/k_wide_shift.sm75.cubin" "$work/item2.ref" compare || exit 1
@@ -477,4 +823,7 @@ VF_PROXY_CACHE="$c4" timeout 60 "$W/scripts/vf" "$work/run_item4" "$work/k_stub_
 env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$work/run_item4" "$work/k_stub_trap.trans61.cubin" launch_trap || exit 1
 env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$work/run_item4" "$work/k_stub_trap.sm61.cubin" native_after || exit 1
 
-echo "PASS pascal_sass_hygiene: items 2, 3, and 4 verified on GTX 1070"
+env -u LD_LIBRARY_PATH -u LD_AUDIT timeout 60 "$work/run_item5" "$work/k_ldc_i2f_audit.sm61.cubin" "$work/item5.ref" write || exit 1
+VF_PROXY_CACHE="$c5" timeout 60 "$W/scripts/vf" "$work/run_item5" "$work/k_ldc_i2f_audit.sm75.cubin" "$work/item5.ref" compare || exit 1
+
+echo "PASS pascal_sass_hygiene: items 2, 3, 4, and 5 verified on GTX 1070"
