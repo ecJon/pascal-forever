@@ -43,6 +43,11 @@ run_case "adaptive, budget 2^-7" VF_INT8_GEMM=adaptive VF_INT8_ERR_BUDGET=2^-7 V
 # 3. Budget 0, the exact policy: exact data serves bit for bit, random data is declined to the fp32 path.
 run_case "budget 0 (the exact policy)" VF_INT8_GEMM=adaptive VF_INT8_ERR_BUDGET=0 VF_LOG_LEVEL=2
 
+# 3b. The static grade 1x1 (2^-6 admits the unconditional one-segment bound 1/127): every random
+#     case serves 1x1 with no per-call readback, bit-exact against the replica.
+echo "=== static grade 1x1 (budget 2^-6) ==="
+run_case "static grade 1x1 (budget 2^-6, served)" VF_INT8_GEMM=adaptive VF_INT8_ERR_BUDGET=2^-6 VF_LOG_LEVEL=2
+
 # 4. VF_SAFE=1: the path serves nothing, said once, counted.
 echo "=== VF_SAFE=1 (disabled) ==="
 env -u VF_INT8_ERR_BUDGET -u EXPECT_SERVED EXPECT_COUNTERS=1 \

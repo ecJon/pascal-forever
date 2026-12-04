@@ -506,9 +506,19 @@ static void run_case(cublasHandle_t h, cublasLtHandle_t lth, cudaStream_t stream
     const int budget = g_budget == -1000 ? -1000 : (int)g_budget;
     side_quant(&sa, budget);
     side_quant(&sb, budget);
-    const int kA = side_k(&sa), kB = side_k(&sb);
-    CHECK(kA > 0 && kB > 0, "%s: the replica refuses the call (A fail %d/%d, B fail %d/%d) but the runtime served",
-          c->tag, sa.fail1, sa.fail2, sb.fail1, sb.fail2);
+    /* the runtime's policy: at a 2^-k budget down to -14 the sides serve at the static grade
+     * (the unconditional bound of the grade covers the worst vector, so the measured residuals
+     * are never read back); the measured decision below applies only to the exact policy. */
+    const int grade = budget == -1000 ? 0 : budget >= -6 ? 1 : budget >= -14 ? 2 : 0;
+    int kA, kB;
+    if (grade) {
+        kA = kB = grade;
+    } else {
+        kA = side_k(&sa);
+        kB = side_k(&sb);
+        CHECK(kA > 0 && kB > 0, "%s: the replica refuses the call (A fail %d/%d, B fail %d/%d) but the runtime served",
+              c->tag, sa.fail1, sa.fail2, sb.fail1, sb.fail2);
+    }
     cudaMemcpy(b.hOut, b.dD, b.szC, cudaMemcpyDeviceToHost);
 
     const signed char *sa_d[2] = {kA == 1 ? sa.r0 : sa.q0, kA == 2 ? sa.q1 : sa.r0};
@@ -701,27 +711,32 @@ int main(void)
         /* the rounding policy at the run's budget: at 2^-14 or tighter, random data serves as 2x2
          * (the two-segment measured error is under 2^-14, the one-segment error over it) and exact
          * data as 1x1; at a looser budget the replica's decision is checked whatever it is */
-        const int two_by_two = g_budget <= -14;
+        /* the static grade's configuration, asserted on the random bf16 cases: 2x2 while the
+         * budget admits the two-segment bound (2^-14 and looser, under 2^-6), 1x1 from 2^-6
+         * looser (the unconditional one-segment bound 1/127 is under 2^-6); between (2^-7) the
+         * two-segment bound 1/32511 is met but 1/127 is not, so the grade is 2x2 and no
+         * assertion is made (the measured decision would coincide anyway) */
+        const int expect_static = g_budget <= -14 ? 22 : g_budget >= -6 ? 11 : 0;
         Case cases[] = {
-            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: TN random"},
-            {1, 0, 642, 644, 636, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: ragged"},
-            {1, 0, 640, 640, 640, 0, 1, 0.5f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: alpha 2^-1"},
-            {1, 0, 640, 640, 640, 0, 1, 1.3f, 1.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: alpha beta C"},
-            {0, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: NN"},
-            {0, 1, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: NT"},
-            {1, 1, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: TT"},
-            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 1, 1, 0, 1, two_by_two ? 22 : 0, "round: bias fp32 (BIAS_DATA_TYPE)"},
-            {1, 0, 640, 640, 640, 0, 0, 1.0f, 0.0f, 1, 0, 0, 1, two_by_two ? 22 : 0, "round: bias in D's type, bf16 out"},
-            {1, 0, 640, 640, 640, 1, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: fp16 in and out"},
-            {1, 0, 640, 640, 640, 1, 0, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: fp16 in, bf16 out"},
-            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 1, 1, 11, "round: exact data 1x1"},
-            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 2, 1, two_by_two ? 22 : 0, "round: outlier data (2x2 full)"},
+            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: TN random"},
+            {1, 0, 642, 644, 636, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: ragged"},
+            {1, 0, 640, 640, 640, 0, 1, 0.5f, 0.0f, 0, 0, 0, 1, expect_static, "round: alpha 2^-1"},
+            {1, 0, 640, 640, 640, 0, 1, 1.3f, 1.0f, 0, 0, 0, 1, expect_static, "round: alpha beta C"},
+            {0, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: NN"},
+            {0, 1, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: NT"},
+            {1, 1, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: TT"},
+            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 1, 1, 0, 1, expect_static, "round: bias fp32 (BIAS_DATA_TYPE)"},
+            {1, 0, 640, 640, 640, 0, 0, 1.0f, 0.0f, 1, 0, 0, 1, expect_static, "round: bias in D's type, bf16 out"},
+            {1, 0, 640, 640, 640, 1, 1, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: fp16 in and out"},
+            {1, 0, 640, 640, 640, 1, 0, 1.0f, 0.0f, 0, 0, 0, 1, expect_static, "round: fp16 in, bf16 out"},
+            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 1, 1, expect_static, "round: exact data (the grade's config)"},
+            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 2, 1, expect_static, "round: outlier data (2x2 full)"},
             /* the live engine's VAE-decode class, whose acceptance failure caught the combine's C
              * read: beta != 0 (the epilogue reads C) and m past the chunk size (3640 at n = 1152
              * and the 64 MiB G budget: mch = 2, the last chunk 456 rows) - the chunk-tight C index
              * read the wrong element of the in-place C == D and, with it, one another block's
              * already-written output, which made every such call nondeterministic */
-            {0, 0, 4096, 1152, 512, 0, 1, 1.0f, 1.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: beta C chunked (mch 2)"},
+            {0, 0, 4096, 1152, 512, 0, 1, 1.0f, 1.0f, 0, 0, 0, 1, expect_static, "round: beta C chunked (mch 2)"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "round: a second fp16 call (no assertion)"},
         };
         for (size_t t = 0; t < sizeof cases / sizeof cases[0]; ++t) run_case(h, lth, stream, &cases[t]);

@@ -3152,9 +3152,22 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
         return FWD;
     }
     int written = 0; /* the output may have been changed */
-    /* 0. the decision block (both sides) to zero, once for the call */
-    r = CONTROL("no-reset") ? CUDA_SUCCESS : cu.MemsetD32Async(base + p.off_dec, 0, 256 / 4, c->stream);
-    if (r != CUDA_SUCCESS) goto fail;
+    /* The static grades (the rounding amendment's unconditional bounds, design doc 3.7): at a
+     * 2^-k budget the sides' k is the grade's, with no per-call measurement read back and no
+     * stream sync - the bounds are guarantees, not estimates. A side's worst vector keeps the
+     * call's budget at k = 2 whenever budget >= 1/32511 (2^-14 and looser) and at k = 1 whenever
+     * budget >= 1/127 (2^-6 and looser; 2^-7 sits just under 1/127). Below the two-segment bound
+     * (2^-15 and tighter) and at budget 0 nothing is guaranteed, so the exact policy measures per
+     * call - with the per-call readback and sync, and its declines - exactly as before. The
+     * measured residuals of a static serve stay counters: they are not read back (the
+     * error-exponent summary says no data, honestly). */
+    const int static_grade = cfg.i8_budget >= -6 ? 1 : cfg.i8_budget >= -14 ? 2 : 0;
+    int ka, kb;
+    if (!static_grade) {
+        /* 0. the decision block (both sides) to zero, once for the call */
+        r = CONTROL("no-reset") ? CUDA_SUCCESS : cu.MemsetD32Async(base + p.off_dec, 0, 256 / 4, c->stream);
+        if (r != CUDA_SUCCESS) goto fail;
+    }
     /* 1. quantize both operands, one launch */
     VfI8QuantArgs qa;
     memset(&qa, 0, sizeof qa);
@@ -3194,38 +3207,42 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
     r = INJECT("i8quant") ? CUDA_ERROR_LAUNCH_FAILED
                           : launch(x, x->i8_quant, (unsigned)(m + n), 1, 256, (unsigned)(2 * k), c->stream, &qa);
     if (r != CUDA_SUCCESS) goto fail;
-    /* 2. the decision: the sides' failure counts and error figures, read back once (one sync of
-     * the call's stream) */
-    struct {
-        int fails[4];
-        unsigned hist[VF_I8_HIST];
-    } dA, dB; /* 112 bytes of each side's 128-byte half of the decision block */
-    r = INJECT("i8read") ? CUDA_ERROR_LAUNCH_FAILED : cu.MemcpyDtoHAsync(&dA, base + p.off_dec, sizeof dA, c->stream);
-    if (r == CUDA_SUCCESS) r = cu.MemcpyDtoHAsync(&dB, base + p.off_dec + 128, sizeof dB, c->stream);
-    if (r == CUDA_SUCCESS) r = cu.StreamSynchronize(c->stream);
-    if (r != CUDA_SUCCESS) goto fail;
-    for (int b = 0; b < VF_I8_HIST; ++b) {
-        if (dA.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[0][b], dA.hist[b], memory_order_relaxed);
-        if (dB.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[1][b], dB.hist[b], memory_order_relaxed);
-    }
-    /* the max error exponents come back biased by 512 (0: no vector had a nonzero residual) */
-    i8_maxexp(0, 0, dA.fails[2] ? (int)dA.fails[2] - 512 : -128);
-    i8_maxexp(0, 1, dA.fails[3] ? (int)dA.fails[3] - 512 : -128);
-    i8_maxexp(1, 0, dB.fails[2] ? (int)dB.fails[2] - 512 : -128);
-    i8_maxexp(1, 1, dB.fails[3] ? (int)dB.fails[3] - 512 : -128);
-    /* k per side: 1 when every vector's one-segment error is within the budget, else 2 when every
-     * vector's two-segment error is, else the side refuses (and with it the call, to the fp32
-     * path). */
-    const int ka = dA.fails[0] == 0 ? 1 : dA.fails[1] == 0 ? 2 : 0;
-    const int kb = dB.fails[0] == 0 ? 1 : dB.fails[1] == 0 ? 2 : 0;
-    if (!ka || !kb) {
-        static atomic_int said;
-        if (!atomic_exchange(&said, 1))
-            SAY(1, "the int8-slice path: a call has vectors over the error budget on both of a side's windows; "
-                   "such calls go to the fp32 path");
-        free_workspace(base, c->stream, 0);
-        *reason = R_I8_DATA;
-        return FWD;
+    if (static_grade) {
+        ka = kb = static_grade;
+    } else {
+        /* 2. the decision: the sides' failure counts and error figures, read back once (one sync
+         * of the call's stream) */
+        struct {
+            int fails[4];
+            unsigned hist[VF_I8_HIST];
+        } dA, dB; /* 112 bytes of each side's 128-byte half of the decision block */
+        r = INJECT("i8read") ? CUDA_ERROR_LAUNCH_FAILED : cu.MemcpyDtoHAsync(&dA, base + p.off_dec, sizeof dA, c->stream);
+        if (r == CUDA_SUCCESS) r = cu.MemcpyDtoHAsync(&dB, base + p.off_dec + 128, sizeof dB, c->stream);
+        if (r == CUDA_SUCCESS) r = cu.StreamSynchronize(c->stream);
+        if (r != CUDA_SUCCESS) goto fail;
+        for (int b = 0; b < VF_I8_HIST; ++b) {
+            if (dA.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[0][b], dA.hist[b], memory_order_relaxed);
+            if (dB.hist[b]) atomic_fetch_add_explicit(&st_i8_hist[1][b], dB.hist[b], memory_order_relaxed);
+        }
+        /* the max error exponents come back biased by 512 (0: no vector had a nonzero residual) */
+        i8_maxexp(0, 0, dA.fails[2] ? (int)dA.fails[2] - 512 : -128);
+        i8_maxexp(0, 1, dA.fails[3] ? (int)dA.fails[3] - 512 : -128);
+        i8_maxexp(1, 0, dB.fails[2] ? (int)dB.fails[2] - 512 : -128);
+        i8_maxexp(1, 1, dB.fails[3] ? (int)dB.fails[3] - 512 : -128);
+        /* k per side: 1 when every vector's one-segment error is within the budget, else 2 when
+         * every vector's two-segment error is, else the side refuses (and with it the call, to
+         * the fp32 path). */
+        ka = dA.fails[0] == 0 ? 1 : dA.fails[1] == 0 ? 2 : 0;
+        kb = dB.fails[0] == 0 ? 1 : dB.fails[1] == 0 ? 2 : 0;
+        if (!ka || !kb) {
+            static atomic_int said;
+            if (!atomic_exchange(&said, 1))
+                SAY(1, "the int8-slice path: a call has vectors over the error budget on both of a side's windows; "
+                       "such calls go to the fp32 path");
+            free_workspace(base, c->stream, 0);
+            *reason = R_I8_DATA;
+            return FWD;
+        }
     }
     atomic_fetch_add(&st_i8_cfg[ka == 1 ? (kb == 1 ? I8_CFG_11 : I8_CFG_12) : kb == 1 ? I8_CFG_21 : I8_CFG_22], 1);
     {
@@ -3235,8 +3252,9 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
                 SAY(1, "the int8-slice path serves its first call: %dx%d slices, error budget 0 (the exact policy)",
                     ka, kb);
         } else if (!atomic_exchange(&said, 1)) {
-            SAY(1, "the int8-slice path serves its first call: %dx%d slices, error budget 2^%d (VF_INT8_ERR_BUDGET)",
-                ka, kb, cfg.i8_budget);
+            SAY(1, "the int8-slice path serves its first call: %dx%d slices, error budget 2^%d (VF_INT8_ERR_BUDGET%s)",
+                ka, kb, cfg.i8_budget, static_grade ? ", the static grade: unconditional bound, no per-call readback"
+                                                    : ", measured per call");
         }
     }
     /* 3. the IGEMMs of the configuration, in the combine's term order, then the combine epilogue
