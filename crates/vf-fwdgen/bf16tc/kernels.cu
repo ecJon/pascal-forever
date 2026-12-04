@@ -1411,7 +1411,7 @@ static __device__ __forceinline__ unsigned short i8_out_bits(long long D, int f,
 
 // Combine epilogue: out(i, j) = rne(alpha * 2^(La[i] + Lb[j]) * D_int(i, j) (+ beta * C + bias)),
 // the pinned fp64 order (design doc section 3.4; k_combine_f64 of the stage-0 harness is the same
-// arithmetic). Terms in p.g0..g2 with weights 256^w. Fast (alpha a power of two, beta 0, no bias):
+// arithmetic). Terms in p.g0..g3 with weights 256^w. Fast (alpha a power of two, beta 0, no bias):
 // the integer packers, four elements per thread with 16-byte loads of the terms and a 8-byte store
 // when the chunk's m and the output's leading dimension are multiples of 4 and D is 8-byte
 // aligned. Else the fp64 order, one element per thread.
@@ -1421,11 +1421,12 @@ extern "C" __global__ void __launch_bounds__(256) vf_i8_combine(VfI8CombineArgs 
     const long long m = p.m;
     const int vec4 = p.fast && m % 4 == 0 && p.o.ldd % 4 == 0 &&
                      (reinterpret_cast<unsigned long long>(p.o.D) % 8 == 0);
-    const long long wgt[3] = {1ll << p.w0, 1ll << p.w1, 1ll << p.w2};
-    const int4 *gs[3];
+    const long long wgt[4] = {1ll << p.w0, 1ll << p.w1, 1ll << p.w2, 1ll << p.w3};
+    const int4 *gs[4];
     gs[0] = reinterpret_cast<const int4 *>(p.g0);
     gs[1] = reinterpret_cast<const int4 *>(p.g1);
     gs[2] = reinterpret_cast<const int4 *>(p.g2);
+    gs[3] = reinterpret_cast<const int4 *>(p.g3);
     for (int j = blockIdx.y; j < p.n; j += gridDim.y) {
         if (vec4) {
             const int i4 = (int)blockIdx.x * 256 + (int)threadIdx.x;
@@ -1453,7 +1454,7 @@ extern "C" __global__ void __launch_bounds__(256) vf_i8_combine(VfI8CombineArgs 
             const int i = (int)blockIdx.x * 256 + (int)threadIdx.x;
             if (i >= (int)m) continue;
             const long long idx = (long long)j * m + i;
-            const int *gsrc[3] = {p.g0, p.g1, p.g2};
+            const int *gsrc[4] = {p.g0, p.g1, p.g2, p.g3};
             long long D = 0;
             for (int t = 0; t < p.ng; ++t) D += (long long)gsrc[t][idx] * wgt[t];
             unsigned short bits;

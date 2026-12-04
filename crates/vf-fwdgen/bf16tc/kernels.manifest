@@ -2,7 +2,7 @@
 # vf-fwdgen's unit tests and verify, and by scripts/package.sh (vf-fwdgen check-bf16).
 compiler Build cuda_12.9.r12.9/compiler.36037853_0
 flags -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 -Wno-deprecated-gpu-targets -O3 -fmad=false --compress-mode=none -frandom-seed=vf-bf16 -std=c++17
-source kernels.cu 1ed96805fa51ce58b1d4e4ce26ca971fc917cf9b9db873987b7dc21d87212080
-source abi.h 315d36211c46a5dcc4e301d5b09ed485a18f63754095e201838930989184565b
+source kernels.cu 83ff581d0b32d3fc8e884c125dd37496a42ebfcbe857d54c756930cd8c441120
+source abi.h 6fbb99dfcfac489f079c2afa03d4eb9e084ae6c94e406d98d0aca0d4b1ff81f2
 source int8_slice.h b745371c4df98613838fa78501a92f516fd19e917e9a91d760ceef3f5c7e44f2
-fatbin kernels.fatbin aa1501b98746add91748ee0e14c6bc5a3d14d04bc5b68238f009375ec73d2b94
+fatbin kernels.fatbin 28b80ed09fdd39ec9d2a3aa981ef42e85567c2423b705e97d09d3e670fe922d7

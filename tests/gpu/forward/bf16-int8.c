@@ -52,6 +52,7 @@ static int failures;
 
 static int (*rt_counters)(int api, unsigned long long *out, int n);
 static int (*rt_i8)(long long *out, int n);
+static int counters; /* the runtime exports the test counters (the test build does; the release does not) */
 
 static void find_runtime(void)
 {
@@ -84,6 +85,20 @@ static void read_i8(long long *out)
 {
     memset(out, 0, 16 * sizeof *out);
     if (rt_i8) rt_i8(out, 9 + VF_I8_HIST);
+}
+
+/* The budget as the environment says it (the same grammar the runtime accepts): the replica of a
+ * release runtime (no test exports) reads it here, since it cannot read the runtime's own. */
+static int budget_from_env(void)
+{
+    const char *v = getenv("VF_INT8_ERR_BUDGET");
+    if (!v || !*v || !strcmp(v, "adaptive") || !strcmp(v, "1")) return -14;
+    if (!strcmp(v, "0")) return -1000;
+    if (!strncmp(v, "2^-", 3)) {
+        const long k = atol(v + 3);
+        if (k >= 1 && k <= 60) return -(int)k;
+    }
+    return -14;
 }
 
 /* ---- the host replica of the path's arithmetic ------------------------------------------- */
@@ -273,7 +288,9 @@ typedef struct {
     int out_f16;
     float alpha, beta;
     int has_bias, bias_f32;
-    int exact_data;   /* the operands sit on the one-segment grid: k = 1, residual 0 */
+    int exact_data;   /* 1: the operands sit on the one-segment grid (k = 1, residual 0);
+                       * 2: gaussian data with sparse 12x outliers - the shape of the real
+                       * activations whose acceptance run caught the 2x2 drop form */
     int check;        /* 1: served and bit-checked against the replica; 0: counters only */
     int expect_cfg;   /* 0: no assertion, 11/12/21/22 */
     const char *tag;
@@ -311,7 +328,7 @@ static void case_make(const Case *c, Bufs *b)
     b->hBias = NULL;
     uint32_t st = 777u + (uint32_t)(c->m * 31 + c->n * 17 + c->k * 7 + c->exact_data * 3 + c->ta + 5 * c->tb);
     for (long long i = 0; i < (long long)c->m * c->k; ++i) {
-        if (c->exact_data) {
+        if (c->exact_data == 1) {
             /* small integers: on every vector's rounding grid in both windows (residual 0), so
              * the exact policy serves and both windows' digits agree; |q| <= 9 also keeps every
              * exact product of k = 640 inside the fp16 range, so the amendment's bound (which
@@ -319,15 +336,31 @@ static void case_make(const Case *c, Bufs *b)
             const int q = (int)(st % 19u) - 9;
             st = st * 1664525u + 1013904223u;
             b->hA[i] = (uint16_t)rne_bf16((double)q);
+        } else if (c->exact_data == 2) {
+            /* gaussian with sparse 64x outliers: the two-segment scale is set by the outliers
+             * (~128x the typical element), so typical digits straddle the 256-boundary of the
+             * signed split - the shape of real activations that made the 3-IGEMM drop form's
+             * error comparable to the signal (the live run's structured garbage) */
+            double g = (double)(int32_t)(st >> 9) / 1048576.0 - 1.0; /* [-1, 1) */
+            st = st * 1664525u + 1013904223u;
+            if ((st >> 4) % 512u == 0) g *= 64.0;
+            g *= 0.25;
+            b->hA[i] = is_f16 ? (uint16_t)rne_f16(g) : (uint16_t)rne_bf16(g);
         } else {
             b->hA[i] = rand_bits(&st, is_f16, 0.2f);
         }
     }
     for (long long i = 0; i < (long long)c->n * c->k; ++i) {
-        if (c->exact_data) {
+        if (c->exact_data == 1) {
             const int q = (int)(st % 19u) - 9;
             st = st * 1664525u + 1013904223u;
             b->hB[i] = (uint16_t)rne_bf16((double)q);
+        } else if (c->exact_data == 2) {
+            double g = (double)(int32_t)(st >> 9) / 1048576.0 - 1.0;
+            st = st * 1664525u + 1013904223u;
+            if ((st >> 4) % 512u == 0) g *= 12.0;
+            g *= 0.5;
+            b->hB[i] = is_f16 ? (uint16_t)rne_f16(g) : (uint16_t)rne_bf16(g);
         } else {
             b->hB[i] = rand_bits(&st, is_f16, 0.2f);
         }
@@ -449,11 +482,15 @@ static void run_case(cublasHandle_t h, cublasLtHandle_t lth, cudaStream_t stream
         case_free(c, &b);
         return;
     }
-    CHECK(served == 1, "%s: the int8 path served %llu calls, expected 1", c->tag, served);
-    if (c->expect_cfg) {
-        const int idx = c->expect_cfg == 11 ? 0 : c->expect_cfg == 12 ? 1 : c->expect_cfg == 21 ? 2 : 3;
-        CHECK(g_cfg1[idx] - g_cfg0[idx] == 1, "%s: configuration %d served %lld times, expected 1", c->tag,
-              c->expect_cfg, g_cfg1[idx] - g_cfg0[idx]);
+    /* the per-call counter deltas exist only against the test runtime; a run against the release
+     * runtime checks the served bits and statuses */
+    if (counters) {
+        CHECK(served == 1, "%s: the int8 path served %llu calls, expected 1", c->tag, served);
+        if (c->expect_cfg) {
+            const int idx = c->expect_cfg == 11 ? 0 : c->expect_cfg == 12 ? 1 : c->expect_cfg == 21 ? 2 : 3;
+            CHECK(g_cfg1[idx] - g_cfg0[idx] == 1, "%s: configuration %d served %lld times, expected 1", c->tag,
+                  c->expect_cfg, g_cfg1[idx] - g_cfg0[idx]);
+        }
     }
 
     /* the replica */
@@ -478,7 +515,7 @@ static void run_case(cublasHandle_t h, cublasLtHandle_t lth, cudaStream_t stream
     const signed char *sb_d[2] = {kB == 1 ? sb.r0 : sb.q0, kB == 2 ? sb.q1 : sb.r0};
     const int *sa_L[2] = {kA == 1 ? sa.L1 : sa.L2, sa.L1};
     const int *sb_L[2] = {kB == 1 ? sb.L1 : sb.L2, sb.L1};
-    int terms[3][2], wexp[3], ng;
+    int terms[4][2], wexp[4], ng;
     if (kA == 1 && kB == 1) {
         ng = 1;
         terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
@@ -491,10 +528,15 @@ static void run_case(cublasHandle_t h, cublasLtHandle_t lth, cudaStream_t stream
         terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
         terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
     } else {
-        ng = 3;
-        terms[0][0] = 0, terms[0][1] = 1, wexp[0] = 8;
-        terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
-        terms[2][0] = 1, terms[2][1] = 1, wexp[2] = 16;
+        /* 2x2 is served as the exact full form (4 IGEMMs): the 3-IGEMM drop form's per-element
+         * bound (section 3.5's K*16384 term) is vacuous on outlier-carrying real data, where
+         * most elements' digits sit in the low segment and the dropped lo.lo product is their
+         * whole value (the live acceptance run of 2026-12-04 produced structured garbage) */
+        ng = 4;
+        terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
+        terms[1][0] = 0, terms[1][1] = 1, wexp[1] = 8;
+        terms[2][0] = 1, terms[2][1] = 0, wexp[2] = 8;
+        terms[3][0] = 1, terms[3][1] = 1, wexp[3] = 16;
     }
     int mismatch = 0, bound_fail = 0;
     double worst_ratio = 0.0;
@@ -594,10 +636,14 @@ int main(void)
 
     const int expect_served = !((getenv("EXPECT_SERVED") && !strcmp(getenv("EXPECT_SERVED"), "0")) ||
                                (getenv("VF_SAFE") && !strcmp(getenv("VF_SAFE"), "1")));
-    if (expect_served) CHECK(rt_counters != NULL && rt_i8 != NULL, "the runtime's counters were not found");
+    /* the test runtime (-DVF_BF16_TEST) exports the counters; the release runtime does not, and a
+     * run against it (the plain-vf end-to-end) checks values and statuses only */
+    counters = rt_counters != NULL && rt_i8 != NULL;
+    if (expect_served && getenv("EXPECT_COUNTERS") && !counters)
+        CHECK(0, "the runtime's counters were not found");
     long long st8[16];
     read_i8(st8);
-    g_budget = st8[0];
+    g_budget = rt_i8 ? st8[0] : budget_from_env();
 
     if (!expect_served) {
         /* the path serves nothing: what it would serve goes to the fp32 path (bf16) or is
@@ -612,8 +658,9 @@ int main(void)
         for (size_t t = 0; t < sizeof cases / sizeof cases[0]; ++t) run_case(h, lth, stream, &cases[t]);
         long long end[16];
         read_i8(end);
-        CHECK(end[1] == st8[1] && end[2] == st8[2] && end[3] == st8[3] && end[4] == st8[4],
-              "safe: the configuration histogram moved");
+        if (counters)
+            CHECK(end[1] == st8[1] && end[2] == st8[2] && end[3] == st8[3] && end[4] == st8[4],
+                  "safe: the configuration histogram moved");
     } else if (g_budget == -1000) {
         /* the exact policy: exact data serves (1x1, bit-exact), random data is declined */
         Case cases[] = {
@@ -636,12 +683,19 @@ int main(void)
             Case c = {1, 0, 640, 640, 640, 0, 0, 1.0f, 0.0f, 0, 0, 0, 0, 0, "exact: random data declined"};
             run_case(h, lth, stream, &c);
             const Counts c1 = get_counts(API_GEMMEX);
-            CHECK(fp32_delta(&c0, &c1) == 1, "exact: the declined bf16 call did not go to the fp32 path");
-            CHECK(i8_delta(&c0, &c1) == 0, "exact: the declined call was served by the int8 path");
             long long a4[16];
             read_i8(a4);
-            CHECK(a4[1] == b4[1] && a4[2] == b4[2] && a4[3] == b4[3] && a4[4] == b4[4],
-                  "exact: the declined call moved the configuration histogram");
+            if (counters) {
+                CHECK(fp32_delta(&c0, &c1) == 1, "exact: the declined bf16 call did not go to the fp32 path");
+                CHECK(i8_delta(&c0, &c1) == 0, "exact: the declined call was served by the int8 path");
+                CHECK(a4[1] == b4[1] && a4[2] == b4[2] && a4[3] == b4[3] && a4[4] == b4[4],
+                      "exact: the declined call moved the configuration histogram");
+            } else {
+                (void)c0;
+                (void)c1;
+                (void)b4;
+                (void)a4;
+            }
         }
     } else {
         /* the rounding policy at the run's budget: at 2^-14 or tighter, random data serves as 2x2
@@ -661,27 +715,33 @@ int main(void)
             {1, 0, 640, 640, 640, 1, 1, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: fp16 in and out"},
             {1, 0, 640, 640, 640, 1, 0, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: fp16 in, bf16 out"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 1, 1, 11, "round: exact data 1x1"},
+            {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 2, 1, two_by_two ? 22 : 0, "round: outlier data (2x2 full)"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "round: a second fp16 call (no assertion)"},
         };
         for (size_t t = 0; t < sizeof cases / sizeof cases[0]; ++t) run_case(h, lth, stream, &cases[t]);
-        /* the shape gates: k % 4 != 0 and k beyond the path's limit are not the int8 path's */
+        /* the shape gates: k % 4 != 0 and k beyond the path's limit are not the int8 path's (the
+         * fp32 path takes the bf16 calls; the counter deltas need the test runtime) */
         {
             const Counts c0 = get_counts(API_GEMMEX);
             Case c = {1, 0, 640, 1024, 514, 0, 0, 1.0f, 0.0f, 0, 0, 0, 0, 0, "gate: k % 4 != 0"};
             run_case(h, lth, stream, &c);
             const Counts c1 = get_counts(API_GEMMEX);
-            CHECK(fp32_delta(&c0, &c1) == 1, "gate: k %% 4 != 0 did not go to the fp32 path");
-            CHECK(i8_delta(&c0, &c1) == 0, "gate: k %% 4 != 0 served by the int8 path");
-            CHECK(fwd_delta(&c0, &c1, R_I8_SHAPE) == 0, "gate: k %% 4 != 0 counted as the int8 path's shape (the "
-                                                          "fp32 path took the call)");
+            if (counters) {
+                CHECK(fp32_delta(&c0, &c1) == 1, "gate: k %% 4 != 0 did not go to the fp32 path");
+                CHECK(i8_delta(&c0, &c1) == 0, "gate: k %% 4 != 0 served by the int8 path");
+                CHECK(fwd_delta(&c0, &c1, R_I8_SHAPE) == 0, "gate: k %% 4 != 0 counted as the int8 path's shape (the "
+                                                            "fp32 path took the call)");
+            }
         }
         {
             const Counts c0 = get_counts(API_GEMMEX);
             Case c = {1, 0, 640, 512, 16640, 0, 0, 1.0f, 0.0f, 0, 0, 0, 0, 0, "gate: k over the limit"};
             run_case(h, lth, stream, &c);
             const Counts c1 = get_counts(API_GEMMEX);
-            CHECK(fp32_delta(&c0, &c1) == 1, "gate: k over the limit did not go to the fp32 path");
-            CHECK(i8_delta(&c0, &c1) == 0, "gate: k over the limit served by the int8 path");
+            if (counters) {
+                CHECK(fp32_delta(&c0, &c1) == 1, "gate: k over the limit did not go to the fp32 path");
+                CHECK(i8_delta(&c0, &c1) == 0, "gate: k over the limit served by the int8 path");
+            }
         }
         /* a fp16 call of the int8 path's class whose k refuses: forwarded, with the path's shape reason */
         {
@@ -689,8 +749,9 @@ int main(void)
             Case c = {1, 0, 640, 1024, 514, 1, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "gate: fp16, k % 4 != 0"};
             run_case(h, lth, stream, &c);
             const Counts c1 = get_counts(API_GEMMEX);
-            CHECK(fwd_delta(&c0, &c1, R_I8_SHAPE) == 1, "gate: fp16 with k %% 4 != 0 not counted as the int8 path's "
-                                                        "shape");
+            if (counters)
+                CHECK(fwd_delta(&c0, &c1, R_I8_SHAPE) == 1, "gate: fp16 with k %% 4 != 0 not counted as the int8 path's "
+                                                            "shape");
         }
         /* a graph capture: forwarded (its workspace and its readback would be nodes of the graph) */
         {
@@ -709,8 +770,10 @@ int main(void)
             CHECK(cudaDeviceSynchronize() == cudaSuccess, "capture: sync");
             const Counts c1 = get_counts(API_GEMMEX);
             CHECK(status == CUBLAS_STATUS_SUCCESS, "capture: status %d", (int)status);
-            CHECK(fwd_delta(&c0, &c1, R_CAPTURED) == 1, "capture: not forwarded as captured");
-            CHECK(i8_delta(&c0, &c1) == 0, "capture: served inside a graph capture");
+            if (counters) {
+                CHECK(fwd_delta(&c0, &c1, R_CAPTURED) == 1, "capture: not forwarded as captured");
+                CHECK(i8_delta(&c0, &c1) == 0, "capture: served inside a graph capture");
+            }
             case_free(&c, &b);
         }
     }

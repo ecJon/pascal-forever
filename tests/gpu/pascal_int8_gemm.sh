@@ -28,7 +28,7 @@ export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=${1:-0}
 run_case() {
     local label=$1; shift
     echo "=== $label ==="
-    env -u VF_INT8_GEMM -u VF_INT8_ERR_BUDGET -u VF_SAFE -u EXPECT_SERVED \
+    env -u VF_INT8_GEMM -u VF_INT8_ERR_BUDGET -u VF_SAFE -u EXPECT_SERVED EXPECT_COUNTERS=1 \
         LD_LIBRARY_PATH="$W/dist/lib:$out/bf16-test:$fwd:$T12/lib" "$@" "$out/bin/bf16-int8"
 }
 
@@ -45,7 +45,7 @@ run_case "budget 0 (the exact policy)" VF_INT8_GEMM=adaptive VF_INT8_ERR_BUDGET=
 
 # 4. VF_SAFE=1: the path serves nothing, said once, counted.
 echo "=== VF_SAFE=1 (disabled) ==="
-env -u VF_INT8_ERR_BUDGET -u EXPECT_SERVED \
+env -u VF_INT8_ERR_BUDGET -u EXPECT_SERVED EXPECT_COUNTERS=1 \
     LD_LIBRARY_PATH="$W/dist/lib:$out/bf16-test:$fwd:$T12/lib" \
     VF_INT8_GEMM=adaptive VF_SAFE=1 EXPECT_SERVED=0 VF_LOG_LEVEL=2 "$out/bin/bf16-int8" >"$out/safe.log" 2>&1
 cat "$out/safe.log"

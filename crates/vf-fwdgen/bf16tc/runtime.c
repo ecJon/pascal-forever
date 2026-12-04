@@ -36,7 +36,7 @@
 //   (rows of op(A), columns of op(B)) quantize, with round-to-nearest at a power-of-two scale that
 //   fills an 8- or 16-bit window, to a measured per-vector error within VF_INT8_ERR_BUDGET, are
 //   multiplied as int8 digit slices by CUDA 12.9's cuBLASLt COMPUTE_32I IGEMM on a handle of this
-//   runtime's own (1 or 2 slices per side, 2x2 drops the least significant product), and combined by
+//   runtime's own (1 or 2 slices per side; 2x2 is the exact full form, 4 products), and combined by
 //   one epilogue kernel (the pinned fp64 order; alpha, beta, a bias). VF_INT8_ERR_BUDGET=0 restores
 //   the exact policy: only vectors whose quantization residual is exactly zero are served, and their
 //   output is the exact path's bit for bit. The decision reads the measured errors back once per
@@ -3079,7 +3079,11 @@ static size_t i8_layout(I8Plan *p, long long m, long long n, long long k, long l
     TAKE(off_q1B, n * kp);
     TAKE(off_LB, 4 * n);
     TAKE(off_L1B, 4 * n);
-    TAKE(off_G, 4 * (long long)MS * n * 4);
+    /* the four IGEMM output planes of one chunk, each at least 256-strided: the stride is
+     * rup(mc * n * 4, 256) for the chunk's mc (<= MS), so the block is sized with the worst
+     * chunk's four strided planes (a plain 4 * MS * n * 4 would let the last plane's data end
+     * past the block and into the workspace when mc * n * 4 is not 256-aligned) */
+    TAKE(off_G, 4 * rup((long long)MS * n * 4, 256));
     TAKE(off_LTWS, (long long)VF_I8_LT_WS);
 #undef TAKE
     r = off;
@@ -3091,7 +3095,7 @@ static size_t i8_layout(I8Plan *p, long long m, long long n, long long k, long l
  * power-of-two scale of the one- and two-segment windows, each vector's exact max residual measured
  * by the same launch; one readback of the two sides' failure counts decides k in {1, 2} per side
  * against VF_INT8_ERR_BUDGET (0: the exact policy, residual exactly zero); cuBLASLt's COMPUTE_32I
- * IGEMM multiplies the slices (2x2 drops the least significant product); vf_i8_combine applies the
+ * IGEMM multiplies the slices (2x2: the exact full form, every product of the signed split); vf_i8_combine applies the
  * pinned fp64 epilogue per chunk of rows. A call with a side that has no k within the budget, a
  * refused IGEMM, or one in a graph capture goes to the fp32 path (or is forwarded): never a wrong
  * answer. The decision's readback is one sync of the call's stream per served-or-declined call. */
@@ -3237,8 +3241,9 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
     }
     /* 3. the IGEMMs of the configuration, in the combine's term order, then the combine epilogue
      * per chunk of rows: (1,1) r0 x r0; (1,2) r0 x q0, r0 x q1; (2,1) q0 x r0, q1 x r0; (2,2)
-     * q0 x q1, q1 x q0, q1 x q1 (the lo-lo product dropped). The slices of the side that serves
-     * with k = 1 are its one-segment ones, with its one-segment scales. */
+     * q0 x q1, q1 x q0, q0 x q0, q1 x q1 (the exact full form: every product of the signed
+     * split, so the served error is the measured quantization alone). The slices of the side
+     * that serves with k = 1 are its one-segment ones, with its one-segment scales. */
     const unsigned char *sa[2], *sb[2];
     const int *lsla[2], *lslb[2];
     sa[0] = (const unsigned char *)(uintptr_t)(base + (ka == 1 ? p.off_rA : p.off_q0A));
@@ -3249,7 +3254,7 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
     lsla[1] = ka == 2 ? (const int *)(uintptr_t)(base + p.off_L1A) : lsla[0];
     sb[1] = kb == 2 ? (const unsigned char *)(uintptr_t)(base + p.off_q1B) : sb[0];
     lslb[1] = kb == 2 ? (const int *)(uintptr_t)(base + p.off_L1B) : lslb[0];
-    int terms[3][2], wexp[3], ng;
+    int terms[4][2], wexp[4], ng;
     if (ka == 1 && kb == 1) {
         ng = 1;
         terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
@@ -3262,10 +3267,17 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
         terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
         terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
     } else {
-        ng = 3;
-        terms[0][0] = 0, terms[0][1] = 1, wexp[0] = 8;
-        terms[1][0] = 1, terms[1][1] = 0, wexp[1] = 8;
-        terms[2][0] = 1, terms[2][1] = 1, wexp[2] = 16;
+        /* 2x2 served as the exact full form (4 IGEMMs), not the 3-IGEMM drop form: the drop's
+         * bound (section 3.5's K * 16384 term) is vacuous on outlier-carrying real data - with
+         * outlier-set scales most elements' digits sit in the low segment (q1 = 0) and the
+         * dropped lo.lo product IS their value; the live acceptance run of 2026-12-04 produced
+         * structured garbage exactly there, while the suite's flat random data hid it. The
+         * exact form's error is the measured quantization alone. */
+        ng = 4;
+        terms[0][0] = 0, terms[0][1] = 0, wexp[0] = 0;
+        terms[1][0] = 0, terms[1][1] = 1, wexp[1] = 8;
+        terms[2][0] = 1, terms[2][1] = 0, wexp[2] = 8;
+        terms[3][0] = 1, terms[3][1] = 1, wexp[3] = 16;
     }
     for (int ic = 0; ic < p.mch; ++ic) {
         const int i0 = ic * p.MS;
@@ -3299,10 +3311,12 @@ static cublasStatus_t run_int8(const Call *c, int *reason)
         ca.g0 = (const int *)(uintptr_t)gbase;
         ca.g1 = (const int *)(uintptr_t)(gbase + rup((long long)mc * n * 4, 256));
         ca.g2 = (const int *)(uintptr_t)(gbase + 2 * rup((long long)mc * n * 4, 256));
+        ca.g3 = (const int *)(uintptr_t)(gbase + 3 * rup((long long)mc * n * 4, 256));
         ca.m = mc;
         ca.n = (int)n;
         ca.ng = ng;
-        ca.w0 = wexp[0], ca.w1 = ng > 1 ? wexp[1] : 0, ca.w2 = ng > 2 ? wexp[2] : 0;
+        ca.w0 = wexp[0], ca.w1 = ng > 1 ? wexp[1] : 0, ca.w2 = ng > 2 ? wexp[2] : 0,
+        ca.w3 = ng > 3 ? wexp[3] : 0;
         ca.La = lsla[0] + i0;
         ca.Lb = lslb[0];
         ca.fast = 0;

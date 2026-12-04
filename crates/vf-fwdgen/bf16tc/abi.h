@@ -185,13 +185,13 @@ typedef struct {
 /* The combine epilogue: the IGEMM outputs of one chunk of rows, summed by the configuration's
  * weights 256^w (fast: alpha a power of two, beta 0, no bias; else the pinned fp64 order). */
 typedef struct {
-    const int *g0, *g1, *g2; /* terms in the pinned order, element (i, j) at gt[j * m + i] */
-    long long m;             /* rows of the chunk */
-    int n, ng;               /* columns, terms */
-    int w0, w1, w2;          /* the weight exponents of terms 0..ng-1 */
-    const int *La, *Lb;      /* scale exponents of the chunk's rows, and of every column */
-    int aexp, asign;         /* alpha = (-1)^asign * 2^aexp when fast (asign 0 otherwise) */
-    int fast, pad_;
+    const int *g0, *g1, *g2, *g3; /* terms in the pinned order, element (i, j) at gt[j * m + i] */
+    long long m;                  /* rows of the chunk */
+    int n, ng;                    /* columns, terms (<= 4) */
+    int w0, w1, w2, w3;           /* the weight exponents of terms 0..ng-1 */
+    const int *La, *Lb;           /* scale exponents of the chunk's rows, and of every column */
+    int aexp, asign;              /* alpha = (-1)^asign * 2^aexp when fast (asign 0 otherwise) */
+    int fast;
     VfI8Out o;
 } VfI8CombineArgs;
 
