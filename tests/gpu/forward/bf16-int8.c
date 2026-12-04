@@ -716,6 +716,12 @@ int main(void)
             {1, 0, 640, 640, 640, 1, 0, 1.0f, 0.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: fp16 in, bf16 out"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 1, 1, 11, "round: exact data 1x1"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 2, 1, two_by_two ? 22 : 0, "round: outlier data (2x2 full)"},
+            /* the live engine's VAE-decode class, whose acceptance failure caught the combine's C
+             * read: beta != 0 (the epilogue reads C) and m past the chunk size (3640 at n = 1152
+             * and the 64 MiB G budget: mch = 2, the last chunk 456 rows) - the chunk-tight C index
+             * read the wrong element of the in-place C == D and, with it, one another block's
+             * already-written output, which made every such call nondeterministic */
+            {0, 0, 4096, 1152, 512, 0, 1, 1.0f, 1.0f, 0, 0, 0, 1, two_by_two ? 22 : 0, "round: beta C chunked (mch 2)"},
             {1, 0, 640, 640, 640, 0, 1, 1.0f, 0.0f, 0, 0, 0, 0, 0, "round: a second fp16 call (no assertion)"},
         };
         for (size_t t = 0; t < sizeof cases / sizeof cases[0]; ++t) run_case(h, lth, stream, &cases[t]);

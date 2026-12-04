@@ -1474,9 +1474,15 @@ extern "C" __global__ void __launch_bounds__(256) vf_i8_combine(VfI8CombineArgs 
                     beta = p.o.beta;
                     readc = p.o.beta_mode == 1;
                 }
+                /* C is the full matrix (column-major, p.o.ldc), only its base was advanced to this
+                 * chunk's first row; idx is the chunk-tight index and is wrong for the read the
+                 * moment the call is chunked (mch >= 2) - it read the wrong element, and with C == D
+                 * one another block's already-written output, which made every such call
+                 * nondeterministic (the VAE decode of the live engine, beta != 0, mch >= 2). */
+                const long long cidx = (long long)j * p.o.ldc + i;
                 if (readc) {
-                    v += (double)beta * (is_f16 ? f64_f16(reinterpret_cast<const unsigned short *>(p.o.C)[idx])
-                                                : f64_bf16(reinterpret_cast<const unsigned short *>(p.o.C)[idx]));
+                    v += (double)beta * (is_f16 ? f64_f16(reinterpret_cast<const unsigned short *>(p.o.C)[cidx])
+                                                : f64_bf16(reinterpret_cast<const unsigned short *>(p.o.C)[cidx]));
                 }
                 if (p.o.btype >= 0) {
                     v += p.o.btype == 0 ? (double)reinterpret_cast<const float *>(p.o.bias)[i]
