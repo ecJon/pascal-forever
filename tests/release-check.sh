@@ -89,6 +89,7 @@ step unit-tests tests/scripts/untouched-home.sh "$cargo" test --workspace
 step build scripts/build.sh
 if [ -f "$W/dist/lib/libcuda.so.1" ]; then
     step fit_api tests/proxy/fit_api.sh
+    step shared_smem tests/proxy/shared_smem.sh
     step marker tests/proxy/marker.sh
     step graph_fit tests/proxy/graph_fit.sh
     step lifecycle tests/proxy/lifecycle.sh
@@ -150,6 +151,13 @@ if [ -d "$W/src/denvdis/data" ]; then
 else
     skip compare "no src/denvdis (scripts/fetch-all.sh denvdis)"
 fi
+# The whole-module check of the retarget route for the Pascal GPU: what the layer adapts for
+# sm_61 compiles as one module with the ptxas of the toolkits (tests/ptxas-sm61.sh).
+if [ -x "$W/dist/bin/vf-translate" ] && [ -x "$W/toolkits/cuda-12.9.2/bin/ptxas" ]; then
+    step ptxas-sm61 VF_TOOL=dist/bin/vf-translate tests/ptxas-sm61.sh
+else
+    skip ptxas-sm61 "no dist build or no toolkits/cuda-12.9.2 (scripts/build.sh, scripts/fetch-all.sh redist)"
+fi
 
 if [ $full = 1 ]; then
     echo "== the validator over the corpora"
@@ -193,6 +201,7 @@ gpu_suites=(
 # (CUDA_VISIBLE_DEVICES) and end with status 2 when fewer than two are visible, which is a skip.
 gpu2_suites=(
     "multi-gpu||tests/gpu/multi-gpu.sh"
+    "pascal-dualgpu||tests/gpu/pascal_dualgpu.sh"
     "nccl||tests/gpu/nccl.sh"
     "nccl-cuda12||tests/gpu/nccl.sh cuda12"
 )

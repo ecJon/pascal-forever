@@ -1968,3 +1968,71 @@ fn the_shared_store_rule_moves_the_size_the_native_anchor_carries() {
         crate::rule::Applied::NotAllowed
     ));
 }
+
+/// A kernel whose static shared memory (its `.nv.shared.<name>` section, what the driver answers
+/// for `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`) is more than the target gives a block is refused
+/// with both numbers, its code left as the trap; the kernel beside it that fits the limit is
+/// translated, and nothing is refused for the same image on a V100 target, where a block is
+/// given more. `tests/kernels/k_shared.cu` says how the over-limit kernel is made (ptxas refuses
+/// to compile it itself).
+#[test]
+fn a_kernel_with_more_shared_memory_than_the_target_gives_a_block_is_refused() {
+    let original = include_bytes!("../../../../tests/kernels/k_shared.135.sm75.cubin");
+    let pascal = translate_with_options(
+        original,
+        false,
+        &Options {
+            target_sm: 61,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let big = pascal
+        .report
+        .iter()
+        .find(|f| f.name == "k_shared_big")
+        .expect("k_shared_big in the report");
+    assert_eq!(
+        big.refused.as_deref(),
+        Some(
+            "its kernel declares 65536 bytes of static shared memory, more than the 49152 a block of \
+             sm_61 can be given"
+        )
+    );
+    assert!(
+        pascal
+            .report
+            .iter()
+            .all(|f| f.name == "k_shared_big" || f.refused.is_none()),
+        "{:?}",
+        pascal.report
+    );
+    // The refused kernel's code in the image is the trap; the kernel that fits is translated.
+    let out = crate::elf::Elf::parse(&pascal.bytes).unwrap();
+    // The Pascal stream: a word of control, then the slots; the trap is the first slot
+    // (`BPT.TRAP` with the word of control beside it, `translate/cubin.rs`, the refused stub).
+    let big_text = &out.sections[out.section(".text.k_shared_big").unwrap()].data;
+    assert_eq!(
+        u64::from_le_bytes(big_text[8..16].try_into().unwrap()),
+        super::finish::TRAP61,
+        "the refused kernel's code is not the trap"
+    );
+    let ok_text = &out.sections[out.section(".text.k_shared_ok").unwrap()].data;
+    assert_ne!(
+        u64::from_le_bytes(ok_text[8..16].try_into().unwrap()),
+        super::finish::TRAP61,
+        "the kernel at the limit was made the trap"
+    );
+
+    // On a Volta target a block is given 96 KiB, and both kernels are within it.
+    let volta = translate_with_options(
+        original,
+        false,
+        &Options {
+            target_sm: 70,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert!(volta.report.iter().all(|f| f.refused.is_none()), "{:?}", volta.report);
+}

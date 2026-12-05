@@ -9,7 +9,7 @@ use crate::scan;
 
 use super::Unsupported;
 use super::body::Body;
-use super::parse::{half_bound, wide};
+use super::parse::{MODEL_SEMANTICS, half_bound, wide};
 use super::types::{Fp8, all_ones, first_operand, place_of};
 
 impl<'a> Body<'a> {
@@ -28,9 +28,24 @@ impl<'a> Body<'a> {
         let guard = self.text[range.start..at].to_string();
         let mut parts = scan::split_operands(operands);
         let mut words: Vec<&str> = opcode.split('.').collect();
+        // The semantics of the memory-consistency model go on a GPU the model does not cover
+        // (`Options::without_memory_model`): `.relaxed` is no ordering, which the unqualified
+        // statement is on this GPU, and the ordering of the others is the fence around the
+        // statement, which `rewrite` puts (it is `self.pending_fence` here). Of a load or a
+        // store the scope goes with the semantics (`.gpu` of a load is only the scope of the
+        // model, which the compiler of sm_61 takes with nothing but an ordering to name); the
+        // space the statement names stays.
+        if self.options.without_memory_model {
+            let memory = matches!(words.first(), Some(&"ld") | Some(&"st"));
+            words.retain(|word| !MODEL_SEMANTICS.contains(word) && !(memory && matches!(*word, "cta" | "gpu" | "sys")));
+        }
         self.out.push_str(&self.text[self.copied..range.start]);
         self.copied = range.end;
         self.first_line = true;
+        if !self.pending_fence.is_empty() {
+            emit!(self, "{guard}{};", self.pending_fence);
+            self.first_line = false;
+        }
         // Adding -0 to a product preserves even a negative zero product. Two
         // BF16 significands give at most 16 product bits. Use the ordinary BF16
         // multiplication, including its subnormal and canonical NaN handling.
@@ -582,7 +597,7 @@ impl<'a> Body<'a> {
             } else {
                 format!(".{scope}")
             };
-            self.atomic_add_bf16(&guard, pair, space, &sem_str, &scope_str, [d, addr, b], followed);
+            self.atomic_add_bf16(&guard, pair, space, &sem_str, &scope_str, [d, addr, b], followed)?;
         } else if let [
             "redux",
             "sync",

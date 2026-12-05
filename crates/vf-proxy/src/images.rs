@@ -61,6 +61,9 @@ pub struct Replacement {
     /// Kernels whose code is a trap and nothing else (`vf_adapt::Stubs::trap_only`): given at a
     /// lookup, their launch is refused (`guard`).
     trap_only: Vec<String>,
+    /// Kernels whose code sets up a diagnostic print (`vprintf`) and then traps
+    /// (`vf_adapt::Stubs::print_trap`): refused the same way, said of differently.
+    print_trap: Vec<String>,
     /// The size and digest of the image that the program gave, when it has such kernels: what the
     /// line that refuses a launch of one names it by.
     program_image: Option<(usize, u64)>,
@@ -134,6 +137,7 @@ impl Replacement {
             reported: Vec::new(),
             traps_named: None,
             trap_only: Vec::new(),
+            print_trap: Vec::new(),
             program_image: None,
             origin: None,
             retargeted_from: None,
@@ -178,6 +182,11 @@ impl Replacement {
         &self.trap_only
     }
 
+    /// Kernels whose code prints a diagnostic and then traps.
+    pub fn print_trap(&self) -> &[String] {
+        &self.print_trap
+    }
+
     /// The image to load after the driver's compiler refused functions of this one, as its `log`
     /// says, and those functions. See `vf_adapt::Policy::without_refused`.
     pub fn without_refused(&self, log: &str) -> Option<(Replacement, Vec<RefusedFunction>)> {
@@ -192,6 +201,7 @@ impl Replacement {
         next.reported = self.reported.clone();
         next.traps_named = self.traps_named.clone();
         next.trap_only = self.trap_only.clone();
+        next.print_trap = self.print_trap.clone();
         next.program_image = self.program_image;
         next.origin = self.origin;
         next.retargeted_from = self.retargeted_from;
@@ -301,6 +311,7 @@ impl Replacement {
         loaded.reported = self.reported;
         loaded.traps_named = self.traps_named;
         loaded.trap_only = self.trap_only;
+        loaded.print_trap = self.print_trap;
         loaded.program_image = self.program_image;
         loaded.origin = self.origin;
         loaded.retargeted_from = self.retargeted_from;
@@ -388,13 +399,14 @@ pub fn keep(handle: usize, mut replacement: Replacement) {
         FOR_LIBRARY.get(),
     );
     let trap_only = std::mem::take(&mut replacement.trap_only);
-    if !trap_only.is_empty() {
+    let print_trap = std::mem::take(&mut replacement.print_trap);
+    if !trap_only.is_empty() || !print_trap.is_empty() {
         // What the line that refuses a launch names the image by: a digest is taken only for an
         // image that has such kernels.
         let image = replacement
             .program_image
             .unwrap_or_else(|| (replacement.data.len(), replacement.identity()));
-        kernels::without_code(handle, trap_only, image, FOR_LIBRARY.get());
+        kernels::without_code(handle, trap_only, print_trap, image, FOR_LIBRARY.get());
     }
     if let Some(elsewhere) = replacement.elsewhere.take() {
         kernels::elsewhere(handle, elsewhere, FOR_LIBRARY.get());
@@ -780,6 +792,14 @@ fn report_stubs(who: &dyn Display, stubs: &vf_adapt::Stubs) {
              asks for them, refused if it launches them ({})",
             stubs.trap_only.len(),
             few(&stubs.trap_only)
+        ));
+    }
+    if !stubs.print_trap.is_empty() {
+        log::info(format_args!(
+            "{who}: {} kernels have a body that prints a diagnostic and then traps in this image: given if the \
+             program asks for them, refused if it launches them ({})",
+            stubs.print_trap.len(),
+            few(&stubs.print_trap)
         ));
     }
     if !stubs.empty.is_empty() {
@@ -1325,6 +1345,7 @@ fn finish(
             replacement.emulated = emulated;
             replacement.reported = reported;
             replacement.trap_only = stubs.trap_only;
+            replacement.print_trap = stubs.print_trap;
         }
         Outcome::Translated {
             from_sm,
@@ -1336,6 +1357,7 @@ fn finish(
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
+            replacement.print_trap = stubs.print_trap;
             replacement.machine_route = Some((crate::hybrid::Route::Sass, from_sm));
             let need_limit = config().sass_limit.is_some();
             let need_verify = config().verify_sass.is_active();
@@ -1385,6 +1407,7 @@ fn finish(
             replacement.refused = refused;
             replacement.emulated = emulated;
             replacement.trap_only = stubs.trap_only;
+            replacement.print_trap = stubs.print_trap;
             replacement.hybrid = Some(crate::hybrid::HybridPlan {
                 from_sm,
                 sass_kernels: sass_kernels.into_iter().collect(),
@@ -1633,6 +1656,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
     let mut emulated = Vec::new();
     let mut reported = Vec::new();
     let mut trap_only = Vec::new();
+    let mut print_trap = Vec::new();
     // By object: its functions with reported traps (`vf_adapt::Replaced`).
     let mut object_replaced = Vec::new();
     let mut origin = None;
@@ -1689,6 +1713,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
                 emulated.extend(replaced.emulated);
                 reported.extend(replaced.reported);
                 trap_only.extend(replaced.trap_only);
+                print_trap.extend(replaced.print_trap);
                 objects.push(replaced.data);
             }
             None => objects.push(source.into()),
@@ -1768,6 +1793,7 @@ unsafe fn adapt_linked(who: &dyn Display, wrapper: Wrapper) -> Option<Replacemen
     result.emulated = emulated;
     result.reported = reported;
     result.trap_only = trap_only;
+    result.print_trap = print_trap;
     result.origin = Some(origin);
     result.retargeted_from = retargeted;
     result.how = match origin {
@@ -2049,7 +2075,7 @@ pub unsafe fn adapt(who: &str, ptr: *const c_void, len: Option<usize>) -> Option
             replacement.traps_named = Some(name);
         }
         replacement.shown = named.shown();
-        if !replacement.trap_only.is_empty() || replacement.elsewhere.is_some() {
+        if !replacement.trap_only.is_empty() || !replacement.print_trap.is_empty() || replacement.elsewhere.is_some() {
             // SAFETY: what `adapt` was given.
             replacement.program_image = unsafe { image_extent(ptr, len) }.map(|image| (image.len(), xxh64(image)));
         }
@@ -2264,7 +2290,7 @@ pub fn adapt_file(who: &str, path: &CStr) -> Option<Replacement> {
             replacement.traps_named = Some(name);
         }
         replacement.shown = named.shown();
-        if !replacement.trap_only.is_empty() || replacement.elsewhere.is_some() {
+        if !replacement.trap_only.is_empty() || !replacement.print_trap.is_empty() || replacement.elsewhere.is_some() {
             // The file as it is (without the zero added to text): what `xxhsum -H1` gives for it.
             let file = &contents[..file_len];
             replacement.program_image = Some((file.len(), xxh64(file)));

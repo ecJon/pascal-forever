@@ -1,8 +1,9 @@
 """A kernel without code (its body in the image is a trap and nothing else, as a kernel built for other
-architectures only is emitted) is given at a lookup and may be asked about, as NVIDIA's driver does;
-a call that would run it (a launch of any kind, a kernel node of a graph) returns 218 without the
-driver being called, with one line that names the kernel and its image. Launched, its trap would end
-the context. Without a GPU, against the stand-in for the driver of launch_guard.py
+architectures only is emitted, or a diagnostic print and then such a trap, as a kernel whose instructions
+no GPU of the image's code serves is emitted) is given at a lookup and may be asked about, as NVIDIA's
+driver does; a call that would run it (a launch of any kind, a kernel node of a graph) returns 218
+without the driver being called, with one line that names the kernel and its image. Launched, its trap
+would end the context. Without a GPU, against the stand-in for the driver of launch_guard.py
 (guard_mock_driver.c), with the calls of that test.
 
 Run with python3 tests/proxy/nocode_launch.py path/to/libcuda.so.1. Each case runs in a process of its
@@ -114,10 +115,74 @@ def log_case(run, log):
     assert "cannot run on this GPU" not in text, text
 
 
+# What the toolchain emits for a kernel whose instructions no GPU the image has code for serves:
+# the arguments of the call in registers and the local depot, the call to the driver's vprintf, then
+# the trap (the PTX of tests/kernels/k_printtrap.cu, nvcc 13.5 for sm_75). The layer refuses its
+# launch as it refuses a launch of no_code, and says so differently: the body prints before it traps.
+PRINT_TRAP = (b".version 8.8\n.target sm_75\n.address_size 64\n"
+              b".global .align 4 .b8 print_trap_str[8] = {70, 65, 84, 65, 76, 58, 32, 0};\n"
+              b".extern .func (.param .b32 func_retval0) vprintf(.param .b64, .param .b64);\n"
+              b".visible .entry print_trap()\n{\n"
+              b" .local .align 8 .b8 __local_depot0[8];\n .reg .b64 %SP;\n .reg .b64 %SPL;\n"
+              b" .reg .b32 %r<3>;\n .reg .b64 %rd<5>;\n"
+              b" mov.u64 %SPL, __local_depot0;\n cvta.local.u64 %SP, %SPL;\n"
+              b" add.u64 %rd1, %SP, 0;\n add.u64 %rd2, %SPL, 0;\n mov.u32 %r1, 75;\n"
+              b" st.local.u32 [%rd2], %r1;\n mov.u64 %rd3, print_trap_str;\n"
+              b" cvta.global.u64 %rd4, %rd3;\n st.param.b64 [param0+0], %rd4;\n"
+              b" st.param.b64 [param1+0], %rd1;\n call.uni (retval0), vprintf, (param0, param1);\n"
+              b" ld.param.b32 %r2, [retval0+0];\n"
+              b" trap;\n ret;\n}\n"
+              b".visible .entry print_ret()\n{\n"
+              b" mov.u64 %rd1, print_trap_str;\n cvta.global.u64 %rd2, %rd1;\n"
+              b" call.uni (retval0), vprintf, (%rd2, %rd1);\n ret;\n}\n"
+              b".visible .entry good()\n{\n mov.u32 %r1, 1;\n ret;\n}\n")
+PRINT_LINE = "kernel print_trap has no code in its image ("
+PRINT_WHY = ("its body prints a diagnostic and then traps (the toolchain emitted it for the GPUs its "
+             "image has no code for); cuLaunchKernel with it is refused (error 218)")
+
+
+def print_case(run, log):
+    """The stub that prints and traps: refused like no_code, said of differently, and the other
+    kernels of the module still run after the refusal."""
+    module = run.load(PRINT_TRAP)
+    function = c.c_void_p()
+    # Given at the lookup, and nothing said.
+    assert run.api.cuModuleGetFunction(c.byref(function), module, b"print_trap") == 0 and function.value
+    lookup_is_silent(log)
+    launches, questions = split(run.calls(function.value))
+    run.allowed(function.value, questions, "(a question about a kernel that prints and traps)")
+    run.refused(function.value, launches, "(a kernel that prints and traps)")
+    # The one that prints and comes back is code: it runs, as `good` does, after the refusal.
+    for name in (b"print_ret", b"good"):
+        other = c.c_void_p()
+        assert run.api.cuModuleGetFunction(c.byref(other), module, name) == 0
+        run.allowed(other.value, what=f"({name.decode()})")
+    assert run.api.cuModuleUnload(module) == 0
+
+
+def log_print_case(run, log):
+    """The line of a kernel that prints and traps, said once, and not the line of a body that only
+    traps."""
+    module = run.load(PRINT_TRAP)
+    function = c.c_void_p()
+    assert run.api.cuModuleGetFunction(c.byref(function), module, b"print_trap") == 0
+    launches, _ = split(run.calls(function.value))
+    run.refused(function.value, launches)
+    run.refused(function.value, launches)
+    text = Path(log).read_text()
+    lines = [line for line in text.splitlines() if PRINT_LINE in line]
+    assert len(lines) == 1, text
+    assert lines[0].endswith(PRINT_WHY), lines[0]
+    assert "its body is a trap and nothing else" not in text, text
+    assert run.api.cuModuleUnload(module) == 0
+
+
 CASES = {
     "module": module_case,
     "library": library_case,
     "log": log_case,
+    "print": print_case,
+    "log_print": log_print_case,
 }
 
 if __name__ == "__main__":

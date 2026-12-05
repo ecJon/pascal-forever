@@ -112,7 +112,14 @@ In a machine that also has a later card, a module loaded into a context on that 
 to the driver as the program gave it: the proxy asks the driver which device the current
 context is on. A library (`cuLibraryLoadData`) is loaded for every context of the
 process, the V100's included, so its code is adapted wherever it is loaded; a fat binary
-keeps the entries of the other cards.
+keeps the entries of the other cards. Where the process has such a card, the lookups of
+names in it are answered in the context they are made in (`cuLibraryGetKernel`,
+`cuModuleGetFunction`, the count and the enumerations): on the later card the driver answers
+with the program's own code for it, and nothing is recorded of what it gives there (a refusal, a
+kernel without code, a fit translation are answers for the V100; its own launches are let through
+like those of any kernel of the program). Its libraries are then not deferred either (the lazy
+compilation below): a stand-in holds only the code made for the V100, and the later card would be
+given it for its own. On a machine of the V100 alone, everything is as if there were one card.
 
 ### Fat binaries and what is chosen
 
@@ -321,6 +328,15 @@ A module's adapted PTX may hold dozens of entry functions, but a run typically u
 one or two. The driver's JIT compiles every entry on `cuLibraryLoadData`. To avoid
 compiling tens of megabytes of rewritten PTX at once, the proxy compiles each kernel
 on demand (`crates/vf-proxy/src/lazy.rs`, `VF_LAZY`, on by default):
+
+A library is not deferred where the process has a GPU of another architecture than the
+one code is adapted for: a stand-in's sub-modules hold only the code made for that one,
+and the other card would be given it for its own — its stub where the image has the
+kernel's code for the card, its trap where the kernel is refused on the adapted one. The
+whole adapted image is loaded instead, every entry kept (`vf_adapt::Policy::keep_sources`),
+and the driver gives each context its own (`tests/gpu/pascal_dualgpu.sh` pins the shape on
+a GTX 1070 with an RTX 3060 beside it). A module is loaded for its context alone and
+defers as before.
 
 - At `cuLibraryLoadData`, the adapted PTX is kept in memory and a small stand-in
   module (header only) is loaded for a valid handle.

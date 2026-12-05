@@ -2332,3 +2332,48 @@ fn lift_reports_uses_const3_and_device_global_invariants() {
         &many_set
     ));
 }
+
+// The corpus of the shared-memory limit: tests/kernels/k_shared.cu, one kernel at the 49152
+// bytes a block of a Pascal GPU can be given, one whose `.nv.shared` section was raised from
+// 32768 to 65536 bytes in the table of sections (ptxas refuses to compile more than 49152
+// itself; the file says how).
+const KSHARED: &[u8] = include_bytes!("../../../tests/kernels/k_shared.135.sm75.cubin");
+
+/// A kernel whose static shared memory is more than the PTX's target gives a block is refused
+/// with both numbers and left out of the PTX; the kernel beside it that fits the limit is
+/// lifted, with its static shared array.
+#[test]
+fn a_kernel_with_more_shared_memory_than_the_target_gives_a_block_is_refused() {
+    let result = lift(KSHARED, &Options::default()).expect("the module lifts");
+    let big = result
+        .functions
+        .iter()
+        .find(|f| f.name == "k_shared_big")
+        .expect("k_shared_big in the report");
+    assert_eq!(
+        big.refused.as_deref(),
+        Some(
+            "its kernel declares 65536 bytes of static shared memory, more than the 49152 a block of \
+             sm_61 can be given"
+        )
+    );
+    assert!(
+        !result.ptx.contains(".entry k_shared_big"),
+        "the refused kernel is in the PTX"
+    );
+    let ok = result
+        .functions
+        .iter()
+        .find(|f| f.name == "k_shared_ok")
+        .expect("k_shared_ok in the report");
+    assert!(ok.refused.is_none(), "{:?}", ok.refused);
+    assert!(
+        result.ptx.contains(".entry k_shared_ok"),
+        "the kernel at the limit is missing"
+    );
+    assert!(
+        result.ptx.contains("[49152]"),
+        "the static shared memory of the kernel at the limit: {}",
+        result.ptx
+    );
+}

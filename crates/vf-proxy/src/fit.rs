@@ -58,7 +58,7 @@
 //! `VF_FIT=0` turns all of it off.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, RwLock};
@@ -70,6 +70,13 @@ const CUDA_SUCCESS: CUresult = 0;
 const CUDA_ERROR_INVALID_VALUE: CUresult = 1;
 /// `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES`.
 pub const OUT_OF_RESOURCES: CUresult = 701;
+
+/// `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`: what the program may give the kernel at a
+/// launch, once the driver has accepted so much for it.
+const MAX_DYNAMIC: c_int = 8;
+/// `CU_DEVICE_ATTRIBUTE_SHARED_MEMORY_PER_BLOCK_OPTIN`: the most the driver takes for a block of
+/// the device when the kernel asks for it.
+const OPT_IN_LIMIT: c_int = 97;
 
 /// Whether the mechanism is on (`VF_FIT`, on unless it is 0).
 pub fn enabled() -> bool {
@@ -456,6 +463,9 @@ pub fn set_attribute(kernel: usize, mut attribute: Attribute, set: impl FnOnce()
         attribute = reduced;
         result = CUDA_SUCCESS;
     }
+    if result == CUDA_ERROR_INVALID_VALUE {
+        refused_dynamic_shared(kernel, &attribute);
+    }
     if fit && result == CUDA_SUCCESS {
         record_attribute(kernel, attribute);
     }
@@ -465,32 +475,13 @@ pub fn set_attribute(kernel: usize, mut attribute: Attribute, set: impl FnOnce()
 /// The driver's opt-in limit includes both the kernel's static shared allocation and the dynamic
 /// bytes supplied at launch. All queries use the physical driver, including the device identity.
 fn fitted_shared_attribute(kernel: usize, attribute: Attribute) -> Option<Attribute> {
-    const MAX_DYNAMIC: c_int = 8;
     const STATIC_SHARED: c_int = 1;
-    const OPT_IN_LIMIT: c_int = 97;
     let (requested, device) = match attribute {
         Attribute::Function(MAX_DYNAMIC, value) if value > 0 => (value, current_device()?),
         Attribute::Kernel(MAX_DYNAMIC, value, device) if value > 0 => (value, device),
         _ => return None,
     };
-    // The real entry points have these CUDA driver ABI signatures.
-    let capability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult =
-        unsafe { std::mem::transmute(REALS[idx::cuDeviceComputeCapability].load(Relaxed)) };
-    let (mut major, mut minor) = (0, 0);
-    if unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS || (major, minor) != (7, 0) {
-        return None;
-    }
-    let name: unsafe extern "C" fn(*mut std::ffi::c_char, c_int, c_int) -> CUresult =
-        unsafe { std::mem::transmute(REALS[idx::cuDeviceGetName].load(Relaxed)) };
-    let mut bytes = [0u8; 256];
-    if unsafe { name(bytes.as_mut_ptr().cast(), bytes.len() as c_int, device) } != CUDA_SUCCESS {
-        return None;
-    }
-    let name = std::ffi::CStr::from_bytes_until_nul(&bytes).ok()?.to_bytes();
-    if !name
-        .split(|b| !b.is_ascii_alphanumeric())
-        .any(|part| part == b"V100" || part == b"V100S")
-    {
+    if !shared_fit_device(device) {
         return None;
     }
     let device_attr: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CUresult =
@@ -524,6 +515,83 @@ fn fitted_shared_attribute(kernel: usize, attribute: Attribute) -> Option<Attrib
         Attribute::Function(_, _) => Attribute::Function(MAX_DYNAMIC, available),
         _ => Attribute::Kernel(MAX_DYNAMIC, available, device),
     })
+}
+
+/// Whether `device` is a V100, the GPU the shrinking of a refused setting of the dynamic shared
+/// memory (`fitted_shared_attribute`) is made for: of compute capability 7.0 and named a V100.
+fn shared_fit_device(device: c_int) -> bool {
+    // The real entry points have these CUDA driver ABI signatures.
+    let capability: unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> CUresult =
+        unsafe { std::mem::transmute(REALS[idx::cuDeviceComputeCapability].load(Relaxed)) };
+    let (mut major, mut minor) = (0, 0);
+    if unsafe { capability(&mut major, &mut minor, device) } != CUDA_SUCCESS || (major, minor) != (7, 0) {
+        return false;
+    }
+    let name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> CUresult =
+        unsafe { std::mem::transmute(REALS[idx::cuDeviceGetName].load(Relaxed)) };
+    let mut bytes = [0u8; 256];
+    if unsafe { name(bytes.as_mut_ptr().cast(), bytes.len() as c_int, device) } != CUDA_SUCCESS {
+        return false;
+    }
+    let Some(name) = CStr::from_bytes_until_nul(&bytes).ok().map(|name| name.to_bytes()) else {
+        return false;
+    };
+    name.split(|b| !b.is_ascii_alphanumeric())
+        .any(|part| part == b"V100" || part == b"V100S")
+}
+
+/// The driver refused (`CUDA_ERROR_INVALID_VALUE`) what the program set on the dynamic shared
+/// memory of `kernel` (`cuFuncSetAttribute`, `cuKernelSetAttribute`): said here, with the
+/// kernel, the bytes it asked, the most the device can be given, and what follows — the answer
+/// itself goes to the program as the driver gave it. Said of a value past the device's opt-in
+/// limit only: refused for anything else, the program has the driver's answer and the layer has
+/// nothing to add.
+fn refused_dynamic_shared(kernel: usize, attribute: &Attribute) {
+    let (value, device, function_level) = match *attribute {
+        Attribute::Function(MAX_DYNAMIC, value) if value > 0 => match current_device() {
+            Some(device) => (value, device, true),
+            None => return,
+        },
+        Attribute::Kernel(MAX_DYNAMIC, value, device) if value > 0 => (value, device, false),
+        _ => return,
+    };
+    let device_attr: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CUresult =
+        unsafe { std::mem::transmute(REALS[idx::cuDeviceGetAttribute].load(Relaxed)) };
+    let mut limit = 0;
+    if unsafe { device_attr(&mut limit, OPT_IN_LIMIT, device) } != CUDA_SUCCESS || limit <= 0 {
+        return;
+    }
+    if value <= limit {
+        return;
+    }
+    let name = kernel_name(kernel, function_level);
+    log::warn(format_args!(
+        "the dynamic shared memory of {name} is set to {value} bytes a block, more than this GPU can give \
+         a block with opt-in ({limit} bytes): the driver refuses the setting (error \
+         {CUDA_ERROR_INVALID_VALUE}), and the driver refuses a launch that asks more than the device \
+         gives as well"
+    ));
+}
+
+/// The name the driver gives for `kernel` (a function of a module, or a kernel of a library, as
+/// `function_level` says), or "?" where it says none.
+fn kernel_name(kernel: usize, function_level: bool) -> String {
+    let get: unsafe extern "C" fn(*mut *const c_char, *mut c_void) -> CUresult = unsafe {
+        std::mem::transmute(
+            REALS[if function_level {
+                idx::cuFuncGetName
+            } else {
+                idx::cuKernelGetName
+            }]
+            .load(Relaxed),
+        )
+    };
+    let mut name: *const c_char = std::ptr::null();
+    if unsafe { get(&mut name, kernel as *mut c_void) } == CUDA_SUCCESS && !name.is_null() {
+        unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    } else {
+        "?".to_string()
+    }
 }
 
 /// The driver accepted `attribute` on `kernel` (under `ATTR_ORDER`).
@@ -635,6 +703,14 @@ pub unsafe fn retry(
     launch: impl Fn(*mut c_void) -> CUresult,
 ) -> Option<CUresult> {
     if !enabled() {
+        return None;
+    }
+    // The launch is on a GPU whose own code the layer does not adapt for: a refusal of registers
+    // there is the driver's word about the program's own kernel, and no translation of this
+    // library answers it (its second translations are made for the GPU it targets).
+    if let Some(device) = current_device()
+        && !crate::hooks::device_needs_adapting(device)
+    {
         return None;
     }
     let handle = function as usize;

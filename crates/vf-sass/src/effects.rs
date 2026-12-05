@@ -144,46 +144,190 @@ const GUARD: u128 = 0xf << 12;
 const ALWAYS: u128 = 0x7 << 12;
 const NEVER: u128 = 0xf << 12;
 
-/// The kernels of a cubin whose code does nothing but trap, or nothing at all, at entry.
+/// The kernels of a cubin whose code does nothing but trap, prints and then traps, or nothing at
+/// all, at entry.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EntryStubs {
     /// The first instruction that runs is an unguarded `BPT.TRAP`: what a kernel built without code
     /// for this architecture is (CUDA's `__trap()` alone). Launched, it ends the context.
     pub trap_only: Vec<String>,
+    /// Nothing runs before an unguarded `BPT.TRAP` but the setting of the stack, instructions that
+    /// never run, and the setting up of one call to the driver's `vprintf`: the diagnostic that a
+    /// toolchain prints for a kernel whose instructions no GPU of the image's code runs. What nvcc
+    /// 13.5 emits for such a kernel for sm_75 is, after the setting of the stack pointer, the
+    /// arguments of the call in registers and the local depot (`IMAD.MOV`, `MOV`, `IADD3`, `LDC`,
+    /// `STL` of the thread's own stack), the call itself (`CALL.ABS.NOINC`, relocated to
+    /// `vprintf`), then `BPT.TRAP 0x1` without a guard, and the branch to itself that ptxas puts
+    /// after a trap. Launched, the kernel prints and ends the context at the trap.
+    pub print_trap: Vec<String>,
     /// The first instruction that runs is an unguarded `EXIT`: launched, it does nothing.
     pub empty: Vec<String>,
 }
 
-/// The kernels of `cubin` (machine code for sm_70 or sm_75, whose encodings these are) that trap or
-/// end at entry (`EntryStubs`): before the first instruction that runs there are only the setting of
-/// the stack pointer and instructions guarded by `!PT`, which never run (ptxas puts one in each
-/// kernel for sm_70). Strict: a trap behind anything else is code.
+/// What the instructions of a kernel's body come to, read from its entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtEntry {
+    /// An unguarded `BPT.TRAP` with nothing but stack setup, instructions that never run, and at
+    /// most the setup of a call to `vprintf` before it. `printed`: the call was among them.
+    Trap { printed: bool },
+    /// An unguarded `EXIT` with nothing before it (it does nothing).
+    Empty,
+    /// Anything else.
+    Code,
+}
+
+/// The body of the kernel whose section is `section` from its entry `start`, read with what
+/// `calls` says of the cubin's relocations: what runs before the first `BPT.TRAP` or `EXIT`
+/// without a guard. The setting of the stack pointer and instructions guarded by `!PT`, which
+/// never run (ptxas puts one in each kernel for sm_70), are not looked at; an unguarded
+/// `BPT.TRAP` or `EXIT` ends it. Strict, on purpose: a form this does not decode is code, and so
+/// is a guarded instruction (the trap or the print may be behind a test), a branch (the trap may
+/// be behind it), a store to memory that outlives the kernel, a call to code that is not the
+/// driver's `vprintf`, and an `EXIT` after instructions of a print (the body would print and come
+/// back).
+fn body_at_entry(section: usize, code: &[u8], start: usize, calls: &Calls) -> AtEntry {
+    let mut decoder = Decoder::new(75);
+    let mut setup = false;
+    let mut printed = false;
+    let code = &code[start..];
+    for (i, bytes) in code.as_chunks::<16>().0.iter().enumerate() {
+        let raw = u128::from_le_bytes(*bytes);
+        let word = raw & OPERATION;
+        if word & GUARD == NEVER {
+            continue;
+        }
+        if word == SET_STACK {
+            continue;
+        }
+        if word & GUARD == ALWAYS {
+            if word & !GUARD == BPT_TRAP {
+                return AtEntry::Trap { printed };
+            }
+            if word & !GUARD == EXIT {
+                return if setup || printed {
+                    AtEntry::Code
+                } else {
+                    AtEntry::Empty
+                };
+            }
+        }
+        let Some(d) = decoder.decode(raw) else {
+            // A form of a later architecture, or one this does not know: not judged.
+            return AtEntry::Code;
+        };
+        if word & GUARD != ALWAYS {
+            // Under a guard: it may not run, so what follows is not all that can.
+            return AtEntry::Code;
+        }
+        if WRITES.contains(&d.mnemonic) {
+            return AtEntry::Code;
+        }
+        if d.mnemonic == "CALL" {
+            let at = start as u64 + 16 * i as u64;
+            let target = calls
+                .relocations
+                .iter()
+                .find_map(|&(s, offset, sym)| (s == section && offset == at).then_some(sym));
+            match target {
+                Some(sym) if calls.is_harmless(sym) => printed = true,
+                // Relocated to code that is not looked at, or a call into the kernel's own code,
+                // or one through a register that may reach either.
+                Some(_) => return AtEntry::Code,
+                None => {
+                    if find_relative_decoded(&d, 75).is_some() || !calls.indirect_harmless {
+                        return AtEntry::Code;
+                    }
+                    printed = true;
+                }
+            }
+            continue;
+        }
+        if d.kind == crate::decode::Kind::BRU {
+            // A branch, and the instructions that serve one (`BSSY`, `BMOV`): the trap may be
+            // behind it, and something else may run first. (A call was dealt with above: it is of
+            // this kind too.)
+            return AtEntry::Code;
+        }
+        setup = true;
+    }
+    // No trap, no end: code (whatever the last instruction of the section is worth).
+    AtEntry::Code
+}
+
+/// What a cubin says about its calls: the places in its code and data where an address is
+/// relocated, whether a symbol is one of the driver's functions a kernel may call and still write
+/// nothing of the program's (`HARMLESS`), and whether every function its relocations name is one of
+/// those (so that a call through a register reaches only such).
+struct Calls {
+    relocations: Vec<(usize, u64, usize)>,
+    harmless: Vec<bool>,
+    indirect_harmless: bool,
+}
+
+impl Calls {
+    /// Of the cubin `elf` and its `symbols`.
+    fn of(elf: &Elf, symbols: &[crate::elf::Symbol]) -> Self {
+        let mut relocations = Vec::new();
+        for rel in &elf.sections {
+            let size = match rel.stype {
+                SHT_REL => 16,
+                SHT_RELA => 24,
+                _ => continue,
+            };
+            let target = rel.info as usize;
+            for entry in rel.data.chunks_exact(size) {
+                let offset = u64::from_le_bytes(entry[..8].try_into().unwrap());
+                let info = u64::from_le_bytes(entry[8..16].try_into().unwrap());
+                relocations.push((target, offset, (info >> 32) as usize));
+            }
+        }
+        let harmless: Vec<bool> = symbols
+            .iter()
+            .map(|s| s.shndx == 0 && HARMLESS.contains(&s.name.as_str()))
+            .collect();
+        let is_function = |index: usize| symbols.get(index).is_some_and(|s| s.info & 0xf == STT_FUNC);
+        let debugging = |at: usize| elf.sections.get(at).is_none_or(|s| s.name.starts_with(".debug"));
+        let indirect_harmless = relocations
+            .iter()
+            .all(|&(at, _, sym)| debugging(at) || !is_function(sym) || harmless.get(sym) == Some(&true));
+        Self {
+            relocations,
+            harmless,
+            indirect_harmless,
+        }
+    }
+
+    /// Whether the symbol `index` is one of the driver's (`vprintf`, `__assertfail`).
+    fn is_harmless(&self, index: usize) -> bool {
+        self.harmless.get(index) == Some(&true)
+    }
+}
+
+/// The kernels of `cubin` (machine code for sm_70 or sm_75, whose encodings these are) that trap,
+/// print and trap, or end at entry (`EntryStubs`).
 pub fn entry_stubs(cubin: &[u8]) -> Result<EntryStubs, String> {
     let elf = Elf::parse(cubin)?;
+    let symbols = elf.symbols()?;
+    let calls = Calls::of(&elf, &symbols);
     let mut found = EntryStubs::default();
-    for symbol in elf.symbols()? {
+    for symbol in &symbols {
         if symbol.info & 0xf != STT_FUNC || symbol.other & STO_ENTRY == 0 {
             continue;
         }
         let Some(section) = elf.sections.get(symbol.shndx as usize) else {
             continue;
         };
-        let start = usize::try_from(symbol.value).unwrap_or(usize::MAX);
-        let Some(code) = section.data.get(start..) else {
+        let Ok(start) = usize::try_from(symbol.value) else {
             continue;
         };
-        let first = code
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|bytes| u128::from_le_bytes(*bytes) & OPERATION)
-            .find(|&word| word & GUARD != NEVER && word != SET_STACK);
-        match first {
-            Some(word) if word & GUARD == ALWAYS && word & !GUARD == BPT_TRAP => {
-                found.trap_only.push(symbol.name.clone())
-            }
-            Some(word) if word & GUARD == ALWAYS && word & !GUARD == EXIT => found.empty.push(symbol.name.clone()),
-            _ => {}
+        if section.data.len() <= start {
+            continue;
+        }
+        match body_at_entry(symbol.shndx as usize, &section.data, start, &calls) {
+            AtEntry::Trap { printed: false } => found.trap_only.push(symbol.name.clone()),
+            AtEntry::Trap { printed: true } => found.print_trap.push(symbol.name.clone()),
+            AtEntry::Empty => found.empty.push(symbol.name.clone()),
+            AtEntry::Code => {}
         }
     }
     Ok(found)
@@ -220,6 +364,34 @@ mod tests {
     /// `tests/kernels/k_nocode.cu`, for sm_75 (CUDA 13.5) and sm_70 (CUDA 12.9).
     const NOCODE_75: &[u8] = include_bytes!("../../../tests/kernels/k_nocode.135.sm75.cubin");
     const NOCODE_70: &[u8] = include_bytes!("../../../tests/kernels/k_nocode.129.sm70.cubin");
+
+    /// `tests/kernels/k_printtrap.cu`, for sm_75 (CUDA 13.5): the stub that prints and traps, and
+    /// the kernels it must be told apart from (one that prints and comes back, one that stores
+    /// before its trap, one that traps behind a test).
+    const PRINTTRAP: &[u8] = include_bytes!("../../../tests/kernels/k_printtrap.135.sm75.cubin");
+
+    #[test]
+    fn a_kernel_that_prints_and_traps_is_found_and_no_other() {
+        // print_trap: the stack and the arguments of the call, `vprintf`, then the trap.
+        // print_ret prints and comes back; store_then_trap writes before its trap; guarded_trap
+        // traps behind a test: none is a kernel without code. `trap_only` and `empty` are the
+        // stubs beside them.
+        let found = entry_stubs(PRINTTRAP).unwrap();
+        assert_eq!(found.print_trap, ["print_trap"]);
+        assert_eq!(found.trap_only, ["trap_only"]);
+        assert_eq!(found.empty, ["empty"]);
+        let classified = |name: &str| {
+            found
+                .trap_only
+                .iter()
+                .chain(&found.print_trap)
+                .chain(&found.empty)
+                .any(|n| n == name)
+        };
+        assert!(!classified("print_ret"));
+        assert!(!classified("store_then_trap"));
+        assert!(!classified("guarded_trap"));
+    }
 
     #[test]
     fn a_kernel_whose_code_is_a_trap_at_entry_is_found_and_no_other() {

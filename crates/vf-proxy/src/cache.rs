@@ -61,7 +61,7 @@ use crate::{generated, log};
 /// Magic at the start of every cached file.
 const FILE_MAGIC: [u8; 4] = *b"S70C";
 /// Format version; bump to invalidate all entries when the on-disk layout changes.
-const FORMAT_VERSION: u32 = 10;
+const FORMAT_VERSION: u32 = 12;
 /// File header: magic(4) + format_version(4) + key(16) + content_len(4) + checksum(8) = 36.
 const HEADER_LEN: usize = 36;
 /// Default size limit for the whole cache directory.
@@ -495,6 +495,9 @@ pub struct ManifestEntry {
     /// Its code is a trap and nothing else (`vf_adapt::Stubs::trap_only`): given at a lookup, not
     /// launched.
     pub trap_only: bool,
+    /// Its code sets up a diagnostic print and then traps (`vf_adapt::Stubs::print_trap`): refused
+    /// the same way.
+    pub print_trap: bool,
     /// When the entry is given with reported traps (format 9).
     pub reported: Option<vf_adapt::Reported>,
 }
@@ -529,6 +532,9 @@ fn encode_manifest(m: &CachedManifest) -> Vec<u8> {
         }
         if e.reported.is_some() {
             flags |= 32;
+        }
+        if e.print_trap {
+            flags |= 64;
         }
         buf.push(flags);
         // tables
@@ -617,6 +623,7 @@ fn decode_manifest(data: &[u8]) -> Option<CachedManifest> {
         pos += 1;
         let independent = flags & 1 != 0;
         let trap_only = flags & 16 != 0;
+        let print_trap = flags & 64 != 0;
         let mut tables = Vec::new();
         if flags & 8 != 0 {
             let count = read_u32(&mut pos)? as usize;
@@ -678,6 +685,7 @@ fn decode_manifest(data: &[u8]) -> Option<CachedManifest> {
             refused,
             emulated,
             trap_only,
+            print_trap,
             reported,
         });
     }
@@ -833,7 +841,7 @@ fn put_outcome_lists(
             put_usize(buf, v);
         }
     }
-    for list in [&stubs.trap_only, &stubs.empty] {
+    for list in [&stubs.trap_only, &stubs.print_trap, &stubs.empty] {
         put_usize(buf, list.len());
         for kernel in list {
             put_str(buf, kernel);
@@ -881,7 +889,7 @@ fn take_outcome_lists(
         });
     }
     let mut stubs = vf_adapt::Stubs::default();
-    for list in [&mut stubs.trap_only, &mut stubs.empty] {
+    for list in [&mut stubs.trap_only, &mut stubs.print_trap, &mut stubs.empty] {
         for _ in 0..take_usize(data, pos)? {
             list.push(take_str(data, pos)?);
         }
@@ -1387,6 +1395,7 @@ mod tests {
                         c
                     }),
                     trap_only: false,
+                    print_trap: false,
                     reported: Some(vf_adapt::Reported {
                         kernel: "kernel_a".to_string(),
                         function: "helper".to_string(),
@@ -1402,6 +1411,7 @@ mod tests {
                     refused: Some(("bad_func".to_string(), "unknown instruction".to_string())),
                     emulated: None,
                     trap_only: false,
+                    print_trap: false,
                     reported: None,
                 },
                 ManifestEntry {
@@ -1411,6 +1421,17 @@ mod tests {
                     refused: None,
                     emulated: None,
                     trap_only: true,
+                    print_trap: false,
+                    reported: None,
+                },
+                ManifestEntry {
+                    name: "kernel_d".to_string(),
+                    independent: true,
+                    tables: Vec::new(),
+                    refused: None,
+                    emulated: None,
+                    trap_only: false,
+                    print_trap: true,
                     reported: None,
                 },
             ],
@@ -1424,7 +1445,7 @@ mod tests {
         let manifest = make_manifest();
         let encoded = encode_manifest(&manifest);
         let decoded = decode_manifest(&encoded).unwrap();
-        assert_eq!(decoded.entries.len(), 3);
+        assert_eq!(decoded.entries.len(), 4);
         assert_eq!(decoded.entries[0].name, "kernel_a");
         assert!(decoded.entries[0].independent);
         assert!(decoded.entries[0].refused.is_none());
@@ -1442,8 +1463,12 @@ mod tests {
         assert!(decoded.entries[1].emulated.is_none());
         assert_eq!(decoded.entries[2].name, "kernel_c");
         assert!(decoded.entries[2].independent);
-        // A kernel whose code is a trap is kept as such, and only it.
+        // A kernel whose code is a trap is kept as such, and only it; so is one that prints and
+        // traps (format 11).
         assert!(decoded.entries[2].trap_only && !decoded.entries[0].trap_only && !decoded.entries[1].trap_only);
+        assert!(decoded.entries[3].print_trap);
+        assert!(!decoded.entries[3].trap_only);
+        assert!(decoded.entries[..3].iter().all(|e| !e.print_trap));
         // What a kernel is given with of reported traps, and only it (format 9).
         assert_eq!(decoded.entries[0].reported, manifest.entries[0].reported);
         assert!(decoded.entries[1].reported.is_none() && decoded.entries[2].reported.is_none());
@@ -1486,6 +1511,7 @@ mod tests {
                 over_budget: true,
                 stubs: vf_adapt::Stubs {
                     trap_only: vec!["no_code".to_string()],
+                    print_trap: vec!["print_trap".to_string()],
                     empty: vec!["noop".to_string(), "probe".to_string()],
                 },
                 paired: vec!["block_sum".to_string()],
@@ -1868,6 +1894,7 @@ mod tests {
                 }],
                 stubs: vf_adapt::Stubs {
                     trap_only: vec!["k_stub".to_string()],
+                    print_trap: Vec::new(),
                     empty: vec!["k_empty".to_string()],
                 },
             },
@@ -2027,6 +2054,7 @@ mod tests {
                 over_budget: true,
                 stubs: vf_adapt::Stubs {
                     trap_only: vec!["stub_trap".into()],
+                    print_trap: Vec::new(),
                     empty: vec!["stub_empty".into()],
                 },
                 paired: vec!["double_gate".into()],

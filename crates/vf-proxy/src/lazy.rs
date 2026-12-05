@@ -147,6 +147,17 @@ pub fn enabled() -> bool {
     crate::config().lazy
 }
 
+/// Whether libraries take the lazy stand-in here: they do not when the process has a GPU of
+/// another architecture (`hooks::process_has_foreign_gpu`). A stand-in's sub-modules hold only the
+/// code made for the GPU the layer targets, and a lookup in the other card's context would be
+/// given that kernel for its own — a stub of the target's image for one whose own code the image
+/// has, at best, and its trap for one it was refused on the target, at worst. The whole adapted
+/// image is loaded instead, and the driver picks each context's entry (`images::ForLibrary`). A
+/// module is loaded for its context alone (`hooks::context_needs_adapting`) and defers as before.
+pub fn defers_libraries() -> bool {
+    enabled() && !crate::hooks::process_has_foreign_gpu()
+}
+
 /// Whether a JIT option is a log buffer pointer or size (unsafe to replay).
 fn is_log_buffer_option(opt: c_int) -> bool {
     matches!(
@@ -288,6 +299,7 @@ pub unsafe fn setup(
     emulated: &[vf_adapt::Emulated],
     reported: &[vf_adapt::Reported],
     trap_only: &[String],
+    print_trap: &[String],
     retargeted_from: Option<u32>,
     is_lifted: bool,
     jit_options: *mut c_int,
@@ -355,6 +367,7 @@ pub unsafe fn setup(
             emulated,
             reported,
             trap_only,
+            print_trap,
             retargeted_from,
             is_lifted,
             ck,
@@ -391,6 +404,7 @@ fn save_manifest_from_info(
     emulated: &[vf_adapt::Emulated],
     reported: &[vf_adapt::Reported],
     trap_only: &[String],
+    print_trap: &[String],
     retargeted_from: Option<u32>,
     is_lifted: bool,
     ck: &crate::cache::CacheKey,
@@ -409,6 +423,7 @@ fn save_manifest_from_info(
                 refused: ref_info.map(|r| (r.function.clone(), r.reason.clone())),
                 emulated: emu_info.map(|e| e.counts.clone()),
                 trap_only: trap_only.contains(name),
+                print_trap: print_trap.contains(name),
                 reported: reported.iter().find(|r| r.kernel == *name).cloned(),
             }
         })
@@ -468,7 +483,7 @@ pub unsafe fn setup_from_cache(
     let program_image = manifest
         .entries
         .iter()
-        .any(|e| e.trap_only)
+        .any(|e| e.trap_only || e.print_trap)
         .then(|| (original_bytes.len(), crate::images::xxh64(&original_bytes)));
 
     let capture_source = if crate::capture::enabled() {
@@ -536,6 +551,12 @@ pub unsafe fn setup_from_cache(
             .filter(|e| e.trap_only)
             .map(|e| e.name.clone())
             .collect();
+        let print_trap: Vec<String> = manifest
+            .entries
+            .iter()
+            .filter(|e| e.print_trap)
+            .map(|e| e.name.clone())
+            .collect();
         let mut kept = crate::images::Replacement::from_vec(Vec::new());
         kept.set_identity(identity);
         // What the program's kernels are said to be compiled for, as without the cache.
@@ -562,7 +583,7 @@ pub unsafe fn setup_from_cache(
         );
         crate::kernels::with_traps(lib_handle, Some(&named), reported, true);
         if let Some(image) = program_image {
-            crate::kernels::without_code(lib_handle, trap_only, image, true);
+            crate::kernels::without_code(lib_handle, trap_only, print_trap, image, true);
         }
     }
     true

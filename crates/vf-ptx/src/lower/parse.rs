@@ -144,6 +144,60 @@ pub(super) fn is_branch(opcode: &str) -> bool {
     matches!(opcode.split('.').next(), Some("bra" | "brx"))
 }
 
+/// The words of an opcode that name the semantics of the memory-consistency model, which the
+/// compiler of a GPU below sm_70 refuses (`Feature '.relaxed' requires .target sm_70 or higher`).
+pub(super) const MODEL_SEMANTICS: &[&str] = &["relaxed", "weak", "acquire", "release", "acq_rel"];
+
+/// The fences that a statement's memory-consistency semantics become on a GPU the model does not
+/// cover (`Options::without_memory_model`): what goes before the statement and what after it
+/// (`""` for neither), `None` for an opcode without semantics. `.relaxed` (`.weak`) is no
+/// ordering, which the unqualified statement is on this GPU; `.acquire` orders what follows it,
+/// `.release` what went before it, `.acq_rel` both, and the fence of the GPU gives that
+/// (`membar`, the fence of the targets before the model: the memory consistency model of the
+/// PTX ISA is that of sm_70 and later). The fence is of the statement's scope: `membar.cta` in
+/// the CTA's, `membar.gl` in the device's and the system's (the strongest this GPU has). The
+/// semantics word is taken out of the opcode by whoever re-emits it.
+pub(super) fn model_fences(opcode: &str) -> Option<(&'static str, &'static str)> {
+    let words: Vec<&str> = opcode.split('.').collect();
+    if !matches!(words.first(), Some(&"ld") | Some(&"st") | Some(&"atom") | Some(&"red")) {
+        return None;
+    }
+    let sem = words[1..].iter().copied().find(|word| MODEL_SEMANTICS.contains(word));
+    let fence = if words.contains(&"cta") {
+        "membar.cta"
+    } else {
+        "membar.gl"
+    };
+    Some(match sem {
+        Some("relaxed" | "weak") => ("", ""),
+        Some("acquire") => ("", fence),
+        Some("release") => (fence, ""),
+        Some("acq_rel") => (fence, fence),
+        None => return None,
+        Some(_) => unreachable!("MODEL_SEMANTICS names no other word"),
+    })
+}
+
+/// The opcode without its memory-consistency semantics: the word of the model's ordering goes
+/// (`Options::without_memory_model`), for `.relaxed` is no ordering, which the unqualified
+/// statement is on this GPU, and the ordering of the others is the fence that goes around the
+/// statement (`model_fences`). Of a load or a store the scope goes with it: `.gpu` of a load is
+/// only the scope of the model (the compiler of sm_61 takes such a word with nothing but an
+/// ordering to name: "Modifier '.gpu' requires memory order with 'ld' instruction"), and the
+/// space the statement names (`.global` and its kind) stays. Of an atom and a reduction the
+/// scope stays: `atom.add.gpu.u32` and `red.cta.add.u32` are of this GPU, as nvcc's own sm_61
+/// output has the first.
+pub(super) fn without_model_semantics(opcode: &str) -> String {
+    let words: Vec<&str> = opcode.split('.').collect();
+    let scope_goes = matches!(words.first(), Some(&"ld") | Some(&"st"));
+    words
+        .iter()
+        .copied()
+        .filter(|word| !MODEL_SEMANTICS.contains(word) && !(scope_goes && matches!(*word, "cta" | "gpu" | "sys")))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// The opcode is an instruction of a later target with a plain equivalent on Volta, or with none of
 /// these forms and then refused: see `Body::plain`.
 pub(super) fn is_plain(opcode: &str) -> bool {

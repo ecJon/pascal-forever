@@ -68,6 +68,8 @@ struct Kernels {
     /// Kernels without code (their code is a trap and nothing else), and the image they are in, by
     /// its size and digest, for the line that says why one is not launched.
     trap_only: HashSet<String>,
+    /// The same, for kernels whose code prints a diagnostic (`vprintf`) and then traps.
+    print_trap: HashSet<String>,
     image: Option<(usize, u64)>,
     /// The architecture of the program's PTX that the layer retargeted for this GPU, when it was a
     /// later one (`retargeted`): what the program's code was compiled for, where the driver, which
@@ -219,7 +221,7 @@ fn changed(known: &HashMap<usize, Kernels>) {
     REFUSING.store(
         known
             .values()
-            .filter(|k| !k.refused.is_empty() || !k.trap_only.is_empty())
+            .filter(|k| !k.refused.is_empty() || !k.trap_only.is_empty() || !k.print_trap.is_empty())
             .count(),
         SeqCst,
     );
@@ -434,9 +436,10 @@ pub fn traps_summary_line() -> Option<String> {
 }
 
 /// Record the kernels without code of the image loaded as `handle` (a library's when `library`):
-/// `names`, whose code is a trap and nothing else, in the image of `image` (its size and digest).
-pub fn without_code(handle: usize, names: Vec<String>, image: (usize, u64), library: bool) {
-    if names.is_empty() {
+/// `names`, whose code is a trap and nothing else, and `printing`, whose code sets up a diagnostic
+/// print and then traps, in the image of `image` (its size and digest).
+pub fn without_code(handle: usize, names: Vec<String>, printing: Vec<String>, image: (usize, u64), library: bool) {
+    if names.is_empty() && printing.is_empty() {
         return;
     }
     let mut known = known();
@@ -444,6 +447,7 @@ pub fn without_code(handle: usize, names: Vec<String>, image: (usize, u64), libr
     kernels.is_library |= library;
     kernels.image.get_or_insert(image);
     kernels.trap_only.extend(names);
+    kernels.print_trap.extend(printing);
     changed(&known);
 }
 
@@ -959,6 +963,9 @@ unsafe fn of_library(handle: usize, library: usize, name: &str) -> bool {
 pub struct NoCode {
     name: String,
     image: Option<(usize, u64)>,
+    /// Its body sets up a diagnostic print (`vprintf`) before the trap: the toolchain's word that
+    /// the kernel was built for a GPU the image's code does not serve.
+    prints: bool,
 }
 
 /// Kernels without code whose use was refused: the refusal is said once for each name.
@@ -983,9 +990,14 @@ impl NoCode {
             Some((size, digest)) => format!("its image ({size} bytes, XXH64 {digest:016x})"),
             None => "its image".to_string(),
         };
+        let why = if self.prints {
+            "its body prints a diagnostic and then traps (the toolchain emitted it for the GPUs its image has \
+             no code for)"
+        } else {
+            "its body is a trap and nothing else"
+        };
         log::warn(format_args!(
-            "kernel {} has no code in {image}: its body is a trap and nothing else; {call} with it is refused \
-             (error {})",
+            "kernel {} has no code in {image}: {why}; {call} with it is refused (error {})",
             self.name,
             crate::guard::REFUSED
         ));
@@ -1036,6 +1048,14 @@ pub unsafe fn verdict(handle: usize, device: Option<c_int>) -> Verdict {
         kernels.trap_only.contains(&name).then(|| NoCode {
             name: name.clone(),
             image: kernels.image,
+            prints: false,
+        })
+    };
+    let prints = |kernels: &Kernels| {
+        kernels.print_trap.contains(&name).then(|| NoCode {
+            name: name.clone(),
+            image: kernels.image,
+            prints: true,
         })
     };
     // A refusal, else a kernel without code, of a module or library.
@@ -1043,6 +1063,7 @@ pub unsafe fn verdict(handle: usize, device: Option<c_int>) -> Verdict {
         refusal(kernels)
             .map(Verdict::Refused)
             .or_else(|| no_code(kernels).map(Verdict::NoCode))
+            .or_else(|| prints(kernels).map(Verdict::NoCode))
     };
     let on_this_gpu = || match device {
         Some(device) => crate::hooks::device_needs_adapting(device),
@@ -1074,7 +1095,10 @@ pub unsafe fn verdict(handle: usize, device: Option<c_int>) -> Verdict {
         known
             .iter()
             .filter(|(_, kernels)| {
-                kernels.is_library && (kernels.refused.contains_key(&name) || kernels.trap_only.contains(&name))
+                kernels.is_library
+                    && (kernels.refused.contains_key(&name)
+                        || kernels.trap_only.contains(&name)
+                        || kernels.print_trap.contains(&name))
             })
             .map(|(&library, _)| library)
             .collect()

@@ -667,7 +667,7 @@ impl<'a> Body<'a> {
         scope: &str,
         [d, addr, b]: [&str; 3],
         followed: bool,
-    ) {
+    ) -> Result<(), Unsupported> {
         let n = self.atomic_loops;
         self.atomic_loops += 1;
         self.scratch_predicate = true;
@@ -679,9 +679,39 @@ impl<'a> Body<'a> {
             };
             emit!(self, "{inverse} bra $vf_as{n};");
         }
-        // The sem and scope go on the atom.cas that is the actual read-modify-write, in the
-        // position the PTX grammar requires: atom{.sem}{.scope}{.space}.cas.bN.
-        let cas_qualifiers = format!("{sem}{scope}{space}");
+        // On a GPU below Volta there is no atomic of a 16-bit cell: `atom.cas.b16` is of the same
+        // wave of sm_70 as the model ("Instruction 'atom.cas.b16 with generic state space'
+        // requires .target sm_70 or higher"), and the cell of one `bf16` sum need not sit where a
+        // word of 32 bits does. The function is refused, its kernels with it. (The `bf16x2` form
+        // below is one word of 32 bits, which this GPU compares and swaps atomically.) There the
+        // compare-and-swap also takes its scope without the semantics, for the model is not its
+        // compiler's either, and the ordering of the statement is the fence of the GPU: a release
+        // before the read-modify-write, an acquire after it, as nvcc's own sm_61 output fences
+        // them. The scope of the system widens to the device's, the strongest this GPU's `membar`
+        // has a scope for.
+        let (fence_before, fence_after, cas_qualifiers) = if self.options.without_memory_model {
+            if !pair {
+                return Err(Unsupported(
+                    "atom.add.noftz.bf16: no sequence for a GPU without the atomics of 16 bits \
+                     (the instruction compiles for .target sm_70 and later only)"
+                        .to_string(),
+                ));
+            }
+            let fence = if scope == ".cta" { "membar.cta" } else { "membar.gl" };
+            let qualifiers = format!("{}{space}", if scope == ".cta" { ".cta" } else { ".gpu" });
+            let (before, after) = match sem {
+                ".acquire" => (String::new(), fence.to_string()),
+                ".release" => (fence.to_string(), String::new()),
+                ".acq_rel" => (fence.to_string(), fence.to_string()),
+                _ => (String::new(), String::new()),
+            };
+            (before, after, qualifiers)
+        } else {
+            (String::new(), String::new(), format!("{sem}{scope}{space}"))
+        };
+        if !fence_before.is_empty() {
+            emit!(self, "{guard}{fence_before};");
+        }
         if pair {
             // The pair is one word of 32 bits and the addition one operation on it, as on the GPUs
             // that have the instruction: each thread is given the two halves the word held at one
@@ -727,11 +757,15 @@ impl<'a> Body<'a> {
             self.written(d);
             emit!(self, "mov.b16 {d}, {now};");
         }
+        if !fence_after.is_empty() {
+            emit!(self, "{guard}{fence_after};");
+        }
         if predicate.is_some() {
             let _ = write!(self.out, "\n$vf_as{n}:");
             self.shuffles = 0;
             self.nothing(followed);
         }
+        Ok(())
     }
 
     /// The f32 that an exact result rounds to when the rounding is to odd, from that result rounded

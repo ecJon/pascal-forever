@@ -28,6 +28,7 @@ jobs:
       - name: The proxy against a stand-in for the driver
         run: |
           tests/proxy/fit_api.sh
+          tests/proxy/shared_smem.sh
           tests/proxy/marker.sh
           tests/proxy/graph_fit.sh
           tests/proxy/lifecycle.sh
@@ -83,6 +84,9 @@ jobs:
         run: |
           scripts/fetch-all.sh denvdis
           VF_TOOL=dist/bin/vf-translate JOBS=4 tests/sass/compare.sh
+
+      - name: The retargeted modules for the Pascal GPU compile whole (ptxas sm_61)
+        run: VF_TOOL=dist/bin/vf-translate tests/ptxas-sm61.sh
 
       - name: Prepare the installer test archive from this build
         if: github.event_name != 'release'

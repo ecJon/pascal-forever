@@ -229,6 +229,232 @@ fn half_precision_accumulators_change_layout_with_one_exchange_each_way() {
     assert_eq!(undeclared(&lowered), Vec::<String>::new());
 }
 
+/// Lowered for a GPU without tensor cores (`Options::without_tensor_cores`).
+fn lower_without_tensor_cores(text: &str) -> Result<String, String> {
+    body(
+        text,
+        64,
+        Options {
+            without_tensor_cores: true,
+            ..Default::default()
+        },
+    )
+    .map(|(lowered, _)| lowered)
+    .map_err(|unsupported| unsupported.0)
+}
+
+#[test]
+fn an_fp16_product_traps_for_a_gpu_without_tensor_cores() {
+    // The fp16 products lower to Volta's `mma.m8n8k4`, which the compiler of a GPU without tensor
+    // cores refuses (`Feature 'mma' requires .target sm_70 or higher`): the function traps, so that
+    // the kernel is refused and the module still compiles whole.
+    let text = format!("{{\n\t{F32} {{%d0, %d1, %d2, %d3}}, {{%a0, %a1}}, {{%b}}, {{%c0, %c1, %c2, %c3}};\n}}");
+    let why = lower_without_tensor_cores(&text).unwrap_err();
+    assert!(why.starts_with("mma.sync.aligned.m16n8k8."), "{why}");
+    assert!(why.contains("no sequence for a GPU without tensor cores"), "{why}");
+    // The fp16-accumulator form, and Volta's own `m8n8k4` given in the module, are the same
+    // instruction to such a GPU: it cannot execute either.
+    let text = format!("{{\n\t{F16} {{%d0, %d1}}, {{%a0, %a1}}, {{%b}}, {{%c0, %c1}};\n}}");
+    assert!(
+        lower_without_tensor_cores(&text)
+            .unwrap_err()
+            .contains("no sequence for a GPU without tensor cores")
+    );
+    let volta = "{\n\tmma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1}, {%b0}, {%d0, %d1, %d2, %d3};\n}";
+    assert!(
+        lower_without_tensor_cores(volta)
+            .unwrap_err()
+            .contains("no sequence for a GPU without tensor cores")
+    );
+}
+
+#[test]
+fn a_gpu_without_tensor_cores_still_compiles_the_products_it_has_sequences_for() {
+    // int8 decomposes into `dp4a`, which a GTX 1070 has:
+    let text = format!("{{\n\t{S8} {{%d0, %d1}}, {{%a}}, {{%b}}, {{%c0, %c1}};\n}}");
+    let lowered = lower_without_tensor_cores(&text).unwrap();
+    assert_eq!(count(&lowered, "mma."), 0);
+    assert_eq!(count(&lowered, "dp4a.s32.s32 "), 8);
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+}
+
+/// Lowered for a GPU the memory-consistency model does not cover
+/// (`Options::without_memory_model`).
+fn lower_without_memory_model(text: &str) -> String {
+    body(
+        text,
+        64,
+        Options {
+            without_memory_model: true,
+            ..Default::default()
+        },
+    )
+    .map(|(lowered, _)| lowered)
+    .map_err(|unsupported| unsupported.0)
+    .unwrap()
+}
+
+#[test]
+fn a_relaxed_load_or_store_loses_the_word_for_a_gpu_without_the_memory_model() {
+    // `.relaxed` is no ordering, which the unqualified statement is on this GPU: the word goes,
+    // where its compiler refuses it (`Feature '.relaxed' requires .target sm_70 or higher`) and
+    // one statement left in makes the whole module fail.
+    let text =
+        "{\n\tld.relaxed.gpu.v2.u64 {%rd1, %rd2}, [%rd3];\n\tst.relaxed.gpu.v2.u64 [%rd3], {%rd1, %rd2};\n\tret;\n}";
+    let lowered = lower_without_memory_model(text);
+    assert!(!lowered.contains("relaxed"), "{lowered}");
+    // The scope goes with the semantics (`.gpu` of a load is only the scope of the model, which
+    // the compiler of this GPU takes with nothing but an ordering to name); the space a
+    // statement names stays.
+    assert!(lowered.contains("ld.v2.u64 {%rd1, %rd2}, [%rd3];"), "{lowered}");
+    assert!(lowered.contains("st.v2.u64 [%rd3], {%rd1, %rd2};"), "{lowered}");
+    assert_eq!(count(&lowered, "membar"), 0);
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+    // A space the statement names is kept, and the explicit `.weak` is the same no-ordering to
+    // such a GPU.
+    let lowered = lower_without_memory_model("{\n\tld.weak.global.u32 %r1, [%rd1];\n\tret;\n}");
+    assert!(!lowered.contains("weak"), "{lowered}");
+    assert!(lowered.contains("ld.global.u32 %r1, [%rd1];"), "{lowered}");
+}
+
+#[test]
+fn an_acquire_or_a_release_becomes_the_fence_for_a_gpu_without_the_memory_model() {
+    // The acquire orders what follows the load and the release what went before the atom, which
+    // the fence of this GPU gives: nvcc's own sm_61 output puts a `membar.gl` after an acquire
+    // load and before a release store of the device's scope (`atom.add.release.gpu.u32` and
+    // `ld.acquire.gpu.u32`, as the handshakes of the wheels' libraries hold them).
+    let text = "{\n\tatom.add.release.gpu.u32 %r1, [%rd1], %r2;\n\tld.acquire.gpu.u32 %r3, [%rd1];\n\tret;\n}";
+    let lowered = lower_without_memory_model(text);
+    assert!(
+        !lowered.contains("release") && !lowered.contains("acquire"),
+        "{lowered}"
+    );
+    // The scope of an atom stays (nvcc's own sm_61 output has `atom.add.gpu.s32`), the scope of
+    // a load goes with the semantics.
+    assert!(lowered.contains("atom.add.gpu.u32 %r1, [%rd1], %r2;"), "{lowered}");
+    assert!(lowered.contains("ld.u32 %r3, [%rd1];"), "{lowered}");
+    assert_eq!(count(&lowered, "membar.gl;"), 2);
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+    // The fence of the CTA's scope is the CTA's (`membar.cta`), of the system's the device's
+    // (the strongest this GPU has).
+    let lowered = lower_without_memory_model("{\n\tred.release.cta.add.u32 [%rd1], %r2;\n\tret;\n}");
+    assert!(lowered.contains("membar.cta;"), "{lowered}");
+    assert!(!lowered.contains("membar.gl"), "{lowered}");
+    let lowered = lower_without_memory_model("{\n\tred.acq_rel.sys.add.u32 [%rd1], %r2;\n\tret;\n}");
+    // The scope of a reduction stays (the compiler of this GPU takes `red.sys.add.u32`, as it
+    // takes the atom's); the ordering is the fences'.
+    assert!(!lowered.contains("acq_rel"), "{lowered}");
+    assert!(lowered.contains("red.sys.add.u32 [%rd1], %r2;"), "{lowered}");
+    assert_eq!(count(&lowered, "membar.gl;"), 2);
+    // A statement `plain` takes (a load of more than 128 bits, which it splits into halves) has
+    // its fence around the whole of what it makes of it.
+    let text = "{\n\tld.acquire.gpu.v4.u64 {%rd1, %rd2, %rd3, %rd4}, [%rd5];\n\tret;\n}";
+    let lowered = lower_without_memory_model(text);
+    assert!(!lowered.contains("acquire"), "{lowered}");
+    assert!(lowered.contains("ld.v2.u64"), "{lowered}");
+    assert_eq!(count(&lowered, "membar.gl;"), 1);
+    assert_eq!(count(&lowered, "ld."), 2);
+}
+
+#[test]
+fn nanosleep_goes_for_a_gpu_without_the_memory_model() {
+    // Only a hint: the manual gives it nothing a program can read, and its compiler of such a
+    // GPU refuses it (`Instruction 'nanosleep' requires .target sm_70 or higher`).
+    let text = "{\n\tnanosleep.u32 %r1;\n\tmov.b32 %r2, 1;\n\tret;\n}";
+    let lowered = lower_without_memory_model(text);
+    assert!(!lowered.contains("nanosleep"), "{lowered}");
+    assert!(lowered.contains("mov.b32 %r2, 1;"), "{lowered}");
+    // Last in its block: something stays in its place, in case a label stands before it.
+    let lowered = lower_without_memory_model("{\n\tmov.b32 %r2, 1;\n\tnanosleep.u32 %r1;\n}");
+    assert!(!lowered.contains("nanosleep"), "{lowered}");
+    assert_eq!(count(&lowered, "mov.b32"), 2);
+}
+
+#[test]
+fn a_fence_of_the_model_becomes_the_fence_of_the_gpu() {
+    // `fence.sc.gpu` and its kind are of the model: the fence of the targets before it, of the
+    // statement's scope.
+    let lowered = lower_without_memory_model("{\n\tfence.sc.gpu;\n\tret;\n}");
+    assert!(lowered.contains("membar.gl;"), "{lowered}");
+    assert!(!lowered.contains("fence."), "{lowered}");
+    let lowered = lower_without_memory_model("{\n\tfence.acq_rel.cta;\n\tret;\n}");
+    assert!(lowered.contains("membar.cta;"), "{lowered}");
+}
+
+#[test]
+fn an_atomic_of_one_bf16_cell_is_refused_for_a_gpu_without_the_memory_model() {
+    // The atomics of a 16-bit cell came with Volta (`Instruction 'atom.cas.b16 with generic
+    // state space' requires .target sm_70 or higher`), and the cell of one bf16 sum need not
+    // sit where a word of 32 bits does: the function is refused, its kernels with it. The pair
+    // is one word of 32 bits, which the GPU compares and swaps atomically.
+    let text = "{\n\tatom.add.noftz.bf16 %rs1, [%rd1], %rs2;\n\tret;\n}";
+    let why = body(
+        text,
+        64,
+        Options {
+            without_memory_model: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .0;
+    assert!(why.starts_with("atom.add.noftz.bf16:"), "{why}");
+    assert!(
+        why.contains("no sequence for a GPU without the atomics of 16 bits"),
+        "{why}"
+    );
+    // With the atomics (a Volta), the sum is the compare-and-swap of the cell as before.
+    let lowered = lower(text);
+    assert!(lowered.contains("atom.cas.b16"), "{lowered}");
+    // The pair is one word of 32 bits: its compare-and-swap takes the scope without the
+    // semantics, and the ordering is the fence of the GPU.
+    let text = "{\n\tatom.add.acq_rel.gpu.noftz.bf16x2 %r1, [%rd1], %r2;\n\tret;\n}";
+    let lowered = lower_without_memory_model(text);
+    assert!(!lowered.contains("acq_rel"), "{lowered}");
+    assert!(lowered.contains("atom.gpu.cas.b32"), "{lowered}");
+    assert_eq!(count(&lowered, "membar.gl;"), 2);
+}
+
+#[test]
+fn a_bit_field_mask_becomes_the_shifts_and_masks_of_the_gpu_below_volta() {
+    // The bit-field mask of Volta (`bmsk.clamp.b32`, of sm_70 and later): the manual's own
+    // semantics make it of the shifts and masks this GPU has. From 5, of width 12: the bits
+    // [5, 17).
+    let lowered = lower_without_memory_model("{\n\tbmsk.clamp.b32 %r1, %r2, %r3;\n\tret;\n}");
+    assert!(!lowered.contains("bmsk"), "{lowered}");
+    assert_eq!(count(&lowered, "and.b32"), 3);
+    assert_eq!(count(&lowered, "shl.b32"), 2);
+    assert_eq!(count(&lowered, "setp.hi.u32"), 2);
+    assert_eq!(count(&lowered, "not.b32"), 1);
+    assert_eq!(undeclared(&lowered), Vec::<String>::new());
+    // The wrapped form has nothing of the clamp: no test of the position and the width.
+    let lowered = lower_without_memory_model("{\n\tbmsk.wrap.b32 %r1, %r2, %r3;\n}");
+    assert_eq!(count(&lowered, "setp.hi.u32"), 0);
+    assert!(lowered.contains("shl.b32"), "{lowered}");
+    // On a V100 the instruction stays as it is: it is the hardware's there.
+    assert!(lower("{\n\tbmsk.clamp.b32 %r1, %r2, %r3;\n}").contains("bmsk.clamp.b32"));
+}
+
+#[test]
+fn an_fp8_or_block_scaled_product_is_refused_for_a_gpu_without_tensor_cores() {
+    // The products of the FP8 types and of the block-scaled forms decompose into Volta's
+    // `mma.m8n8k4` as the fp16 ones do, which the compiler of such a GPU refuses: the function
+    // is made to trap like theirs (where v1 of the gate of the fp16 products alone let them
+    // through, and the module failed to compile whole).
+    let fp8 = "{\n\tmma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%d0, %d1, %d2, %d3}, {%a0, %a1, %a2, %a3}, {%b0, %b1}, {%c0, %c1, %c2, %c3};\n}";
+    let why = body(
+        fp8,
+        64,
+        Options {
+            without_tensor_cores: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err()
+    .0;
+    assert!(why.contains("no sequence for a GPU without tensor cores"), "{why}");
+}
+
 #[test]
 fn an_integer_product_becomes_shuffles_and_dot_products() {
     let text = format!(

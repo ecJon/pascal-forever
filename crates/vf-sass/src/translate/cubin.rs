@@ -17,7 +17,7 @@ use super::function::{follow, translate_function};
 use super::parse::{FuncData, parse_function, placement, tables_of};
 use super::{
     FunctionReport, LifeEntry, MapEntry, Options, Refused, Relocation, STAY, TRAP, TransResult, TranslateResult,
-    with_stall,
+    shared_memory_per_block, shared_memory_refusal, with_stall,
 };
 
 /// Translate an sm_75 or supported sm_80 cubin to sm_70.
@@ -397,6 +397,29 @@ pub fn translate_with_options(data: &[u8], want_map: bool, opts: &Options) -> Re
                 "a relocation names a place in its code"
             };
             set_report(&mut report, &fd.name, why);
+        }
+    }
+
+    // The static shared memory of a kernel (its `.nv.shared.<name>` section, what the driver
+    // answers for CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES): more than the target gives a block, the
+    // driver refuses the kernel when it is launched, and says so then only. Refused here, like a
+    // function whose registers do not fit: its code becomes a trap, and its name goes to the
+    // refused list. The translation keeps the section as it is, so the size read here is the
+    // size of the code that is given. (A kernel at the limit exactly is given.)
+    if let Some(limit) = shared_memory_per_block(opts.target_sm) {
+        for &si in &texts {
+            if entries.contains(&si)
+                && let Some(fd) = functions.get(&si)
+            {
+                let name = fd.name.clone();
+                let size = e
+                    .section(&format!(".nv.shared.{name}"))
+                    .map_or(0, |i| u32::try_from(e.sections[i].size).unwrap_or(u32::MAX));
+                if size > limit {
+                    functions.remove(&si);
+                    set_report(&mut report, &name, &shared_memory_refusal(size, opts.target_sm));
+                }
+            }
         }
     }
 

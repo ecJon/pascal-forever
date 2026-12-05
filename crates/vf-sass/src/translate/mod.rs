@@ -311,6 +311,29 @@ pub struct TranslateResult {
     pub lives: Option<Vec<LifeEntry>>,
 }
 
+/// The most shared memory a block of the architecture `sm` can be given, in bytes (the table of
+/// the technical specifications of the CUDA C Programming Guide, "Maximum amount of shared
+/// memory per thread block"). `None` for an architecture not in the table: no check of shared
+/// memory is made for it.
+pub fn shared_memory_per_block(sm: u32) -> Option<u32> {
+    match sm {
+        61 => Some(48 * 1024),
+        70 => Some(96 * 1024),
+        _ => None,
+    }
+}
+
+/// Why a kernel whose static shared memory (its `.nv.shared.<name>` section, what the driver
+/// answers for `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES`) is `size` bytes is refused on a device of
+/// architecture `sm`: what it asks and the most a block is given.
+pub fn shared_memory_refusal(size: u32, sm: u32) -> String {
+    format!(
+        "its kernel declares {size} bytes of static shared memory, more than the {} a block of \
+         sm_{sm} can be given",
+        shared_memory_per_block(sm).unwrap_or(0),
+    )
+}
+
 /// Options for the translator.
 #[derive(Debug, Clone)]
 pub struct Options {

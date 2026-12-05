@@ -188,6 +188,20 @@ pub(crate) const REWRITTEN: &[&str] = &[
     ".ue4m3",
     "block_scale",
     "f32x2",
+    // The memory-consistency model and what came with it: the semantics of a load, a store, an
+    // atom or a reduction, the fences of the model, and the hint (`Options::without_memory_model`
+    // lowers or drops them; a GPU of the model keeps them as they are, and the lowering passes
+    // them through).
+    ".relaxed",
+    ".weak",
+    ".acquire",
+    ".release",
+    ".acq_rel",
+    "fence.",
+    "nanosleep",
+    // The bit-field mask of Volta (`bmsk.clamp.b32`, of sm_70 and later), which the lowering
+    // makes of shifts and masks that every GPU has.
+    "bmsk.",
     // Refused: see `later_only`.
     "::cluster",
     "mapa.",
@@ -372,6 +386,28 @@ pub struct Options {
     /// address it needs (`reported_trap_form`): the caller says so. In a module of 64-bit addresses
     /// only.
     pub reported_traps: bool,
+    /// The device the lowered code runs on has no tensor cores (a GTX 1070, sm_61, against the V100
+    /// the sequences are written for). A function that holds an fp16 matrix product is then made to
+    /// trap: its sequence is built on Volta's `mma.m8n8k4`, which the compiler of such a GPU refuses
+    /// (`Feature 'mma' requires .target sm_70 or higher`), and leaving it in would make the whole
+    /// module fail to compile wherever the driver compiles it after the load (a library of a process
+    /// that has a GPU of another architecture). Products on other element types keep their sequences
+    /// (int8 decomposes into `dp4a`, bf16, tf32 and f64 into plain fma), which such a GPU compiles --
+    /// but the products of the FP8 types and of the block-scaled forms decompose into Volta's
+    /// `mma.m8n8k4` as the fp16 ones do, and are refused with it.
+    pub without_tensor_cores: bool,
+    /// The device the lowered code runs on is below Volta (a GTX 1070, sm_61), whose compiler has
+    /// no memory-consistency model and none of what came with it: the semantics `.relaxed`,
+    /// `.acquire`, `.release` and `.acq_rel` of a load, a store, an atom or a reduction
+    /// (`Feature '.relaxed' requires .target sm_70 or higher`), `nanosleep`, and the atomics of a
+    /// 16-bit cell. The semantics become the fence of the GPU (`membar` of the scope, as nvcc's
+    /// own sm_61 output fences them); `.relaxed` itself is no ordering, which the unqualified
+    /// statement is on this GPU, and goes; `nanosleep` is only a hint and goes; a function that
+    /// adds to one `bf16` cell atomically is refused, for this GPU has no atomic of a 16-bit
+    /// cell. Left in, one such statement makes the whole module fail to compile wherever the
+    /// driver compiles it after the load (a library of a process that has a GPU of another
+    /// architecture).
+    pub without_memory_model: bool,
 }
 
 /// The names of `text` that begin with `%`, without repetition: for the text of a module outside
@@ -508,6 +544,7 @@ pub(crate) fn body_reporting_shared(
         out: String::with_capacity(text.len() + text.len() / 2),
         copied: 1,
         first_line: true,
+        pending_fence: String::new(),
         registers: 0,
         wide_registers: 0,
         half_registers: 0,

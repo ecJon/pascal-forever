@@ -735,6 +735,48 @@ The reference vectors are in `tests/kernels/blackwell/ref_scaled/`.
 | `ld` and `st` with `.L2::cache_hint`, `.L2::evict_*` or a prefetch size; `createpolicy` | The hints and the cache-policy operand are dropped; the access is otherwise unchanged. `createpolicy` writes 0. `.volatile` on `.local` memory, which Volta's compiler refuses, is dropped too. |
 | `min{.NaN}.f16`, `max{.NaN}.f16` and their `.f16x2` forms | Each half widened exactly (`cvt.f32.f16`), `min.f32`/`max.f32`, converted back (`cvt.rn.f16.f32`, exact: the result is an input). A NaN input gives the other input, two NaN give 0x7fff; with `.NaN`, 0x7fff. +0 > -0, subnormals kept. As CUDA's `__hmax`/`__hmin` below sm_80. The `.ftz` and `.xorsign.abs` forms are refused. |
 | `griddepcontrol` | Dropped (a Hopper/Blackwell instruction for grid-level dependencies, which Volta's driver does not support). |
+| `bmsk.clamp.b32 d, a, b`, `bmsk.wrap.b32` | Below Volta only (the V100 runs the instruction): the bit-field mask of Volta (PTX ISA 7.6, sm_70 and later), of the shifts and masks this GPU has: the position and the width are cut to their five low bits, two shifts of all ones give the masks from the position up and from `position + width` up (a shift clamps at 32, which is the wrapped form), and what stays is `width` wide from `position`, empty where the width is 0. The `.clamp` form clears the first mask where the position is 32 or more and the second where the width is 32 or more (two tests of the unsigned operands against 31, each immediately before its predicated clear). Exact by the manual's own semantics of the instruction; `bmsk.wrap` has no tests to add. |
+
+### The memory-consistency model on a GPU below Volta
+
+The memory-consistency model of the PTX ISA (chapter 8 of the manual) is that of sm_70 and
+later, and with it came the semantics of a load, a store, an atom or a reduction
+(`.relaxed`, `.acquire`, `.release`, `.acq_rel`, and the explicit `.weak`), the model's
+fences (`fence.sc`, `fence.acq_rel`, `fence.acquire`, `fence.release`, `fence.relaxed`),
+`nanosleep`, and the atomics of a 16-bit cell (`atom.cas.b16`, `atom.add.noftz.bf16`). On
+a GPU below sm_70 (the Pascal target, `VF_DEVICE_SM=61`), the compiler refuses them all
+("Feature '.relaxed' requires .target sm_70 or higher", and the same of the rest), and one
+such statement left in the module makes the whole of it fail wherever the driver compiles
+it after the load -- every kernel of the image then answers for it ("a PTX JIT compilation
+failed"). A V100, which the model covers, is given these statements as they are: the rules
+of this section apply only where the layer targets a GPU below Volta
+(`Options::without_memory_model`).
+
+- `.relaxed` (and the explicit `.weak`) is no ordering, which the unqualified statement is
+  on this GPU: the word goes, and the statement stays what it was. Of a load or a store the
+  scope goes with the semantics (`.gpu` of a load is only the scope of the model, which the
+  compiler of such a GPU takes with nothing but an ordering to name); the space the
+  statement names (`.global` and its kind) stays. Of an atom and a reduction the scope
+  stays (`atom.add.gpu.u32` and `red.cta.add.u32` are of this GPU).
+- `.acquire` orders what follows the statement, `.release` what went before it, `.acq_rel`
+  both, and the fence of the GPU gives that: `membar.gl` of the device's and the system's
+  scope, `membar.cta` of the CTA's, before a release and after an acquire -- as nvcc's own
+  sm_61 output fences them (`membar.gl` before an `atom.add.gpu` of `.release`, after an
+  `ld` of `.acquire`; measured in its PTX and its SASS). A load or a store that `plain`
+  splits into halves (more than 128 bits) has its fence around the whole of what it makes
+  of it. The fences of the model themselves (`fence.sc.gpu` and its kind) become the fence
+  of the statement's scope.
+- `nanosleep` is only a hint: the manual gives it nothing a program can read (it suspends
+  the thread for an approximate delay, at the scheduler's leave), and it goes. The lift of
+  the machine code drops it for the same reason (`vf-lift`).
+- The compare-and-swap that the bf16 sum's emulation writes (section 4) takes the scope
+  without the semantics (the scope of the system widens to the device's, the strongest
+  `membar` of this GPU has a scope for), and the ordering of the statement is the fence
+  around the read-modify-write. The `bf16x2` form is one word of 32 bits, which this GPU
+  compares and swaps atomically. The `bf16` form of one cell has no sequence: this GPU has
+  no atomic of a 16-bit cell, and the cell of one `bf16` sum need not sit where a word of
+  32 bits does ("Instruction 'atom.cas.b16 with generic state space' requires .target sm_70
+  or higher") -- the function is refused, its kernels with it.
 
 ### What is refused
 

@@ -36,6 +36,12 @@ int fit_mock_bad_name_queries = 0;
 int fit_mock_require_attr = 0;
 int fit_mock_set_calls = 0;
 int fit_mock_attrs[1024];
+// The device's opt-in limit of the shared memory of a block, when the test gives one: with it,
+// cuDeviceGetAttribute answers CU_DEVICE_ATTRIBUTE_SHARED_MEMORY_PER_BLOCK_OPTIN (97) with it,
+// and a setting of CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES (8) past it is refused with
+// 1 (CUDA_ERROR_INVALID_VALUE), as the driver refuses what the device cannot give a block.
+// 0: no limit, every setting taken (what the older cases of fit_api.c need).
+int fit_mock_optin_limit = 0;
 // A load that can be paused: the second load (fit_mock_loads == 2) spins until released.
 _Atomic int fit_mock_pause = 0;
 _Atomic int fit_mock_started = 0;
@@ -193,9 +199,13 @@ static void hold_set(uintptr_t handle, int v) {
         while (!fit_mock_set_release) usleep(1000);
     }
 }
+static int refused_optin(int a, int v) {
+    return fit_mock_optin_limit > 0 && a == 8 && v > fit_mock_optin_limit;
+}
 int cuKernelSetAttribute(int a, int v, void *k, int d) {
     (void)a; (void)d;
     fit_mock_set_calls++;
+    if (refused_optin(a, v)) return 1;
     fit_mock_attrs[(uintptr_t)k / 256] = v;
     hold_set((uintptr_t)k, v);
     hold_second((uintptr_t)k, 1);
@@ -204,6 +214,7 @@ int cuKernelSetAttribute(int a, int v, void *k, int d) {
 int cuFuncSetAttribute(void *f, int a, int v) {
     (void)a;
     fit_mock_set_calls++;
+    if (refused_optin(a, v)) return 1;
     fit_mock_attrs[(uintptr_t)f / 256] = v;
     hold_set((uintptr_t)f, v);
     hold_second((uintptr_t)f, 1);
@@ -211,6 +222,15 @@ int cuFuncSetAttribute(void *f, int a, int v) {
 }
 int cuCtxGetDevice(int *dev) {
     *dev = 0;
+    return 0;
+}
+int cuDeviceGetAttribute(int *value, int attr, int dev) {
+    (void)dev;
+    if (fit_mock_optin_limit > 0 && attr == 97) {
+        *value = fit_mock_optin_limit;
+        return 0;
+    }
+    *value = 0;
     return 0;
 }
 int cuGetProcAddress(const char *name, void **p, int version, unsigned long long flags) {

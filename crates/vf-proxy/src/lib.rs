@@ -417,6 +417,12 @@ extern "C" fn init() {
     if let Some(said) = &config.safe_said {
         log::warn(format_args!("{said}"));
     }
+    if config.fit_shared && config.policy.device_sm != 70 {
+        log::warn(format_args!(
+            "VF_FIT_SHARED=1: the smaller setting the driver is given in place of one it refuses is not \
+             implemented for this GPU (it is made for a V100); the driver's refusals stand"
+        ));
+    }
     if let Some(said) = &config.sass_limit_said {
         log::warn(format_args!("{said}"));
     }

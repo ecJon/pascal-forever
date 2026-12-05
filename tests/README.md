@@ -155,6 +155,39 @@ Where the GPU scripts write:
   `cuMemcpyPeerAsync` pipeline against native sm_70, retargeted sm_75 PTX and translated sm_75
   cubins under `LAZY` and `EAGER` loading, comparing every case with the host's exact values
   (skips when fewer than two GPUs are visible).
+- `pascal_dualgpu.sh` (a GTX 1070, `VF_DEVICE_SM=61`, with a GPU of another architecture beside
+  it, both visible): the lookups of one process on two GPUs are answered by the device they are
+  made for. One fat binary of sm_75 and sm_86 machine code and compute_75 PTX
+  (`tests/kernels/k_dualgpu.cu`: `scale_all` computes on every GPU, `later_only` and `later_trap`
+  are the diagnostic stub and the trap in the sm_75 code and compute for sm_80 and later), loaded
+  once with `cuLibraryLoadData` and looked up in each context: on the later card every kernel is
+  given, launches, and writes the values the host computes exactly, and the layer refuses nothing
+  there; on the 1070 the stubs are given at the lookup and their launches are refused with 218,
+  one line of each, the context going on, and `scale_all` runs after the refusals and is right.
+  Enumerations say three kernels on both GPUs; the module path (each context loads the image)
+  is answered the same way; cold cache and warm. A library whose image is machine code alone
+  (`tests/kernels/k_tc80.135.sm80.cubin`, `k_tc_dualgpu.cu` compiled for sm_80: what CUDA 12.9's
+  cuBLAS loads for a bf16 kernel family) keeps that machine code beside the lifted PTX: on the
+  later card both kernels are given and run its own code (`tc_product`'s floats bitwise the
+  module interface's), on the 1070 the tensor-core kernel is refused at the lookup (218) and
+  `scale_all` runs — where the machine code was dropped, the later card's lookup of it failed
+  with 500. And cuBLAS bf16 GEMMs of one process on both cards
+  (`tests/gpu/forward/bf16-dual.c`, through the bf16tc forwarding libraries, both orders of the
+  two cards): the fp32 SGEMM path serves the in-bounds shapes on the Pascal, the forwarded calls
+  come back from CUDA 12.9 on either card, every result against an fp64 reference on the host —
+  where a library's cubin was replaced by the PTX alone, the 3060's call of a small product
+  answered an internal error. The library of `tests/kernels/k_tc_dualgpu.cu`,
+  whose entries `nvcc -compress-mode=size` compressed (as a CUDA 13 wheel's are), is loaded the
+  same way: its entries survive the adaptation, and on the 1070 the kernel with the tensor-core
+  product is refused at the lookup (the layer's own refusal, a line that says so) while
+  `scale_all` runs — where without the refusal the driver's compiler refuses the whole module
+  there, and every kernel of it answers 218. The library of `tests/kernels/k_memmodel.cu`,
+  compressed the same way, holds the instructions that came with the memory-consistency model of
+  sm_70 (`st.relaxed.gpu`, `ld.relaxed.gpu`, `atom.add.release.gpu`, `ld.acquire.gpu`,
+  `nanosleep`): both kernels run on both GPUs — on the 1070 the layer lowers them
+  (`docs/emulations.md`, "The memory-consistency model on a GPU below Volta"), refused by
+  nothing, the values the host's. Where the process has the target's architecture
+  alone the suite ends with 2 (a skip).
 - `forward.sh`: for each of ten libraries, a program built against CUDA 13.5 calls a few
   functions through the forwarding library and gets the host's result, five of them again under
   `CUDA_MODULE_LOADING=EAGER` (cuBLAS is exercised by `run.sh`, under both loading modes).
@@ -230,6 +263,16 @@ Where the GPU scripts write:
   fp32 out refused; k % 4 and k beyond the limit; the rule of speed; a graph capture; the served
   call's one quantization launch, one IGEMM and one combine; the path's counters), with the
   `i8-any` control making the gate's test fail.
+- `tests/gpu/pascal_printtrap.sh` (a GTX 1070, `VF_DEVICE_SM=61`): the stub that prints a
+  diagnostic and then traps (a kernel whose instructions no GPU of the image's code serves;
+  `tests/kernels/k_printtrap.cu`) is refused at its launch with 218 and its line ("its body prints
+  a diagnostic and then traps ..."), the context goes on, and the kernels that are code run after
+  the refusal — one that traps behind its test with its result read back, one that prints and
+  comes back, an empty one — through the retargeted PTX, through a module and a library, cold
+  cache and warm, with the kernel's log checked for Xid lines; the machine code of the same
+  kernels, which no sm_61 route translates, is refused at the lookup with its reason. Host cases
+  of the same shape: the `print` and `log_print` cases of `tests/proxy/nocode_launch.py` (against
+  the stand-in driver, with deferred libraries and without).
 - `tests/gpu/pascal_int8_gemm.sh` (a GTX 1070): the adaptive int8-slice path on the GPU
   (tests/gpu/forward/bf16-int8.c), every served call compared bit for bit against the host replica
   of its arithmetic (int8_slice.h's quantization, exact int64 digit sums, the pinned fp64
@@ -298,6 +341,7 @@ Need a Tesla V100, the layer built (`scripts/build.sh`), the forwarding librarie
 |---|---|---|---|---|
 | `run.sh` | test kernels through the proxy | native sm_70 builds, host models, RTX 5090 reference vectors | a minute or two | toolkits |
 | `multi-gpu.sh` | one-process dual-GPU concurrency (`cuModuleLoadData`, `cuLibraryLoadData`, CUDA graphs) & peer copy | host exact computation | a few seconds | 2+ GPUs |
+| `pascal_dualgpu.sh` | one-process two-GPU lookups routed by device (a GTX 1070, `VF_DEVICE_SM=61`, a later card beside it): a library of sm_75 and sm_86 code and compute_75 PTX loaded once, its kernels given, launched and compared on both GPUs, its sm_75 stubs refused from the 1070's contexts alone; module path and enumerations; cold and warm; a library whose image is one sm_80 cubin keeps its machine code beside the lifted PTX (the later card's `tc_product` bitwise the module interface's, the 1070's refused at the lookup with the rest running); cuBLAS bf16 GEMMs of one process on both cards, both orders, against fp64 references; the compressed library of `k_tc_dualgpu.cu` keeps the other card's entries and its tensor-core kernel is refused on the 1070 with the rest of it running; the compressed library of `k_memmodel.cu` runs on both GPUs, its sm_70 memory-model instructions lowered for the 1070 | host exact computation | under a minute | a GTX 1070 and a GPU of another architecture, both visible |
 | `nccl.sh` | NCCL's collectives through PyTorch, one process for each of two GPUs, with the wheel's CUDA 13 NCCL (`cuda13`, its multicast instructions given as reported traps) or the CUDA 12 build (`cuda12`), as NCCL chooses and with each algorithm and protocol pinned; `--bench` times two all-reduces | the CPU, exactly | 85 s (`cuda13` once the driver's cache holds NCCL's code: its first run compiles it for about 15 minutes in each process), 40 s (`cuda12`) | 2 V100s, PyTorch 2.14 (`VF_TORCH`), the CUDA 12 NCCL for `cuda12` (`VF_NCCL12`) |
 | `forward.sh` | forwarding libraries | host computation | a minute | toolkits |
 | `torch.sh` | 925 PyTorch operations | the CPU | 3 min | PyTorch 2.14.0+cu130 wheel |
@@ -378,7 +422,10 @@ source-tree layouts): environment variables, path order, map entries, user prior
 what is done when only some of the CUDA 12.9.2 libraries are there (a forwarding library with
 nothing to forward to is not used), argument passing, exit status, symlinks, its long name,
 `doctor` (and what it says of the layer's cache directory: one that its group can write is
-refused by the layer, said with `chmod 700`), `fetch` command line, the
+refused by the layer, said with `chmod 700`), `fetch` command line (the CUDA 12.9.2
+libraries, and `--toolkit 13.5`: the development components, its own assembly — `include/nv`
+republished from the cccl archive of the fabricated tree, the `lib64` link — and what it
+refuses, against a stub `python3` and a fabricated archive and receipt), the
 subcommands of the offline tool, help and error cases, the bf16 cuBLAS variants that
 `VF_CUBLAS_BF16_TC` and `VF_CUBLAS_BF16_SKINNY` select (both names mapped or none, what is
 refused, what `doctor` says); safe mode (`VF_SAFE`: what `env` prints, what `doctor` says, what
@@ -388,7 +435,7 @@ exit status, standard input, a child process), what it refuses, how it is turned
 
 | Script | What it does | Time | What it needs |
 |---|---|---|---|
-| `launcher.sh` | 119 checks; run it under `dash` and under `bash --posix` | seconds | the launcher (`scripts/vf`); python3 3.10 or later with `venv` for the checks of `vf venv` |
+| `launcher.sh` | 133 checks; run it under `dash` and under `bash --posix` | seconds | the launcher (`scripts/vf`); python3 3.10 or later with `venv` for the checks of `vf venv` |
 | `install.py` | `install.sh` on local releases: an upgrade that keeps the CUDA 12.9.2 libraries and the `vf venv` environments of the release before, installs stopped half-way, two at once, what killed ones left, plain HTTP refused, redirections from HTTPS (through curl and through wget); under `dash`, or `bash --posix` with `VF_TEST_SHELL=bash` | seconds | dash, flock, python3 3.10 or later with `venv`; openssl for the redirections (skipped without it) |
 | `fetch-redist.py` | `scripts/fetch-redist.py` on local archives: retries after an interruption, concurrent fetches, runtime-only installs, the NCCL wheel, a failure or a signal half-way, a component killed while it is moved into place (the journal, which the next fetch completes), what an interrupted fetch left, a manifest over plain HTTP | seconds | python3, tar |
 
@@ -460,6 +507,7 @@ validator (in `toolkits/`), and the `vf` tool built (`cargo build --release -p v
 
 | Script | What it does | Time | What it needs |
 |---|---|---|---|
+| `../ptxas-sm61.sh` | the whole-module check of the retarget route for the Pascal GPU (`VF_DEVICE_SM=61`): every PTX text and fat binary of `tests/kernels` adapted, the retargeted module compiled whole with ptxas sm_61 of the toolkits — the check the GPU suites of one process on two GPUs depend on (`docs/emulations.md`, "The memory-consistency model on a GPU below Volta") | seconds | the `vf` tool, `toolkits/cuda-12.9.2/bin/ptxas` |
 | `compare.sh` | the Rust translator against the Python reference: bytes, maps, lives, refusals | seconds for the test kernels; a minute for PyTorch's 475 cubins with 48 processes | `reference/`, `vf` tool, cubins |
 | `validate-corpus.sh` | the independent validator over a corpus | a quarter of an hour for PyTorch's 475 cubins with 48 processes | `reference/`, `toolkits/`, cubins |
 | `controls.sh` | every control of the validator, in five passes | 40 minutes with 64 processes for the cubins it names | `reference/`, `toolkits/`, cubins |
@@ -477,6 +525,7 @@ through the stand-in.
 |---|---|---|---|
 | `fit_api.sh` | The second translation at launch by every way a program can come to it: a variable or a surface reference asked for by name (both exported names, and what `cuGetProcAddress` gives) excludes it; the launch entries for the per-thread default stream, a library's kernels taken by enumeration, and the functions of the module that the driver gives for a library are launched from it; a library and that module are one image; an enumeration into an array larger than the library's number of kernels reads only what the driver wrote; what is set on a library's kernel is given to the function of the same name in the library's module, for the device of its context, unless the function has a setting of its own, and when it is set later too; a launch whose second translation was being made when the program asked for data is refused; two settings of one kernel made at once leave it and its second image with the same value; an unload of the module waits for the settings given to its second image, for the lookup of its kernel there and for the launch from there; a second translation made for a module that goes meanwhile is not taken for the module loaded next with the same handle, and is unloaded when the program unloaded the module, not when its context was destroyed. 46 checks | seconds | the proxy built, `tests/kernels/k_fit_test.135.sm75.cubin`, gcc |
 | `tests/proxy/graph_fit.sh [PROXY_LIBRARY]` | CUDA graph register pressure with a stand-in driver reading the actual translated ELF. Eight recording, update and capture paths under the usual, bounded and block-size-aware policies | seconds | the proxy, the same cubin and a C compiler |
+| `shared_smem.sh` | The dynamic shared memory a program gives a kernel past what the device can be asked for (`CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` past `CU_DEVICE_ATTRIBUTE_SHARED_MEMORY_PER_BLOCK_OPTIN`, on a stand-in device whose limit for a block is 49152 bytes): the driver's call and its refusal (`CUDA_ERROR_INVALID_VALUE`) reach the program as they are, one line of the layer is said of each refused setting (the kernel, the bytes, the limit, the error of a launch that asks more), nothing is said of a setting within the limit, and `VF_FIT_SHARED=1` on this device is said at the start not to be made for it | seconds | the proxy built, `tests/kernels/k_fit_test.135.sm75.cubin`, gcc |
 | `marker.sh` | The functions by which a program can tell that the layer is there (`volta_forever_abi`, `volta_forever_version`): found by `dlsym` in the layer's `libcuda.so.1`, with the interface number 1 and the workspace's version; and that the library names no path of the crates as the build host keeps them (`/.cargo/registry/`, `CARGO_HOME`'s when it is set) | seconds | the proxy built, gcc |
 | `lifecycle.sh` | What the layer keeps over the life of a process, and what it does at its end: a child made by `fork()` while another thread of the parent waits in a write of the log ends when it calls `exit()`; what the layer keeps of the modules of a context (adapted images, kernels, originals kept for a second translation, second translations) is dropped when the context is destroyed, released for the last time or reset, by both names of each call, and not otherwise (a release that is not the last, another context, a library, a module that another thread loads once the driver destroyed the context, in a context made at its address or with the handle of one of its modules, and a retain of the primary context by another thread meanwhile); while a library restored from the cache is adapted for a kernel whose code the cache does not have, a kernel of another library is given at once, the same kernel asked for by another thread is the same, and another kernel of the library asked for meanwhile is given from the same adaptation; a write to the cache that fails leaves no temporary file, and the first use of the cache removes one left an hour before; a file whose name is not UTF-8 is adapted as any other. Each case in a process of its own | seconds | the proxy built, gcc, `tests/kernels/k_fit_test.135.sm75.cubin` |
 

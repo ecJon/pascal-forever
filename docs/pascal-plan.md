@@ -101,6 +101,20 @@
 - `distances-sm61.tsv` 大语料校准:PyTorch cu126 轮子的原生 Pascal cubin
   ([distances-sm61-design.md](distances-sm61-design.md) 步骤 2)
 
+### 3.6 单进程多卡(混合架构)的按设备语义
+
+目标语义(用户定义):**同进程内,翻译目标卡走层,其余卡走 CUDA 原版**;层对非目标卡的行为与层不存在时逐位一致。
+
+已落地(2026-12-05,均带 tests/gpu/pascal_dualgpu.sh 修前失败证据):
+
+- kernel 代码层:lookup/枚举按当前 context 的设备分叉,非目标设备直通驱动(多条目 fatbin 的原生条目交给驱动挑);混合机器上 library 不走 lazy stand-in
+- 指令层:翻译目标无 tensor core(sm<70)时,fp16 张量积/FP8/block-scaled/bf16 单原子在适配期干净拒绝;sm_70+ 内存一致性模型与 bmsk 按语义降级(host 通用门 `tests/ptxas-sm61.sh`:适配产物必须 ptxas sm_61 整模块编译)
+- 能力告知:默认即按设备正确(目标被告知 7.5,其余卡物理值原样)
+
+进行中:库层(cuBLAS 路由与 BF16→FP32 加宽)目前是进程级,双卡下 cuBLAS 的 bf16 kernel 撞拒绝——按设备分叉修复中。
+
+后续增强(用户提出):**按卡显式配置**(如按 PCI ID 指定哪些卡进层/排除)——价值在确定性、多翻译目标(如 V100+1070 同机)与让层对某卡完全隐形;不阻塞当前单目标场景。
+
 ## 4. 顺序与依赖
 
 ```

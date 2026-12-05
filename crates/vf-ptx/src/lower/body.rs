@@ -10,7 +10,7 @@ use std::ops::Range;
 use crate::scan;
 
 use super::lane::Lane;
-use super::parse::{Tensor, is_branch, is_later, is_plain, is_tensor, parse};
+use super::parse::{Tensor, is_branch, is_later, is_plain, is_tensor, model_fences, parse, without_model_semantics};
 use super::plan::Plan;
 use super::types::{Declarations, Form, Key, ScopeFrame, all_ones, first_operand, is_zero};
 use super::{
@@ -25,6 +25,9 @@ pub(super) struct Body<'a> {
     pub(super) copied: usize,
     /// The next generated line starts where the replaced statement started.
     pub(super) first_line: bool,
+    /// The fence that goes before a statement `plain` re-emits (`Options::without_memory_model`),
+    /// taken when `plain` has flushed its text and emits its first line.
+    pub(super) pending_fence: String,
     /// Generated 32-bit, 64-bit and 16-bit registers so far.
     pub(super) registers: usize,
     pub(super) wide_registers: usize,
@@ -397,8 +400,148 @@ impl<'a> Body<'a> {
             emit!(self, "mov.b32 {dst}, {};", pair[lane]);
             return Ok(());
         }
+        // The memory-consistency model of the PTX ISA and what came with it is the compiler's of
+        // sm_70 and later (`Options::without_memory_model`): the semantics `.relaxed`,
+        // `.acquire`, `.release` and `.acq_rel` of a load, a store, an atom or a reduction are
+        // refused by the compiler of a GPU below it (`Feature '.relaxed' requires .target sm_70
+        // or higher`), and so are `nanosleep` and the model's fences (`fence.sc.gpu` and its
+        // kind). One such statement left in the module makes the whole of it fail wherever the
+        // driver compiles it after the load. `.relaxed` (`.weak`) is no ordering, which the
+        // unqualified statement is on this GPU: the word goes. `.acquire` and `.release` become
+        // the fence of this GPU, which `plain` emits around a statement it takes (the fence is
+        // `self.pending_fence` there), and which is emitted here around one it does not take.
+        // `nanosleep` is only a hint: the manual gives it nothing a program can read, and the
+        // lift of the machine code drops it as well (`vf-lift`). (Before `plain` is taken: a
+        // statement of the model may be one `plain` splits, and its fence must go around what
+        // `plain` makes of it.)
+        if self.options.without_memory_model {
+            if opcode == "nanosleep" || opcode.starts_with("nanosleep.") {
+                self.out.push_str(&self.text[self.copied..range.start]);
+                self.copied = range.end;
+                self.first_line = true;
+                self.nothing(followed);
+                return Ok(());
+            }
+            let words: Vec<&str> = opcode.split('.').collect();
+            if words[0] == "fence"
+                && matches!(
+                    words.get(1),
+                    Some(&"sc" | &"acq_rel" | &"acquire" | &"release" | &"relaxed")
+                )
+            {
+                let at = opcode.as_ptr() as usize - self.text.as_ptr() as usize;
+                let guard = self.text[range.start..at].to_string();
+                self.out.push_str(&self.text[self.copied..range.start]);
+                self.copied = range.end;
+                self.first_line = true;
+                emit!(
+                    self,
+                    "{guard}{};",
+                    if words.contains(&"cta") {
+                        "membar.cta"
+                    } else {
+                        "membar.gl"
+                    }
+                );
+                return Ok(());
+            }
+            if let Some((before, after)) = model_fences(opcode) {
+                let at = opcode.as_ptr() as usize - self.text.as_ptr() as usize;
+                let guard = self.text[range.start..at].to_string();
+                if is_plain(opcode) {
+                    // `plain` takes the statement apart from the text (its guard is at the
+                    // opcode of the text), and takes the semantics word out itself; the fence
+                    // of the acquire or the release goes around its statement or statements.
+                    self.pending_fence = before.to_string();
+                    let result = self.plain(range, opcode, operands, followed);
+                    self.pending_fence.clear();
+                    if result.is_ok() && !after.is_empty() {
+                        emit!(self, "{guard}{after};");
+                    }
+                    return result;
+                }
+                let opcode = without_model_semantics(opcode);
+                self.out.push_str(&self.text[self.copied..range.start]);
+                self.copied = range.end;
+                self.first_line = true;
+                self.other(guarded, &opcode, operands)?;
+                if !before.is_empty() {
+                    emit!(self, "{guard}{before};");
+                }
+                emit!(self, "{guard}{opcode}{operands};");
+                if !after.is_empty() {
+                    emit!(self, "{guard}{after};");
+                }
+                return Ok(());
+            }
+            // The bit-field mask of Volta (`bmsk.clamp.b32`, of sm_70 and later): the shifts and
+            // masks this GPU has (`docs/emulations.md`). The manual's own semantics make it: the
+            // position and the width are cut to their five low bits (`a1`, `b1`), the first mask
+            // is the ones from `a1` up (`shl` clamps at 32, which is the wrapped form), the
+            // second is the ones from `a1 + b1` up -- or none, where the clamp of the `.clamp`
+            // form holds (the position of 32 and more, the width of 32 and more). What stays is
+            // `a1 + b1` wide from `a1`, empty where `b1` is 0. A V100 runs the instruction, and
+            // is given it as it is (this block is of a GPU below Volta only).
+            if words[0] == "bmsk"
+                && matches!(words.get(1), Some(&"clamp") | Some(&"wrap"))
+                && words.get(2) == Some(&"b32")
+            {
+                let [d, a, b] = scan::split_operands(operands)[..] else {
+                    return Err(Unsupported(format!("{opcode}: operands not recognised")));
+                };
+                let at = opcode.as_ptr() as usize - self.text.as_ptr() as usize;
+                let guard = self.text[range.start..at].to_string();
+                let [all, pa, pb, a1, b1, sum, m0, m1]: [String; 8] = self.fresh_n();
+                self.out.push_str(&self.text[self.copied..range.start]);
+                self.copied = range.end;
+                self.first_line = true;
+                emit!(self, "mov.b32 {all}, -1;");
+                emit!(self, "mov.b32 {pa}, {a};");
+                emit!(self, "and.b32 {a1}, {pa}, 31;");
+                emit!(self, "shl.b32 {m0}, {all}, {a1};");
+                if words[1] == "clamp" {
+                    // The position of 32 and more gives no first mask.
+                    self.scratch_predicate = true;
+                    emit!(self, "setp.hi.u32 %vf_n, {pa}, 31;");
+                    emit!(self, "@%vf_n mov.b32 {m0}, 0;");
+                }
+                emit!(self, "mov.b32 {pb}, {b};");
+                emit!(self, "and.b32 {b1}, {pb}, 31;");
+                emit!(self, "add.u32 {sum}, {a1}, {b1};");
+                emit!(self, "shl.b32 {m1}, {all}, {sum};");
+                if words[1] == "clamp" {
+                    // The width of 32 and more gives no second one.
+                    emit!(self, "setp.hi.u32 %vf_n, {pb}, 31;");
+                    emit!(self, "@%vf_n mov.b32 {m1}, 0;");
+                }
+                emit!(self, "not.b32 {m1}, {m1};");
+                self.written(d);
+                emit!(self, "{guard}and.b32 {d}, {m0}, {m1};");
+                return Ok(());
+            }
+        }
         if is_plain(opcode) || three_input_bound {
             return self.plain(range, opcode, operands, followed);
+        }
+        // A GPU without tensor cores (`Options::without_tensor_cores`) cannot compile `mma`, in the
+        // shapes of Turing or of Volta: the fp16 products lower to Volta's `mma.m8n8k4`, and one
+        // given in the module passes through as it is. The compiler of such a GPU refuses the
+        // instruction (`Feature 'mma' requires .target sm_70 or higher`), so where the driver
+        // compiles the module after the load, one such function makes the whole module fail. The
+        // function traps instead (`Unsupported`), its kernels are refused, and the module compiles
+        // whole. The products of other element types keep their sequences (int8 decomposes into
+        // `dp4a`, bf16, tf32 and f64 into plain fma), which such a GPU compiles.
+        if self.options.without_tensor_cores
+            && (opcode.starts_with("mma.sync.aligned.m8n8k4.") && !opcode.contains(".f64")
+                || matches!(
+                    parse(opcode, operands, &self.plan.constants16).ok(),
+                    Some(Tensor::Product { .. } | Tensor::Fp8Product { .. } | Tensor::BlockScaled { .. })
+                ))
+        {
+            return Err(Unsupported(format!(
+                "{opcode}: no sequence for a GPU without tensor cores (the instruction compiles for \
+                 .target sm_70 and later only)"
+            )));
         }
         if opcode != TANH && !is_tensor(opcode) && !is_later(opcode) {
             return self.other(guarded, opcode, operands);

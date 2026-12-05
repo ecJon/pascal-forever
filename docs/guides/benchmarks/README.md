@@ -99,4 +99,4 @@ Official TensorFold 1.3.3 ran the MLX affine Q4 checkpoint at **462.85 prefill a
 
 ## llama.cpp
 
-At upstream b12418, native CUDA 12.9.2 measured **494.57 prefill / 101.27 decode tokens/s**. The official CUDA 13.5 archive with VF 0.1.1 measured **1089.57 / 101.11**. Both used flash attention and the same Unsloth UD-Q4_K_M file as Strata and FreeToken. [Ubuntu guide](../llamacpp.md) · [Paired measurements](common-gguf-q4-k-m.json)
+At upstream b12418, native CUDA 12.9.2 measured **494.57 prefill / 101.27 decode tokens/s**. The official CUDA 13.5 archive with VF 0.1.1 measured **1089.57 / 101.11**. Both used flash attention and the same Unsloth UD-Q4_K_M file as Strata and FreeToken. These are V100 figures; the Pascal target of this branch has its own section in the guide, and no Pascal figures are recorded here. [Ubuntu guide](../llamacpp.md) · [Pascal section](../llamacpp.md#on-a-pascal-gpu-gtx-10xx-alone-or-beside-a-newer-card) · [Paired measurements](common-gguf-q4-k-m.json)

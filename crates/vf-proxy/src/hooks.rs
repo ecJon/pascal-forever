@@ -6,6 +6,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::guard;
@@ -529,6 +530,62 @@ pub(crate) fn device_needs_adapting(device: c_int) -> bool {
     !known || (major * 10 + minor) as u32 == config().policy.device_sm
 }
 
+/// Whether the process has a GPU that this library does not adapt code for: a physical device of
+/// another architecture, as NVIDIA's driver answers for each (`ask_foreign_gpu`). Asked once in
+/// the process, at the first library load (the driver is running then); a machine whose GPUs the
+/// driver does not say is taken for one of the target architecture alone, and every load is as it
+/// was.
+pub(crate) fn process_has_foreign_gpu() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    *ANSWER.get_or_init(ask_foreign_gpu)
+}
+
+/// What `process_has_foreign_gpu` keeps: whether a GPU of the process is of another architecture
+/// than the one code is adapted for. Said from level 2 (every program would see it at level 1,
+/// whether it loads a library or not).
+fn ask_foreign_gpu() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let count: unsafe extern "C" fn(*mut c_int) -> CUresult =
+        unsafe { std::mem::transmute(crate::REALS[crate::idx::cuDeviceGetCount].load(Relaxed)) };
+    let get: unsafe extern "C" fn(*mut c_int, c_int) -> CUresult =
+        unsafe { std::mem::transmute(crate::REALS[crate::idx::cuDeviceGet].load(Relaxed)) };
+    // SAFETY: NVIDIA's functions of these C types (or stubs that return an error), with pointers to
+    // local integers.
+    let (mut devices, mut device) = (0, 0);
+    if unsafe { count(&mut devices) } != CUDA_SUCCESS || devices <= 0 {
+        log::info(format_args!(
+            "the driver does not say how many GPUs the process has: code is adapted for sm_{} alone, as it is \
+             on a machine that has only that",
+            config().policy.device_sm
+        ));
+        return false;
+    }
+    for ordinal in 0..devices {
+        if unsafe { get(&mut device, ordinal) } != CUDA_SUCCESS {
+            return false;
+        }
+        if !device_needs_adapting(device) {
+            log::info(format_args!(
+                "GPU {ordinal} of this process is of another architecture than sm_{}: the program's own code is \
+                 given there, and libraries are loaded whole (every entry of their image kept), so that the \
+                 driver gives each GPU its own",
+                config().policy.device_sm
+            ));
+            return true;
+        }
+    }
+    false
+}
+
+/// The current context is on a GPU whose own code this library does not adapt for, and the driver
+/// says which it is: lookups and enumerations there are the driver's to answer (the program's own
+/// code runs there, and a library keeps every entry of its image, `images::ForLibrary`), and
+/// nothing is recorded of the handles it gives (a refusal, a kernel without code, a fit
+/// translation, a route are answers for the GPU code is adapted for).
+pub(crate) fn context_on_other_gpu() -> bool {
+    !context_needs_adapting()
+}
+
 /// Load `image` with `call`, adapted if needed (see `load_adapted`). When the driver refuses the
 /// adapted image whatever is done, the original is loaded, so that the program gets the result it
 /// would get without this library.
@@ -882,6 +939,14 @@ pub unsafe extern "C" fn cuModuleGetFunction(
 ) -> CUresult {
     let real =
         real!(cuModuleGetFunction: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CUresult);
+    // A context on another GPU of the process: the driver answers with the program's own code for
+    // that GPU (a module is loaded per context, so this one is its own), and nothing is recorded
+    // of the function it gives.
+    if context_on_other_gpu() {
+        let result = unsafe { real(function, module, name) };
+        fault::check_module(result, "cuModuleGetFunction", module as usize);
+        return result;
+    }
     let result = unsafe {
         lookup(module as usize, name, function, told::Through::Module, || {
             if !name.is_null() {
@@ -1194,7 +1259,7 @@ unsafe extern "C" fn library_load_data(
     };
     let cache_key = original_bytes.as_deref().map(crate::cache::key_for);
 
-    if lazy::enabled()
+    if lazy::defers_libraries()
         && let Some(ref ck) = cache_key
         && let Some(manifest) = crate::cache::load_manifest(ck)
     {
@@ -1249,7 +1314,7 @@ unsafe extern "C" fn library_load_data(
     // The CUDA linker needs all relocatable objects together. Loading only the primary binary
     // through the single-module lazy path would discard their PTX and external definitions.
     if replacement.has_prelinked_objects() {
-        if lazy::enabled()
+        if lazy::defers_libraries()
             && unsafe {
                 lazy::setup_linked(
                     library,
@@ -1283,7 +1348,7 @@ unsafe extern "C" fn library_load_data(
 
     // Try lazy compilation: defer JIT of a multi-entry PTX module (not hybrid: hybrid loads its
     // primary SASS cubin eagerly and defers only its lifted fallback kernels inside `hybrid`).
-    if lazy::enabled() && replacement.hybrid.is_none() {
+    if lazy::defers_libraries() && replacement.hybrid.is_none() {
         let adapted_data = replacement.data_bytes().to_vec();
         let is_lifted = replacement
             .machine_route
@@ -1296,6 +1361,7 @@ unsafe extern "C" fn library_load_data(
                 replacement.emulated(),
                 replacement.reported(),
                 replacement.trap_only(),
+                replacement.print_trap(),
                 replacement.retargeted_from,
                 is_lifted,
                 jit_options,
@@ -1559,6 +1625,15 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
     if crate::config().stats {
         COUNTS[idx::cuLibraryGetKernel].fetch_add(1, Relaxed);
     }
+    let real: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CUresult =
+        unsafe { std::mem::transmute(REALS[idx::cuLibraryGetKernel].load(Relaxed)) };
+    // A context on another GPU of the process: the driver answers with the kernel of the library's
+    // own code for that GPU, whose function in this context is its own as well. Nothing is
+    // recorded of the handles (a deferred library's stand-in has only the code made for the GPU
+    // the layer targets, and its kernel there would be given for the other card's own).
+    if context_on_other_gpu() {
+        return unsafe { real(kernel, library, name) };
+    }
     let handle = library as usize;
     let find = || {
         if lazy::is_lazy(handle) {
@@ -1571,8 +1646,6 @@ pub unsafe extern "C" fn cuLibraryGetKernel(
                 return unsafe { hybrid::get_library_kernel(handle, &name_str, name, kernel) };
             }
         }
-        let real: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CUresult =
-            unsafe { std::mem::transmute(REALS[idx::cuLibraryGetKernel].load(Relaxed)) };
         unsafe { real(kernel, library, name) }
     };
     let result = unsafe { lookup(handle, name, kernel, told::Through::Library, find) };
@@ -1605,6 +1678,9 @@ struct Enumeration {
     /// The materialized module of a deferred library, while `handle` is it.
     _pinned: Option<lazy::Pinned>,
     library: bool,
+    /// The current context is on a GPU whose own code the layer does not adapt for
+    /// (`context_on_other_gpu`): the driver's own count and entries, and nothing recorded of them.
+    foreign: bool,
     count: CountEntries,
     enumerate: EnumerateEntries,
     name: EntryName,
@@ -1618,6 +1694,7 @@ impl Enumeration {
                 handle: module,
                 _pinned: None,
                 library: false,
+                foreign: context_on_other_gpu(),
                 count: std::mem::transmute::<usize, CountEntries>(REALS[idx::cuModuleGetFunctionCount].load(Relaxed)),
                 enumerate: std::mem::transmute::<usize, EnumerateEntries>(
                     REALS[idx::cuModuleEnumerateFunctions].load(Relaxed),
@@ -1643,6 +1720,7 @@ impl Enumeration {
                 handle,
                 _pinned: pinned,
                 library: true,
+                foreign: context_on_other_gpu(),
                 count: std::mem::transmute::<usize, CountEntries>(REALS[idx::cuLibraryGetKernelCount].load(Relaxed)),
                 enumerate: std::mem::transmute::<usize, EnumerateEntries>(
                     REALS[idx::cuLibraryEnumerateKernels].load(Relaxed),
@@ -1736,7 +1814,7 @@ impl Enumeration {
 
     unsafe fn write_count(&self, count: *mut c_uint) -> CUresult {
         let owner = self.owner as usize;
-        if count.is_null() || (!kernels::has_refused(owner) && !hybrid::is_hybrid(owner)) {
+        if count.is_null() || self.foreign || (!kernels::has_refused(owner) && !hybrid::is_hybrid(owner)) {
             return unsafe { (self.count)(count, self.handle) };
         }
         match unsafe { self.allowed() } {
@@ -1749,8 +1827,9 @@ impl Enumeration {
     }
 
     unsafe fn write_entries(&self, out: *mut *mut c_void, capacity: c_uint) -> CUresult {
-        if out.is_null() || capacity == 0 {
-            // Preserve the driver's argument validation.
+        if out.is_null() || capacity == 0 || self.foreign {
+            // Preserve the driver's argument validation; on the other GPU its own entries, and
+            // nothing recorded of them.
             return unsafe { (self.enumerate)(out, capacity, self.handle) };
         }
         let owner = self.owner as usize;

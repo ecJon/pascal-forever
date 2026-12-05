@@ -23,14 +23,19 @@ pub use vf_ptx::{Emulated, EmulatedCounts, Refused, RefusedFunction, Replaced, R
 
 /// Kernels that an image holds without code: their code in the image is a trap and nothing else
 /// (`vf_ptx::stubs`, `vf_sass::effects::entry_stubs`), which is how a kernel built for other
-/// architectures only is emitted for the others, or it does nothing. Neither is refused at a lookup:
-/// fat binaries are full of them, and programs look them up without launching them. The layer
-/// refuses a launch of the first (launched, it would end the context on any GPU) and names the
-/// second at log level 2. A kernel the layer refuses is in neither list.
+/// architectures only is emitted for the others, or a diagnostic print and then such a trap (what
+/// the toolchain emits for a kernel whose instructions no GPU of the image's code runs), or it does
+/// nothing. None is refused at a lookup: fat binaries are full of them, and programs look them up
+/// without launching them. The layer refuses a launch of the first two (launched, either ends the
+/// context at the trap on any GPU) and names the third at log level 2. A kernel the layer refuses
+/// is in none of the lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stubs {
     /// Kernels whose code is a trap and nothing else.
     pub trap_only: Vec<String>,
+    /// Kernels whose code sets up one call to the driver's `vprintf` (the diagnostic) and then
+    /// traps.
+    pub print_trap: Vec<String>,
     /// Kernels whose code does nothing.
     pub empty: Vec<String>,
 }
@@ -39,12 +44,13 @@ impl Stubs {
     /// `self` with what `more` found.
     pub fn extend(&mut self, more: Stubs) {
         self.trap_only.extend(more.trap_only);
+        self.print_trap.extend(more.print_trap);
         self.empty.extend(more.empty);
     }
 
-    /// Whether neither list has a kernel.
+    /// Whether none of the lists has a kernel.
     pub fn is_empty(&self) -> bool {
-        self.trap_only.is_empty() && self.empty.is_empty()
+        self.trap_only.is_empty() && self.print_trap.is_empty() && self.empty.is_empty()
     }
 
     /// `self` without the kernels that the layer refuses: their code is the layer's own trap, or
@@ -52,6 +58,7 @@ impl Stubs {
     fn without(mut self, refused: &[Refused]) -> Stubs {
         let kept = |name: &String| !refused.iter().any(|r| r.kernel == *name);
         self.trap_only.retain(kept);
+        self.print_trap.retain(kept);
         self.empty.retain(kept);
         self
     }
@@ -61,6 +68,7 @@ impl Stubs {
         let found = vf_ptx::stubs::stubs(text);
         Stubs {
             trap_only: found.trap_only,
+            print_trap: found.print_trap,
             empty: found.empty,
         }
     }
@@ -74,6 +82,7 @@ impl Stubs {
         vf_sass::effects::entry_stubs(cubin)
             .map(|found| Stubs {
                 trap_only: found.trap_only,
+                print_trap: found.print_trap,
                 empty: found.empty,
             })
             .unwrap_or_default()
@@ -310,6 +319,19 @@ fn dump_cubin(cubin: &[u8], sm: u32) {
     if let Ok(dir) = std::env::var("VF_TRANSLATE_DUMP") {
         let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = std::fs::write(format!("{dir}/{}-{number:04}.sm_{sm}.cubin", std::process::id()), cubin);
+    }
+}
+
+/// With `VF_TRANSLATE_DUMP=DIR`, the PTX the retarget route gives the driver is written to
+/// `DIR/<pid>-<number>.sm_<target>.ptx`: what the driver compiles after the load, to be read
+/// (and compiled by a ptxas of the target's family) apart (`tests/ptxas-sm61.sh`). Without
+/// this, the route wrote nothing to the dump: the machine code the translator receives is of
+/// the translate route, and an empty directory said nothing of an image adapted by retargeting.
+fn dump_ptx(ptx: &[u8], sm: u32) {
+    static NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if let Ok(dir) = std::env::var("VF_TRANSLATE_DUMP") {
+        let number = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::write(format!("{dir}/{}-{number:04}.sm_{sm}.ptx", std::process::id()), ptx);
     }
 }
 
@@ -762,6 +784,18 @@ impl Policy {
         if let Ok(Some(sm)) = requested_device_sm() {
             self.device_sm = sm;
         }
+        // A GPU without tensor cores (a GTX 1070) cannot compile `mma`, of Turing or of Volta: the
+        // functions that hold an fp16 product are made to trap, so that the module the driver is
+        // given compiles whole (`lower::Options::without_tensor_cores`).
+        self.lowering.without_tensor_cores = self.device_sm < 70;
+        // The memory-consistency model of the PTX ISA and what came with it (`nanosleep`, the
+        // atomics of 16 bits) is the compiler's of sm_70 and later: on a GPU below it, one such
+        // statement left in the module makes the whole of it fail to compile wherever the driver
+        // compiles it after the load. The semantics of a load, a store, an atom or a reduction
+        // become the fences the GPU has, the hint and the unneeded ordering word go, and a
+        // function that adds to one bf16 cell atomically is refused
+        // (`lower::Options::without_memory_model`).
+        self.lowering.without_memory_model = self.device_sm < 70;
         // `VF_TRANSLATE=lift` is Pascal-only; on Volta (`sm_70`) fall back to the default route.
         if self.device_sm != 61 && self.translate == Translate::Lift {
             self.translate = Translate::WithoutPtx;
@@ -842,6 +876,7 @@ impl Policy {
             vf_ptx::division::specialize(&mut lowered);
         }
         vf_ptx::retarget(&mut lowered, self.ptx_max, self.device_sm);
+        dump_ptx(&lowered, self.device_sm);
         let stubs = Stubs::of_ptx(text).without(&lowering.refused);
         (lowered, lowering, stubs)
     }
@@ -1315,7 +1350,64 @@ impl Policy {
 
     /// Adapt a cubin. Native images need only their header. Later executables can retain PTX or
     /// use an instruction set the machine-code translator understands.
+    /// What `adapt_cubin` makes of a cubin that is a library's (`keep_sources`): the image keeps
+    /// the machine code beside its replacement, as a fat binary's entries do, so that a later card
+    /// of the same process is given its own code (`lift_fatbin_source`). The driver of the device
+    /// the layer targets takes the replacement (machine code for it, or PTX it reaches); the later
+    /// card, the entry as it was, which is the only code its kernels have where the lift refused
+    /// them.
     pub fn adapt_cubin(&self, cubin: &[u8]) -> Adapted {
+        let mut adapted = self.adapt_cubin_for_device(cubin);
+        if self.keep_sources
+            && let Some(sm) = fatbin::cubin_sm(cubin)
+            && let Some(image) = adapted.image.take()
+            && let Some(kept) = self.kept_with_source(cubin, sm, image)
+        {
+            adapted.image = Some(kept);
+        }
+        adapted
+    }
+
+    /// `image`, what replaces the machine code of the single cubin `source` (of `sm`), as a
+    /// container that keeps the machine code beside it. `None` when nothing is replaced (the
+    /// caller does not keep sources). The entry that carries the cubin has the fields nvcc's own
+    /// ELF entries carry: the version of the cubin's ABI (1.7 of a CUDA 12 build, 1.8 of a CUDA 13
+    /// build; the byte is `e_ident`'s ABI version), and the flags of an ordinary uncompressed ELF
+    /// entry.
+    fn kept_with_source(&self, source: &[u8], sm: u32, image: Vec<u8>) -> Option<Vec<u8>> {
+        let mut hdr = [0u8; 64];
+        hdr[0x00..0x02].copy_from_slice(&KIND_ELF.to_le_bytes());
+        hdr[0x02..0x04].copy_from_slice(&1u16.to_le_bytes());
+        hdr[0x04..0x08].copy_from_slice(&64u32.to_le_bytes());
+        hdr[0x18..0x1a].copy_from_slice(&(source.get(8).copied().unwrap_or(1) as u16).to_le_bytes());
+        hdr[0x1a..0x1c].copy_from_slice(&1u16.to_le_bytes());
+        hdr[0x1c..0x20].copy_from_slice(&sm.to_le_bytes());
+        hdr[0x28..0x30].copy_from_slice(&0x11u64.to_le_bytes());
+        let elf = Entry {
+            header: &hdr,
+            stored: source,
+        };
+        let entries = if fatbin::is_elf(&image) {
+            // The replacement is machine code for the device itself (a translation).
+            let device_sm = fatbin::cubin_sm(&image).unwrap_or(self.device_sm);
+            vec![
+                NewEntry::replace(&elf, source.to_vec(), sm, elf.content_version()),
+                NewEntry::replace(&elf, image, device_sm, elf.content_version()),
+            ]
+        } else {
+            // The replacement is PTX text (the lift, or the retargeting of the PTX the cubin
+            // carries).
+            vec![
+                NewEntry::replace(&elf, source.to_vec(), sm, elf.content_version()),
+                NewEntry::from_ptx(image, self.device_sm, vf_lift::Options::default().version_tuple(), &elf),
+            ]
+        };
+        Some(fatbin::build(&entries))
+    }
+
+    /// What `adapt_cubin` makes of a cubin for the device alone, before the process's other cards
+    /// are heard of.
+    fn adapt_cubin_for_device(&self, cubin: &[u8]) -> Adapted {
         match fatbin::cubin_sm(cubin) {
             Some(sm) if self.runs(sm) => Adapted::unchanged(Outcome::Native),
             // Ampere images with retained PTX already run through the PTX lowerer.
@@ -3243,6 +3335,11 @@ mod tests {
     const NOCODE_70: &[u8] = include_bytes!("../../../tests/kernels/k_nocode.129.sm70.cubin");
     const NOCODE_FAT: &[u8] = include_bytes!("../../../tests/kernels/k_nocode.135.sm75.fatbin");
 
+    /// `tests/kernels/k_printtrap.cu`: PTX and machine code for sm_75 with the stub that prints and
+    /// traps, and the kernels it must be told apart from.
+    const PRINTTRAP_PTX: &[u8] = include_bytes!("../../../tests/kernels/k_printtrap.135.sm75.ptx");
+    const PRINTTRAP_75: &[u8] = include_bytes!("../../../tests/kernels/k_printtrap.135.sm75.cubin");
+
     fn stubs_of(outcome: &Outcome) -> &Stubs {
         match outcome {
             Outcome::Retargeted { stubs, .. } | Outcome::Translated { stubs, .. } => stubs,
@@ -3254,6 +3351,7 @@ mod tests {
     fn kernels_without_code_are_listed_whichever_code_is_taken() {
         let expected = Stubs {
             trap_only: vec!["no_code".to_string()],
+            print_trap: Vec::new(),
             empty: vec!["empty".to_string()],
         };
         let fat = fatbin::parse(NOCODE_FAT).unwrap();
@@ -3275,6 +3373,20 @@ mod tests {
         assert_eq!(stubs_of(&adapted.outcome), &expected);
         // Code for sm_70 is loaded as it is: the layer says nothing of it.
         assert_eq!(policy.adapt_cubin(NOCODE_70).outcome, Outcome::Native);
+    }
+
+    #[test]
+    fn a_kernel_that_prints_and_traps_is_listed_whichever_code_is_taken() {
+        let expected = Stubs {
+            trap_only: vec!["trap_only".to_string()],
+            print_trap: vec!["print_trap".to_string()],
+            empty: vec!["empty".to_string()],
+        };
+        let policy = Policy::default();
+        // PTX text, rewritten for the device: the bodies as the program gave them.
+        assert_eq!(stubs_of(&policy.adapt_ptx(PRINTTRAP_PTX).outcome), &expected);
+        // Machine code for sm_75, translated.
+        assert_eq!(stubs_of(&policy.adapt_cubin(PRINTTRAP_75).outcome), &expected);
     }
 
     #[test]
@@ -3340,6 +3452,64 @@ mod tests {
     /// only, `k_bf16_sum` and `k_divides`, which reach no data of the image, `k_reads_data`, which
     /// reads a variable of it, and `k_not_translated`.
     const TOLD: &[u8] = include_bytes!("../../../tests/kernels/k_told.135.sm75-sm80.fatbin");
+
+    /// A library whose image is machine code alone keeps that machine code beside what replaces it
+    /// (`keep_sources`, the same rule a fat binary's entries follow): the driver of the device the
+    /// layer targets takes the replacement, a later card of the same process takes the entry as it
+    /// was. What the loss of the entry costs a caller is the reason the test exists: its kernel
+    /// lives only in the machine code, and on the later card the lookup of it then fails in the
+    /// driver, which a library the size of cuBLAS answers with an internal error
+    /// (tests/gpu/pascal_dualgpu.sh, "cubin80" and the cuBLAS bf16 case, on two GPUs).
+    #[test]
+    fn a_library_cubin_keeps_its_machine_code_beside_the_replacement() {
+        let fat = fatbin::parse(SECTIONS).unwrap();
+        let entry = fat
+            .entries
+            .iter()
+            .find(|e| e.kind() == KIND_ELF && e.sm() == 80)
+            .expect("the sm_80 entry of k_sections");
+        let cubin = entry.payload().unwrap().into_owned();
+        assert_eq!(fatbin::cubin_sm(&cubin), Some(80));
+        let policy = Policy {
+            device_sm: 61,
+            keep_sources: true,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_cubin(&cubin);
+        let image = adapted
+            .image
+            .expect("the sm_80 machine code of k_sections lifts for sm_61");
+        let given = fatbin::parse(&image).expect("a library cubin is given as a container");
+        let kept = given
+            .entries
+            .iter()
+            .find(|e| e.kind() == KIND_ELF && e.sm() == 80)
+            .expect("the sm_80 machine code is kept beside the replacement");
+        assert_eq!(kept.payload().unwrap().as_ref(), &cubin[..]);
+        assert!(
+            given.entries.iter().any(|e| e.kind() == KIND_PTX && e.sm() == 61),
+            "the lifted PTX for the device is beside it"
+        );
+        // The outcome for the device is the lift's own, as it was without the kept entry: the
+        // refusals are the lift's, said of the same functions.
+        assert!(matches!(
+            adapted.outcome,
+            Outcome::Lifted {
+                entries: 1,
+                from_sm: 80,
+                ..
+            }
+        ));
+        // A program's own cubin (keep_sources off) is replaced as before: the image is the lifted
+        // PTX, not a container.
+        let plain = Policy {
+            device_sm: 61,
+            ..Policy::default()
+        };
+        let adapted = plain.adapt_cubin(&cubin);
+        let image = adapted.image.expect("the lift makes PTX for sm_61");
+        assert!(fatbin::parse(&image).is_err(), "not a container: the PTX alone");
+    }
 
     #[test]
     fn a_kernel_of_the_code_for_the_capability_told_is_given_alone_only_if_it_reaches_no_data() {
@@ -3639,6 +3809,80 @@ mod tests {
         let at = if later[8] >= 8 { 0x31 } else { 0x30 };
         later[at] = 86;
         assert!(matches!(told_kernel_reach(&later, "k_bf16_sum"), Reach::Unknown(_)));
+    }
+
+    /// `tests/kernels/k_tc_dualgpu.cu`: one fat binary with machine code for sm_75 and sm_86 and
+    /// the PTX for compute_75, compressed as `nvcc -compress-mode=size` compresses the entries of a
+    /// CUDA 13 wheel's library; `scale_all` is plain, `tc_product` holds a tensor-core product.
+    const TC_DUALGPU: &[u8] = include_bytes!("../../../tests/kernels/k_tc_dualgpu.135.sm75-sm86.compressed.fatbin");
+
+    /// A library of a process that also has a later card (`keep_sources`), adapted for the Pascal
+    /// GPU (`VF_DEVICE_SM=61`): the compressed entries of the other cards are kept as they are, and
+    /// the retargeted PTX holds no tensor-core product, whose instruction the compiler of such a GPU
+    /// refuses — it would make the whole module fail to compile wherever the driver compiles it
+    /// after the load (a library is loaded once for a process of two GPUs and compiled per context).
+    #[test]
+    fn a_compressed_library_for_a_pascal_gpu_keeps_the_other_cards_code_and_refuses_the_products() {
+        // Every entry is compressed, as `-compress-mode=size` writes them.
+        let fat = fatbin::parse(TC_DUALGPU).unwrap();
+        assert_eq!(
+            fat.entries
+                .iter()
+                .map(|e| (e.kind(), e.sm(), e.is_compressed()))
+                .collect::<Vec<_>>(),
+            [
+                (fatbin::KIND_PTX, 75, true),
+                (fatbin::KIND_ELF, 75, true),
+                (fatbin::KIND_ELF, 86, true)
+            ],
+        );
+        let policy = Policy {
+            device_sm: 61,
+            lowering: vf_ptx::lower::Options {
+                without_tensor_cores: true,
+                ..Default::default()
+            },
+            keep_sources: true,
+            ..Policy::default()
+        };
+        let adapted = policy.adapt_fatbin(&fat).unwrap();
+        let Outcome::Retargeted {
+            from_sm: 75, refused, ..
+        } = &adapted.outcome
+        else {
+            panic!("{:?}", adapted.outcome)
+        };
+        assert_eq!(
+            refused.iter().map(|r| r.kernel.as_str()).collect::<Vec<_>>(),
+            ["tc_product"]
+        );
+        // The given image: the code of both cards (byte for byte, compressed entries copied as they
+        // are), the kept source PTX, and the retargeted PTX for the Pascal GPU.
+        let given = fatbin::parse(adapted.image.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            given.entries.iter().map(|e| (e.kind(), e.sm())).collect::<Vec<_>>(),
+            [
+                (fatbin::KIND_PTX, 75),
+                (fatbin::KIND_PTX, 61),
+                (fatbin::KIND_ELF, 75),
+                (fatbin::KIND_ELF, 86)
+            ],
+        );
+        assert_eq!(given.entries[0].stored, fat.entries[0].stored);
+        assert_eq!(given.entries[2].stored, fat.entries[1].stored);
+        assert_eq!(given.entries[3].stored, fat.entries[2].stored);
+        // The PTX given for the Pascal GPU compiles there: no tensor-core instruction in it.
+        let ptx = given.entries[1].payload().unwrap();
+        assert!(
+            !ptx.windows(5).any(|w| w == b"mma."),
+            "the retargeted PTX holds a tensor-core product"
+        );
+        // The kernel of the plain code is given.
+        assert!(
+            fatbin::cubin_entries(&given.entries[2].payload().unwrap())
+                .unwrap()
+                .contains(&"scale_all")
+        );
     }
 
     #[test]
@@ -5144,5 +5388,85 @@ mod tests {
         let ptx_fat = std::str::from_utf8(&lifted_fat.ptx[..lifted_fat.ptx.len() - 1]).unwrap();
         assert!(ptx_fat.contains(".visible .entry double_gate("));
         assert!(!ptx_fat.contains(".visible .entry saxpy("));
+    }
+
+    /// A kernel whose static shared memory is more than the device gives a block is refused on
+    /// Pascal by every route, with both numbers, and the kernel beside it that fits the limit is
+    /// given; on a V100, whose blocks are given more, nothing of the same image is refused.
+    /// (`tests/kernels/k_shared.cu` says how the over-limit kernel is made.)
+    #[test]
+    fn a_kernel_with_more_shared_memory_than_a_block_is_refused_by_every_route() {
+        const KSHARED: &[u8] = include_bytes!("../../../tests/kernels/k_shared.135.sm75.cubin");
+        const REASON: &str = "its kernel declares 65536 bytes of static shared memory, more than the \
+            49152 a block of sm_61 can be given";
+        let reason_of = |adapted: &Adapted| -> String {
+            let refused = match &adapted.outcome {
+                Outcome::Translated { refused, .. }
+                | Outcome::Lifted { refused, .. }
+                | Outcome::Hybrid { refused, .. } => refused,
+                other => panic!("the image is adapted, got {other:?}"),
+            };
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0].kernel, "k_shared_big");
+            assert_eq!(refused[0].function, "k_shared_big");
+            refused[0].reason.clone()
+        };
+        for (translate, expected) in [
+            (
+                Translate::Sass,
+                "its machine code for sm_75 is not translated ({REASON})",
+            ),
+            (
+                Translate::WithoutPtx,
+                "its machine code for sm_75 is not translated ({REASON}) and cannot be lifted to PTX \
+                 ({REASON})",
+            ),
+            (
+                Translate::First,
+                "its machine code for sm_75 is not translated ({REASON}) and cannot be lifted to PTX \
+                 ({REASON})",
+            ),
+            (Translate::Lift, "its machine code cannot be lifted to PTX: {REASON}"),
+        ] {
+            let policy = Policy {
+                device_sm: 61,
+                translate,
+                ..Policy::default()
+            };
+            let adapted = policy.adapt_cubin(KSHARED);
+            let reason = reason_of(&adapted);
+            assert_eq!(reason, expected.replace("{REASON}", REASON), "{translate:?}");
+            match &adapted.outcome {
+                Outcome::Translated { functions, .. } => assert_eq!(*functions, 2, "{translate:?}"),
+                Outcome::Hybrid {
+                    sass_kernels,
+                    lifted_kernels,
+                    ..
+                } => {
+                    assert_eq!(sass_kernels.as_slice(), ["k_shared_ok"], "{translate:?}");
+                    assert!(lifted_kernels.is_empty(), "{translate:?}");
+                }
+                Outcome::Lifted { functions, .. } => {
+                    assert_eq!(*functions, 1, "{translate:?}");
+                    let ptx = String::from_utf8(adapted.image.clone().unwrap()).unwrap();
+                    assert!(ptx.contains(".entry k_shared_ok"), "{translate:?}: {ptx}");
+                    assert!(!ptx.contains(".entry k_shared_big"), "{translate:?}");
+                }
+                other => panic!("uncovered outcome {other:?}"),
+            }
+        }
+
+        // The same image on a V100: a block is given 96 KiB there, and both kernels are within it.
+        let volta = Policy {
+            device_sm: 70,
+            ..Policy::default()
+        };
+        match volta.adapt_cubin(KSHARED).outcome {
+            Outcome::Translated { refused, functions, .. } => {
+                assert!(refused.is_empty(), "{refused:?}");
+                assert_eq!(functions, 2);
+            }
+            other => panic!("expected a translation for the V100, got {other:?}"),
+        }
     }
 }

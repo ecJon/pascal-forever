@@ -51,7 +51,10 @@ where it is not from the build of this release. `docs/` says how each figure was
   interface of the driver ([Kernels refused](#kernels-refused)).
 - **A kernel whose code is a trap and nothing else is given, and its launch refused.** A kernel
   built for some architectures only is emitted for the others with a body that traps; launched,
-  it would end the context (Xid 43). Such a kernel of PTX that the layer retargets or of sm_75
+  it would end the context (Xid 43). So is one whose body prints a diagnostic and then traps
+  (what the toolchain emits for a kernel whose instructions no GPU the image has code for
+  serves), said of differently in its line. Such a kernel of PTX that the layer retargets or of
+  sm_75
   machine code that it translates is given at the lookup, as NVIDIA's driver gives it, but every
   launch of it and a kernel node of a graph with it return 218, and a line names the kernel and
   its image: a program that chooses such a kernel for the V100 stops at that error, without a GPU
@@ -186,19 +189,26 @@ into another linker input (above), a launch through a private interface of the d
 launches through `cuLaunchKernel`; no other is known).
 
 **A kernel without code is given, and its launch refused.** A kernel built for some
-architectures only is emitted for the others too, with a body that is a trap and nothing else.
-Launched, it ends the context on any GPU: with NVIDIA's driver and the sm_70 code of one, the
+architectures only is emitted for the others too, with a body that is a trap and nothing else, or
+with one that prints a diagnostic (a call to the driver's `vprintf`) and then traps: what the
+toolchain puts in the place of a kernel whose instructions no GPU of the image's code runs. Each
+of the two ends the context at its trap when it is launched: with NVIDIA's driver and the sm_70
+code of one, the
 launch returned 0, the next synchronisation 719 (`CUDA_ERROR_LAUNCH_FAILED`), and the GPU wrote an
 Xid 43 line (2026-11-24). Through the layer, such a kernel of PTX that it retargets or of sm_75
 machine code that it translates is given when the program asks for it and answered about, as
 NVIDIA's driver does, but a launch of any kind and a kernel node of a graph return 218 without
-calling the driver, and a line names the kernel and its image; the context goes on. Code that the
+calling the driver, and a line names the kernel and its image; the context goes on. The line says
+`its body is a trap and nothing else` of the first kind, `its body prints a diagnostic and then
+traps` of the second (nvcc 13.5 for sm_75 puts the arguments of the call in registers and the
+thread's local depot, calls `vprintf`, and traps: a kernel that prints and comes back, or one
+that stores, branches or traps behind a test, is code and is not refused). Code that the
 image already has for sm_70 is loaded as it is and not read: a stub there traps as without the
 layer. Nor is what was found carried through a link: a kernel without code in an input of
 `cuLinkAddData` or `cuLinkAddFile`, or of nvJitLink, is launched from the image that the link
 makes, and traps, as without the layer (at `VF_LOG_LEVEL=2` the line of such an input of the
 driver's linker says that its launch is refused, which it is not). A kernel with an empty body is not refused: launched, it does nothing, as
-without the layer, and nothing says so but `VF_LOG_LEVEL=2`, which counts both kinds in each
+without the layer, and nothing says so but `VF_LOG_LEVEL=2`, which counts all three kinds in each
 image adapted. A program that chooses, for the V100 it detects, kernels that its CUDA 13 build
 carries only as such stubs now stops with that error and no GPU fault: Strata's CUDA 13 engine
 0.1.66 ([its guide](docs/guides/strata.md)).
@@ -209,6 +219,33 @@ whole, of which the kernel was given compiled alone (the compiler accepted it th
 no trap). From then on the kernel is refused at every use, while a kernel node of a graph made with
 it before goes on launching it (a graph is not looked at when it is instantiated or launched): the
 answers are not the same before and after, but nothing that traps is launched.
+
+**A kernel with a tensor-core product on a GPU without tensor cores (`VF_DEVICE_SM=61`) is
+refused, and the rest of its module runs.** A GTX 1070 has no tensor cores, and its compiler
+refuses the instruction: `Feature 'mma' requires .target sm_70 or higher`. The fp16 products of
+the PTX route lower to Volta's `mma.m8n8k4`, so before 2026-12-05 the retargeted image held
+functions the compiler refuses, and wherever the driver compiles the module after accepting the
+load it refused the module whole: a library of a process that also has a GPU of another
+architecture is loaded once (`cuLibraryLoadData`, no context, the load accepted) and compiled
+when a context first asks for a kernel, and then every kernel of it in that context — the plain
+kernels included — answered `a PTX JIT compilation failed` (218), with no line of the layer
+(measured with llama.cpp's lightning-indexer fatbin, 576 products in 18 of its 58 kernels, on a
+GTX 1070 beside an RTX 3060; the single-GPU route was spared by the per-kernel compilation of
+`VF_LAZY`, whose sub-modules hold the products' kernels only where the program launches them).
+Now the layer makes every function that holds an fp16 product trap before the image is given:
+its kernels are refused at the lookup with a line that says why (`mma.sync.aligned.…: no
+sequence for a GPU without tensor cores (the instruction compiles for .target sm_70 and later
+only)`), the module the driver compiles holds none of the instruction, and the kernels that
+have sequences for such a GPU — the int8 products among them, which decompose into `dp4a`, and
+bf16, tf32 and f64, which decompose into plain fma — run as before. The products of the FP8
+types and of the block-scaled forms are refused with the fp16 ones (they decompose into Volta's
+`mma.m8n8k4` the same way); the same entry covers what else the compiler of such a GPU refuses
+of the module the layer gives it: the semantics of the memory-consistency model of sm_70
+(`.relaxed`, `.acquire`, `.release`, `.acq_rel`), its fences and `nanosleep` are lowered
+instead (`docs/emulations.md`, "The memory-consistency model on a GPU below Volta"), the
+bit-field mask `bmsk.clamp.b32` becomes the shifts and masks every GPU has, an atomic of one
+bf16 cell has its function refused, and an fp16 product that a kernel of the machine-code route
+holds is served where the lifting gives PTX (`VF_TRANSLATE=lift`) or refused with its kernel.
 
 **PyTorch 2.14.0.** Of the 23,693 functions for sm_75 in the 475 units of machine code of its
 library, 23,664 are translated (99.9 %) and 29 are refused: 10 for a branch through a uniform
@@ -308,6 +345,60 @@ does not have is `CUDA_ERROR_NOT_FOUND` (500), as without the layer. `VF_LAZY=0`
 module whole, with one copy of each variable, and gives every table. Neither Strata on two
 V100s (issue #3) nor any case of `tests/gpu/run.sh` but those that test this asked for such a
 table (2026-11-23).
+
+## Shared memory over what a block of the GPU is given
+
+A block of a Pascal GPU is given 49152 bytes of shared memory (a V100's is given 98304 when the
+kernel asks for it). A kernel of CUDA 13 machine code can ask for more. Where the layer can know
+it from the code, it refuses the kernel; where it only sees the program ask, it says so and lets
+the driver's answer stand.
+
+**Static shared memory past the limit is refused at the lookup.** The static shared memory of a
+kernel (its `.nv.shared.<name>` section, what `CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES` answers) is
+checked when its machine code is translated for the device. More than the device gives a block,
+the kernel is refused like one whose registers do not fit: its code in the image is the trap,
+the lookup returns `CUDA_ERROR_INVALID_PTX` (218) and leaves NULL in the handle, and the line
+names the kernel with both numbers:
+
+    kernel k_big cannot run on this GPU and is not given to the program: its machine code for
+    sm_75 is not translated (its kernel declares 65536 bytes of static shared memory, more than
+    the 49152 a block of sm_61 can be given)
+
+The other kernels of its module load and run. A kernel at the limit exactly is given. On a V100
+(98304 a block) nothing of the same image is refused that was not before. ptxas refuses to make
+code for more than 49152 bytes of static shared memory on any architecture ("uses too much
+shared data"), so such a kernel comes from code no compiler emits; the check is of the code the
+program brings, as it is. The lift to PTX refuses such a kernel too — the driver's compiler
+would refuse the module as a whole for it — and the hybrid route names both, as it does of every
+kernel neither route accepts. The PTX route does not check it: an image of PTX whose kernel
+declares more than the device gives a block is refused by the driver's compiler as a whole at
+the load (the layer logs that the adapted image was refused and loads the file, which the driver
+refuses too), not kernel by kernel.
+
+**The dynamic opt-in past the limit is the driver's refusal, said.** What a program sets on a
+kernel for its dynamic shared memory (`cuFuncSetAttribute`, `cuKernelSetAttribute`,
+`CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`) is given to the driver as it is, and its
+answer to the program as it is: past what the device gives a block with opt-in, that is
+`CUDA_ERROR_INVALID_VALUE` (1). Of each refused setting the layer says what happened:
+
+    the dynamic shared memory of k_att is set to 65536 bytes a block, more than this GPU can
+    give a block with opt-in (49152 bytes): the driver refuses the setting (error 1), and the
+    driver refuses a launch that asks more than the device gives as well
+
+A setting within the limit, at it included, is taken and said nothing of. A launch that passes
+more dynamic shared memory than the device gives is the driver's to refuse, with or without the
+layer: on the GTX 1070 with driver 580.196.11 the driver answers `CUDA_ERROR_INVALID_VALUE` (1)
+to the launch itself (2026-12-05), as it does to the setting. Nothing is made smaller: what the
+driver does not take, the program hears.
+
+**`VF_FIT_SHARED=1` on a GPU that is no V100.** The smaller setting that `VF_FIT_SHARED` has the
+driver take in place of one it refuses is made for the V100 and its 96 KiB blocks. On another
+GPU the layer says so at the start, at the default log level:
+
+    VF_FIT_SHARED=1: the smaller setting the driver is given in place of one it refuses is not
+    implemented for this GPU (it is made for a V100); the driver's refusals stand
+
+and every refusal of the driver stands (nothing is shrunk, nothing silently in its place).
 
 ## Kernels launched from a second translation
 
@@ -1229,12 +1320,43 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,2 vf /tmp/vf-peer-copy
 - A machine with a V100 and a later GPU. Modules loaded into a context on the later card are
   given to the driver as the program gave them; this is tested with a stand-in for the driver
   only. A library (`cuLibraryLoadData`) is loaded for every card: its fat binary keeps the entries
-  that are replaced for the V100 beside their replacements, and the later card takes its own. A
-  kernel refused for the V100 is given in the module that the driver gives for the library in a
-  context on the later card, and refused when it is taken from the library (`cuLibraryGetKernel`,
-  which is for every card); a handle to it that the program holds all the same is launched in a
-  context on the later card and refused on the V100. A library whose PTX is compiled kernel by
-  kernel (deferred) gives the later card the V100's PTX.
+  that are replaced for the V100 beside their replacements, and — where the process has a card
+  that the layer does not adapt code for — the library is loaded whole (its kernels are not
+  compiled one by one), and every lookup and enumeration is answered in the context it is made
+  in: the driver gives each card its own code, a kernel refused for the V100 is refused from the
+  V100's contexts alone, and on the later card it is given and runs. `tests/gpu/pascal_dualgpu.sh`
+  pins this shape end to end on a GTX 1070 (`VF_DEVICE_SM=61`) with an RTX 3060 beside it, a fat
+  binary of sm_75 and sm_86 code and compute_75 PTX loaded once as a library: on the 3060 every
+  kernel is given, runs and writes the host's values, refused by nothing — where before the fix
+  the deferred library's stand-in gave the 3060 the sm_61 kernel, whose stub printed and trapped
+  and ended the context — and on the 1070 the stubs are refused (218) with one line of each, the
+  context going on. The same shape with a V100 has not been run on the card itself (the suite is
+  of the sm_61 target this branch is built for); the mechanism is the layer's, not the GPU's. On a
+  machine of the target architecture alone, libraries defer as before, and nothing of the lookup
+  changes. The image of a library may be machine code alone — a bare cubin (what CUDA 12.9's
+  cuBLAS loads for a bf16 kernel family its heuristic has picked, one module per family, sm_80
+  machine code and nothing else, since the products need tensor cores): the adaptation keeps that
+  machine code beside what replaces it, as a fat binary's entries are kept, and the driver gives
+  the Pascal the lifted PTX and the later card the machine code, bit for bit its own (measured
+  equal to the same launch through the module interface, which the layer gives each context as it
+  was; the enumeration says two kernels on the later card and one on the target, whose module
+  holds no code the lift refused). Where before 2026-12-05 such an image was replaced by the PTX
+  alone, the later card's lookup of a kernel the lift had refused failed in the driver with 500
+  (`CUDA_ERROR_NOT_FOUND`, no line of the layer — the other card's lookups are the driver's own),
+  and CUDA 12.9's cuBLAS, which had chosen the kernel and keeps no second candidate of the class,
+  answered `CUBLAS_STATUS_INTERNAL_ERROR`, which ends the program: the first real request to
+  llama.cpp on the two cards died in `cublasGemmEx` with `an internal operation failed` (9 bf16
+  kernel modules, 832 functions). The shape class that picks those kernels is pinned in
+  `tests/gpu/pascal_dualgpu.sh` (`cubin80-library`, and cuBLAS bf16 GEMMs of one process on both
+  cards in both orders: on the 1070 the fp32 SGEMM path serves the in-bounds shapes and the
+  forwarded ones come back from 12.9, on the 3060 every call is forwarded and comes back from its
+  own kernels, every value against an fp64 reference); the container the adaptation now makes is
+  pinned by `a_library_cubin_keeps_its_machine_code_beside_the_replacement` in `crates/vf-adapt`,
+  and the layer's cache format version moves with the change. The bf16 GEMM semantics on such a
+  machine: on the Pascal, the fp32 SGEMM path serves the calls within its shape rule and CUDA
+  12.9's own fp32-widened kernels the rest, as on the single-card route — bit for bit that
+  route's; on the later card, every bf16 product is the later card's own kernels, as without the
+  layer.
 - MPS (the Multi-Process Service), and several processes on one V100, by the project. An outside
   tester ran the two runner processes of one Ollama 0.40.4 through the layer, adapting, compiling
   and writing the layer's and the driver's caches at once, each reply the same text as alone; and

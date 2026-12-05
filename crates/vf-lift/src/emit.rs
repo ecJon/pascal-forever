@@ -1566,6 +1566,23 @@ pub fn emit_selected(
         {
             continue;
         }
+        // The kernel's static shared memory (`k.shared_size`, its `.nv.shared.<name>` section):
+        // more than the PTX's target gives a block, the compiler for the device refuses the
+        // module as a whole. Refused here, like a kernel whose code cannot be lifted: it is left
+        // out of the PTX, and named with both numbers. (A kernel at the limit exactly is lifted.)
+        if let Some(limit) = vf_sass::translate::shared_memory_per_block(opts.target_sm)
+            && k.shared_size > limit
+        {
+            functions.push(FunctionReport {
+                name: k.name.clone(),
+                entry: true,
+                instructions: 0,
+                refused: Some(vf_sass::translate::shared_memory_refusal(k.shared_size, opts.target_sm)),
+                uses_const3: false,
+                uses_device_global: false,
+            });
+            continue;
+        }
         if let Some(rel) = k.relocations.first() {
             functions.push(FunctionReport {
                 name: k.name.clone(),
