@@ -49,6 +49,39 @@
 
 - `vf fetch --toolkit 13.5` (opt-in; the default fetch is unchanged): downloads the components of NVIDIA's 13.5.0 manifest that building a CUDA 13 program needs — cuda_nvcc, cuda_crt, libnvvm (without which nvcc cannot compile at all: `cicc` and `include/crt/` live there), cuda_cudart, cccl, libcublas, cuda_nvml_dev, cuda_cupti, cuda_nvtx, cuda_profiler_api — and unpacks them full (headers and static libraries, not `--runtime`) into one toolkit tree: `toolkits/cuda-13.5.0` of a source tree, with the verified archives kept in `dl/cuda-13.5.0`, where `scripts/fetch-all.sh redist` keeps them. The fetch assembles the tree instead of only unpacking it: `include/nv` is republished from the verified cccl archive on every fetch (an older CCCL's copy — two-argument `NV_IF_TARGET`, no `NV_HAS_FEATURE_*` in its `nv/detail` — shadows the new one and breaks cccl's own headers with `macro "NV_IF_TARGET" passed 3 arguments, but takes just 2`; on this machine the shadowing copy was the CUDA 12.9.2 toolkit's `cuda_cccl` header, byte-identical to what the hand repair of the 13.5 tree had moved aside, while the cudart archives and the CUDA 12.9 runtime wheel carry no `include/nv` at all), `lib64` links to `lib`, and a probe compiles a kernel that reaches the feature macros with the tree's own nvcc; the manifest's pair (nvcc 13.5.37, cccl 13.3.5.0.6) compiles as it is, and only a mismatched pair gets the generated fallback (`#ifndef → 0` per absent macro, into `include/nv/target`, re-verified by the probe). `toolkits/cuda-13.5.0/COMPONENTS.tsv` is the fetch's own receipt (the same format as the 12.9.2 tree's). `INSTALL.md`, "Building CUDA 13 programs yourself" (what is fetched, where it lands, the `75-real;75-virtual;86-real` build for the mixed machines, the two mismatches and their fixes). Four checks in `tests/launcher/launcher.sh` (the command line of the toolkit fetch — no `--runtime`, no `--with-nccl`, no `--discard` —, the assembly against a fabricated tree and archive, and the two refusals), seen to fail before the option existed.
 
+- **Cross-device copies of a process are carried by the layer's window pipeline.** On a machine
+  whose two cards the dma-buf mechanism of `vf-xgpu` serves (the patched `nvidia_drm` with
+  `peer_vidmem_dmabuf=1`, the render nodes openable, a Vulkan loader), the memcpy hooks forward
+  as they did until a copy's source and destination attribute to two different GPUs: it is then
+  redone as the two-leg BAR1 pipeline of docs/pascal-peer-dma-probe.md (`vf_xgpu::copy_peer`, the
+  destination exporting the window), instead of the driver's host-staged detour. Measured on the
+  machine's GTX 1070 + RTX 3060: a 100 MiB `cudaMemcpyPeerAsync` at 5.41 GB/s end to end against
+  4.10 GB/s host-staged, byte-exact in both directions and in every form (peer async and sync,
+  the plain `cudaMemcpy`/`cudaMemcpyAsync`, and the same through the driver API's own entries).
+  The entries hooked are the three families a device-to-device copy can reach, which entries a
+  CUDA runtime actually resolves was read from the machine before the hooks were written
+  (`VF_STATS=1`): the CUDA 12.9.2 runtime takes its D2D copies to `cuMemcpyDtoD_v2` and
+  `cuMemcpyDtoDAsync_v2` (never the plain `cuMemcpy`/`cuMemcpyAsync`, which a driver-API caller
+  such as NCCL reaches by name), beside the `cuMemcpyPeer*` family. Attribution reads
+  `CU_POINTER_ATTRIBUTE_CONTEXT` for the same-device question and
+  `CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL` for which card each side is on (no
+  `cuCtxSetCurrent` of the program's thread), and leaves managed memory to the driver. Same
+  -device copies keep the stock path: two attribute reads, measured at 0.1-0.3 us per 4 KiB
+  `cudaMemcpyAsync` call (three alternating rounds, 2x10^6 calls each way; tests/gpu/vf_xgpu.sh
+  says what each round measured). `cuDeviceCanAccessPeer` is not hooked and still answers the
+  driver's 0. A copy the pipeline cannot take goes to the driver unchanged, which redoes it whole
+  (the pipeline never writes the source): missing prerequisites, a device outside the pool's two,
+  managed memory, a capturing stream (`cuStreamGetCaptureInfo_v2`; a copy of a capturing stream
+  has to become a graph node, which is P1c's), a stream that does not synchronise, a pipeline
+  that failed. What is said of it is said once, at the first cross-device copy: that the pipeline
+  is engaged, or why it is not (`VF_SAFE=1` exactly never engages; `VF_XGPU_DISABLE=1` exactly is
+  the same opt-out; `vf doctor`'s facts are the check). Async peer calls complete synchronously
+  under the pipeline for now (the work already queued on the stream is waited for, the copy is
+  done when the call returns; the per-leg waits dominate, and the queued form is P1c's).
+  `VF_TRACE_MEMCPY=1` traces every hooked memcpy call (entry, pointers, size, what became of it).
+  Graph-node composition, copies touching devices beyond the pool's first two, and the `_ptds`/
+  `_ptsz` forms of the same families are the edges said where they are met.
+
 ### Fixed
 
 - In a process that has a GPU of another architecture beside the one the layer targets, **a library whose image is machine code alone — a bare cubin — lost that machine code in the adaptation, and the other card's lookups of its kernels failed in the driver**. What such an image is, and where it comes from: when CUDA 12.9's cuBLAS heuristic picks a bf16 product for a caller (on the later card, where bf16 hardware is real), it loads the kernel family's module with `cuLibraryLoadData`, and those modules are single sm_80 cubins. The adaptation of a fat binary kept the entries replaced for the target beside their replacements (`keep_sources`, the fix of the lookups above), but the cubin path replaced the image with the lifted PTX alone: the sm_80 machine code was gone, and the functions the lift refuses (a bf16 product's tensor-core instructions have no sm_61 sequence) are not in the PTX at all. On the later card the lookup of such a kernel then failed in the driver with 500 (`CUDA_ERROR_NOT_FOUND` — no line of the layer, whose refusals are answers for the GPU it adapts code for: the other card's lookups are the driver's own), and a caller that does not expect a lookup to fail — cuBLAS, which had chosen the kernel and keeps no second candidate of that class — answered `CUBLAS_STATUS_INTERNAL_ERROR`, which ends the program. Measured on the GTX 1070 + RTX 3060 machine: llama.cpp's first real request died in `cublasGemmEx` with `an internal operation failed` (9 of the bf16 kernel modules its cuBLAS loaded, 832 functions, every one refused on the sm_61 path and every one missing for the 3060), and without the program, through the bf16tc forwarding libraries, one shape class reproduces it deterministically: TN 512 x 14 x 2048, bf16 in, fp32 out, both algos, status 14 at every round, where TN 2048 x 14 x 2048 and 512 x 512 x 512 returned — the heuristic's kernel choice moves with the shape. The single-card route was spared twice over: cuBLAS's heuristic on a Pascal picks its fp32-widened kernels for bf16 (which have sm_61 code), and the layer's fp32 SGEMM path serves the in-bounds shapes before cuBLAS is asked. Now `adapt_cubin` honors `keep_sources` as the fat-binary paths do (`kept_with_source`): the driver is given a container that keeps the machine code beside its replacement — the target's contexts take the lifted PTX, bit for bit what they took before, with the same refusals, and the later card takes the machine code as it was, measured bitwise equal to the same launch through the module interface, which the layer gives each context as it was (the enumerations say two kernels on the later card, and one on the target, whose module holds no code the lift refused). The layer's cache format version moves to 12: the content an entry holds for a key changed, so the first start after the upgrade adapts again. Tests: the unit test `a_library_cubin_keeps_its_machine_code_beside_the_replacement` in `crates/vf-adapt` (seen to fail before: the image was the PTX alone, `NotFatBinary`); `tests/gpu/pascal_dualgpu.sh`'s `cubin80-library` (seen to fail before: the 3060's lookup of `tc_product` answered 500, its launch 400, and the enumerations said one kernel everywhere) and its `cublas-bf16-target-first`/`cublas-bf16-other-first` (`tests/gpu/forward/bf16-dual.c`: one process, both cards, six shapes and two orders, every result against an fp64 reference on the host; seen to fail before with status 14 on the 3060 at TN 512 x 14 x 2048 fp32-out, both algos, both rounds). End to end: llama.cpp's first request on the two cards returns (it ended the process before), and its greedy text for two prompts is byte for byte the single-1070 route's (96 tokens of one, and 391 for 17 x 23). `LIMITS.md`, "What was not tried", the machine of two cards.
@@ -80,6 +113,27 @@
 - `tests/gpu/run.sh` (`translated-k_uimad`, 233 cases): the two kernels of `tests/kernels/translate/k_uimad.cu`, with `UIMAD` of an immediate and `UIMAD.WIDE`, give through the layer what their native sm_70 build gives; unit tests translate a word of each new form, and a `UIMAD.X` and a `UIMAD.WIDE.X` put into test kernels, with the two halves of a 64-bit operand on an even register and the next (pull request #15, by midhatn).
 - Validator: the ordinary register that stands for a 64-bit uniform operand is even, and the uniform register above it has the ordinary register above that one wherever it is named alone (pull request #15, by midhatn; the translators already placed pairs so). Two controls come with it: `unpaired` gives the upper half another register, `misruled` alters by one an immediate of an instruction translated to ordinary registers; at the default, one process a cubin, they changed the translation of 46 and 45 of 49 cubins tried (35 of them cubins on which `unpaired` as the pull request wrote it ended its process), and were objected to in each.
 - `tests/gpu/peer-dma-probe.sh`: the Phase 0 mechanism probe of `docs/pascal-peer-dma-probe.md`, no vf involved — one card's VRAM exported as a dma-buf (Vulkan, `VK_EXT_external_memory_dma_buf`), the other card importing it and reading and writing byte-exact through its CUDA alias (`cuImportExternalMemory`), both directions, on the GTX 1070 + RTX 3060 machine with the VRAMShare-patched `nvidia_drm` (`peer_vidmem_dmabuf=1`). Exits 2 without a prerequisite, 1 when a direction or word check fails.
+- `tests/gpu/vf_xgpu.sh`: the layer's cross-GPU copy pipeline on the machine's two cards (a GTX
+  1070 and an RTX 3060 with the patched `nvidia_drm`; exits 2 without the prerequisites). One
+  CUDA program, four modes. `check` under the layer: all eight cross-device copy forms, both
+  directions, byte-exact against host patterns, the layer's line saying the pipeline is engaged
+  and its trace naming the copies it carried (nine or more), and a 100 MiB rate; the same with
+  `VF_SAFE=1` and with `VF_XGPU_DISABLE=1`, byte-exact the same with the layer saying why the
+  pipeline is not engaged (the fallback path a machine without the prerequisites takes);
+  `ctx`, copies whose source pointer lives in a NON-primary context — the pipeline runs in its
+  own primary contexts, so the driver's answer about foreign pointers decides: measured on the
+  machine, a primary context reads and writes another context's allocation on both cards
+  (`cuMemcpyDtoD`, byte-exact), and a `cuMemcpyPeerAsync` from a non-primary source context is
+  carried by the pipeline and lands byte-exact; `capture`, a cross-device copy on a capturing
+  stream, which the layer forwards to become a graph node and which lands byte-exact when the
+  graph is instantiated and launched; `trace`, one copy of each form with the pipeline
+  disabled under `VF_TRACE_MEMCPY=1`, whose log is the record of which driver entry each form
+  reaches (the runtime's D2D copies at `cuMemcpyDtoD_v2`/`cuMemcpyDtoDAsync_v2`, the peer forms
+  at `cuMemcpyPeer`/`cuMemcpyPeerAsync`); and `bench`, 2x10^6 same-device 4 KiB
+  `cudaMemcpyAsync` calls under the layer and without it, three alternating rounds, the per-call
+  cost of the hook said and not asserted. Each case can fail: a byte that differs, a form whose
+  trace is missing, the layer's line absent or saying the wrong thing, all fail the suite.
+
 
 ## 0.1.6 (2026-11-25)
 

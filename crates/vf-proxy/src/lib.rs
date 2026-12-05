@@ -73,6 +73,12 @@
 //!   launch, snapshot referenced device allocations, run SASS, restore modified buffers, replay an
 //!   on-demand lifted PTX twin, compare outputs bit-for-bit, restore live SASS state on mismatch,
 //!   and report mismatches loudly (`fail` returns error 218 on mismatch). Unset/`0`: disabled.
+//! - `VF_XGPU_DISABLE=1` (exactly): the cross-GPU copy pipeline is never engaged (`xgpu`): every
+//!   cross-device copy goes to NVIDIA's driver, as it does anyway wherever the pipeline's
+//!   prerequisites are missing (which the layer says once, at the first cross-device copy, either
+//!   way).
+//! - `VF_TRACE_MEMCPY=1`: every hooked memcpy call logs its entry, its pointers and size, and
+//!   whether the cross-GPU pipeline carried it or it went to the driver (`xgpu`).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
@@ -101,6 +107,7 @@ mod profile;
 mod summary;
 mod told;
 mod verify;
+mod xgpu;
 
 pub use generated::{HOOKED, NAMES, NSYM, idx};
 
@@ -171,6 +178,9 @@ pub struct Config {
     pub verify_sass: verify::VerifyMode,
     /// One-time level-1 message about `VF_VERIFY_SASS`.
     pub verify_sass_said: Option<String>,
+    /// `VF_TRACE_MEMCPY=1`: every hooked memcpy call logs its entry, its pointers and size, and
+    /// what became of it (`xgpu`).
+    pub trace_memcpy: bool,
 }
 
 /// Parse and resolve `VF_SASS_LIMIT` against the active policy. Invalid values warn and resolve to
@@ -275,6 +285,7 @@ pub fn config() -> &'static Config {
             sass_limit_said,
             verify_sass,
             verify_sass_said,
+            trace_memcpy: var("VF_TRACE_MEMCPY").is_some_and(|v| v != "0"),
         }
     })
 }

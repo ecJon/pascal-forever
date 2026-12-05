@@ -97,6 +97,14 @@ pub mod pointer_attribute {
     pub const MEMORY_TYPE: i32 = 2;
     /// The address at which a pointer's memory may be accessed on the device.
     pub const DEVICE_POINTER: i32 = 3;
+    /// Whether the pointer points to managed memory (`cuda.h` 12.9.2: 8). Managed memory has
+    /// migration semantics of its own; the layer's cross-GPU pipeline leaves it to the driver.
+    pub const IS_MANAGED: i32 = 8;
+    /// A device ordinal of a device on which a pointer was allocated or registered (`cuda.h`
+    /// 12.9.2: 9). This is how a copy's source and destination are told apart without making
+    /// either context current (`cuPointerGetAttribute` answers it for any device pointer, of any
+    /// context, on the calling thread's context untouched).
+    pub const DEVICE_ORDINAL: i32 = 9;
 }
 
 /// `CUstream_flags`: the stream does not synchronize with stream 0 (what the probe creates).
@@ -579,6 +587,37 @@ impl Cuda {
             name: "",
             what: "cuPointerGetAttribute(CONTEXT) answered a null context".to_string(),
         })
+    }
+
+    /// One integer attribute of a device pointer (`cuPointerGetAttribute`), the shared read of
+    /// [`pointer_device_ordinal`](Self::pointer_device_ordinal) and
+    /// [`pointer_is_managed`](Self::pointer_is_managed).
+    fn pointer_int(&self, what: &str, attribute: i32, ptr: CUdeviceptr) -> Result<i32, CudaError> {
+        let mut value: i32 = 0;
+        self.check(what, unsafe {
+            (self.table.cu_pointer_get_attribute)((&mut value as *mut i32).cast::<c_void>(), attribute, ptr)
+        })?;
+        Ok(value)
+    }
+
+    /// A device ordinal the pointer was allocated or registered on (`cuPointerGetAttribute` with
+    /// `CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL`). Fails for a pointer that is no device pointer (a
+    /// host or NULL pointer): the caller of the layer's copy hook forwards then, as it does when
+    /// the allocation is not of this process's driver at all.
+    pub fn pointer_device_ordinal(&self, ptr: CUdeviceptr) -> Result<i32, CudaError> {
+        self.pointer_int(
+            "cuPointerGetAttribute(DEVICE_ORDINAL)",
+            pointer_attribute::DEVICE_ORDINAL,
+            ptr,
+        )
+    }
+
+    /// Whether the pointer points to managed memory (`cuPointerGetAttribute` with
+    /// `CU_POINTER_ATTRIBUTE_IS_MANAGED`, 0 or 1). Managed memory migrates between GPUs under the
+    /// driver's own management; the layer's window pipeline does not take it.
+    pub fn pointer_is_managed(&self, ptr: CUdeviceptr) -> Result<bool, CudaError> {
+        self.pointer_int("cuPointerGetAttribute(IS_MANAGED)", pointer_attribute::IS_MANAGED, ptr)
+            .map(|value| value != 0)
     }
 
     /// Imports an opaque fd of `size` bytes as an external memory object of the current context

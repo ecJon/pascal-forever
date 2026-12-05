@@ -13,7 +13,7 @@ use crate::guard;
 use crate::images::{CUDA_ERROR_INVALID_PTX, Replacement};
 use crate::{
     COUNTS, REALS, callers, capture, config, contexts, fault, fit, hybrid, idx, images, kernels, lazy, log, own_entry,
-    profile, told, verify,
+    profile, told, verify, xgpu,
 };
 
 type CUresult = c_int;
@@ -4298,6 +4298,265 @@ pub unsafe extern "C" fn cuDevicePrimaryCtxReset_v2(device: c_int) -> CUresult {
         contexts::primary_reset(modules);
     }
     result
+}
+
+// ---- cross-device copies: the window pipeline of vf-xgpu --------------------------------------------
+//
+// What became of each call is `xgpu`'s to say: the hooks bring it the call and answer what it
+// hands back. Everything else — the same-device hot path included — is forwarded, and the
+// forward is as NVIDIA's own: the entry's `real!` is the only thing between the program and the
+// driver. Three families, all of one class to the layer — the entries a device-to-device copy
+// can reach, whichever door the caller took:
+// - the peer entries, whose contexts the caller names itself (`cuMemcpyPeer`,
+//   `cuMemcpyPeerAsync`, their `_ptds`/`_ptsz` forms);
+// - the plain entries, which a driver-API caller reaches by the exported name or a lookup (what
+//   NCCL's own copies take: `cuMemcpy`, `cuMemcpyAsync`, their `_ptds`/`_ptsz` forms);
+// - the device-to-device entries the CUDA runtime resolves its own `cudaMemcpy` and
+//   `cudaMemcpyAsync` to — measured with the CUDA 12.9.2 runtime of toolkits/ under
+//   `VF_STATS=1` (tests/gpu/vf_xgpu.sh's trace-fallback case): a D2D copy, sync or on a stream,
+//   same device or across, is `cuMemcpyDtoD_v2` or `cuMemcpyDtoDAsync_v2`, never the plain
+//   `cuMemcpy`/`cuMemcpyAsync` (whose four calls in that trace were the driver-API probe's own).
+//   Their `_ptds`/`_ptsz` forms are hooked beside them, a runtime compiled for the per-thread
+//   default stream being the same class. The legacy names without `_v2` stay unhooked: the
+//   previous ABI that refuses primary contexts, which no current runtime resolves.
+// Which entry of a family a caller picks is its compile-time choice, not a fact of the machine.
+
+type MemcpyPeer =
+    unsafe extern "C" fn(xgpu::CUdeviceptr, *mut c_void, xgpu::CUdeviceptr, *mut c_void, usize) -> CUresult;
+type MemcpyPeerAsync = unsafe extern "C" fn(
+    xgpu::CUdeviceptr,
+    *mut c_void,
+    xgpu::CUdeviceptr,
+    *mut c_void,
+    usize,
+    xgpu::CUstream,
+) -> CUresult;
+type Memcpy = unsafe extern "C" fn(xgpu::CUdeviceptr, xgpu::CUdeviceptr, usize) -> CUresult;
+type MemcpyAsync = unsafe extern "C" fn(xgpu::CUdeviceptr, xgpu::CUdeviceptr, usize, xgpu::CUstream) -> CUresult;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyPeer(
+    dst: xgpu::CUdeviceptr,
+    dst_context: *mut c_void,
+    src: xgpu::CUdeviceptr,
+    src_context: *mut c_void,
+    bytes: usize,
+) -> CUresult {
+    let call = xgpu::PeerCall {
+        dst,
+        dst_context,
+        src,
+        src_context,
+        bytes,
+        stream: std::ptr::null_mut(),
+    };
+    if let Some(result) = xgpu::peer(idx::cuMemcpyPeer, "cuMemcpyPeer", &call) {
+        return result;
+    }
+    let real = real!(cuMemcpyPeer: MemcpyPeer);
+    unsafe { real(dst, dst_context, src, src_context, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyPeer_ptds(
+    dst: xgpu::CUdeviceptr,
+    dst_context: *mut c_void,
+    src: xgpu::CUdeviceptr,
+    src_context: *mut c_void,
+    bytes: usize,
+) -> CUresult {
+    let call = xgpu::PeerCall {
+        dst,
+        dst_context,
+        src,
+        src_context,
+        bytes,
+        stream: std::ptr::null_mut(),
+    };
+    if let Some(result) = xgpu::peer(idx::cuMemcpyPeer_ptds, "cuMemcpyPeer_ptds", &call) {
+        return result;
+    }
+    let real = real!(cuMemcpyPeer_ptds: MemcpyPeer);
+    unsafe { real(dst, dst_context, src, src_context, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyPeerAsync(
+    dst: xgpu::CUdeviceptr,
+    dst_context: *mut c_void,
+    src: xgpu::CUdeviceptr,
+    src_context: *mut c_void,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    let call = xgpu::PeerCall {
+        dst,
+        dst_context,
+        src,
+        src_context,
+        bytes,
+        stream,
+    };
+    if let Some(result) = xgpu::peer(idx::cuMemcpyPeerAsync, "cuMemcpyPeerAsync", &call) {
+        return result;
+    }
+    let real = real!(cuMemcpyPeerAsync: MemcpyPeerAsync);
+    unsafe { real(dst, dst_context, src, src_context, bytes, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyPeerAsync_ptsz(
+    dst: xgpu::CUdeviceptr,
+    dst_context: *mut c_void,
+    src: xgpu::CUdeviceptr,
+    src_context: *mut c_void,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    let call = xgpu::PeerCall {
+        dst,
+        dst_context,
+        src,
+        src_context,
+        bytes,
+        stream,
+    };
+    if let Some(result) = xgpu::peer(idx::cuMemcpyPeerAsync_ptsz, "cuMemcpyPeerAsync_ptsz", &call) {
+        return result;
+    }
+    let real = real!(cuMemcpyPeerAsync_ptsz: MemcpyPeerAsync);
+    unsafe { real(dst, dst_context, src, src_context, bytes, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpy(dst: xgpu::CUdeviceptr, src: xgpu::CUdeviceptr, bytes: usize) -> CUresult {
+    if let Some(result) = xgpu::plain(idx::cuMemcpy, "cuMemcpy", dst, src, bytes, std::ptr::null_mut()) {
+        return result;
+    }
+    let real = real!(cuMemcpy: Memcpy);
+    unsafe { real(dst, src, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpy_ptds(dst: xgpu::CUdeviceptr, src: xgpu::CUdeviceptr, bytes: usize) -> CUresult {
+    if let Some(result) = xgpu::plain(
+        idx::cuMemcpy_ptds,
+        "cuMemcpy_ptds",
+        dst,
+        src,
+        bytes,
+        std::ptr::null_mut(),
+    ) {
+        return result;
+    }
+    let real = real!(cuMemcpy_ptds: Memcpy);
+    unsafe { real(dst, src, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyAsync(
+    dst: xgpu::CUdeviceptr,
+    src: xgpu::CUdeviceptr,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    if let Some(result) = xgpu::plain(idx::cuMemcpyAsync, "cuMemcpyAsync", dst, src, bytes, stream) {
+        return result;
+    }
+    let real = real!(cuMemcpyAsync: MemcpyAsync);
+    unsafe { real(dst, src, bytes, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyAsync_ptsz(
+    dst: xgpu::CUdeviceptr,
+    src: xgpu::CUdeviceptr,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    if let Some(result) = xgpu::plain(idx::cuMemcpyAsync_ptsz, "cuMemcpyAsync_ptsz", dst, src, bytes, stream) {
+        return result;
+    }
+    let real = real!(cuMemcpyAsync_ptsz: MemcpyAsync);
+    unsafe { real(dst, src, bytes, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoD_v2(dst: xgpu::CUdeviceptr, src: xgpu::CUdeviceptr, bytes: usize) -> CUresult {
+    if let Some(result) = xgpu::plain(
+        idx::cuMemcpyDtoD_v2,
+        "cuMemcpyDtoD_v2",
+        dst,
+        src,
+        bytes,
+        std::ptr::null_mut(),
+    ) {
+        return result;
+    }
+    let real = real!(cuMemcpyDtoD_v2: Memcpy);
+    unsafe { real(dst, src, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoD_v2_ptds(
+    dst: xgpu::CUdeviceptr,
+    src: xgpu::CUdeviceptr,
+    bytes: usize,
+) -> CUresult {
+    if let Some(result) = xgpu::plain(
+        idx::cuMemcpyDtoD_v2_ptds,
+        "cuMemcpyDtoD_v2_ptds",
+        dst,
+        src,
+        bytes,
+        std::ptr::null_mut(),
+    ) {
+        return result;
+    }
+    let real = real!(cuMemcpyDtoD_v2_ptds: Memcpy);
+    unsafe { real(dst, src, bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoDAsync_v2(
+    dst: xgpu::CUdeviceptr,
+    src: xgpu::CUdeviceptr,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    if let Some(result) = xgpu::plain(
+        idx::cuMemcpyDtoDAsync_v2,
+        "cuMemcpyDtoDAsync_v2",
+        dst,
+        src,
+        bytes,
+        stream,
+    ) {
+        return result;
+    }
+    let real = real!(cuMemcpyDtoDAsync_v2: MemcpyAsync);
+    unsafe { real(dst, src, bytes, stream) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cuMemcpyDtoDAsync_v2_ptsz(
+    dst: xgpu::CUdeviceptr,
+    src: xgpu::CUdeviceptr,
+    bytes: usize,
+    stream: xgpu::CUstream,
+) -> CUresult {
+    if let Some(result) = xgpu::plain(
+        idx::cuMemcpyDtoDAsync_v2_ptsz,
+        "cuMemcpyDtoDAsync_v2_ptsz",
+        dst,
+        src,
+        bytes,
+        stream,
+    ) {
+        return result;
+    }
+    let real = real!(cuMemcpyDtoDAsync_v2_ptsz: MemcpyAsync);
+    unsafe { real(dst, src, bytes, stream) }
 }
 
 #[cfg(test)]

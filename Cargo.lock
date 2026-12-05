@@ -101,6 +101,7 @@ dependencies = [
  "vf-adapt",
  "vf-fatbin",
  "vf-ptx",
+ "vf-xgpu",
 ]
 
 [[package]]

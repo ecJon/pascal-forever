@@ -60,7 +60,7 @@ vf_clear_settings() {
         VF_FAULT_REPORT VF_TRANSLATE_DUMP VF_BORROW_SAY VF_AUDIT_MAP VF_JITLINK_DUMP VF_FWD_VERBOSE \
         VF_CUBLAS_BF16_TC VF_CUBLAS_BF16_SKINNY VF_QUIET VF_VENV VF_JIT_LINEINFO VF_THREADS VF_TRITON_TC \
         VF_TRITON_TC_TIMEOUT VF_TRITON_TC_START VF_TRITON_TC_JOBS VF_TRITON_TC_WAIT VF_TRITON_TC_IDLE \
-        VF_TRITON_TC_GPUS; do
+        VF_TRITON_TC_GPUS VF_XGPU_DISABLE VF_TRACE_MEMCPY; do
         [ -n "${!name+set}" ] || continue
         for keep in "$@"; do [ "$name" = "$keep" ] && continue 2; done
         unset "$name"

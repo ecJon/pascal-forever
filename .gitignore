@@ -17,3 +17,6 @@ __pycache__/
 *.so
 *.so.*
 /cuda-12.9.2/
+
+# vf-xgpu's self-provisioned Vulkan ICD cache (runtime state)
+/vf-xgpu-cache/
