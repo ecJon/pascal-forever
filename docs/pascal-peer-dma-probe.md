@@ -320,7 +320,7 @@ bash tests/gpu/peer-dma-probe.sh
 | 探针逐字校验错(wrong words) | 主板在该两槽间不搬运对等流量(volta-dmabuf.md Limits) | 本机两卡均在 CPU 根端口,此因概率低;先补 3.7 的 `iommu=pt` 重启后复测,仍错则如实记录——**不调参掩盖** |
 | 探针跑通但数字可疑 | 未按"单向进行"跑 / BAR1 上限 | 见第 7 节:满双工 BAR1 流量其 diff 自述有死锁警告;缓冲 >~200 MB 不可共享 |
 | 两个方向都失败,探针却打出 `PASS every check passed` 且 exit 0(**假 PASS,已修**) | `pdp_run_direction` 失败只打 step 行不计数,而 `pdp_exit_code` 只看失败计数;2026-12-05 前的版本两个方向都在同一处失败后仍报全过 | 2026-12-05 修:方向失败计入失败数并打出 `FAIL A->B: the direction did not complete (see the step lines above)`,exit 1。修复后的 5 次失败复跑(run5–14 日志)全部以 exit 1 + 显式 FAIL 行收场,最终通过版 exit 0 |
-| `import on <导出卡总线>: NVIDIA_GEM_EXPORT_DMABUF_MEMORY: FAILED: Invalid argument`(两方向都在导出卡自导入处) | **导出卡把 dma-buf 再导入自己**被补丁版模块拒绝(EINVAL);VRAMShare 自家从不这么做——其工具导出侧 A 用自己的原生 Vulkan buffer 填充与校验("A fills its exported buffer"/"checked on A",volta-dmabuf.md V4 期望输出),NCCL fork 的 pair check 也是接收卡"拷自己的显存出来逐字比对"(nccl-reference.md How it works) | 探针已改为**不做自导入**:导出侧原生 Vulkan 填充 + 原生回读,跨卡读/写走导入方的 CUDA alias(2026-12-05 按对照验证重设计;对照工具两方向 `ALL OK`) |
+| `import on <导出卡总线>: NVIDIA_GEM_EXPORT_DMABUF_MEMORY: FAILED: Invalid argument`(两方向都在导出卡自导入处) | **导出卡把 dma-buf 再导入自己**被补丁版模块拒绝(EINVAL);VRAMShare 自家从不这么做——其工具导出侧 A 用自己的原生 Vulkan buffer 填充与校验("A fills its exported buffer"/"checked on A",volta-dmabuf.md V4 期望输出),NCCL fork 的 pair check 也是接收卡"拷自己的显存出来逐字比对"(nccl-reference.md How it works) | 探针已改为**不做自导入**:导出侧原生 Vulkan 填充 + 原生回读,跨卡读/写走导入方的 CUDA alias(2026-12-05 按对照验证重设计;对照工具两方向 `ALL OK`);2026-12-05 晚实测:0x09 NVKMS 包裹绕过(E1),见第 9 节 |
 | 每个 `cuMemAlloc`/`cuMemcpyDtoH`/`cuMemsetD32` 都报 `CUDA_ERROR_INVALID_CONTEXT (201)`,而 `cuImportExternalMemory`、kernel launch、stream/event 全正常 | 探针曾 `dlsym("cuMemAlloc")` 拿到**旧版 v1 入口**;`cuda.h` 把这些名字 `#define` 成 `_v2`,v1 入口在 primary context 上直接拒绝(2026-12-05 最小复现定位:同进程内链接 `-lcuda`(即 `_v2`)一切正常,与 Vulkan/render-node/模块加载顺序均无关) | 已修:按 `_v2` 名字 dlsym 这五个函数(`cuMemAlloc`/`cuMemFree`/`cuMemsetD32`/`cuMemcpyDtoH`/`cuMemcpyHtoD`,其余名字无 v2)。见探针源码 `PDP_CU_LOAD_V2` 注释 |
 | 跨卡写(SM store 经 CUDA alias)后读回,窗口 16 MiB 之外仍是旧图案 | 本机实测(2026-12-05):SM store 经该 peer 映射**只落窗口前 16 MiB**——64 MiB 填充在 alias 读回与导出卡原生读回两路都只见前 16 MiB 新图案(两路一致 = 数据真没到,非缓存假象);同一路径上 driver 的 `cuMemsetD32` 落满 64 MiB 且原生视图也逐字正确;参考工具的批量写走 Vulkan copy engine(p2p_dmabuf.cpp),fork 生产拷贝同样(copy-engine mode),CUDA 路线用于 direct mode 的小缓冲 | 探针跨卡写填充改用 `cuMemsetD32`(每 chunk 一个常数,仍可查错位);SM kernel 写在 perf 段按 16 MiB/4 B 使用且计时前逐字验证。此为**机制记录行**:别的程序遇到同症状,先查是否 SM store 大块跨卡写 |
 
@@ -400,3 +400,31 @@ bash tests/gpu/peer-dma-probe.sh
 | 5 wrong words → 主板不搬运对等流量 | volta-dmabuf.md Limits;README("does not work"行) |
 | 6 重启回 stock;boot-install 的 uninstall | volta-dmabuf.md V3 "Undo";boot-install.md |
 | 7 CUDA 仍无 P2P、选项关即 stock、单向警告 | how-it-works.md;其 diff 注释;volta-dmabuf.md Limits |
+
+## 9. 自导入调查与 Phase 1 通道(2026-12-05 实测)
+
+追加节(Phase 1 基础工作):第 1–8 节是 Phase 0 操作单,已先行成文并提交(`8d932db`);
+本节补记同日晚些的自导入调查与通道实测,置于来源映射表之后。实验工作区完整副本在
+`/home/ecjon/pdp-evidence-2026-12-05/e-matrix/`(原 `/tmp/pdp-e1`,仍在:实验程序源码与
+二进制、输出、harness ICD json、`baseline-probe.log`)。
+
+1. **EINVAL 根因(源码级)**:探针的自导入 EINVAL 不是闭源 RM 的拒绝——补丁在
+   `nv_drm_gem_prime_import` 的同设备分支返回原 GEM 对象(NVKMS 类型),而包裹 ioctl
+   `NVIDIA_GEM_EXPORT_DMABUF_MEMORY`(0x0d) 的入口检查 `nv_drm_gem_object_dma_buf_lookup`
+   只接受 DMABUF 类型:类型不符即 EINVAL,RM 未被触及(dmesg 应见
+   "Failed to lookup DMA-BUF GEM object for export")。
+2. **E1(0x09 绕过,成功)**:同宗 ioctl `NVIDIA_GEM_EXPORT_NVKMS_MEMORY`(0x09) 恰好接受
+   NVKMS 类型、调同一 `nvKms->exportMemory`——用 0x09 包裹自导入句柄,
+   `cuImportExternalMemory` 收下,64 MiB 原生 VRAM 经自别名逐字节读回(实验程序与日志:
+   证据目录 e-matrix/)。零代码改动;导出方别名是原生显存而非 BAR1 回环。
+3. **E3(CUDA 侧导出,墙)**:`CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED`(124) 两卡均 0——
+   闭源 580/Pascal 无 CUDA 侧 dma-buf 导出,`cuMemGetHandleForAddressRange` 不可用;
+   Vulkan 导出是必经之路。
+4. **E6(CPU 通道,成功)**:vidmem dma-buf 的 `.mmap` 可用(CPU mmap 原始 fd,读 GPU 写入
+   内容逐字精确;CPU 写入的标记经对端 GPU 导入可见;`msync` EINVAL 为无操作,一致性由
+   映射本身保证)。vf 因此有一条不依赖 CUDA 的控制/校验通道。
+5. **对 Phase 1 的含义**:透明跨卡拷贝的全部通道已实证——窗口放目的卡、源卡经对端别名写越
+   (6.76 GB/s)、目的卡自别名本地拷回;>128 MiB 分块过窗。E2(改补丁)不需要。导出方选取按
+   属性规则(BAR1/空闲 VRAM/方向速度),不写死卡名。
+6. 本节的实验在补丁模块重装(3.8 三行 + 依赖前置)后进行,基线探针 PASS;模块仍在内存,
+   重启即清。
