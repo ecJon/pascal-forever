@@ -4021,6 +4021,12 @@ type InstantiateLogged =
     unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *mut *mut c_void, *mut c_char, usize) -> CUresult;
 type InstantiateWith<T> = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, T) -> CUresult;
 
+// (Of the instantiate forms, the three below first ask the cross-GPU rewrite of `xgpu` (P1c): a
+// graph whose cross-device memcpy nodes can ride the window pipeline instantiates from a clone
+// that carries them, and the driver's own instantiate runs wherever the rewrite has no answer.
+// `cuGraphInstantiateWithParams` keeps the driver's path: its parameters struct can carry flags
+// of its own, and no runtime in use resolves its `cudaGraphInstantiate` here.)
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cuGraphInstantiate(
     exec: *mut *mut c_void,
@@ -4029,6 +4035,10 @@ pub unsafe extern "C" fn cuGraphInstantiate(
     log_buffer: *mut c_char,
     size: usize,
 ) -> CUresult {
+    if let Some(result) = xgpu::graph_instantiated(exec, graph, 0) {
+        fault::instantiated(result, exec, graph);
+        return result;
+    }
     let real = real!(cuGraphInstantiate: InstantiateLogged);
     let result = unsafe { real(exec, graph, error_node, log_buffer, size) };
     fault::instantiated(result, exec, graph);
@@ -4043,6 +4053,10 @@ pub unsafe extern "C" fn cuGraphInstantiate_v2(
     log_buffer: *mut c_char,
     size: usize,
 ) -> CUresult {
+    if let Some(result) = xgpu::graph_instantiated(exec, graph, 0) {
+        fault::instantiated(result, exec, graph);
+        return result;
+    }
     let real = real!(cuGraphInstantiate_v2: InstantiateLogged);
     let result = unsafe { real(exec, graph, error_node, log_buffer, size) };
     fault::instantiated(result, exec, graph);
@@ -4055,6 +4069,10 @@ pub unsafe extern "C" fn cuGraphInstantiateWithFlags(
     graph: *mut c_void,
     flags: u64,
 ) -> CUresult {
+    if let Some(result) = xgpu::graph_instantiated(exec, graph, flags) {
+        fault::instantiated(result, exec, graph);
+        return result;
+    }
     let real = real!(cuGraphInstantiateWithFlags: InstantiateWith<u64>);
     let result = unsafe { real(exec, graph, flags) };
     fault::instantiated(result, exec, graph);

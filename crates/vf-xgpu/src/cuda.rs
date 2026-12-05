@@ -109,6 +109,11 @@ pub mod pointer_attribute {
 
 /// `CUstream_flags`: the stream does not synchronize with stream 0 (what the probe creates).
 pub const CU_STREAM_NON_BLOCKING: u32 = 0x1;
+/// `CUstreamCaptureMode` of RELAXED, the mode with no restrictions on the calling thread's calls
+/// during a capture (`cuda.h` 12.9.2 line 2343): the mode the window build of the capture
+/// composition is exchanged to inside a live capture, and back to the mode the exchange
+/// returned.
+pub const CU_STREAM_CAPTURE_MODE_RELAXED: u32 = 2;
 /// `CUevent_flags`: the default event (`cuda.h` value 0x0).
 pub const CU_EVENT_DEFAULT: u32 = 0x0;
 /// `CUexternalMemoryHandleType`: an fd handle (`cuda.h` value 1).
@@ -208,6 +213,7 @@ type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> c_int;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> c_int;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> c_int;
 type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, c_uint) -> c_int;
+type FnCuThreadExchangeStreamCaptureMode = unsafe extern "C" fn(*mut c_uint) -> c_int;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> c_int;
 type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> c_int;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> c_int;
@@ -243,6 +249,7 @@ struct Table {
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
     cu_stream_wait_event: FnCuStreamWaitEvent,
+    cu_thread_exchange_stream_capture_mode: FnCuThreadExchangeStreamCaptureMode,
     cu_event_create: FnCuEventCreate,
     cu_event_record: FnCuEventRecord,
     cu_event_destroy: FnCuEventDestroy,
@@ -476,6 +483,22 @@ impl Cuda {
             (self.table.cu_event_create)(&mut event, CU_EVENT_DEFAULT)
         })?;
         Ok(event)
+    }
+
+    /// Swaps the calling thread's capture mode with `*mode` (`cuThreadExchangeStreamCaptureMode`):
+    /// after the call the thread's mode is what `mode` held and `mode` holds the thread's old one.
+    /// Calling it again with that old value restores. This is the driver's documented way to
+    /// allow one potentially-unsafe call during an ongoing capture (cuda.h 12.9.2, around line
+    /// 15732: RELAXED is the mode with no restrictions on the local thread's calls); the window
+    /// build of the capture composition needs it, the driver answering
+    /// `CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED` (900) to the window's self-alias
+    /// `cuImportExternalMemory` inside a live capture otherwise (measured 2026-12-06,
+    /// `/tmp/pdp-e1/x13/`, whose attempt B also verified the assembled window's carries
+    /// byte-exact). With no capture live the exchange touches only the thread's mode variable.
+    pub fn exchange_capture_mode(&self, mode: &mut c_uint) -> Result<(), CudaError> {
+        self.check("cuThreadExchangeStreamCaptureMode", unsafe {
+            (self.table.cu_thread_exchange_stream_capture_mode)(mode)
+        })
     }
 
     /// Records an event on a stream.
@@ -730,6 +753,12 @@ fn load() -> Result<Loaded, CudaError> {
             // variant) — a `dlsym("cuStreamWaitEvent_v2")` would not find a symbol. `Flags` is
             // reserved (0).
             cu_stream_wait_event: sym(handle, "cuStreamWaitEvent")?,
+            // Unversioned by the same check as cuStreamWaitEvent above (cuda.h 12.9.2 line
+            // 15758 declares `cuThreadExchangeStreamCaptureMode(CUstreamCaptureMode *mode)`; it
+            // swaps the calling thread's capture mode with `*mode` and leaves the old mode
+            // there — the driver's word for allowing one potentially-unsafe call during an
+            // ongoing capture, and self-restoring whatever the mode was).
+            cu_thread_exchange_stream_capture_mode: sym(handle, "cuThreadExchangeStreamCaptureMode")?,
             cu_event_create: sym(handle, "cuEventCreate")?,
             // Also unversioned by the same check (cuda.h 12.9.2 line 16354 declares
             // `cuEventRecord(CUevent, CUstream)`, the driver exports it under that name; only the

@@ -117,16 +117,38 @@ else
     fail=1
 fi
 
-# A copy of a capturing stream: the layer must forward it (it has to become a graph node, which
-# only the driver's path makes), and the launched graph is to land the copy byte-exact.
+# A copy of a capturing stream (P1c): the layer composes it into the program's graph as its own
+# two carries (both capture modes, GLOBAL and THREAD_LOCAL), the graph replays byte-exact, and
+# the trace names the composed copies.
 log=$logs/check-capture.log
 if env VF_LOG_LEVEL=2 VF_TRACE_MEMCPY=1 "$W/scripts/vf" "$bin" capture >"$log" 2>&1 \
     && grep -q "CAPTURE ok" "$log" \
-    && grep -q "forwarded (the stream is capturing)" "$log"; then
-    echo "PASS  check-capture (the copy of a capturing stream went to the driver as a graph node and landed byte-exact)"
+    && [ "$(grep -c "CAPTURE mode=.* replay=[01] ok" "$log")" -eq 4 ] \
+    && [ "$(grep -c "cross-GPU pipeline composed into the program's capture" "$log")" -ge 4 ]; then
+    composed=$(grep -c "cross-GPU copies under capture are composed" "$log")
+    echo "PASS  check-capture (the captured cross-device copy is composed into the graph in both capture modes, byte-exact on every replay${composed:+, engagement said once})"
 else
-    echo "FAIL check-capture: a captured cross-device copy did not land byte-exact or was not forwarded (see $log)"
-    grep -E "MISMATCH|CAPTURE|capturing" "$log" | head -5 || true
+    echo "FAIL check-capture: a captured cross-device copy did not compose into the graph or did not land byte-exact (see $log)"
+    grep -E "MISMATCH|WRONG|CAPTURE|composed|forwarded" "$log" | head -8 || true
+    fail=1
+fi
+
+# An explicit driver-API graph whose memcpy nodes are cross-device (P1c): the one-window node is
+# rewritten to the window pipeline and lands byte-exact on both replays (with the source
+# rewritten between them), the over-one-window nodes are left to the driver (the boundary
+# once-line) and still byte-exact, and the mixed graph's upstream edge is carried onto the
+# rewrite's crossing (its launch is not exercised: the driver's own execution of dependent-pair
+# graphs after prior cross-device exec cycles proved unreliable -- see the program's note).
+log=$logs/check-graph.log
+if env VF_LOG_LEVEL=2 VF_TRACE_MEMCPY=1 "$W/scripts/vf" "$bin" graph >"$log" 2>&1 \
+    && grep -q "GRAPH ok" "$log" \
+    && [ "$(grep -c "GRAPH case=.* ok" "$log")" -eq 4 ] \
+    && grep -q "are rewritten to the" "$log" \
+    && grep -q "larger than one window" "$log"; then
+    echo "PASS  check-graph (the one-window node is rewritten to the pipeline and byte-exact on both replays, the over-one-window nodes are left to the driver and still byte-exact, the mixed graph's edge is carried onto the crossing)"
+else
+    echo "FAIL check-graph: an explicit cross-device graph did not rewrite or did not land byte-exact (see $log)"
+    grep -E "MISMATCH|WRONG|GRAPH|rewritten|larger" "$log" | head -8 || true
     fail=1
 fi
 
@@ -164,7 +186,7 @@ for round in 1 2 3; do
 done
 
 if [ "$fail" = 0 ]; then
-    echo "PASS vf_xgpu: under the layer every cross-device copy form is byte-exact with the pipeline engaged (the trace names the copies it carried), VF_SAFE=1 and VF_XGPU_DISABLE=1 hand every copy to the driver byte-exact and say so once, the copies whose pointers live in non-primary contexts come back right (the driver's answer about the foreign pointers on the record), the trace of the fallback names the entry each form reaches, and the same-device bench says what the hook's attribution costs"
+    echo "PASS vf_xgpu: under the layer every cross-device copy form is byte-exact with the pipeline engaged (the trace names the copies it carried), VF_SAFE=1 and VF_XGPU_DISABLE=1 hand every copy to the driver byte-exact and say so once, the copies whose pointers live in non-primary contexts come back right (the driver's answer about the foreign pointers on the record), the captured copies are composed into the program's graphs and replay byte-exact in both capture modes, the explicit cross-device graphs are rewritten within one window and left to the driver past it (all byte-exact), the trace of the fallback names the entry each form reaches, and the same-device bench says what the hook's attribution costs"
 else
     echo "FAIL vf_xgpu: one or more checks failed (logs in $logs)"
 fi

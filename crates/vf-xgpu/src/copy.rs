@@ -45,8 +45,8 @@
 //! and the driver's carries carried all of it. Nothing here enables CUDA peer access: this is a
 //! dma-buf alias, not P2P (`cuDeviceCanAccessPeer` stays 0 between these cards).
 
-use crate::cuda::{CUdeviceptr, Cuda, CudaError};
-use crate::windows::{MissingPrereq, WindowPool};
+use crate::cuda::{CUdeviceptr, CUstream, Cuda, CudaError};
+use crate::windows::{MissingPrereq, WindowPool, capture_slots};
 use std::time::Instant;
 
 /// What one copy did: the bytes that crossed, in how many chunks, and how long the host waited
@@ -301,6 +301,192 @@ pub fn context_of_ptr(
 ) -> Result<Option<usize>, CudaError> {
     let found = cuda.pointer_context(ptr)?;
     Ok(contexts.iter().position(|c| *c == found))
+}
+
+/// The captured copy the caller asks [`compose_capture`] to compose: its two pointers, its
+/// bytes, and the program's capturing stream with the pool side (the `src` or `dst` ordinal)
+/// whose primary context that stream belongs to (events are context-bound; the caller's gate
+/// established it).
+#[derive(Debug, Clone, Copy)]
+pub struct CaptureCopy {
+    pub src_ptr: CUdeviceptr,
+    pub dst_ptr: CUdeviceptr,
+    pub bytes: u64,
+    pub app_stream: CUstream,
+    pub app_stream_side: usize,
+}
+
+/// What went wrong when a captured copy was composed ([`compose_capture`], P1c). `started` says
+/// whether the composition's first carry was already queued into the program's capture: queued
+/// ops cannot be taken back, so a `started` failure means the caller must NOT hand the same copy
+/// to the driver as well (the graph would run it twice); it refuses the call instead, which
+/// invalidates the capture sequence the driver's own way.
+#[derive(Debug, Clone)]
+pub struct ComposeError {
+    /// Whether the first carry was already queued into the capture.
+    pub started: bool,
+    /// What failed, in the caller's words.
+    pub error: String,
+}
+
+impl std::fmt::Display for ComposeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for ComposeError {}
+
+impl From<MissingPrereq> for ComposeError {
+    fn from(e: MissingPrereq) -> Self {
+        ComposeError {
+            started: false,
+            error: e.to_string(),
+        }
+    }
+}
+
+impl From<CudaError> for ComposeError {
+    fn from(e: CudaError) -> Self {
+        ComposeError {
+            started: false,
+            error: e.to_string(),
+        }
+    }
+}
+
+/// Composes the cross-GPU copy of `bytes` into the program's live stream capture (P1c): the two
+/// single-sided carries of the writethru pipeline, queued so that the capture takes them as graph
+/// nodes, exactly as the X10 EXP3 fork-join composed them. Two stream shapes are proven, and
+/// `app_stream_side` says which one the caller verified:
+///
+/// - side == `src` (the X10 EXP3 shape, re-proven under every capture mode by X11,
+///   `/tmp/pdp-e1/x11/`, GLOBAL included): the crossing on the program's stream, the fork event
+///   of the SOURCE device's context (the stream's own, events being context-bound), the pool
+///   destination stream pulled in by waiting it, the landing there, and the join on the
+///   program's stream waiting the destination's event;
+/// - side == `dst` (the X12 shape, `/tmp/pdp-e1/x12/`, 8/8 replays byte-exact at 5.65 GB/s in
+///   GLOBAL): the same, with the fork event of the DESTINATION device's context (the stream's
+///   own) and the join event the destination's second — the pool's per-device pair covers both
+///   records without one event being recorded twice inside the capture.
+///
+/// In both shapes the crossing carries the source chunk into the capture window's peer alias
+/// (both pointers of the source side; the carry's UVA pointers are what they are, whatever the
+/// stream's context — X12's leg1 ran from the destination's context and carried), and the
+/// landing runs on the pool destination's stream. A stream that never began a capture of its own
+/// is pulled INTO the program's capture by its wait (how the X10 EXP3 B-side stream took part:
+/// `x10_graph.c`'s `cuStreamWaitEvent(streamB, evA)`); a fork not joined back is
+/// `CUDA_ERROR_STREAM_CAPTURE_UNJOINED` (904) at EndCapture, X10's attempt0.
+///
+/// Inside the capture the record/wait pairs collapse into dependency edges, so the program's
+/// graph comes out as crossing node → landing node. Nothing here synchronises: the copy runs
+/// when the program launches its graph, which is the semantics an async call under capture has.
+/// The window is the pool's pinned capture window ([`crate::windows::WindowPool::
+/// capture_window_for`]) — never an eager copy's, so an eager copy and this graph can never meet
+/// in one window. One window only: `bytes` must be within [`capture_slots`]`(..) == Some(1)`.
+///
+/// # Safety
+/// `copy.app_stream` must be a live capturing stream whose context is the primary context of the
+/// pool device named by `copy.app_stream_side`, and `copy.src_ptr` and `copy.dst_ptr` device
+/// memory of the pool's source and destination primary contexts respectively (the caller's
+/// gates; events are context-bound and a record is made on a stream of the event's own
+/// context). The handles are the driver's, and the driver's API is thread-safe about them, as
+/// `Cuda`'s own unsafe takers state.
+pub unsafe fn compose_capture(
+    src: usize,
+    dst: usize,
+    copy: CaptureCopy,
+    pool: &mut WindowPool,
+) -> Result<u64, ComposeError> {
+    let cuda = pool.device(src)?.cuda();
+    if capture_slots(copy.bytes, pool.window_bytes()) != Some(1) {
+        return Err(ComposeError {
+            started: false,
+            error: format!(
+                "{} bytes are not one capture window's worth ({})",
+                copy.bytes,
+                pool.window_bytes()
+            ),
+        });
+    }
+    let (peer_alias, self_alias) = {
+        // The writethru direction of [`copy_peer`]: the destination exports, the source crosses
+        // through its peer alias, the destination lands from its own.
+        //
+        // The build may be the one potentially-unsafe call this composition cannot avoid (the
+        // first captured copy of a process reaches it with the capture live), and the driver
+        // answers CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (900) to the window's self-alias
+        // `cuImportExternalMemory` inside a live capture otherwise (measured 2026-12-06: X13's
+        // attempt A/B, `/tmp/pdp-e1/x13/`). The driver's own word for allowing it is the
+        // thread's capture mode exchanged to RELAXED and back — self-restoring whatever the
+        // mode was. The exchange happens HERE and only here: the capture path is the only caller
+        // that can be inside a live capture (the graph rewrite at instantiate is not, and X14
+        // measured the exchange applied with no capture live leaving later graph adds refused —
+        // the driver's answer to a state only that path can reach), so the pool's own build
+        // stays bare and every other caller keeps the driver's default behavior.
+        let cuda = pool.device(src)?.cuda();
+        let mut mode = crate::cuda::CU_STREAM_CAPTURE_MODE_RELAXED;
+        cuda.exchange_capture_mode(&mut mode)?;
+        let window = pool.capture_window_for(dst, src, 0);
+        let mut restore = mode;
+        cuda.exchange_capture_mode(&mut restore)?;
+        let window = window?;
+        (
+            window.peer_alias.as_ref().expect("a built window has both aliases").ptr,
+            window.self_alias.as_ref().expect("a built window has both aliases").ptr,
+        )
+    };
+    let (src_ctx, dst_ctx, dst_stream) = {
+        let s = pool.device(src)?;
+        let d = pool.device(dst)?;
+        (s.context, d.context, d.stream)
+    };
+    // The fork event is of the capturing stream's own context (a record on a stream of another
+    // context is refused, CUDA_ERROR_INVALID_HANDLE, the X10 record). The join event is the
+    // destination's first, unless the fork took it (the stream on the destination's side), and
+    // then the destination's second — two records of one event inside one capture is an
+    // ambiguity this never needs, the pool's per-device pair being exactly two.
+    let (fork_ctx, fork_event, join_event) = if copy.app_stream_side == src {
+        let s = pool.device(src)?;
+        (src_ctx, s.events[0], pool.device(dst)?.events[0])
+    } else {
+        let d = pool.device(dst)?;
+        (dst_ctx, d.events[0], d.events[1])
+    };
+    // From here the composition is queued into the program's capture step by step (X10 EXP3's
+    // exact sequence). The crossing, queued or refused whole (a refused carry queued nothing),
+    // then every later step: once the crossing is queued, a failure cannot be undone and no
+    // driver-side retry may be handed the same copy (see [`ComposeError::started`]).
+    // SAFETY: the caller's contract: the app stream is live and of the fork context, the
+    // pointers are the pool's primary contexts' memory; each carry runs with its context current
+    // and on a live stream of that same context (the app stream for the crossing, the pool
+    // destination's own for the landing).
+    let queued = |what: &'static str, e: CudaError| ComposeError {
+        started: true,
+        error: format!("{what} failed: {e}"),
+    };
+    cuda.with_context(src_ctx, || unsafe {
+        cuda.memcpy_dto_d_async(peer_alias, copy.src_ptr, copy.bytes as usize, copy.app_stream)
+    })
+    .map_err(|e| ComposeError {
+        started: false,
+        error: format!("the crossing failed: {e}"),
+    })?;
+    cuda.with_context(fork_ctx, || unsafe { cuda.event_record(fork_event, copy.app_stream) })
+        .map_err(|e| queued("the fork record", e))?;
+    cuda.with_context(dst_ctx, || unsafe { cuda.stream_wait_event(dst_stream, fork_event) })
+        .map_err(|e| queued("the destination's join into the capture", e))?;
+    cuda.with_context(dst_ctx, || unsafe {
+        cuda.memcpy_dto_d_async(copy.dst_ptr, self_alias, copy.bytes as usize, dst_stream)
+    })
+    .map_err(|e| queued("the landing", e))?;
+    cuda.with_context(dst_ctx, || unsafe { cuda.event_record(join_event, dst_stream) })
+        .map_err(|e| queued("the landing's record", e))?;
+    cuda.with_context(fork_ctx, || unsafe {
+        cuda.stream_wait_event(copy.app_stream, join_event)
+    })
+    .map_err(|e| queued("the join back into the program's stream", e))?;
+    Ok(copy.bytes)
 }
 
 #[cfg(test)]

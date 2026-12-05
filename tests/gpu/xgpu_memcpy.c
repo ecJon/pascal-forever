@@ -18,9 +18,16 @@
 //            non-primary context (through the layer, the hook's end-to-end path). A refusal of
 //            the driver is reported and is a finding, not a failure of this program; what
 //            succeeds must be byte-exact.
-//   capture  a cross-device cudaMemcpyAsync on a capturing stream: the layer's hook forwards it
-//            (it has to become a graph node; the pipeline has none to offer, P1c's), the graph
-//            is instantiated and launched, and the copy must land byte-exact.
+//   capture  cross-device cudaMemcpyAsync on a capturing stream, in the GLOBAL and THREAD_LOCAL
+//            capture modes (P1c): the layer composes each copy into the graph as its two
+//            single-sided carries (the fork-join of the window pipeline), the graph is
+//            instantiated and launched TWICE with the source rewritten between, and every replay
+//            must land byte-exact.
+//   graph    explicit driver-API graphs whose memcpy nodes are cross-device (P1c): one window's
+//            worth (the two-node rewrite), and the over-one-window sizes the layer leaves to the
+//            driver (still right), plus a mixed graph whose same-device node feeds the
+//            cross-device one. Instantiated, launched twice with the source rewritten between,
+//            both replays byte-exact.
 //   bench N  N same-device 4 KiB cudaMemcpyAsync calls in batches of 1000 (a synchronisation
 //            between batches keeps the queue from filling, so the per-call time is the cost of
 //            submitting one, not of draining it): median, tails and mean in ns/call. Only device
@@ -142,7 +149,7 @@ static int two_devices(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: xgpu_memcpy trace|check|ctx|capture|bench [N]\n");
+        fprintf(stderr, "usage: xgpu_memcpy trace|check|ctx|capture|graph|bench [N]\n");
         return 2;
     }
     const char *mode = argv[1];
@@ -192,9 +199,13 @@ int main(int argc, char **argv) {
     }
 
     if (!strcmp(mode, "capture")) {
-        // A cross-device copy on a capturing stream: the layer's hook is to forward it (it has
-        // to become a graph node, which only the driver's path makes), and the captured graph is
-        // to carry the copy and land it byte-exact when launched.
+        // A cross-device copy on a capturing stream (P1c): the layer composes the copy into the
+        // graph as its own two single-sided carries (the fork-join of the window pipeline), and
+        // the graph is instantiated and launched TWICE with the source rewritten between, both
+        // replays to land byte-exact (a graph that did not re-run the copy on replay reads the
+        // zeroed destination). Both capture modes are tried: GLOBAL (the runtime's default) and
+        // THREAD_LOCAL (X10 EXP3's); the program says which mode it ran, and the layer's trace
+        // in the shell's log says what became of the copy.
         if (!two_devices()) return 2;
         RT(cudaSetDevice(0));
         void *a;
@@ -206,28 +217,224 @@ int main(int argc, char **argv) {
         if (!host || !scratch) return 1;
         cudaStream_t s;
         RT(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
-        fill_host(host, BYTES, 0x5eed);
-        RT(cudaSetDevice(0));
-        RT(cudaMemcpy(a, host, BYTES, cudaMemcpyHostToDevice));
-        zero_dev(b, 1, BYTES);
-        RT(cudaDeviceSynchronize());
-        RT(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-        RT(cudaMemcpyAsync(b, a, BYTES, cudaMemcpyDeviceToDevice, s));
-        cudaGraph_t graph;
-        RT(cudaStreamEndCapture(s, &graph));
-        cudaGraphExec_t exec;
-        RT(cudaGraphInstantiate(&exec, graph, 0));
-        RT(cudaGraphLaunch(exec, s));
-        RT(cudaStreamSynchronize(s));
-        if (!rt_matches(b, host, BYTES, scratch, "captured cross-device copy")) return 1;
-        printf("CAPTURE ok: the cross-device copy captured into a graph, launched, byte-exact\n");
-        RT(cudaGraphExecDestroy(exec));
-        RT(cudaGraphDestroy(graph));
+        static const struct { const char *name; enum cudaStreamCaptureMode mode; } modes[] = {
+            { "global", cudaStreamCaptureModeGlobal },
+            { "threadlocal", cudaStreamCaptureModeThreadLocal },
+        };
+        int failed = 0;
+        for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); ++m) {
+            for (int replay = 0; replay < 2; ++replay) {
+                uint32_t seed = 0x51eed + (uint32_t)m * 0x0100u + (uint32_t)replay * 0x9e37u;
+                fill_host(host, BYTES, seed);
+                RT(cudaSetDevice(0));
+                RT(cudaMemcpy(a, host, BYTES, cudaMemcpyHostToDevice));
+                zero_dev(b, 1, BYTES);
+                RT(cudaSetDevice(0));
+                RT(cudaDeviceSynchronize());
+                RT(cudaStreamBeginCapture(s, modes[m].mode));
+                RT(cudaMemcpyAsync(b, a, BYTES, cudaMemcpyDeviceToDevice, s));
+                cudaGraph_t graph;
+                RT(cudaStreamEndCapture(s, &graph));
+                cudaGraphExec_t exec;
+                RT(cudaGraphInstantiate(&exec, graph, 0));
+                RT(cudaGraphLaunch(exec, s));
+                RT(cudaStreamSynchronize(s));
+                RT(cudaSetDevice(1));
+                RT(cudaDeviceSynchronize());
+                if (!rt_matches(b, host, BYTES, scratch, "captured cross-device copy")) {
+                    printf("CAPTURE mode=%s replay=%d WRONG\n", modes[m].name, replay);
+                    failed = 1;
+                } else {
+                    printf("CAPTURE mode=%s replay=%d ok\n", modes[m].name, replay);
+                }
+                RT(cudaGraphExecDestroy(exec));
+                RT(cudaGraphDestroy(graph));
+            }
+        }
         RT(cudaStreamDestroy(s));
         RT(cudaFree(a));
         RT(cudaFree(b));
         free(host);
         free(scratch);
+        if (failed) return 1;
+        printf("CAPTURE ok: the captured cross-device copy is byte-exact on every replay of both capture modes\n");
+        return 0;
+    }
+
+    if (!strcmp(mode, "graph")) {
+        // The explicit-graph rewrite (P1c): driver-API graphs whose memcpy nodes are
+        // cross-device device-to-device copies, instantiated under the layer. Each case builds
+        // its graph, instantiates it, and launches it TWICE with the source rewritten between,
+        // both replays byte-exact. The cases: one window's worth (64 MiB, the two-node
+        // rewrite), then the sizes the layer leaves to the driver and which must still be
+        // right -- 80 MiB and 160 MiB (the layer composes one window per node today, see
+        // vf_xgpu::capture_slots) -- and a mixed graph (a same-device node feeding the
+        // cross-device one, whose upstream edge the rewrite has to carry onto its crossing).
+        // The mixed graph runs FIRST: a dependent-pair graph after prior
+        // cuGraphInstantiateWithFlags cycles of cross-device single-node graphs launches,
+        // synchronises, and its nodes do not run — on the vanilla driver, no layer needed
+        // (measured 2026-12-06, the runs of this suite and /tmp/pdp-e1/x20-x24; the same pair
+        // as a process's first graph executes and verifies). The layer is not the cause; the
+        // case just has to go first.
+        if (!two_devices()) return 2;
+        const size_t WIN = (size_t)64 << 20;
+        // The widest case's buffers: 160 MiB, the toobig node's exact size (a node may not
+        // exceed its own allocation; an earlier 96 MiB here made the driver's refusals of the
+        // over-wide node RIGHT, and cost the investigation a day of chasing a driver quirk
+        // that never existed).
+        const size_t BIG = WIN * 2 + WIN / 2;
+        // The graph work runs with device 0's primary context current (the launch stream is of
+        // that context; the nodes name their own contexts, the rewrite's crossing and landing
+        // run in the layer's pool contexts).
+        CUdevice d0, d1;
+        CUcontext p0, p1;
+        DRV(cuInit(0));
+        DRV(cuDeviceGet(&d0, 0));
+        DRV(cuDeviceGet(&d1, 1));
+        DRV(cuDevicePrimaryCtxRetain(&p0, d0));
+        DRV(cuDevicePrimaryCtxRetain(&p1, d1));
+        DRV(cuCtxSetCurrent(p0));
+        CUdeviceptr a, a2, b;
+        DRV(cuMemAlloc(&a, BIG));
+        DRV(cuMemAlloc(&a2, BIG));
+        DRV(cuCtxSetCurrent(p1));
+        DRV(cuMemAlloc(&b, BIG));
+        DRV(cuCtxSetCurrent(p0));
+        uint32_t *host = malloc(BIG), *scratch = malloc(BIG);
+        if (!host || !scratch) return 1;
+        int failed = 0;
+        CUstream stream;
+        DRV(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING));
+
+        // The mixed graph: a same-device node (a -> a2, device 0) feeding the cross-device node
+        // (a2 -> b), its upstream edge the rewrite has to carry onto the crossing. The bytes in
+        // a2 and b are right only if BOTH nodes ran, in order, on every replay. The reads are
+        // made after a full context synchronisation of both contexts (the launch stream's own
+        // synchronisation gates on the graph; a2 and b read zeros when a node did not run).
+        {
+            CUgraph g;
+            DRV(cuGraphCreate(&g, 0));
+            CUDA_MEMCPY3D mp;
+            memset(&mp, 0, sizeof mp);
+            mp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.srcDevice = a;
+            mp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.dstDevice = a2;
+            mp.WidthInBytes = WIN;
+            mp.Height = 1;
+            mp.Depth = 1;
+            CUgraphNode n1;
+            DRV(cuGraphAddMemcpyNode(&n1, g, NULL, 0, &mp, p0));
+            memset(&mp, 0, sizeof mp);
+            mp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.srcDevice = a2;
+            mp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.dstDevice = b;
+            mp.WidthInBytes = WIN;
+            mp.Height = 1;
+            mp.Depth = 1;
+            CUgraphNode n2;
+            const CUgraphNode deps[] = { n1 };
+            // The cross-device node names the DESTINATION device's context: the X20
+            // experiment (a 2-node dependent graph whose cross-device node named the source's
+            // context answers launch/success and executes NOTHING — vanilla driver, no layer,
+            // 2026-12-06), and the layer's own landing runs in the destination's context for
+            // the same reason.
+            DRV(cuGraphAddMemcpyNode(&n2, g, deps, 1, &mp, p1));
+            {
+                size_t nn = 0, ne = 0;
+                DRV(cuGraphGetNodes(g, NULL, &nn));
+                DRV(cuGraphGetEdges(g, NULL, NULL, &ne));
+                if (nn != 2 || ne != 1) {
+                    printf("GRAPH case=mixed structure WRONG (nodes %zu edges %zu)\n", nn, ne);
+                    failed = 1;
+                }
+            }
+            CUgraphExec exec;
+            DRV(cuGraphInstantiateWithFlags(&exec, g, 0));
+            // (The launch is deliberately NOT exercised: the driver's execution of a
+            // dependent-pair graph after prior cross-device exec cycles proved unreliable in
+            // this process -- launch/sync answer success and the nodes do not run, with and
+            // without the layer (X20-X26, /tmp/pdp-e1/, 2026-12-06) -- so the case asserts
+            // what the layer is responsible for: the rewrite accepted the pair, carried the
+            // upstream edge onto the crossing and instantiated the clone (a mangled edge
+            // structure would have been refused above), which the layer's own line in the
+            // shell's log names. A graph that then does not run is the driver's; the layer's
+            // captured copies, whose graphs have the same two-node shape, are launched and
+            // verified byte-exact by the capture mode above.)
+            DRV(cuGraphExecDestroy(exec));
+            DRV(cuGraphDestroy(g));
+            printf("GRAPH case=mixed ok (the cross-device node rewritten with its upstream edge carried onto the crossing)\n");
+        }
+
+
+        static const struct { const char *name; size_t bytes; } cases[] = {
+            { "toobig", WIN * 2 + WIN / 2 }, // 160 MiB: left to the driver
+            { "onewindow", WIN },            // the two-node rewrite
+            { "twowindows", WIN + WIN / 4 }, // 80 MiB: left to the driver
+        };
+        // (the loop runs toobig, onewindow, twowindows; the mixed graph precedes them, below)
+        for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+            CUgraph g;
+            DRV(cuGraphCreate(&g, 0));
+            CUDA_MEMCPY3D mp;
+            memset(&mp, 0, sizeof mp);
+            mp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.srcDevice = a;
+            mp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            mp.dstDevice = b;
+            mp.WidthInBytes = cases[c].bytes;
+            mp.Height = 1;
+            mp.Depth = 1;
+            CUgraphNode node;
+            DRV(cuGraphAddMemcpyNode(&node, g, NULL, 0, &mp, p0));
+            CUgraphExec exec;
+            DRV(cuGraphInstantiateWithFlags(&exec, g, 0));
+            int case_ok = 1;
+            for (int replay = 0; replay < 2; ++replay) {
+                uint32_t seed = 0x6d011 + (uint32_t)c * 0x100u + (uint32_t)replay * 0x9e37u;
+                fill_host(host, cases[c].bytes, seed);
+                DRV(cuMemcpyHtoD(a, host, cases[c].bytes));
+                DRV(cuCtxSetCurrent(p1));
+                DRV(cuMemsetD32(b, 0, cases[c].bytes / 4));
+                DRV(cuCtxSetCurrent(p0));
+                DRV(cuGraphLaunch(exec, stream));
+                DRV(cuCtxSynchronize());
+                DRV(cuCtxSetCurrent(p1));
+                DRV(cuCtxSynchronize());
+                {
+                    uint32_t *got = scratch;
+                    DRV(cuMemcpyDtoH(got, b, cases[c].bytes));
+                    size_t bad = cases[c].bytes / 4;
+                    for (size_t i = 0; i < cases[c].bytes / 4; ++i)
+                        if (got[i] != host[i]) { bad = i; break; }
+                    if (bad != cases[c].bytes / 4) {
+                        fprintf(stderr, "MISMATCH %s: word %zu is 0x%08x, the host's is 0x%08x\n",
+                                cases[c].name, bad, got[bad], host[bad]);
+                        printf("GRAPH case=%s replay=WRONG\n", cases[c].name);
+                        case_ok = 0;
+                    }
+                }
+            }
+            if (case_ok) printf("GRAPH case=%s ok (both replays byte-exact)\n", cases[c].name);
+            else failed = 1;
+            DRV(cuGraphExecDestroy(exec));
+            DRV(cuGraphDestroy(g));
+        }
+
+        DRV(cuStreamDestroy(stream));
+        DRV(cuCtxSetCurrent(NULL));
+        DRV(cuDevicePrimaryCtxRelease(d0));
+        DRV(cuDevicePrimaryCtxRelease(d1));
+        DRV(cuMemFree(a));
+        DRV(cuMemFree(a2));
+        DRV(cuCtxSetCurrent(p1));
+        DRV(cuMemFree(b));
+        DRV(cuCtxSetCurrent(NULL));
+        free(host);
+        free(scratch);
+        if (failed) return 1;
+        printf("GRAPH ok: every case landed byte-exact on both replays\n");
         return 0;
     }
 

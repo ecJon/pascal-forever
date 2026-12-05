@@ -27,9 +27,12 @@ pub mod nvdecls;
 pub mod vulkan;
 pub mod windows;
 
-pub use copy::{Stats, copy_peer, copy_readthru};
+pub use copy::{CaptureCopy, Stats, compose_capture, copy_peer, copy_readthru};
 pub use cuda::Cuda;
-pub use windows::{DeviceSetup, ExporterAttributes, MissingPrereq, WindowPool, choose_exporter, rank_by_attributes};
+pub use windows::{
+    DeviceSetup, ExporterAttributes, MissingPrereq, WindowPool, capture_pair_allowed, capture_slots, choose_exporter,
+    rank_by_attributes,
+};
 
 /// The window size a pool is opened with, unless told otherwise: 64 MiB, the window the probe
 /// verified byte-exact in both directions on this machine (docs/pascal-peer-dma-probe.md; the

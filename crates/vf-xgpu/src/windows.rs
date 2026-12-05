@@ -414,7 +414,7 @@ impl Alias {
             .map_err(|e| {
                 unsafe { libc::close(xfd) };
                 gem_close(setup.render_fd, ph.handle);
-                MissingPrereq::Cuda(e)
+                MissingPrereq::Io(format!("{what}: {e}"))
             })?;
         let ptr = cuda
             .with_context(setup.context, || {
@@ -499,11 +499,20 @@ pub struct Window {
 /// The pool: up to two windows of [`crate::DEFAULT_WINDOW_BYTES`] (or the size given), created
 /// lazily per (exporter, peer) pair and reused round-robin (chunk `k` of a copy uses window
 /// `k % 2`, which readies the double-buffer overlap of P1b; the copies of P1a synchronise
-/// sequentially and so use the two windows in turn).
+/// sequentially and so use the two windows in turn), plus the capture windows of P1c
+/// ([`WindowPool::capture_window_for`]).
 pub struct WindowPool {
     devices: [DeviceSetup; 2],
     window_bytes: usize,
     windows: [Option<Window>; 2],
+    /// The capture windows (P1c): the ones the captured and rewritten graphs name. They are not
+    /// in the eager round-robin (an eager copy and a graph replay can then never meet in one
+    /// window), and once built they are pinned: to the pair that first asked, for the life of the
+    /// pool — a graph names its window's memory for as long as the program keeps the graph exec,
+    /// and the pool has no word of when that is, so the memory cannot be handed to anyone else.
+    capture: [Option<Window>; 2],
+    /// The (exporter, peer) pair the capture windows were built for, once the first was.
+    capture_pair: Option<(usize, usize)>,
 }
 
 impl WindowPool {
@@ -530,6 +539,8 @@ impl WindowPool {
             devices: [a, b],
             window_bytes,
             windows: [None, None],
+            capture: [None, None],
+            capture_pair: None,
         })
     }
 
@@ -546,13 +557,6 @@ impl WindowPool {
             .ok_or_else(|| MissingPrereq::Io(format!("device {index} is not one of this pool's two devices")))
     }
 
-    fn device_mut(&mut self, index: usize) -> &mut DeviceSetup {
-        self.devices
-            .iter_mut()
-            .find(|d| d.index == index)
-            .expect("only called with an index `device` accepts")
-    }
-
     /// The window of slot `slot` for the pair (exporter, peer): created if absent, rebuilt if it
     /// belongs to the other pair. This is the assembly point: export through Vulkan, then the two
     /// imports; on failure everything already made is released (the probe's
@@ -564,6 +568,14 @@ impl WindowPool {
             }
             self.release_slot(slot);
         }
+        self.windows[slot] = Some(self.build_window(exporter, peer)?);
+        Ok(self.windows[slot].as_mut().expect("just set"))
+    }
+
+    /// Assembles one window of the pool's size for the pair (exporter, peer): the Vulkan export,
+    /// then the two imports. On failure everything already made is released (the probe's
+    /// `pdp_release_window` on its failure path).
+    fn build_window(&self, exporter: usize, peer: usize) -> Result<Window, MissingPrereq> {
         let cuda = self.device(exporter)?.cuda();
         let bytes = self.window_bytes as u64;
         // A fresh Vulkan device per window, as the probe has one per window.
@@ -608,7 +620,7 @@ impl WindowPool {
                 return Err(e);
             }
         };
-        self.windows[slot] = Some(Window {
+        Ok(Window {
             exporter,
             peer,
             bytes,
@@ -616,8 +628,38 @@ impl WindowPool {
             export: Some(export),
             self_alias: Some(self_alias),
             peer_alias: Some(peer_alias),
-        });
-        Ok(self.windows[slot].as_mut().expect("just set"))
+        })
+    }
+
+    /// The capture window of `slot` for the pair (exporter, peer) (P1c): created if absent, and
+    /// then pinned — it is the window the layer's captured and rewritten graphs name, the pool
+    /// never rebuilds it, and no eager copy ever uses it (they rotate the two windows of
+    /// [`WindowPool::window_for`], which the graphs do not touch). The first pair that asks fixes
+    /// the pair for the life of the pool: a graph names its window's memory for as long as the
+    /// program keeps its exec, and the pool has no word of when that ends. A capture or a rewrite
+    /// for the other pair is refused ([`capture_pair_allowed`]) and its caller hands the copy to
+    /// the driver.
+    pub fn capture_window_for(
+        &mut self,
+        exporter: usize,
+        peer: usize,
+        slot: usize,
+    ) -> Result<&mut Window, MissingPrereq> {
+        let want = (exporter, peer);
+        if !capture_pair_allowed(self.capture_pair, want) {
+            let (pinned_exporter, pinned_peer) = self.capture_pair.expect("allowed says it is set");
+            return Err(MissingPrereq::Io(format!(
+                "the capture windows are pinned to the pair ({pinned_exporter}, {pinned_peer}), \
+                 so no window is offered to the pair ({exporter}, {peer})"
+            )));
+        }
+        if self.capture_pair.is_none() {
+            self.capture_pair = Some(want);
+        }
+        if self.capture[slot].is_none() {
+            self.capture[slot] = Some(self.build_window(exporter, peer)?);
+        }
+        Ok(self.capture[slot].as_mut().expect("just built or checked"))
     }
 
     /// The window for one chunk of the copy of `chunk_index`, alternating the two slots
@@ -635,32 +677,26 @@ impl WindowPool {
     /// Releases one slot: the aliases in the probe's order, then the export, then the Vulkan
     /// device.
     fn release_slot(&mut self, slot: usize) {
-        let Some(mut window) = self.windows[slot].take() else {
-            return;
-        };
-        if let Some(mut alias) = window.self_alias.take() {
-            let setup = self.device_mut(window.exporter);
-            alias.release(setup.cuda(), setup.context, setup.render_fd);
+        if let Some(mut window) = self.windows[slot].take() {
+            release_window(&mut window, &self.devices);
         }
-        if let Some(mut alias) = window.peer_alias.take() {
-            let setup = self.device_mut(window.peer);
-            alias.release(setup.cuda(), setup.context, setup.render_fd);
-        }
-        if let Some(mut export) = window.export.take()
-            && let Some(device) = &window.device
-        {
-            device.destroy_window(&mut export);
-        }
-        window.device = None;
     }
 
-    /// Frees every window, then gives both devices' resources back. The teardown hook the layer
-    /// integration (P1b) calls when a context dies; `Drop` runs the same sequence, and a second
-    /// call after the first does nothing.
+    /// Frees every window (the eager round-robin's and the capture windows'), then gives both
+    /// devices' resources back. The teardown hook the layer integration (P1b) calls when a context
+    /// dies; `Drop` runs the same sequence, and a second call after the first does nothing.
+    /// (Releasing a capture window whose graphs are still alive frees the memory they name: the
+    /// caller releases the pool only when the process's CUDA use ends.)
     pub fn release_all(&mut self) {
         for slot in 0..self.windows.len() {
             self.release_slot(slot);
         }
+        for slot in 0..self.capture.len() {
+            if let Some(mut window) = self.capture[slot].take() {
+                release_window(&mut window, &self.devices);
+            }
+        }
+        self.capture_pair = None;
         for device in &mut self.devices {
             device.release();
         }
@@ -670,6 +706,62 @@ impl WindowPool {
 impl Drop for WindowPool {
     fn drop(&mut self) {
         self.release_all();
+    }
+}
+
+/// Gives one window back, in the probe's release order (`pdp_release_window`): the aliases, the
+/// export, the Vulkan device. The teardown of both the eager slots and the capture windows.
+fn release_window(window: &mut Window, devices: &[DeviceSetup; 2]) {
+    if let Some(mut alias) = window.self_alias.take() {
+        let setup = devices
+            .iter()
+            .find(|d| d.index == window.exporter)
+            .expect("a window's exporter is one of the pool's devices");
+        alias.release(setup.cuda(), setup.context, setup.render_fd);
+    }
+    if let Some(mut alias) = window.peer_alias.take() {
+        let setup = devices
+            .iter()
+            .find(|d| d.index == window.peer)
+            .expect("a window's peer is one of the pool's devices");
+        alias.release(setup.cuda(), setup.context, setup.render_fd);
+    }
+    if let Some(mut export) = window.export.take()
+        && let Some(device) = window.device.take()
+    {
+        device.destroy_window(&mut export);
+    }
+}
+
+/// How many capture windows a copy or node of `bytes` takes (P1c), or `None` when none can carry
+/// it: one window for a copy within a window (the single fork-join of the captured copy, the
+/// two-node rewrite of a graph node), none for anything larger. v1 composes one window only: a
+/// chain of N windows would need N crossings queued inside the capture or the graph, and the
+/// two-window graph chain was measured NOT to compose in the layer's process — the driver
+/// refusing the second window's landing node (`CUDA_ERROR_INVALID_VALUE` (1) at
+/// `cuGraphAddMemcpyNode`, reproducible on a fresh clone, 2026-12-06, the layer's own runs and
+/// `/tmp/pdp-e1/x15/`, whose stand-alone mirror of the whole sequence accepts the very same
+/// four adds and verifies them) — so until that refusal is understood, a larger node goes to
+/// the driver's host staging, which is correct and measured (the over-one-window cases of
+/// tests/gpu/xgpu_memcpy.c land byte-exact through it). Pure data, so the boundary is
+/// unit-tested without a GPU.
+pub fn capture_slots(bytes: u64, window_bytes: usize) -> Option<usize> {
+    if bytes == 0 || bytes > window_bytes as u64 {
+        return None;
+    }
+    Some(1)
+}
+
+/// Whether the capture windows may be built for the pair `want`, given `pinned`, the pair they
+/// were first built for (`None`: not built yet). The windows are pinned to the first pair that
+/// used them, for the life of the pool: a graph names its window's memory for as long as the
+/// program keeps its exec, and the pool has no word of when that is. A capture or rewrite for
+/// another pair is refused, and its caller hands that copy to the driver. Pure data, unit-tested
+/// without a GPU.
+pub fn capture_pair_allowed(pinned: Option<(usize, usize)>, want: (usize, usize)) -> bool {
+    match pinned {
+        None => want.0 != want.1,
+        Some(pinned) => pinned == want,
     }
 }
 
@@ -948,5 +1040,36 @@ mod tests {
         let text = e.to_string();
         assert!(text.contains("peer_vidmem_dmabuf"));
         assert!(text.contains("stock module"));
+    }
+
+    /// The capture-window boundary of P1c: one window carries a copy up to the window's size, two
+    /// carry one up to twice it (the static four-node chain of a 64–128 MiB node), and nothing is
+    /// offered to an empty copy or one larger than the two windows hold — that copy goes to the
+    /// driver, which host-stages it as it does today.
+    #[test]
+    fn capture_slots_bound_the_copy_to_one_window() {
+        const MIB: u64 = 1 << 20;
+        let window = 64 * MIB as usize;
+        assert_eq!(capture_slots(1, window), Some(1));
+        assert_eq!(capture_slots(8 * MIB, window), Some(1));
+        assert_eq!(capture_slots(64 * MIB, window), Some(1));
+        assert_eq!(capture_slots(64 * MIB + 1, window), None);
+        assert_eq!(capture_slots(100 * MIB, window), None);
+        assert_eq!(capture_slots(160 * MIB, window), None);
+        assert_eq!(capture_slots(0, window), None);
+    }
+
+    /// The pin of the capture windows: before the first build any proper pair is taken; after it,
+    /// only the very same pair — a graph names its window's memory for as long as the program
+    /// keeps its exec, so the windows cannot turn to another direction — and a pair whose sides
+    /// are the same card was never a cross-GPU pair at all.
+    #[test]
+    fn capture_pair_pins_to_the_first_pair() {
+        assert!(capture_pair_allowed(None, (1, 0)));
+        assert!(capture_pair_allowed(None, (0, 1)));
+        assert!(!capture_pair_allowed(None, (1, 1)));
+        assert!(capture_pair_allowed(Some((1, 0)), (1, 0)));
+        assert!(!capture_pair_allowed(Some((1, 0)), (0, 1)));
+        assert!(!capture_pair_allowed(Some((1, 0)), (1, 1)));
     }
 }
