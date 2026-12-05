@@ -12,6 +12,12 @@
 #   vf venv --off DIR                     take that out of DIR again
 #   vf fetch [--all | --only REGEX] [--to DIR]
 #                                         download the CUDA 12.9.2 libraries from NVIDIA
+#   vf fetch --toolkit 13.5 [--only REGEX] [--to DIR]
+#                                         download the CUDA 13.5 components that building
+#                                         a CUDA 13 program needs (nvcc, the headers, the
+#                                         libraries) and assemble them into one toolkit
+#                                         tree (INSTALL.md, "Building CUDA 13 programs
+#                                         yourself")
 #   vf doctor                             say what is there and what is missing
 #   vf version | help
 #
@@ -912,6 +918,13 @@ cmd_run() {
 
 # --- subcommand: fetch ----------------------------------------------------------
 
+# The components of the CUDA 13.5 manifest that building a CUDA 13 program needs: the
+# compiler and the headers it reads (cuda_nvcc, cuda_crt, libnvvm: nvcc's device compile
+# runs cicc out of nvvm/ and its compile reads include/crt/ out of cuda_crt), the CUDA
+# runtime (cuda_cudart), CCCL (cccl), cuBLAS, NVML (cuda_nvml_dev), and the three small
+# development packages an engine build reads (CUPTI, NVTX, the profiler API).
+_fetch_toolkit_only='^(cccl|cuda_crt|cuda_cudart|cuda_nvcc|cuda_nvml_dev|cuda_cupti|cuda_nvtx|cuda_profiler_api|libnvvm|libcublas)$'
+
 cmd_fetch() {
     if ! command -v python3 >/dev/null 2>&1; then
         echo "vf: fetch needs python3, which is not in PATH" >&2
@@ -927,6 +940,45 @@ cmd_fetch() {
     _dl_dir=${opt_fetch_to:-$home/cuda-12.9.2}/dl
     _tree_dir=${opt_fetch_to:-$home/cuda-12.9.2}
 
+    if [ -n "$opt_fetch_toolkit" ]; then
+        case $opt_fetch_toolkit in
+            13.5)
+                _manifest=https://developer.download.nvidia.com/compute/cuda/redist/redistrib_13.5.0.json ;;
+            *)
+                echo "vf: fetch: no toolkit profile: $opt_fetch_toolkit (this launcher knows: 13.5)" >&2
+                exit 2 ;;
+        esac
+        if [ "$opt_fetch_all" = 1 ]; then
+            echo "vf: fetch: --all selects the runtime libraries of CUDA 12.9.2; --toolkit fetches its own components (--only REGEX narrows them)" >&2
+            exit 2
+        fi
+        # In a source tree: where scripts/fetch-all.sh keeps the toolkit trees and its
+        # download cache, so that both share what is verified. In an installed archive:
+        # beside the CUDA 12.9.2 libraries. (--to DIR names the tree, as for the libraries
+        # above; the archives go to DIR/dl.)
+        if [ -n "$version_file" ]; then
+            _tree_dir=${opt_fetch_to:-$home/cuda-13.5.0}
+            _dl_dir=${opt_fetch_to:-$_tree_dir}/dl
+        else
+            _tree_dir=${opt_fetch_to:-$home/toolkits/cuda-13.5.0}
+            _dl_dir=${opt_fetch_to:-$home/dl/cuda-13.5.0}
+        fi
+        _only=$_fetch_toolkit_only
+        if [ -n "$opt_fetch_only" ]; then
+            _only=$opt_fetch_only
+        fi
+        # Unpacked full (headers and static libraries too: this is a toolkit, not a runtime).
+        # The archives stay in the download directory (no --discard, as scripts/fetch-all.sh
+        # keeps them too): assemble_toolkit re-publishes include/nv out of the cccl archive,
+        # and a verified archive is never downloaded again.
+        _st=0
+        python3 "$_fetch_script" "$_base_url" "$_manifest" "$_dl_dir" "$_tree_dir" \
+            --only "$_only" || _st=$?
+        [ "$_st" = 0 ] || exit $_st
+        assemble_toolkit "$_tree_dir" "$_dl_dir"
+        return
+    fi
+
     if [ "$opt_fetch_all" = 1 ]; then
         _only='^(libcublas|libcufft|libcusolver|libcusparse|libcurand|libnpp|libnvjpeg|cuda_nvrtc|libnvjitlink|libnccl)$'
     else
@@ -941,6 +993,134 @@ cmd_fetch() {
     # each archive removed once it is unpacked.
     exec python3 "$_fetch_script" "$_base_url" "$_manifest" "$_dl_dir" "$_tree_dir" \
         --runtime --discard --with-nccl --only "$_only"
+}
+
+# assemble_toolkit TREE DL_DIR: finish the toolkit tree that the fetch above unpacked
+# (vf fetch --toolkit).
+#
+# The tree is a merge of NVIDIA's independent component archives, and include/nv exists in
+# more versions than the fetch fetches: an older CCCL's copy has an NV_IF_TARGET that takes
+# two arguments and an nv/detail that defines none of the NV_HAS_FEATURE_* macros, and it
+# shadows the new one on the include path, where cccl's own headers stop compiling: the
+# error is `macro "NV_IF_TARGET" passed 3 arguments, but takes just 2`. On this machine the
+# shadowing copy was the CUDA 12.9.2 toolkit's (its cuda_cccl 12.9.27: byte-identical to
+# what the hand repair of this tree had moved aside, include/nv.cudart-orig); the cudart
+# archives of both manifests and the CUDA 12.9 runtime wheel carry no include/nv at all.
+# A merged tree can also keep stale files of it: what is published is never removed, so a
+# header that a new cccl no longer has survives a re-fetch of cccl. So include/nv is
+# republished from the verified cccl archive on every fetch -- hand edits there do not
+# survive, and none are needed. The matched pair of the 13.5 manifest (nvcc 13.5.37,
+# cccl 13.3.5.0.6) compiles right: cccl's nv/detail/__target_macros defines the feature
+# macros itself.
+#
+# The probe then compiles a kernel that reaches the feature macros with the tree's own
+# nvcc, to catch a manifest whose nvcc predates its cccl: when it fails on the feature
+# macros, the fallback that makes a mismatched pair compile is generated into
+# include/nv/target (every NV_HAS_FEATURE_* macro the headers use gets #ifndef -> 0, which
+# says the target does not provide the feature -- true for nvcc, which cannot target those
+# GPUs; a macro nvcc defines keeps its definition, the #ifndef skips it), and the probe is
+# compiled again. Nothing here reaches the repository: the tree is a working copy of
+# NVIDIA's files (git-ignored), and the fallback is generated into it, never committed.
+assemble_toolkit() {
+    _as_tree=$1
+    _as_dl=$2
+    # Where nvcc and CMake look for the libraries (scripts/fetch-all.sh makes the same link).
+    if [ -d "$_as_tree/lib" ] && [ ! -e "$_as_tree/lib64" ]; then
+        ln -s lib "$_as_tree/lib64"
+    fi
+    _as_line=$(grep "^cccl	" "$_as_tree/COMPONENTS.tsv" 2>/dev/null | tail -1)
+    if [ -z "$_as_line" ]; then
+        echo "note: $_as_tree/COMPONENTS.tsv has no cccl among what this fetch unpacked: include/nv left as it is" >&2
+        return 0
+    fi
+    _as_archive=$(printf '%s\n' "$_as_line" | cut -f3)
+    _as_sha=$(printf '%s\n' "$_as_line" | cut -f4)
+    _as_archive_path=$_as_dl/$_as_archive
+    if [ ! -f "$_as_archive_path" ]; then
+        echo "note: $_as_archive_path is not there (a previous fetch discarded it): include/nv left as it is" >&2
+        return 0
+    fi
+    if [ "$(sha256sum "$_as_archive_path" 2>/dev/null | cut -d' ' -f1)" != "$_as_sha" ]; then
+        echo "vf: $_as_archive_path does not match the SHA-256 of its receipt: include/nv left as it is; fetch cccl again" >&2
+        return 1
+    fi
+    # What is staged is under a name the next fetch's clean-up takes (fetch-redist.py's
+    # stage prefix). The move into place is two renames: an interruption between them leaves
+    # include/nv absent or doubled, and the next fetch puts it right.
+    _as_stage=$(mktemp -d "$_as_tree/.vf-stage-nv.XXXXXX")
+    _as_top=${_as_archive%.tar.xz}
+    _as_top=${_as_top%.tar}
+    if ! (cd "$_as_stage" && tar -xf "$_as_archive_path" --strip-components=2 "$_as_top/include/nv"); then
+        echo "vf: cannot take include/nv out of $_as_archive_path (is cccl of another shape?)" >&2
+        rm -rf "$_as_stage"
+        return 1
+    fi
+    rm -rf "$_as_tree/include/nv"
+    mv "$_as_stage/nv" "$_as_tree/include/nv"
+    rm -rf "$_as_stage"
+    if [ ! -x "$_as_tree/bin/nvcc" ]; then
+        echo "note: the tree has no bin/nvcc: the feature-macro probe is skipped (include/nv is the cccl archive's)" >&2
+        return 0
+    fi
+    _as_probe=$(mktemp -d "${TMPDIR:-/tmp}/vf-toolkit-probe.XXXXXX")
+    cat > "$_as_probe/probe.cu" <<'PROBE'
+#include <cuda/std/__numeric/saturating_add.h>
+#include <cuda/std/__numeric/saturating_sub.h>
+__global__ void vf_probe(signed char* o, signed char const* a, signed char const* b,
+                         long long* l, long long const* x, long long const* y) {
+    o[0] = cuda::std::saturating_add(a[0], b[0]);
+    o[1] = cuda::std::saturating_sub(a[1], b[1]);
+    l[0] = cuda::std::saturating_add(x[0], y[0]);
+}
+PROBE
+    if "$_as_tree/bin/nvcc" -std=c++17 -I"$_as_tree/include" -I"$_as_tree/include/cccl" \
+            -arch=compute_75 -ptx "$_as_probe/probe.cu" -o "$_as_probe/probe.ptx" \
+            >"$_as_probe/log" 2>&1; then
+        rm -rf "$_as_probe"
+        echo "assembled $_as_tree: include/nv is the cccl archive's, the feature-macro probe compiles"
+        return 0
+    fi
+    if ! grep -qE "NV_IF_TARGET|NV_HAS_FEATURE" "$_as_probe/log"; then
+        # Not the feature macros (a component missing that the kernel needs, say): say what
+        # it is, and leave the tree as the fetch unpacked it.
+        echo "note: the feature-macro probe failed, but not on the feature macros; include/nv is still the cccl archive's. The error:" >&2
+        sed -n '1,3p' "$_as_probe/log" >&2
+        rm -rf "$_as_probe"
+        return 0
+    fi
+    # The fallback. nvcc of a manifest whose cccl is newer than it predefines none of the
+    # NV_HAS_FEATURE_* macros, and cccl's headers then reach them undefined. 0 says the
+    # target does not provide the feature, which is true of every target this nvcc can
+    # generate code for (its --list-gpu-arch starts at compute_75); a macro nvcc does
+    # define keeps its definition.
+    _as_names=$(grep -rhoE 'NV_HAS_FEATURE_[A-Za-z0-9_]+' "$_as_tree/include" 2>/dev/null | sort -u)
+    if [ -z "$_as_names" ]; then
+        echo "vf: the probe failed on the feature macros and the headers use none it could be given; the error:" >&2
+        sed -n '1,3p' "$_as_probe/log" >&2
+        rm -rf "$_as_probe"
+        return 1
+    fi
+    # Replace what a previous fetch generated (between the markers), then append the block.
+    sed -i '/vf fetch --toolkit: NV_HAS_FEATURE fallback/,/end of the generated NV_HAS_FEATURE fallback/d' \
+        "$_as_tree/include/nv/target"
+    {
+        printf '%s\n' '/* vf fetch --toolkit: NV_HAS_FEATURE fallback (generated; a macro the compiler defines keeps its value) */'
+        for _as_name in $_as_names; do
+            printf '#ifndef %s\n#define %s 0\n#endif\n' "$_as_name" "$_as_name"
+        done
+        printf '%s\n' '/* end of the generated NV_HAS_FEATURE fallback */'
+    } >> "$_as_tree/include/nv/target"
+    echo "note: nvcc of this tree does not predefine the NV_HAS_FEATURE_* macros its cccl reaches: the fallback (each absent macro 0) is generated into include/nv/target" >&2
+    if "$_as_tree/bin/nvcc" -std=c++17 -I"$_as_tree/include" -I"$_as_tree/include/cccl" \
+            -arch=compute_75 -ptx "$_as_probe/probe.cu" -o "$_as_probe/probe.ptx" \
+            >"$_as_probe/log2" 2>&1; then
+        rm -rf "$_as_probe"
+        return 0
+    fi
+    echo "vf: even with the generated fallback the probe does not compile; the error:" >&2
+    sed -n '1,5p' "$_as_probe/log2" >&2
+    rm -rf "$_as_probe"
+    return 1
 }
 
 # --- subcommand: doctor ---------------------------------------------------------
@@ -1498,6 +1678,19 @@ also on a Pascal GPU)
   vf venv --off DIR                     take that out of DIR again
   vf fetch [--all | --only REGEX] [--to DIR]
                                         download the CUDA 12.9.2 libraries from NVIDIA
+  vf fetch --toolkit 13.5 [--only REGEX] [--to DIR]
+                                        download the CUDA 13.5 components that building a
+                                        CUDA 13 program needs (nvcc, cuda_crt, libnvvm,
+                                        cuda_cudart, cccl, libcublas, cuda_nvml_dev,
+                                        cuda_cupti, cuda_nvtx, cuda_profiler_api), unpacked
+                                        full, and assemble them into one toolkit tree:
+                                        include/nv from cccl, lib64 -> lib, a probe compile
+                                        of the NV_HAS_FEATURE_* macros (with a generated
+                                        fallback when nvcc and cccl mismatch on them). The
+                                        archives are kept in dl/; in a source tree the tree
+                                        lands in toolkits/cuda-13.5.0 and the archives in
+                                        dl/cuda-13.5.0, where scripts/fetch-all.sh keeps
+                                        them
   vf doctor                             say what is there and what is missing
   vf version | help
 
@@ -1552,6 +1745,7 @@ opt_cuda12=
 opt_fetch_all=0
 opt_fetch_only=
 opt_fetch_to=
+opt_fetch_toolkit=
 opt_venv_python=python3
 opt_venv_off=0
 subcmd=
@@ -1651,6 +1845,8 @@ case $subcmd in
         while [ $# -gt 0 ]; do
             case $1 in
                 --all)       opt_fetch_all=1; shift ;;
+                --toolkit)   [ $# -ge 2 ] || { echo "vf: --toolkit requires an argument (13.5)" >&2; exit 2; }
+                             opt_fetch_toolkit=$2; shift 2 ;;
                 --only)      [ $# -ge 2 ] || { echo "vf: --only requires an argument" >&2; exit 2; }
                              opt_fetch_only=$2; shift 2 ;;
                 --to)        [ $# -ge 2 ] || { echo "vf: --to requires an argument" >&2; exit 2; }

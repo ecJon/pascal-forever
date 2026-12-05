@@ -9,7 +9,8 @@
 # silencing, what is done when only some of the CUDA 12.9.2 libraries are there,
 # arguments with spaces and empty arguments, the exit status, env applied
 # twice, a symlinked launcher, doctor exit status and what it says of the layer's cache directory,
-# fetch command line, help and unknown
+# fetch command line (the CUDA 12.9.2 libraries, and --toolkit 13.5: its command line, the
+# assembly of its tree against a fabricated archive and receipt, what it refuses), help and unknown
 # options, the bf16 cuBLAS variants that VF_CUBLAS_BF16_TC and VF_CUBLAS_BF16_SKINNY
 # select (what is mapped, what is refused, what doctor says), safe mode (VF_SAFE: what env
 # prints, what doctor says, what reaches a command), the PYTHONPATH of VF_TRITON_TC. Prints
@@ -1084,6 +1085,85 @@ else
     fail "$name" "python3 stub was not called for --all"
 fi
 unset VF_TEST_RECORD
+
+# (--toolkit 13.5: the components a CUDA 13.5 build needs, unpacked full -- headers and
+# static libraries, not --runtime, no NCCL, and no --discard: the archives stay, for the
+# assembly reads the cccl archive out of them -- then assembled: include/nv is republished
+# from the verified cccl archive, the tree gets the lib64 -> lib link, and a probe compiles
+# a kernel that reaches the NV_HAS_FEATURE_* macros, with a generated fallback when nvcc
+# and cccl mismatch on them.)
+
+name="fetch-toolkit-cmdline"
+export VF_TEST_RECORD=$tmp/fetch-toolkit-record.txt
+_st=0
+PATH="$tmp/fake-bin:$PATH" "$vf" fetch --toolkit 13.5 --to "$tmp/fetch-toolkit-out" \
+    >"$tmp/fetch-toolkit.out" 2>&1 || _st=$?
+if [ -f "$tmp/fetch-toolkit-record.txt" ]; then
+    rec=$(cat "$tmp/fetch-toolkit-record.txt")
+    case $rec in
+        *"fetch-redist.py"*"redistrib_13.5.0.json"*"$tmp/fetch-toolkit-out/dl"*"$tmp/fetch-toolkit-out"*"--only"*'^(cccl|cuda_crt|cuda_cudart|cuda_nvcc|cuda_nvml_dev|cuda_cupti|cuda_nvtx|cuda_profiler_api|libnvvm|libcublas)$')
+            if printf '%s' "$rec" | grep -qE -- '--runtime|--with-nccl|--discard'; then
+                fail "$name" "the toolkit fetch must not say --runtime, --with-nccl or --discard: $rec"
+            elif [ "$_st" != 0 ]; then
+                fail "$name" "status $_st (the assembly must tolerate what a fetch that fetched nothing leaves)"
+            else
+                pass "$name"
+            fi ;;
+        *)
+            fail "$name" "unexpected fetch --toolkit command: $rec" ;;
+    esac
+else
+    fail "$name" "python3 stub was not called for --toolkit (status $_st: $(cat "$tmp/fetch-toolkit.out" 2>/dev/null))"
+fi
+unset VF_TEST_RECORD
+
+name="fetch-toolkit-assembly"
+mkdir -p "$tmp/fake-bin-toolkit"
+cat >"$tmp/fake-bin-toolkit/python3" <<'STUB'
+#!/bin/sh
+# A stand-in for fetch-redist.py: fabricate what a real fetch leaves for the assembly step
+# to read -- a tree whose include/nv is the old two-argument copy, the cccl archive in the
+# download directory, and the receipt (COMPONENTS.tsv) that names it.
+set -eu
+dl=$4; tree=$5
+mkdir -p "$dl/src/cccl-linux-x86_64-13.3.5.0.6-archive/include/nv" "$tree/include/nv" "$tree/include/cccl" "$tree/lib"
+printf 'old nv/target: two-argument NV_IF_TARGET\n' > "$tree/include/nv/target"
+printf 'new nv/target: three-argument NV_IF_ELSE_TARGET\n' \
+    > "$dl/src/cccl-linux-x86_64-13.3.5.0.6-archive/include/nv/target"
+tar -cf "$dl/cccl-linux-x86_64-13.3.5.0.6-archive.tar" -C "$dl/src" cccl-linux-x86_64-13.3.5.0.6-archive
+rm -rf "$dl/src"
+printf 'cccl\t13.3.5.0.6\tcccl-linux-x86_64-13.3.5.0.6-archive.tar\t%s\tfull\n' \
+    "$(sha256sum "$dl/cccl-linux-x86_64-13.3.5.0.6-archive.tar" | cut -d' ' -f1)" > "$tree/COMPONENTS.tsv"
+STUB
+chmod +x "$tmp/fake-bin-toolkit/python3"
+_st=0
+PATH="$tmp/fake-bin-toolkit:$PATH" "$vf" fetch --toolkit 13.5 --to "$tmp/fetch-assembly-out" \
+    >"$tmp/fetch-assembly.out" 2>&1 || _st=$?
+if [ "$_st" = 0 ] \
+    && [ "$(cat "$tmp/fetch-assembly-out/include/nv/target" 2>/dev/null)" = "new nv/target: three-argument NV_IF_ELSE_TARGET" ] \
+    && [ "$(readlink "$tmp/fetch-assembly-out/lib64" 2>/dev/null)" = lib ]; then
+    pass "$name"
+else
+    fail "$name" "status $_st, include/nv/target: $(cat "$tmp/fetch-assembly-out/include/nv/target" 2>/dev/null), lib64: $(readlink "$tmp/fetch-assembly-out/lib64" 2>/dev/null); out: $(cat "$tmp/fetch-assembly.out" 2>/dev/null)"
+fi
+
+name="fetch-toolkit-all-refused"
+_st=0
+"$vf" fetch --toolkit 13.5 --all >"$tmp/fetch-toolkit-all.out" 2>&1 || _st=$?
+if [ "$_st" = 2 ] && grep -q "toolkit" "$tmp/fetch-toolkit-all.out"; then
+    pass "$name"
+else
+    fail "$name" "expected exit 2 with --toolkit in the message, got $_st: $(cat "$tmp/fetch-toolkit-all.out" 2>/dev/null)"
+fi
+
+name="fetch-toolkit-unknown-refused"
+_st=0
+"$vf" fetch --toolkit 12.9 >"$tmp/fetch-toolkit-unknown.out" 2>&1 || _st=$?
+if [ "$_st" = 2 ] && grep -q "13.5" "$tmp/fetch-toolkit-unknown.out"; then
+    pass "$name"
+else
+    fail "$name" "expected exit 2 naming the known profile, got $_st: $(cat "$tmp/fetch-toolkit-unknown.out" 2>/dev/null)"
+fi
 
 # 19. help: exits 0 and prints usage.
 

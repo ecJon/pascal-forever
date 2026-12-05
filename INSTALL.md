@@ -118,6 +118,91 @@ separated by colons): name it by a link without one. `vf doctor` says which dire
 and why. Section 4 has the command that `fetch` runs, for those who would rather run it
 themselves.
 
+## Building CUDA 13 programs yourself
+
+`vf fetch` downloads runtime libraries. To build a CUDA 13 program of your own (llama.cpp,
+say) with the CUDA 13.5 toolchain, `vf fetch --toolkit 13.5` downloads the components of
+NVIDIA's 13.5.0 manifest that a build needs and unpacks them, full (headers and static
+libraries included, not only what a program runs from), into one toolkit tree:
+
+```sh
+vf fetch --toolkit 13.5    # about 1.0 GB to download; the tree holds the static libraries too
+```
+
+The components: `cuda_nvcc`, `cuda_crt` and `libnvvm` (nvcc's device compile runs `cicc` out
+of `nvvm/` and reads `include/crt/` out of `cuda_crt`; without those two, the nvcc of this
+manifest cannot compile at all), `cuda_cudart`, `cccl`, `libcublas`, `cuda_nvml_dev`, and
+`cuda_cupti`, `cuda_nvtx`, `cuda_profiler_api` (the small development packages that engine
+builds read). In a source tree of this repository the tree is `toolkits/cuda-13.5.0` and the
+archives are kept in `dl/cuda-13.5.0`, where `scripts/fetch-all.sh redist` keeps the same
+components: both share what is verified, and a verified archive is never downloaded again. In
+an installed archive the tree is `cuda-13.5.0` beside `cuda-12.9.2`. `--to DIR` names another
+tree (its archives go to `DIR/dl`), `--only REGEX` fetches single components of the manifest.
+`--all` does not combine with it (`--all` is the CUDA 12.9.2 runtime set).
+
+The tree is assembled, not only unpacked. `include/nv` exists in more versions than the fetch
+fetches: an older CCCL's copy has an `NV_IF_TARGET` that takes two arguments and an
+`nv/detail` that defines none of the `NV_HAS_FEATURE_*` macros, and whichever copy is first
+on the include path shadows the other — cccl's own headers then stop compiling (`macro
+"NV_IF_TARGET" passed 3 arguments, but takes just 2`). On this machine the shadowing copy was
+the CUDA 12.9.2 toolkit's (its `cuda_cccl` 12.9.27, byte-identical to what the hand repair of
+a 13.5 tree had moved aside); the cudart archives of both manifests and the CUDA 12.9 runtime
+wheel carry no `include/nv` at all. A merged tree also keeps what is published into it: a
+header that a new cccl no longer has survives a re-fetch of cccl. The assembly therefore
+republishes `include/nv` from the verified cccl archive on every fetch — hand edits there do
+not survive a fetch, and none are needed — links `lib64` to `lib` (where nvcc and CMake
+look), and compiles a probe kernel that reaches cccl's `NV_HAS_FEATURE_*` macros with the
+tree's own nvcc. With the pair this manifest ships (nvcc 13.5.37, cccl 13.3.5.0.6) the probe
+compiles as it is: cccl's `nv/detail/__target_macros` defines the feature macros itself, and
+the failure is only seen when a mismatched copy shadows cccl's. When a manifest pairs an
+older nvcc with a newer cccl, the probe fails and the assembly generates the fallback into
+`include/nv/target` (every macro the headers use and nvcc does not define gets `#ifndef → 0`,
+which says the target does not provide the feature; a macro nvcc defines keeps its
+definition) and compiles the probe again. The tree is a working copy of NVIDIA's files;
+nothing of it is in the repository.
+
+### The compiler and the GPUs
+
+The nvcc of CUDA 13.5 cannot emit Pascal machine code: `--list-gpu-arch` starts at
+compute_75, and `-arch=sm_61` is refused. A build that serves this fork's mixed machines (a
+Pascal card and a newer one) carries all three of:
+
+```sh
+-DCMAKE_CUDA_ARCHITECTURES="75-real;75-virtual;86-real"
+```
+
+- `75-real`: sm_75 machine code, the layer's first route on the Pascal card: `vf-sass`
+  translates it to sm_61 machine code, kernel by kernel, with nothing compiled at run time.
+- `75-virtual`: compute_75 PTX, for the kernels whose machine code the translator refuses,
+  which the layer lifts to sm_61 PTX for the driver's own compiler; the form the measured
+  results of `BUILD-NOTES.md` were taken with.
+- `86-real`: sm_86 machine code, which an RTX 3060-class card runs as compiled; the layer
+  serves it untouched.
+
+(CMake's `-real` and `-virtual` are its spelling of
+`arch=compute_X,code=[sm_X|compute_X]`; a plain nvcc spells it
+`-gencode arch=compute_75,code=sm_75 -gencode arch=compute_75,code=compute_75 -gencode
+arch=compute_86,code=sm_86`.)
+
+With CMake, point it at the tree:
+
+```sh
+cmake -B build -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_COMPILER=$PWD/toolkits/cuda-13.5.0/bin/nvcc \
+    -DCUDAToolkit_ROOT=$PWD/toolkits/cuda-13.5.0 \
+    -DCMAKE_CUDA_ARCHITECTURES="75-real;75-virtual;86-real" \
+    -DCMAKE_BUILD_RPATH=$PWD/toolkits/cuda-13.5.0/lib64
+```
+
+`CMAKE_BUILD_RPATH` is not optional for a program that links the tree's shared libraries: the
+linker needs the directory named twice (once for the link, once for the run), and CMake's
+`-L` alone does not do it (`BUILD-NOTES.md`, where this was a real failure first). The tree's
+nvcc resolves its own includes as the installed toolkit's does (its `nvcc.profile` carries
+`-isystem` for `include/cccl`, where the assembly keeps CCCL): a plain `nvcc` compile needs no
+include flags. Run the program through `vf` as any CUDA 13 program: the layer serves the
+machine code it can translate, lifts the rest, and routes cuBLAS to the CUDA 12.9.2 builds of
+section 2, which carry sm_61 code.
+
 ## 3. Run a program
 
 Put `vf` in front of the command:
