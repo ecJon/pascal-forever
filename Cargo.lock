@@ -118,3 +118,10 @@ dependencies = [
 [[package]]
 name = "vf-tables"
 version = "0.1.6"
+
+[[package]]
+name = "vf-xgpu"
+version = "0.1.6"
+dependencies = [
+ "libc",
+]

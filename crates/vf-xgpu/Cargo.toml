@@ -1,0 +1,13 @@
+[package]
+name = "vf-xgpu"
+description = "Cross-GPU copy mechanism: a window of one GPU's video memory exported as a dma-buf through Vulkan and imported as a CUDA pointer on the peer (the Pascal peer-DMA pipeline, docs/pascal-peer-dma-probe.md)"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Everything else is dlopen'd at run time, as tests/gpu/peer-dma-probe.c does: no link-time Vulkan
+# or CUDA dependency, so this crate builds and is unit-tested on a machine with neither.
+[dependencies]
+libc.workspace = true
