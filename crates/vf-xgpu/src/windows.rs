@@ -28,7 +28,7 @@ use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
 use crate::DEFAULT_WINDOW_BYTES;
-use crate::cuda::{self, CUdevice, CUdeviceptr, CUstream, Ctx, Cuda, CudaError, Uuid};
+use crate::cuda::{self, CUdevice, CUdeviceptr, CUevent, CUstream, Ctx, Cuda, CudaError, Uuid};
 use crate::nvdecls::{self, DrmGemClose, DrmNvidiaGemExportMemoryParams, DrmPrimeHandle, NvkmsPrivExportMemoryParams};
 use crate::vulkan::{ExporterDevice, VkError, Vulkan, WindowExport};
 
@@ -111,6 +111,14 @@ pub struct DeviceSetup {
     pub context: Ctx,
     /// One non-blocking stream of that context (the probe makes one per GPU).
     pub stream: CUstream,
+    /// Two default events of this device's context, made at open and destroyed at release. For a
+    /// cross-GPU copy the source device's pair records its window crossings and the destination
+    /// device's pair records its window landings, and the other card's stream waits on them
+    /// ([`Cuda::stream_wait_event`] orders a stream of one device on an event of another
+    /// context) — the edges that let the two legs of consecutive chunks overlap. Two per device:
+    /// the two windows of the pool double-buffer, and an event must live in the context of the
+    /// stream that records it.
+    pub events: [CUevent; 2],
     /// The render node fd, open O_RDWR, for the PRIME and NVIDIA ioctls.
     pub render_fd: RawFd,
     /// The render node path, as `/dev/dri/renderD129`.
@@ -121,7 +129,7 @@ pub struct DeviceSetup {
 
 impl DeviceSetup {
     /// Makes one device ready: the ordinal, its bus id and UUID, its primary context, its stream,
-    /// its render node.
+    /// its two events, its render node.
     pub fn open(cuda: &'static Cuda, index: usize) -> Result<DeviceSetup, MissingPrereq> {
         let dev = cuda.device(index)?;
         let bus = cuda.device_pci_bus_id(dev)?;
@@ -134,11 +142,38 @@ impl DeviceSetup {
                 return Err(MissingPrereq::Cuda(e));
             }
         };
+        let mut events = [std::ptr::null_mut(); 2];
+        for event in &mut events {
+            match cuda.with_context(context, || cuda.event_create()) {
+                Ok(created) => *event = created,
+                Err(e) => {
+                    // SAFETY: the stream is the one this function made in the lines above; the
+                    // events made so far are the ones this loop destroys first.
+                    let _ = unsafe { cuda.stream_destroy(stream) };
+                    for made in events.iter_mut() {
+                        if !made.is_null() {
+                            // SAFETY: the event is one this function made in the context above.
+                            let _ = unsafe { cuda.event_destroy(*made) };
+                            *made = std::ptr::null_mut();
+                        }
+                    }
+                    let _ = cuda.primary_ctx_release(dev);
+                    return Err(MissingPrereq::Cuda(e));
+                }
+            }
+        }
         let (render_fd, render_path) = match open_render_node(&bus) {
             Ok(opened) => opened,
             Err(e) => {
                 // SAFETY: the stream is the one this function made in the line above.
                 let _ = unsafe { cuda.stream_destroy(stream) };
+                for made in events.iter_mut() {
+                    if !made.is_null() {
+                        // SAFETY: the event is one this function made in the context above.
+                        let _ = unsafe { cuda.event_destroy(*made) };
+                        *made = std::ptr::null_mut();
+                    }
+                }
                 let _ = cuda.primary_ctx_release(dev);
                 return Err(e);
             }
@@ -150,6 +185,7 @@ impl DeviceSetup {
             uuid,
             context,
             stream,
+            events,
             render_fd,
             render_path,
             released: false,
@@ -161,13 +197,20 @@ impl DeviceSetup {
         self.cuda
     }
 
-    /// Gives the device's resources back, in the probe's order: the stream, then the render node
-    /// fd, then the primary context reference. Counted: a second call does nothing.
+    /// Gives the device's resources back: the events, then the probe's order (the stream, the
+    /// render node fd, the primary context reference). Counted: a second call does nothing.
     pub fn release(&mut self) {
         if self.released {
             return;
         }
         self.released = true;
+        for event in &mut self.events {
+            if !event.is_null() {
+                // SAFETY: the event is this device's own, made at open.
+                let _ = unsafe { self.cuda.event_destroy(*event) };
+                *event = std::ptr::null_mut();
+            }
+        }
         if !self.stream.is_null() {
             // SAFETY: the stream is this device's own, made at open.
             let _ = unsafe { self.cuda.stream_destroy(self.stream) };

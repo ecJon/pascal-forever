@@ -84,9 +84,10 @@ enum Gate {
 
 static GATE: OnceLock<Gate> = OnceLock::new();
 /// The pool of windows, opened at the first carried copy and kept for the process (its devices'
-/// primary contexts are retained for its life). The lock is held while a copy runs: the v1
-/// pipeline carries one copy at a time, and the threads of a program that copies in parallel
-/// take turns (`vf_xgpu::copy_peer` synchronises every leg it queues).
+/// primary contexts are retained for its life). The lock is held while a copy runs: the pipeline
+/// carries one copy at a time, and the threads of a program that copies in parallel take turns
+/// (`vf_xgpu::copy_peer` queues each leg on its own GPU's stream and the legs cross by event
+/// edges, all inside the one lock).
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
 /// [`vf_xgpu::WindowPool`], carried in the [`POOL`] mutex: the raw pointers of its device

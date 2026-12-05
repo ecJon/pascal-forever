@@ -152,10 +152,34 @@ mod gated {
             unsafe { cuda.memcpy_hto_d(src_ptr, as_bytes(&expected).as_ptr().cast(), bytes as usize) }
         })
         .expect("the source fill");
-        // The copy, writethru (the destination exports).
+        // The copy, writethru (the destination exports) — twice, for the timing evidence: the
+        // first carries the pool's one-time window assembly in its elapsed (the Vulkan export and
+        // the two imports are built lazily inside the timed region, the same in every variant),
+        // the second runs on the windows already built, which is the copy the overlap shows in.
+        // Both land the same pattern; the read-back below checks the last one word for word.
         let stats = copy_peer(0, 1, src_ptr, dst_ptr, bytes, &mut pool).expect("the copy");
         assert_eq!(stats.bytes, bytes);
         assert_eq!(stats.chunks, crate::copy::chunk_count(bytes, window));
+        // The hardware proof, said (the gated run's evidence; said, not asserted): 100 MiB through
+        // the two windows, walls crossed by the event edges, the host clock around the drained
+        // pipeline.
+        eprintln!(
+            "gpu_peer_copy_byte_exact stats (cold, window assembly included): {} bytes, {} chunks, elapsed {:?} ({:.2} GB/s)",
+            stats.bytes,
+            stats.chunks,
+            stats.elapsed,
+            stats.bytes as f64 / stats.elapsed.as_secs_f64() / 1e9
+        );
+        let stats_warm = copy_peer(0, 1, src_ptr, dst_ptr, bytes, &mut pool).expect("the warm copy");
+        assert_eq!(stats_warm.bytes, bytes);
+        assert_eq!(stats_warm.chunks, stats.chunks);
+        eprintln!(
+            "gpu_peer_copy_byte_exact stats (warm, windows built): {} bytes, {} chunks, elapsed {:?} ({:.2} GB/s)",
+            stats_warm.bytes,
+            stats_warm.chunks,
+            stats_warm.elapsed,
+            stats_warm.bytes as f64 / stats_warm.elapsed.as_secs_f64() / 1e9
+        );
         // The read-back on the destination card, compared word for word.
         let mut actual = vec![0u32; words as usize];
         cuda.with_context(dst_ctx, || {

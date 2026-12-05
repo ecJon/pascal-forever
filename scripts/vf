@@ -1542,6 +1542,124 @@ cmd_doctor() {
             fi ;;
     esac
 
+    # Cross-GPU copies (vf-xgpu): the pieces the dma-buf window pipeline needs, on the machine's
+    # pair of cards. Read-only, best effort, nothing here needs root (where a number wants it,
+    # the line says so); the pipeline is optional, so a missing piece is a NOTICE and does not
+    # turn the doctor's verdict — a program that never copies across the cards runs without any
+    # of it. (The checks mirror the mechanism's own refusals at a copy's first use:
+    # crates/vf-xgpu/src/windows.rs.)
+    _xgpu_ok=1
+    _xgpu_missing=
+    # The patched module: the parameter file's existence only (mode 0400, root's to read; the
+    # same gate the mechanism reads, windows.rs module_gate).
+    if [ -e /sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf ]; then
+        echo "ok    vf-xgpu: the patched nvidia_drm is loaded (peer_vidmem_dmabuf)"
+    elif [ -d /sys/module/nvidia_drm ]; then
+        echo "NOTICE vf-xgpu: nvidia_drm is loaded but has no peer_vidmem_dmabuf parameter: the stock module, which refuses the dma-buf exports"
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing the patched nvidia_drm"
+    else
+        echo "NOTICE vf-xgpu: nvidia_drm is not loaded (no /sys/module/nvidia_drm)"
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing the patched nvidia_drm"
+    fi
+    # The render nodes, and this user's way into them (the mechanism opens one O_RDWR per GPU).
+    _xgpu_nodes=
+    _xgpu_noden=0
+    for _node in /dev/dri/renderD*; do
+        [ -e "$_node" ] || continue
+        _xgpu_nodes="$_xgpu_nodes $_node"
+        _xgpu_noden=$((_xgpu_noden + 1))
+    done
+    if [ -z "$_xgpu_nodes" ]; then
+        if [ -d /dev/dri ]; then
+            echo "NOTICE vf-xgpu: /dev/dri is there but has no renderD* node"
+        else
+            echo "NOTICE vf-xgpu: no /dev/dri (DRM is not there; nvidia_drm is not loaded)"
+        fi
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing DRM render nodes"
+    else
+        echo "ok    vf-xgpu: DRM render nodes: $_xgpu_noden in /dev/dri:$_xgpu_nodes"
+        _xgpu_group=0
+        case " $(id -nG 2>/dev/null) " in
+            *" render "*) _xgpu_group=1 ;;
+        esac
+        if [ "$_xgpu_group" = 0 ]; then
+            for _node in $_xgpu_nodes; do
+                [ -w "$_node" ] || continue
+                _xgpu_group=1
+                break
+            done
+        fi
+        if [ "$_xgpu_group" = 1 ]; then
+            echo "ok    vf-xgpu: this user may open the render nodes (in the render group, or the nodes are writable)"
+        else
+            echo "NOTICE vf-xgpu: this user is not in the render group and cannot write the render nodes (the remedy: sudo usermod -aG render $USER, then log in again)"
+            _xgpu_ok=0
+            _xgpu_missing="$_xgpu_missing the render group"
+        fi
+    fi
+    # The Vulkan loader (the window's export goes through Vulkan; CUDA-side export is not
+    # offered on these cards).
+    _ldconfig=ldconfig
+    command -v ldconfig >/dev/null 2>&1 || _ldconfig=/sbin/ldconfig
+    if [ -x "$_ldconfig" ] && "$_ldconfig" -p 2>/dev/null | grep -q libvulkan.so.1; then
+        echo "ok    vf-xgpu: the Vulkan loader (libvulkan.so.1)"
+    elif [ -x "$_ldconfig" ]; then
+        echo "NOTICE vf-xgpu: the Vulkan loader libvulkan.so.1 is not in the loader's cache (on Debian and Ubuntu: apt install libvulkan1)"
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing the Vulkan loader"
+    else
+        echo "NOTICE vf-xgpu: ldconfig not found (cannot check the Vulkan loader)"
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing the Vulkan loader (ldconfig not found)"
+    fi
+    # The NVIDIA ICD manifest the mechanism provisions for the Vulkan loader. Where it looks:
+    # $VOLTA_FOREVER_HOME when set, else the system temporary directory (vulkan.rs icd_dir).
+    # Absent is fine: it is written at the first use, not at install.
+    _icd=${VOLTA_FOREVER_HOME:-${TMPDIR:-/tmp}}/vf-xgpu-cache/nvidia_icd.json
+    if [ -f "$_icd" ]; then
+        echo "ok    vf-xgpu: the NVIDIA ICD manifest of the mechanism: $_icd"
+    else
+        echo "NOTICE vf-xgpu: the NVIDIA ICD manifest ($_icd) is not there yet (the mechanism writes it at its first use, so this is fine)"
+    fi
+    # The cards, each with its BAR1 (the window's crossing goes over it). BAR1 of a running GPU
+    # nvidia-smi answers without root where it can; where it cannot, the line says what needs
+    # root instead of a number.
+    _xgpu_gpun=0
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        _xgpu_gpus=$(nvidia-smi --query-gpu=index,pci.bus_id,name --format=csv,noheader 2>/dev/null) || _xgpu_gpus=
+        _xgpu_gpun=$(printf '%s\n' "$_xgpu_gpus" | grep -c .)
+        while IFS= read -r _line; do
+            [ -n "$_line" ] || continue
+            _bar1=$(nvidia-smi -q -i "${_line%%,*}" 2>/dev/null |
+                sed -n '/BAR1 Memory Usage/{n;s/^[[:space:]]*Total[[:space:]]*:[[:space:]]*//p;}')
+            case $_bar1 in
+                '') _bar1="unknown (root needed; 256 MiB typical on Pascal)" ;;
+            esac
+            echo "ok    vf-xgpu: GPU $_line (BAR1: $_bar1)"
+        done <<EOF
+$_xgpu_gpus
+EOF
+        if [ "$_xgpu_gpun" -ge 2 ]; then
+            echo "ok    vf-xgpu: two GPUs are there (the pipeline's pair)"
+        else
+            echo "NOTICE vf-xgpu: the pipeline wants two GPUs (found $_xgpu_gpun)"
+            _xgpu_ok=0
+            _xgpu_missing="$_xgpu_missing a second GPU"
+        fi
+    else
+        echo "NOTICE vf-xgpu: nvidia-smi not found (cannot check the GPUs)"
+        _xgpu_ok=0
+        _xgpu_missing="$_xgpu_missing nvidia-smi (no GPU check)"
+    fi
+    if [ "$_xgpu_ok" = 1 ]; then
+        echo "ok    vf-xgpu: the cross-GPU window pipeline has its prerequisites on this machine (the copies cross through the two windows, overlapped)"
+    else
+        echo "NOTICE vf-xgpu: the cross-GPU window pipeline is missing:$_xgpu_missing (a program that stays on one GPU needs none of it)"
+    fi
+
     if [ "$_ok" = 0 ]; then
         exit 1
     fi

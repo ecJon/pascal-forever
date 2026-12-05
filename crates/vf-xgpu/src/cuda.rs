@@ -207,6 +207,7 @@ type FnCuCtxGetCurrent = unsafe extern "C" fn(*mut CUcontext) -> c_int;
 type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> c_int;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> c_int;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> c_int;
+type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, c_uint) -> c_int;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> c_int;
 type FnCuEventRecord = unsafe extern "C" fn(CUevent, CUstream) -> c_int;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> c_int;
@@ -241,6 +242,7 @@ struct Table {
     cu_stream_create: FnCuStreamCreate,
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
+    cu_stream_wait_event: FnCuStreamWaitEvent,
     cu_event_create: FnCuEventCreate,
     cu_event_record: FnCuEventRecord,
     cu_event_destroy: FnCuEventDestroy,
@@ -449,6 +451,21 @@ impl Cuda {
     pub unsafe fn stream_sync(&self, stream: CUstream) -> Result<(), CudaError> {
         self.check("cuStreamSynchronize", unsafe {
             (self.table.cu_stream_synchronize)(stream)
+        })
+    }
+
+    /// Makes `stream` wait until `event` was last recorded (`cuStreamWaitEvent`, flags 0: the
+    /// argument is reserved). The event edge of the overlapped pipeline, in place of the host's
+    /// per-leg waits: the stream may belong to another device than the event's context — waiting
+    /// across the devices is what the call is for — so one card's stream can be ordered on what
+    /// the other card's stream has done.
+    ///
+    /// # Safety
+    /// `stream` and `event` must be live handles the driver gave out (the stream's context need
+    /// not be the event's: the cross-device wait is the point).
+    pub unsafe fn stream_wait_event(&self, stream: CUstream, event: CUevent) -> Result<(), CudaError> {
+        self.check("cuStreamWaitEvent", unsafe {
+            (self.table.cu_stream_wait_event)(stream, event, 0)
         })
     }
 
@@ -706,7 +723,18 @@ fn load() -> Result<Loaded, CudaError> {
             cu_stream_create: sym(handle, "cuStreamCreate")?,
             cu_stream_destroy: sym(handle, "cuStreamDestroy")?,
             cu_stream_synchronize: sym(handle, "cuStreamSynchronize")?,
+            // The _v2 discipline was checked and does not apply to this one: cuda.h 12.9.2
+            // declares cuStreamWaitEvent unversioned (line 15546) and does not list it among the
+            // renames to _v2 (the memory and copy family above is), and the loaded driver
+            // exports exactly `cuStreamWaitEvent` (plus its `_ptsz` per-thread-default-stream
+            // variant) — a `dlsym("cuStreamWaitEvent_v2")` would not find a symbol. `Flags` is
+            // reserved (0).
+            cu_stream_wait_event: sym(handle, "cuStreamWaitEvent")?,
             cu_event_create: sym(handle, "cuEventCreate")?,
+            // Also unversioned by the same check (cuda.h 12.9.2 line 16354 declares
+            // `cuEventRecord(CUevent, CUstream)`, the driver exports it under that name; only the
+            // per-thread variant `cuEventRecord_ptsz` is added, which the explicit streams here
+            // never need).
             cu_event_record: sym(handle, "cuEventRecord")?,
             cu_event_destroy: sym(handle, "cuEventDestroy")?,
             // Only the _v2 names of the six legacy-renamed functions this crate uses (plus
