@@ -48,7 +48,7 @@ the module behaves exactly like the stock one (checked: same refusal, same log l
 | BAR1 | guide.md 步骤 4 的 `sudo lspci -vv` 命令(见下) | 两卡均 256 MiB | **上限**:Pascal 的 256M 窗口是固定的(guide.md 步骤 4 原文:"shares buffers of up to about 200 MB");ReBAR 扩窗不在本单范围 |
 | nvidia_drm 状态 | `lsmod \| grep nvidia_drm; ls /dev/dri` | **未加载**;`/dev/dri` 不存在;已加载的是 `nvidia`/`nvidia_modeset`/`nvidia_uvm` | 换模块时无人在用;`rmmod` 步骤预期失败(见 3.8) |
 | 不加载的原因 | `grep nvidia /etc/modprobe.d/nvidia-custom.conf` | `options nvidia-drm modeset=0` + `blacklist nvidia_drm` | 只约束 modprobe/udev 自动加载;`insmod` 不读 modprobe.d,不受影响;重启后仍是"不加载"现状 |
-| 桌面 | `systemctl is-active display-manager` | **active**(display-manager 在本机解析为 **lightdm**;GNOME 会话由其拉起,Xorg/gnome-shell 于 vt2) | 3.8 会终止桌面会话,屏幕回到文字控制台——**闪断,未保存工作先存** |
+| 桌面 | `systemctl is-active display-manager` | **active**(本机 DM 于 2026-12-06 由 lightdm 换为 gdm3;本单一律经 `display-manager` 别名操作,不依赖具体 DM;GNOME 会话由其拉起,Xorg/gnome-shell 于 vt2) | 3.8 会终止桌面会话,屏幕回到文字控制台——**闪断,未保存工作先存**;2026-12-06 起本机 DM 为 gdm3(此前 lightdm);vf-xgpu 的 systemd unit 用 `Before=display-manager.service` 别名排序,DM 换用不受影响 |
 | IOMMU | `cat /proc/cmdline; ls /sys/kernel/iommu_groups/ \| wc -l` | 命令行**无 `iommu=pt`**;VT-d 已开(48 个组,非直通) | 与其文档前提的偏差:guide.md 步骤 3 "Every VRAMShare test ran with it"。条件步骤 3.7 处理 |
 | Secure Boot | `ls -d /sys/firmware/efi 2>/dev/null \|\| echo legacy` | legacy BIOS(`/sys/firmware/efi` 不存在) | 无签名强制,`insmod` 自建模块可行(guide.md 步骤 2 要求关 Secure Boot——此处不适用) |
 | Vulkan loader | `dpkg -l libvulkan1` | `1.4.309.0-1` 已装 | 探针的运行前置;无需 apt |
@@ -205,7 +205,7 @@ fbdev=1` 的换入会新建 DRM/fbdev 节点,文档化顺序先停后换最稳�
 
 ```bash
 sudo sysctl kernel.panic=10 kernel.panic_on_oops=1
-sudo systemctl stop display-manager          # Debian 上经 display-manager 别名;本机为 lightdm,桌面会话至此终止
+sudo systemctl stop display-manager          # Debian 上经 display-manager 别名;本机当前为 gdm3(2026-12-06 前为 lightdm),桌面会话至此终止
 sudo systemctl stop nvidia-persistenced 2>/dev/null; sleep 3   # drv-test.sh 同款;本机当前 inactive
 sudo rmmod nvidia_drm                        # 本机预期失败:"not currently loaded"——这不是错误,继续
 sudo modprobe drm_kms_helper   # in-tree 依赖;insmod 不解析依赖,本机 blacklist 使其从未被拉入(2026-12-05 实测补)
@@ -246,16 +246,16 @@ display-manager` 为停桌面的对称恢复操作(V3 只停不启——其测�
 
 ```bash
 sudo cat /sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf   # Y(0400,须 root)
-sudo systemctl start display-manager                            # lightdm/X 回来;桌面会话是新的
+sudo systemctl start display-manager                            # display-manager(X)回来;桌面会话是新的
 ls -l /dev/dri/                                                 # 期望:card0 card1 renderD128 renderD129
 nvidia-smi --query-gpu=index,name,driver_version --format=csv,noheader   # 两卡,580.196.11,无报错
 systemctl is-active display-manager                             # active
 ```
 
 - **验证**:参数 `Y`;`/dev/dri` 两卡四节点齐全(此前不存在);`nvidia-smi` 正常列出两张卡;
-  lightdm 登录后桌面可用。
+  登录后桌面可用。
 - **失败意味着**:`/dev/dri` 缺 → `modeset` 未生效,rmmod 后带 `modeset=1` 重装;
-  `nvidia-smi` 失败 → 模块与运行驱动不配,按第 6 节回滚;display-manager(lightdm)起不来 →
+  `nvidia-smi` 失败 → 模块与运行驱动不配,按第 6 节回滚;display-manager 起不来 →
   `journalctl -u display-manager -b` 看一行,然后**重启**(重启即回 stock、回到今日原状,损失为零)。
 
 ## 4. 装好后:构建并运行探针(非 root)
@@ -280,7 +280,7 @@ bash tests/gpu/peer-dma-probe.sh
   **预期行为**,不是探针故障——重走 3.8。参数文件**存在但仅 root 可读(0400)不触发
   exit 2**:判据是文件的存在,exit 2 只意味着它不存在(模块未加载/被重启清掉/是 stock)。
 - **权限**:本机用户已在 `video` 组;2026-12-05 实测:Debian 新建的 renderD 节点为
-  `0660 root:render`(ACL 仅放行 lightdm),`video` 组**不能**打开它,`render` 组成员是
+  `0660 root:render`(ACL 仅放行 DM 用户;当时为 lightdm),`video` 组**不能**打开它,`render` 组成员是
   必需的。若探针报 `/dev/dri/renderD*` 打不开(EACCES),按其 guide.md 步骤 9 的原文补救:
   `sudo usermod -aG render $USER`;补救后**新开一次登录**(或在 root 会话里
   `su - $USER` 起一个登录 shell)即读到新组,无需注销桌面。
@@ -313,7 +313,7 @@ bash tests/gpu/peer-dma-probe.sh
 | 3.8 参数读出 `N` / 无此文件 | insmod 漏了 `peer_vidmem_dmabuf=1` 或参数名打错 | `sudo rmmod nvidia_drm` 后按 3.8 原文重装 |
 | 3.9 无 `/dev/dri` | `modeset=1` 未生效 | 同上重装;`nvidia-custom.conf` 的 `modeset=0` 只管 modprobe,不影响 insmod |
 | 3.9 `nvidia-smi` 失败 | 换入模块与驱动其余部分不配 | 第 6 节回滚(重启即可),如实记录 |
-| display-manager(lightdm)起不来 | 会话恢复问题 | `journalctl -u display-manager -b`(本机为 lightdm)取一行;重启(回 stock,无损) |
+| display-manager 起不来 | 会话恢复问题 | `journalctl -u display-manager -b`(本机 DM 当前为 gdm3,2026-12-06 前为 lightdm)取一行;重启(回 stock,无损) |
 | 探针 exit 2 | 模块不在/是 stock | 预期拒绝;重走 3.8–3.9 |
 | 探针报 VkResult -9(VK_ERROR_INCOMPATIBLE_DRIVER) | 脚本生成的最小 ICD json 缺 `api_version`,loader(1.4.309)把整个 json 跳过("does not have an 'api_version' field. Skipping ICD JSON"),`vkCreateInstance: Found no drivers!`(2026-12-05 `VK_LOADER_DEBUG=all` 实测) | 生成的 json 在 `ICD` 对象内带上 `"api_version":"1.2.0"`(探针所请求的实例版本) |
 | 探针报 `no common memory type` / 导出方是 `drm` | stock 模块在用或选项未开(guide.md 步骤 8 原文) | 确认 3.8 参数为 `Y`;重启会清掉手工换入的模块,须重装 |
@@ -327,6 +327,10 @@ bash tests/gpu/peer-dma-probe.sh
 ## 6. 回滚
 
 出处:volta-dmabuf.md V3 "Undo"(重启即回 stock)+ 本单 3.2 的备份。
+
+> **2026-12-06 起**:补丁模块的开机装载由 systemd 单元 `vf-xgpu-module` 接管(见 6.1)。
+> 本节"重启即回原状"只在单元被 disable 之后成立;要回到第 2 节"模块不加载"的原状,
+> 先 `sudo systemctl disable --now vf-xgpu-module`,再按本节卸载(或重启)。
 
 - **手工换入的模块只在内存里**:3.8 的 `insmod` 不写任何磁盘文件。**重启即回到今日原状**——
   本机 `nvidia-custom.conf` blacklist 了 `nvidia_drm`,重启后它照旧不加载、无 `/dev/dri`,
@@ -354,6 +358,58 @@ bash tests/gpu/peer-dma-probe.sh
 - **探针不需要卸载**:它是仓库内的文件与构建产物,`git clean` 级别即可,与系统无关。
 - 若将来有人跑了 `vramshare-boot install`(**不在本单范围**),其文档化的退路是
   `sudo vramshare-boot uninstall --yes` 然后重启(boot-install.md;guide.md 步骤 10)。
+
+### 6.1 开机装载单元 vf-xgpu-module:文件清单、启停与 2026-12-06 启动失败根因(2026-12-06)
+
+Phase 1(vf-xgpu 的 dma-buf 窗口)要求补丁模块在桌面起来之前在位,手工 3.8 换成了开机
+自动装载。**stock 模块的磁盘文件与 3.2 备份仍一字未动**;改动只有下面三个新文件。
+
+**文件清单**:
+
+| 文件 | 是什么 | 核对 |
+|---|---|---|
+| `/etc/systemd/system/vf-xgpu-module.service` | oneshot 单元,`RemainAfterExit=yes`:`After=systemd-modules-load.service local-fs.target`、`Before=display-manager.service`,`WantedBy=multi-user.target`,**enabled** | `systemctl cat vf-xgpu-module` |
+| `/usr/local/sbin/vf-xgpu-load` | 装载脚本(0755 root:root,POSIX sh):幂等——`/sys/module/nvidia_drm` 在且带 `peer_vidmem_dmabuf` 参数文件即 exit 0;nvidia_drm 在但没有该参数(stock 被别处加载)则拒绝 | `sh -n` 通过 |
+| `/usr/local/lib/vf-xgpu/nvidia-drm.ko` | 补丁模块副本(5,332,352 B,与 `~/nv580-src` 构建一致) | `cmp ~/nv580-src/nvidia-drm.ko` |
+
+**启停与移除**:
+
+- 禁用(开机不再装载):`sudo systemctl disable --now vf-xgpu-module`;内存里的补丁模块
+  按第 6 节卸载(rmmod 或重启)。此后重启回到第 2 节"模块不加载、无 /dev/dri"的原状。
+- 重新启用:`sudo systemctl enable --now vf-xgpu-module`(--now 即刻跑一次)。
+- 彻底移除:disable 之后删单元文件 `sudo rm /etc/systemd/system/vf-xgpu-module.service
+  && sudo systemctl daemon-reload`,再删脚本与模块副本两个文件(`~/nv580-src` 构建树保留)。
+
+**2026-12-06 开机失败与真实根因**(journal / dmesg 原文在案):
+
+- 症状:开机 15:22:02 单元 ExecStart status=1。stderr 两行:
+  `insmod: ERROR: could not insert module /usr/local/lib/vf-xgpu/nvidia-drm.ko: Unknown symbol in module`
+  与脚本自己的 `vf-xgpu: insmod failed - kernel updated without rebuilding the module? …`;
+  内核侧 8 行 `nvidia_drm: Unknown symbol nvKmsKapi*(err -2)`。**`nvKmsKapi*` 是
+  nvidia_modeset 的导出符号**,不是 nvidia.ko 的——缺的是依赖模块,与"内核更新未重建"
+  无关(旧报错文本指向了错误的怀疑方向)。
+- 真实根因:脚本旧第 19 行 `modprobe nvidia nvidia_modeset 2>/dev/null || true`。modprobe
+  只取**一个**模块名,第二个词被当作前一模块的参数传递(`modprobe --dry-run -v cuse
+  somebogusword` 打出 `insmod …/cuse.ko.xz somebogusword`,解析方式为证)。开机时 nvidia.ko
+  已由 udev coldplug 先行装入(15:22:01,`systemd-udev-trigger`),modprobe 见其在内核即
+  返回 0、参数根本不参与——**nvidia_modeset 从未被这条命令装载**,insmod 遂死于其符号;
+  `2>/dev/null || true` 把这条无效命令静音。
+- 现场复现(2026-12-06):停 display-manager,`rmmod nvidia_drm nvidia_modeset` 到与开机
+  相同的态(nvidia+nvidia_uvm 在,modeset/drm 不在),跑旧行 → **rc=0 且
+  `/sys/module/nvidia_modeset` 仍不存在**(静默无操作)。
+- 修复(只改脚本,单元文件未动;幂等、响亮失败、POSIX sh 保持):依赖改为逐个显式装载
+  `for dep in nvidia nvidia_modeset drm_kms_helper drm_ttm_helper`,每次失败打到 stderr,
+  每模块至多 10 次、间隔 1 s 的有界重试(模块树在 local-fs 后即在盘,重试只为 udev 竞态
+  兜底),10 次全败 exit 1;`modprobe`/`insmod` 一律绝对路径 `/usr/sbin/…`(root 的非登录
+  shell PATH 未必含 sbin,2026-12-06 实测 `modprobe: 未找到命令`);insmod 失败文本改为
+  指向 `dmesg` 的两类判据:Unknown symbol = 缺依赖模块,vermagic/section mismatch =
+  内核移动,回 3.6 重建并复制。
+- 修复后验证(2026-12-06,开机形态全程,桌面闪断两次):上述开机态 `systemctl restart
+  vf-xgpu-module` → rc=0/SUCCESS,nvidia_modeset 由脚本自行装入,`peer_vidmem_dmabuf=Y`,
+  `/dev/dri` 四节点(card0/card1/renderD128/renderD129);`systemctl start display-manager`
+  → active,`nvidia-smi` 两卡(1070 + 3060,580.196.11);普通用户 `sg render -c 'ls
+  /dev/dri'` 正常;模块在位时再 restart → `vf-xgpu: patched nvidia_drm already loaded`,
+  rc=0(幂等);`bash tests/gpu/vf_xgpu.sh` 全套 PASS——装载循环未破坏跨卡管线。
 
 ## 7. 诚实边界
 
