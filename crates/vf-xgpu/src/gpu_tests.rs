@@ -21,7 +21,7 @@ use crate::{Cuda, WindowPool};
 mod gated {
     use super::*;
     use crate::copy_peer;
-    use crate::mailbox::{Mailbox, MailboxMode};
+    use crate::mailbox::{Mailbox, MailboxMode, layout};
     use std::time::{Duration, Instant};
 
     /// Whether the caller asked for the GPU tests.
@@ -318,24 +318,33 @@ mod gated {
         eprintln!(
             "mailbox_roundtrip split: host_send med {:.3} us, doorbell read-back med {:.3} us, \
              poll_recv med {:.3} us (the send issues the stores; the read-back is the host's \
-             view of its own doorbell; the poll is the ack wait)",
+             view of its own doorbell; the poll is the ack wait + the payload take, whose cost \
+             is the driver carry since X17)",
             sends[sends.len() / 2] / 1e3,
             landings[landings.len() / 2] / 1e3,
             polls[polls.len() / 2] / 1e3
         );
+        eprintln!(
+            "mailbox_roundtrip percentiles: p50 {:.3} us, p90 {:.3} us, p99 {:.3} us, max {:.3} \
+             us over {} rounds",
+            rtts[rtts.len() / 2] / 1e3,
+            pct(0.90) / 1e3,
+            pct(0.99) / 1e3,
+            rtts[rtts.len() - 1] / 1e3,
+            rtts.len()
+        );
         (rtts[rtts.len() / 2] / 1e3, pct(0.10) / 1e3, pct(0.90) / 1e3)
     }
 
-    /// The ResidentPoll mode: the X15 shape, 200 strict handshakes, byte-exact, the RTT
-    /// distribution said. The latency references are the X15 experiment's (1.579 us median
-    /// doorbell-only) and X16 run 6's; the round-trip this test measures in the cargo harness
-    /// lands near 180 us on this machine — byte-exact in every round, with the receiver's poll
-    /// loop shown fresh and fast (the resident words print: ~8400 polls/ms) and the host's
-    /// doorbell lane landing inside a microsecond (the split print) — i.e. the same mechanism
-    /// the stand-alone probes of /tmp/pdp-e1/x15 and /tmp/pdp-e1/x16 measure in the
-    /// microseconds, measured ~100x slower in this process and not yet attributed (clock
-    /// states, CPU placement, build profile, driver library and card identity were each
-    /// excluded). The number is said, not asserted; the correctness is the assertion.
+    /// The ResidentPoll mode: the X15 shape, a 2000-round soak in the cargo harness, every
+    /// payload byte-exact, the full RTT distribution said (p50/p90/p99/max — the stability
+    /// proof). The signal floor is X15's (0.845 us one-way / 1.579 us RTT doorbell-only, the
+    /// standalone probe); the API round trip additionally carries `poll_recv`'s payload take,
+    /// which since X17 is the driver's carry (~7 us) — the old ~180 us harness number was that
+    /// take as 256 byte-wide WC reads (184.5 us measured, X17's timeline diagnostic: the kernel
+    /// ring never gaps past 1.024 us, the ack is visible to the first host probe of every
+    /// round). Stability here means: no persistent slow mode, a tight distribution across a
+    /// 2000-round run and across separate processes.
     #[test]
     #[ignore]
     fn gpu_mailbox_resident_roundtrip() {
@@ -343,20 +352,20 @@ mod gated {
             say_skipped("gpu_mailbox_resident_roundtrip");
             return;
         }
-        let (med, p10, p90) = mailbox_roundtrip(MailboxMode::ResidentPoll, 200, 256);
+        let (med, p10, p90) = mailbox_roundtrip(MailboxMode::ResidentPoll, 2000, 256);
         eprintln!(
-            "gpu_mailbox_resident_roundtrip: 200 send/poll rounds, 256 B payloads, all \
-             byte-exact; rtt med {:.3} us, p10 {:.3}, p90 {:.3} (X15 probe reference med 1.579 \
-             us)",
+            "gpu_mailbox_resident_roundtrip: 2000 send/poll rounds, 256 B payloads, all \
+             byte-exact; rtt med {:.3} us, p10 {:.3}, p90 {:.3} (signal floor: X15 probe med \
+             1.579 us one-way payload-take incl.)",
             med, p10, p90
         );
     }
 
     /// The StreamWaitValue mode: the X16 shape (the pure wait/write memop pair queued before the
-    /// stores), 200 strict handshakes, byte-exact, the RTT distribution said. The latency
+    /// stores), 200 strict handshakes, byte-exact, the RTT distribution said. The signal floor
     /// reference is the X16 probe's (3.739 us median, the same two memops measured in its own
-    /// process); the harness-measured number here carries the same ~180 us process-scoped offset
-    /// the resident test's doc records, said and not attributed.
+    /// process); the API round trip carries the same payload take as the resident mode (the old
+    /// ~180 us harness number was that take, X17).
     #[test]
     #[ignore]
     fn gpu_mailbox_stream_wait_value_roundtrip() {
@@ -390,5 +399,425 @@ mod gated {
              StreamWaitValue rtt med {:.3} us (p10 {:.3}, p90 {:.3})",
             resident.0, resident.1, resident.2, wait_value.0, wait_value.1, wait_value.2
         );
+    }
+
+    /// CLOCK_MONOTONIC as raw nanoseconds (the host probe ring's stamps; `Instant` is opaque,
+    /// and the correlation against `%globaltimer` wants the same clock the other prints use).
+    fn mono_ns() -> u64 {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a plain clock read into an initialized timespec; CLOCK_MONOTONIC cannot fail.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
+    }
+
+    /// The resident kernel's own timeline (the decisive experiment for the in-process ~180 us
+    /// round trip): phase A runs the PRODUCTIZED kernel 50 rounds (the phenomenon must
+    /// reproduce in this very process), phase B re-arms with the instrumented twin
+    /// (`arm_instr`) whose every poll iteration stamps `%globaltimer` into a ring in the
+    /// window, and every first sight of a sequence into a per-sequence slot. After the disarm,
+    /// the ring and the stamps are pulled through the receiver's context and printed:
+    /// - the kernel-side inter-poll gap histogram (a ~180-tick gap = the kernel was
+    ///   descheduled; continuous ~1-tick stamps with the host still waiting = the store or the
+    ///   ack visibility is the problem);
+    /// - per round, the kernel's first-sight lag against the host's store time (anchor: round
+    ///   1; both clocks drift nanoseconds over the ~10 ms run) — a lag that grows with the
+    ///   round's RTT says the KERNEL saw the doorbell late (host-to-device visibility); a flat
+    ///   ~0 lag with a late host ack says the ack path (device-to-host visibility);
+    /// - the host-side probe ring: every mmap ack read of every round is timestamped, so a
+    ///   descheduled HOST shows as gaps in the probe stamps while the reads' spacing shows the
+    ///   read cost itself.
+    #[test]
+    #[ignore]
+    fn gpu_mailbox_resident_timeline_ring() {
+        if !enabled() {
+            say_skipped("gpu_mailbox_resident_timeline_ring");
+            return;
+        }
+        const ROUNDS: usize = 50;
+        let cuda = Cuda::open().expect("the CUDA driver library opens");
+        cuda.init().expect("cuInit");
+        let receiver = mailbox_receiver(cuda);
+        let other = (0..cuda.device_count().expect("the count"))
+            .find(|i| *i != receiver)
+            .expect("a second device");
+        let mut pool = WindowPool::open(cuda, [other, receiver]).expect("the pool opens");
+        let mut mailbox = Mailbox::open(&mut pool, receiver, MailboxMode::ResidentPoll, 256)
+            .expect("the mailbox opens on the pool's dedicated window");
+        let bus = cuda
+            .device_pci_bus_id(cuda.device(receiver).expect("the device"))
+            .expect("the bus id");
+        eprintln!("resident_timeline: receiver ordinal {receiver} at bus {bus}");
+
+        // ---- phase A: the productized kernel, 50 strict rounds (the control) ---------------
+        mailbox.arm().expect("the productized kernel arms");
+        let mut a_rtts = Vec::with_capacity(ROUNDS);
+        for k in 0..ROUNDS {
+            let seq = (k + 1) as u32;
+            let payload = mailbox_round_bytes(seq, 256);
+            let t0 = Instant::now();
+            mailbox.host_send(&payload).expect("the send");
+            let (got_seq, got) = mailbox
+                .poll_recv(Duration::from_secs(5))
+                .expect("the receiver side acks");
+            a_rtts.push(t0.elapsed().as_nanos() as f64);
+            assert_eq!(got_seq, seq);
+            assert_eq!(got, payload, "phase A sequence {seq} came back byte-exact");
+        }
+        mailbox.disarm().expect("phase A disarms");
+        let (alive_a, entry_a, exit_a, polls_a) = mailbox.resident_words();
+        a_rtts.sort_unstable_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "resident_timeline phase A (productized kernel): rtt min {:.3} us, med {:.3} us, \
+             max {:.3} us; resident words alive {alive_a:#x}, entry {entry_a}, exit {exit_a}, \
+             polls {polls_a} ({:.1} polls/ms over the armed span)",
+            a_rtts[0] / 1e3,
+            a_rtts[ROUNDS / 2] / 1e3,
+            a_rtts[ROUNDS - 1] / 1e3,
+            if exit_a > entry_a {
+                polls_a as f64 / ((exit_a - entry_a) as f64 / 1e6)
+            } else {
+                0.0
+            }
+        );
+
+        // ---- phase B: the instrumented kernel, with the host probe ring -------------------
+        mailbox.arm_instr().expect("the instrumented kernel arms");
+        let probe_cap = ROUNDS * 4096;
+        let mut probe: Vec<u64> = Vec::with_capacity(probe_cap);
+        // per round: (seq, t_store, t_sent, t_landed, t_ack, reads, probe_from)
+        let mut rounds: Vec<(u32, u64, u64, u64, u64, u64, usize)> = Vec::with_capacity(ROUNDS);
+        for k in 0..ROUNDS {
+            let seq = (k + 1) as u32;
+            let payload = mailbox_round_bytes(seq, 256);
+            let t0 = mono_ns();
+            mailbox.host_send(&payload).expect("the send");
+            let t_sent = mono_ns();
+            // the host's own view of its posted doorbell (the WC lane's landing)
+            let mut landed = 0u64;
+            for _ in 0..4_000_000u64 {
+                if mailbox.doorbell_seq() == seq {
+                    landed = mono_ns();
+                    break;
+                }
+            }
+            // the ack wait, probed: every mmap read timestamped (the host-side ring)
+            let probe_from = probe.len();
+            let mut reads = 0u64;
+            let mut t_ack = 0u64;
+            while reads < 4096 {
+                probe.push(mono_ns());
+                reads += 1;
+                if mailbox.acked_seq() >= seq {
+                    t_ack = mono_ns();
+                    break;
+                }
+            }
+            assert!(t_ack != 0, "round {seq}: the ack never became host-visible");
+            let (got_seq, got) = mailbox.poll_recv(Duration::ZERO).expect("the immediate take");
+            assert_eq!(got_seq, seq);
+            assert_eq!(got, payload, "phase B sequence {seq} came back byte-exact");
+            rounds.push((seq, t0, t_sent, landed, t_ack, reads, probe_from));
+        }
+        mailbox.disarm().expect("phase B disarms");
+        let (alive_b, entry_b, exit_b, polls_b) = mailbox.resident_words();
+        let mut b_rtts: Vec<f64> = rounds.iter().map(|r| (r.4 - r.1) as f64).collect();
+        b_rtts.sort_unstable_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "resident_timeline phase B (instrumented kernel): rtt min {:.3} us, med {:.3} us, \
+             max {:.3} us; resident words alive {alive_b:#x}, entry {entry_b}, exit {exit_b}, \
+             polls {polls_b} ({:.1} polls/ms over the armed span)",
+            b_rtts[0] / 1e3,
+            b_rtts[ROUNDS / 2] / 1e3,
+            b_rtts[ROUNDS - 1] / 1e3,
+            if exit_b > entry_b {
+                polls_b as f64 / ((exit_b - entry_b) as f64 / 1e6)
+            } else {
+                0.0
+            }
+        );
+
+        // ---- pull the ring and the per-sequence stamps through the receiver's context ------
+        let ring_entries = layout::INSTR_RING_ENTRIES;
+        let mut ring = vec![0u64; ring_entries];
+        cuda.with_context(mailbox.context(), || {
+            // SAFETY: the host buffer holds the ring's bytes; the source is the window alias
+            // plus the fixed ring offset, within the 64 MiB window.
+            unsafe {
+                cuda.memcpy_dto_h(
+                    ring.as_mut_ptr().cast(),
+                    mailbox.self_ptr() + layout::INSTR_RING as u64,
+                    ring_entries * 8,
+                )
+            }
+        })
+        .expect("the stamp ring comes out");
+        let mut ev = vec![0u64; layout::INSTR_EV_MAX];
+        cuda.with_context(mailbox.context(), || {
+            // SAFETY: the host buffer holds the stamp area's bytes; the source is the window
+            // alias plus the fixed ev offset, within the window.
+            unsafe {
+                cuda.memcpy_dto_h(
+                    ev.as_mut_ptr().cast(),
+                    mailbox.self_ptr() + layout::INSTR_EV as u64,
+                    layout::INSTR_EV_MAX * 8,
+                )
+            }
+        })
+        .expect("the per-sequence stamps come out");
+
+        // ---- the kernel-side inter-poll gap histogram --------------------------------------
+        let covered = (polls_b as usize).min(ring_entries);
+        let first = polls_b as usize - covered; // chronological stamps ring[i & mask]
+        let mask = ring_entries - 1;
+        let mut gaps: Vec<u64> = Vec::with_capacity(covered.saturating_sub(1));
+        let mut prev = None;
+        for i in first..(first + covered) {
+            let t = ring[i & mask];
+            if let Some(p) = prev {
+                gaps.push(t.saturating_sub(p));
+            }
+            prev = Some(t);
+        }
+        gaps.sort_unstable();
+        assert!(gaps.len() > 100, "the ring covered {covered} polls; too few stamps");
+        let buckets: [(&str, u64); 9] = [
+            ("<=2us", 2048),
+            ("<=4us", 4096),
+            ("<=8us", 8192),
+            ("<=16us", 16384),
+            ("<=32us", 32768),
+            ("<=64us", 65536),
+            ("<=128us", 131072),
+            ("<=256us", 262144),
+            (">256us", u64::MAX),
+        ];
+        let mut counts = [0usize; 9];
+        for gap in &gaps {
+            for (i, (_, bound)) in buckets.iter().enumerate() {
+                if *gap <= *bound {
+                    counts[i] += 1;
+                    break;
+                }
+            }
+        }
+        let bucket_text: String = buckets
+            .iter()
+            .zip(counts.iter())
+            .map(|((name, _), count)| format!("{name}={count}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let med_gap = gaps[gaps.len() / 2];
+        let n_over_10 = gaps.iter().filter(|g| **g > 10_240).count();
+        let n_over_100 = gaps.iter().filter(|g| **g > 102_400).count();
+        let max_gap = gaps.last().copied().unwrap_or(0);
+        eprintln!(
+            "resident_timeline kernel ring: {covered} stamps of {polls_b} polls covered; \
+             inter-poll gap med {med_gap} ns ({} ticks), >10 us: {n_over_10}, >100 us: \
+             {n_over_100}, max {max_gap} ns; histogram {bucket_text}",
+            med_gap / 1024
+        );
+
+        // ---- per round: kernel first-sight lag against the host's store (anchor round 1) --
+        eprintln!(
+            "resident_timeline per-round: seq | host rtt us | reads | kernel-sight lag us \
+             (ev[seq] minus host store, anchored at round 1) | kernel rtt us (ev[seq+1]-ev[seq])"
+        );
+        let anchor_store = rounds[0].1;
+        let anchor_ev = ev[rounds[0].0 as usize];
+        for (k, (seq, t0, _t_sent, landed, t_ack, reads, _)) in rounds.iter().enumerate() {
+            let seen = ev[*seq as usize];
+            let lag = if seen > 0 && anchor_ev > 0 {
+                ((seen as i128 - anchor_ev as i128) - (*t0 as i128 - anchor_store as i128)) as f64 / 1e3
+            } else {
+                f64::NAN
+            };
+            let kernel_rtt = if k + 1 < rounds.len() {
+                let next_seen = ev[rounds[k + 1].0 as usize];
+                if next_seen > seen {
+                    (next_seen - seen) as f64 / 1e3
+                } else {
+                    f64::NAN
+                }
+            } else {
+                f64::NAN
+            };
+            eprintln!(
+                "resident_timeline round {seq}: host rtt {:.3} us (store->ack; doorbell landed \
+                 {} ns after the send), {reads} ack probes, kernel-sight lag {lag:.3} us, \
+                 kernel rtt {kernel_rtt:.3} us",
+                (*t_ack - *t0) as f64 / 1e3,
+                landed.saturating_sub(*_t_sent)
+            );
+        }
+
+        // ---- the host probe ring: read cost and host gaps ----------------------------------
+        let mut probe_gaps: Vec<u64> = Vec::with_capacity(probe.len());
+        for w in probe.windows(2) {
+            probe_gaps.push(w[1].saturating_sub(w[0]));
+        }
+        probe_gaps.sort_unstable();
+        let across_round = probe_gaps
+            .iter()
+            .filter(|g| **g > 100_000) // >100 us: a gap that spans a round boundary or a host stall
+            .count();
+        eprintln!(
+            "resident_timeline host probes: {} timestamps; inter-probe min {} ns, med {} ns, \
+             p90 {} ns, max {} ns; gaps >100 us: {across_round} (round boundaries + host stalls)",
+            probe.len(),
+            probe_gaps[0],
+            probe_gaps[probe_gaps.len() / 2],
+            probe_gaps[probe_gaps.len() * 9 / 10],
+            probe_gaps.last().copied().unwrap_or(0)
+        );
+        // the biggest ten gaps with their index, so a host stall is attributable
+        let mut by_gap: Vec<(usize, u64)> = probe_gaps.iter().enumerate().map(|(i, g)| (i, *g)).collect();
+        by_gap.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.1));
+        let top: String = by_gap
+            .iter()
+            .take(10)
+            .map(|(i, g)| format!("#{i}={g}ns"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!("resident_timeline host probes top gaps: {top}");
+
+        // ---- the payload read-out microbench (the mailbox is disarmed; the slot is static) --
+        // The suspect: poll_recv's payload take reads the slot one BYTE per volatile read
+        // through the WC lane, where every read is a PCIe transaction (~0.7 us here). The
+        // candidates, timed on 256 B (this mailbox's slot): per byte, per u32, per u64, per
+        // u128 (x86: one 16-byte load each), and one memcpy_dto_h through the context.
+        let mut slot = vec![0u8; 256];
+        cuda.with_context(mailbox.context(), || {
+            // SAFETY: the host buffer is 256 bytes; the source is the window alias's payload
+            // area, 256 bytes, within the window.
+            unsafe { cuda.memcpy_dto_h(slot.as_mut_ptr().cast(), mailbox.self_ptr() + 64, 256) }
+        })
+        .expect("the slot copies out for the microbench");
+        let bench_rounds = 300;
+        let med_of = |mut v: Vec<f64>| {
+            v.sort_unstable_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        // SAFETY (all four mmap variants): the mailbox still owns its mapping (dropped below),
+        // offsets 64..320 are the payload area within the mapping.
+        let t_byte = {
+            let base = mailbox_payload_base(&mailbox);
+            let mut v = Vec::with_capacity(bench_rounds);
+            for _ in 0..bench_rounds {
+                let t = mono_ns();
+                let mut sink = 0u8;
+                for i in 0..256 {
+                    sink ^= unsafe { base.add(i).read_volatile() };
+                }
+                let d = mono_ns() - t;
+                v.push(d as f64);
+                std::hint::black_box(sink);
+            }
+            med_of(v)
+        };
+        let t_u32 = {
+            let base = mailbox_payload_base(&mailbox);
+            let mut v = Vec::with_capacity(bench_rounds);
+            for _ in 0..bench_rounds {
+                let t = mono_ns();
+                let mut sink = 0u32;
+                let words = base.cast::<u32>();
+                for i in 0..64 {
+                    sink ^= unsafe { words.add(i).read_volatile() };
+                }
+                let d = mono_ns() - t;
+                v.push(d as f64);
+                std::hint::black_box(sink);
+            }
+            med_of(v)
+        };
+        let t_u64 = {
+            let base = mailbox_payload_base(&mailbox);
+            let mut v = Vec::with_capacity(bench_rounds);
+            for _ in 0..bench_rounds {
+                let t = mono_ns();
+                let mut sink = 0u64;
+                let words = base.cast::<u64>();
+                for i in 0..32 {
+                    sink ^= unsafe { words.add(i).read_volatile() };
+                }
+                let d = mono_ns() - t;
+                v.push(d as f64);
+                std::hint::black_box(sink);
+            }
+            med_of(v)
+        };
+        let t_u128 = {
+            let base = mailbox_payload_base(&mailbox);
+            let mut v = Vec::with_capacity(bench_rounds);
+            for _ in 0..bench_rounds {
+                let t = mono_ns();
+                let mut sink = 0u128;
+                let words = base.cast::<u128>();
+                for i in 0..16 {
+                    sink ^= unsafe { words.add(i).read_volatile() };
+                }
+                let d = mono_ns() - t;
+                v.push(d as f64);
+                std::hint::black_box(sink);
+            }
+            med_of(v)
+        };
+        let t_memcpy = {
+            let mut v = Vec::with_capacity(bench_rounds);
+            for _ in 0..bench_rounds {
+                let t = mono_ns();
+                cuda.with_context(mailbox.context(), || {
+                    // SAFETY: as the copy above: 256 bytes each side.
+                    unsafe { cuda.memcpy_dto_h(slot.as_mut_ptr().cast(), mailbox.self_ptr() + 64, 256) }
+                })
+                .expect("the microbench memcpy");
+                v.push((mono_ns() - t) as f64);
+            }
+            med_of(v)
+        };
+        eprintln!(
+            "resident_timeline payload read-out of 256 B: byte reads {:.3} us, u32 {:.3} us, \
+             u64 {:.3} us, u128 {:.3} us, memcpy_dto_h (with ctx swap) {:.3} us",
+            t_byte / 1e3,
+            t_u32 / 1e3,
+            t_u64 / 1e3,
+            t_u128 / 1e3,
+            t_memcpy / 1e3
+        );
+
+        // ---- phase C: the productized kernel again, 20 rounds (the control still controls) --
+        mailbox.arm().expect("the productized kernel re-arms");
+        let mut c_rtts = Vec::with_capacity(20);
+        for k in 0..20 {
+            let seq = (k + 1) as u32;
+            let payload = mailbox_round_bytes(seq, 256);
+            let t0 = Instant::now();
+            mailbox.host_send(&payload).expect("the send");
+            let (got_seq, got) = mailbox
+                .poll_recv(Duration::from_secs(5))
+                .expect("the receiver side acks");
+            c_rtts.push(t0.elapsed().as_nanos() as f64);
+            assert_eq!(got_seq, seq);
+            assert_eq!(got, payload, "phase C sequence {seq} came back byte-exact");
+        }
+        mailbox.disarm().expect("phase C disarms");
+        c_rtts.sort_unstable_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "resident_timeline phase C (productized again): rtt med {:.3} us, max {:.3} us",
+            c_rtts[10] / 1e3,
+            c_rtts[19] / 1e3
+        );
+
+        // ---- the context/stream audit of this process (Stage 2) ----------------------------
+        cuda.audit_dump();
+        drop(mailbox);
+        drop(pool);
+    }
+
+    /// The mailbox's host view of the payload area, for the diagnostic microbench only (the
+    /// mapping is the mailbox's own; the caller must hold the mailbox and read only while the
+    /// receiver side is disarmed).
+    fn mailbox_payload_base(mailbox: &Mailbox) -> *mut u8 {
+        mailbox.payload_view_for_bench()
     }
 }

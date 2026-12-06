@@ -26,6 +26,12 @@
  *  20504  polls     u64 volatile doorbell loads made over the whole run
  *  25600  drain     16 lines the host's WC thrash hammers (never read here)
  *
+ *  1 MiB  ring      the diagnostic kernel's u64 %globaltimer stamps, one per poll iteration,
+ *                    2^19 entries (4 MiB, wraparound by index mask; both arches' %globaltimer
+ *                    ticks at 1.024 us, so a deschedule shows as a many-tick gap)
+ *  5 MiB  ev        the diagnostic kernel's per-sequence u64 %globaltimer stamp at the FIRST
+ *                    poll that observed the sequence (4096 slots; slot 4095 = STOP)
+ *
  * The host must zero the window's doorbell and ack (and end with a READ of the doorbell word,
  * the TSO discipline) before launching this kernel.
  *
@@ -90,6 +96,59 @@ extern "C" __global__ void vf_xgpu_mailbox_resident(u32* win) {
             if (seq == MBX_STOP_SEQ) {
                 mbx_store_sys(ack, seq);
                 break;
+            }
+            mbx_store_sys(ack, seq);
+            last = seq;
+        }
+    }
+    *polls = n_polls;
+    *exit = mbx_globaltimer();
+}
+
+/* ---- the diagnostic twin ---------------------------------------------------------------------------
+ * vf_xgpu_mailbox_resident_instr: the SAME loop as the productized kernel above, with two
+ * writes per iteration that record its own timeline into the window (the ring and the ev
+ * stamps of the layout block above). It exists for one question the host cannot ask from
+ * outside: WHILE a round's ack wait runs, is this kernel running and polling (stamps
+ * continuous), descheduled (a many-tick gap in the stamps), or polling and not seeing the
+ * host's doorbell store (stamps continuous, the ev stamp of the sequence landing late)? The
+ * productized kernel is byte-identical to its previous shape; the added sibling does not
+ * change its code. The diagnostic launch is [`crate::mailbox`]'s arm_instr (tests only); the
+ * ring is in the window's own video memory, so the stamps cost the poll loop one local store
+ * (~100 ns) and nothing crosses a bus.
+ */
+#define MBX_INSTR_RING       0x00100000u /* byte offset of the stamp ring (1 MiB) */
+#define MBX_INSTR_RING_ENT   0x00080000u /* 2^19 u64 entries (4 MiB, index-masked wrap) */
+#define MBX_INSTR_EV         0x00500000u /* byte offset of the per-seq stamps (5 MiB) */
+#define MBX_INSTR_EV_MAX     4096u       /* seq slots; STOP recorded at MAX-1 */
+
+extern "C" __global__ void vf_xgpu_mailbox_resident_instr(u32* win) {
+    volatile u32* db = (volatile u32*)win;
+    volatile u32* ack = (volatile u32*)((u8*)win + MBX_OFF_ACK);
+    volatile u64* alive = (volatile u64*)((char*)win + MBX_OFF_ALIVE);
+    volatile u64* entry = (volatile u64*)((char*)win + MBX_OFF_ENTRY);
+    volatile u64* exit = (volatile u64*)((char*)win + MBX_OFF_EXIT);
+    volatile u64* polls = (volatile u64*)((char*)win + MBX_OFF_POLLS);
+    volatile u64* ring = (volatile u64*)((u8*)win + MBX_INSTR_RING);
+    volatile u64* ev = (volatile u64*)((u8*)win + MBX_INSTR_EV);
+
+    u64 n_polls = 0;
+    u32 last = 0;
+    *entry = mbx_globaltimer();
+    *alive = MBX_MAGIC;
+    for (;;) {
+        u32 seq = mbx_load_sys(db);
+        u64 t = mbx_globaltimer();
+        ring[n_polls & (MBX_INSTR_RING_ENT - 1u)] = t;
+        n_polls++;
+        if (seq != last) {
+            if (seq == MBX_STOP_SEQ) {
+                ev[MBX_INSTR_EV_MAX - 1u] = t;
+                mbx_store_sys(ack, seq);
+                break;
+            }
+            if (seq < MBX_INSTR_EV_MAX) {
+                ev[seq] = t;
             }
             mbx_store_sys(ack, seq);
             last = seq;

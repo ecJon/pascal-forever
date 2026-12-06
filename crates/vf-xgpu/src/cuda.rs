@@ -15,7 +15,24 @@
 //! library directories. This crate does not import vf-proxy.
 
 use std::ffi::{CString, c_char, c_int, c_uint, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+/// The context/stream audit: when `VF_XGPU_CTX_AUDIT=1` is set, every context-lifecycle call
+/// this binding makes (retains, releases, set-currents, streams, events, module loads,
+/// launches) is recorded here, and [`Cuda::audit_dump`] prints the record. The audit exists to
+/// answer, from the running process, exactly how many contexts and streams exist per GPU while
+/// a resident kernel is armed — the multi-context time-slicing question. Off by default: the
+/// check is one atomic load per call, and nothing is recorded or printed unless asked for.
+static AUDIT_ON: OnceLock<bool> = OnceLock::new();
+static AUDIT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn audit_note(what: String) {
+    if *AUDIT_ON.get_or_init(|| std::env::var("VF_XGPU_CTX_AUDIT").as_deref() == Ok("1"))
+        && let Ok(mut log) = AUDIT.lock()
+    {
+        log.push(what);
+    }
+}
 
 /// A failed CUDA call or library lookup, with the `CUresult` number decoded to its name where the
 /// table in [`error_name`] knows it.
@@ -350,6 +367,21 @@ impl Cuda {
         })
     }
 
+    /// Prints the context/stream audit record to standard error (the audit only records when
+    /// `VF_XGPU_CTX_AUDIT=1` was set at the first audited call; with it unset this prints that
+    /// the audit was off). The in-process answer to how many contexts and streams exist per GPU.
+    pub fn audit_dump(&self) {
+        let log = AUDIT.lock().map(|log| log.clone()).unwrap_or_default();
+        if log.is_empty() {
+            eprintln!("cuda audit: empty (set VF_XGPU_CTX_AUDIT=1 to record the context/stream lifecycle)");
+            return;
+        }
+        eprintln!("cuda audit: {} recorded calls:", log.len());
+        for line in &log {
+            eprintln!("cuda audit: {line}");
+        }
+    }
+
     /// `cuInit(0)`, and the driver version it reports (CUDA 12.9's driver says 12090).
     pub fn init(&self) -> Result<i32, CudaError> {
         self.check("cuInit", unsafe { (self.table.cu_init)(0) })?;
@@ -426,6 +458,7 @@ impl Cuda {
         self.check("cuDevicePrimaryCtxRetain", unsafe {
             (self.table.cu_device_primary_ctx_retain)(&mut ctx, dev)
         })?;
+        audit_note(format!("ctx_retain dev {dev} -> {ctx:?}"));
         Ctx::from_raw(ctx).ok_or_else(|| CudaError {
             code: -1,
             name: "",
@@ -435,6 +468,7 @@ impl Cuda {
 
     /// Gives one reference of the device's primary context back.
     pub fn primary_ctx_release(&self, dev: CUdevice) -> Result<(), CudaError> {
+        audit_note(format!("ctx_release dev {dev}"));
         self.check("cuDevicePrimaryCtxRelease", unsafe {
             (self.table.cu_device_primary_ctx_release)(dev)
         })
@@ -446,6 +480,7 @@ impl Cuda {
     /// `ctx` must be a context the driver gave out (one of [`Cuda::primary_ctx_retain`]'s), and
     /// the caller must respect CUDA's rule that a context is current to one thread at a time.
     pub unsafe fn ctx_set_current(&self, ctx: CUcontext) -> Result<(), CudaError> {
+        audit_note(format!("ctx_set_current {ctx:?}"));
         self.check("cuCtxSetCurrent", unsafe { (self.table.cu_ctx_set_current)(ctx) })
     }
 
@@ -478,6 +513,7 @@ impl Cuda {
         self.check("cuStreamCreate", unsafe {
             (self.table.cu_stream_create)(&mut stream, CU_STREAM_NON_BLOCKING)
         })?;
+        audit_note(format!("stream_create {stream:?} (flags NON_BLOCKING)"));
         Ok(stream)
     }
 
@@ -521,6 +557,7 @@ impl Cuda {
         self.check("cuEventCreate", unsafe {
             (self.table.cu_event_create)(&mut event, CU_EVENT_DEFAULT)
         })?;
+        audit_note(format!("event_create {event:?}"));
         Ok(event)
     }
 
@@ -755,6 +792,7 @@ impl Cuda {
         self.check("cuModuleLoadData", unsafe {
             (self.table.cu_module_load_data)(&mut module, image.as_ptr().cast())
         })?;
+        audit_note(format!("module_load_data {module:?} ({} bytes)", image.len()));
         Ok(module)
     }
 
@@ -797,6 +835,9 @@ impl Cuda {
         stream: CUstream,
         params: *mut *mut c_void,
     ) -> Result<(), CudaError> {
+        audit_note(format!(
+            "launch_kernel fn {function:?} grid {grid:?} block {block:?} stream {stream:?}"
+        ));
         self.check("cuLaunchKernel", unsafe {
             (self.table.cu_launch_kernel)(
                 function,

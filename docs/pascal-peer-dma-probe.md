@@ -411,6 +411,24 @@ Phase 1(vf-xgpu 的 dma-buf 窗口)要求补丁模块在桌面起来之前在位
   /dev/dri'` 正常;模块在位时再 restart → `vf-xgpu: patched nvidia_drm already loaded`,
   rc=0(幂等);`bash tests/gpu/vf_xgpu.sh` 全套 PASS——装载循环未破坏跨卡管线。
 
+**2026-12-06 邮箱时延稳定性取证(X17,与本单元同态)**:补丁模块经本单元装载、桌面在线的
+同一状态下,vf-xgpu 邮箱的时延按 crate 内 gated 测试取证(证据与日志在
+`~/pdp-evidence-2026-12-06-postswap/x17/`):
+
+- 归因:早期 cargo harness 里 "~180 µs" 的往返与独立探针的 ~1.6 µs 之差,根因是
+  `poll_recv` 的载荷取出——256 B 逐字节 WC 读,每读是独立 PCIe 事务(~0.72 µs,256 B
+  实测 184.5 µs)。与内核调度无关:内核侧 `%globaltimer` 戳环 73,712 个样本最大间隔
+  1.024 µs(无失度);与上下文无关:`VF_XGPU_CTX_AUDIT=1` 记录每卡恰一个 primary
+  context,无 cuCtxCreate;与主机调度无关:每轮首个 ack 探读即命中。X17 后取出走驱动
+  DtoH(256 B ~6.8 µs;u64 兜底 ~23 µs)。
+- 稳定性数字(ResidentPoll,256 B,逐字节校验):单进程 2000 轮 soak p50 13.140 µs,
+  p90 15.075,p99 34.619,max 57.131;五个独立进程复跑 p50 13.199/13.153/13.299/13.431/
+  13.409,max 51.5-61.6——无一轮出现慢模态。StreamWaitValue 同修后 p50 ~21 µs。独立探针
+  X15 P3 复测(100 轮)med 1.567 µs,机制未动。
+- 条件:本单元在位(`peer_vidmem_dmabuf=Y`)、每卡恰一个 primary context(crate 只
+  retain primary)、armed 期间接收卡无其他提交。细节在 `crates/vf-xgpu/src/mailbox.rs`
+  的文档与 `gpu_mailbox_resident_timeline_ring` 测试(戳环直方图是常驻的取证装置)。
+
 ## 7. 诚实边界
 
 - **Phase 0 只证机制**:换入补丁 `nvidia_drm` 后,"一张卡导出显存 dma-buf、另一张卡的内核

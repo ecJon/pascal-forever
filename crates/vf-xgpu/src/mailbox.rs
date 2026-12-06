@@ -28,6 +28,16 @@
 //!   4.096 us RTT (X15 P4, 100 rounds) — worse than the host writer through every mode, and it
 //!   needs the peer alias; v1 does not ship it.
 //!
+//! The one harness-side number this crate carried wrong for a while: the gated tests first
+//! measured ~180-190 us round trips in the cargo process against the ~1.6 us standalone probe,
+//! attributed by X17 (the timeline diagnostic of
+//! [`gpu_tests`](crate::gpu_tests) and the kernel's stamp ring) to poll_recv's payload take —
+//! 256 byte-wide volatile reads through the WC lane, each its own ~0.72 us PCIe transaction
+//! (184.5 us for 256 B, measured in the same process where the signal path measured ~2 us end
+//! to end). The take is now the driver's carry ([`Mailbox::poll_recv`]); neither the kernel,
+//! which polls without a gap past 1.024 us while armed (73,712 stamps, X17), nor the host, nor
+//! any scheduling of either was ever slow.
+//!
 //! v1 scope: host-writer to GPU-receiver only, one slot, sequences 1..=0xfffffffe
 //! ([`layout::STOP_SEQ`] is the resident kernel's disarm word), payload at most
 //! [`layout::MAX_PAYLOAD_BYTES`] (1 KiB; anything larger goes through [`crate::copy_peer`]).
@@ -103,6 +113,17 @@ pub mod layout {
     pub const ACK_SPIN_BOUND: u64 = 4_000_000;
     /// The spin bound of the arming alive wait.
     pub const ALIVE_SPIN_BOUND: u64 = 2_000_000;
+    /// The diagnostic kernel's stamp ring, byte offset in the window (1 MiB; the productized
+    /// layout ends at [`DRAIN`] + 16 lines, so nothing overlaps).
+    pub const INSTR_RING: usize = 1 << 20;
+    /// The stamp ring's u64 entries (2^19: 4 MiB, wraparound by index mask; at the measured
+    /// ~8.5 polls/us that is ~61 s of continuous polling before the oldest stamp is overwritten).
+    pub const INSTR_RING_ENTRIES: usize = 1 << 19;
+    /// The diagnostic kernel's per-sequence first-sight stamps, byte offset in the window (5 MiB,
+    /// just above the ring).
+    pub const INSTR_EV: usize = 5 << 20;
+    /// The per-sequence stamp slots (sequences 1..4095, slot `MAX-1` = the STOP stamp).
+    pub const INSTR_EV_MAX: usize = 4096;
 }
 
 /// Which receiver side consumes the doorbell.
@@ -111,7 +132,9 @@ pub enum MailboxMode {
     /// The persistent resident kernel ([`RESIDENT_FATBIN`]) polls the doorbell in its own VRAM:
     /// the measured floor (one-way 0.845 us, RTT median 1.579 us doorbell-only), at the cost of
     /// one SM of the receiver held while armed (confirmed by the saturating busy kernel's
-    /// doubled wall time, X16 run 5).
+    /// doubled wall time, X16 run 5). The API round trip on top of the signal floor carries the
+    /// payload take (see [`Mailbox::poll_recv`]); the strict send-plus-poll round of the gated
+    /// tests measured ~180-190 us before X17's fix of the take, ~10 us after it.
     ResidentPoll,
     /// A `cuStreamWaitValue32` (GEQ, the cyclic default) followed by a `cuStreamWriteValue32`
     /// ack is queued on the receiver's mailbox stream per message, before the host stores: no SM
@@ -342,6 +365,16 @@ impl Mailbox {
         self.context
     }
 
+    /// The host view of the payload slot's first byte (the mmap of the raw dma-buf plus the
+    /// fixed [`layout::PAYLOAD`] offset). Diagnostic apparatus: the gated GPU tests time the
+    /// payload read-out shapes against it; the mailbox must outlive the returned pointer's
+    /// use and the receiver side be quiescent (as the tests' discipline already is).
+    #[doc(hidden)]
+    pub fn payload_view_for_bench(&self) -> *mut u8 {
+        // SAFETY: fixed layout offset within the mapping this mailbox owns.
+        unsafe { self.map.add(layout::PAYLOAD) }
+    }
+
     /// The last sequence sent (0 before the first).
     pub fn sent_seq(&self) -> u32 {
         self.seq
@@ -411,56 +444,92 @@ impl Mailbox {
         self.reset_window_state();
         match self.mode {
             MailboxMode::ResidentPoll => {
-                let cuda = self.cuda;
-                let context = self.context;
-                let module = cuda.with_context(context, || cuda.module_load_data(RESIDENT_FATBIN))?;
-                let resident = cuda.with_context(context, || {
-                    // SAFETY: `module` was just loaded into this context, and the fatbin
-                    // carries `vf_xgpu_mailbox_resident` (the checked-in source is the record).
-                    unsafe {
-                        cuda.module_get_function(
-                            module,
-                            &CString::new("vf_xgpu_mailbox_resident").expect("no interior nul"),
-                        )
-                    }
-                })?;
-                cuda.with_context(context, || {
-                    // SAFETY: `resident` is a live function of this context; the one parameter
-                    // is a u32 pointer value (the window alias), copied at enqueue.
-                    unsafe {
-                        let mut win: CUdeviceptr = self.self_ptr;
-                        let mut params: [*mut core::ffi::c_void; 1] = [std::ptr::addr_of_mut!(win).cast()];
-                        cuda.launch_kernel(resident, [1, 1, 1], [1, 1, 1], 0, self.stream, params.as_mut_ptr())
-                    }
-                })?;
-                // the alive handshake through the mmap (spin only, the X15 bound)
-                let mut seen = false;
-                for _ in 0..layout::ALIVE_SPIN_BOUND {
-                    // SAFETY: fixed offset within the mapping.
-                    if unsafe { self.read_u64(layout::ALIVE) } == layout::ALIVE_MAGIC {
-                        seen = true;
-                        break;
-                    }
-                }
-                if !seen {
-                    // disarm what launched (the kernel exits on its own only at STOP; the
-                    // context keeps the orphan polling — drop it cleanly)
-                    let _ = cuda.with_context(context, || {
-                        // SAFETY: live module of this context, freshly loaded and unusable.
-                        unsafe { cuda.module_unload(module) }
-                    });
-                    self.module = None;
-                    return Err(MailboxError::Timeout {
-                        waiting_for: 0,
-                        waited: Duration::from_secs(1),
-                    });
-                }
-                self.module = Some(module);
-                self.resident = Some(resident);
+                self.arm_resident("vf_xgpu_mailbox_resident")?;
             }
             MailboxMode::StreamWaitValue => {}
         }
         self.armed = true;
+        Ok(())
+    }
+
+    /// Arms the receiver side with the DIAGNOSTIC kernel
+    /// (`vf_xgpu_mailbox_resident_instr`, the productized loop plus a `%globaltimer` stamp
+    /// ring it writes into the window: [`layout::INSTR_RING`], [`layout::INSTR_EV`]). Same
+    /// stream, same launch shape, same handshake as [`Mailbox::arm`]; the productized arm and
+    /// kernel are untouched. Diagnostic apparatus for the resident timeline (the gated GPU
+    /// tests pull the ring and histogram the inter-poll gaps); not for callers — the
+    /// instrumented kernel does the same mailbox work ~50 ns/poll slower while armed.
+    #[doc(hidden)]
+    pub fn arm_instr(&mut self) -> Result<(), MailboxError> {
+        if self.armed {
+            return Ok(());
+        }
+        self.reset_window_state();
+        match self.mode {
+            MailboxMode::ResidentPoll => {
+                self.arm_resident("vf_xgpu_mailbox_resident_instr")?;
+            }
+            MailboxMode::StreamWaitValue => {}
+        }
+        self.armed = true;
+        Ok(())
+    }
+
+    /// The ResidentPoll arm shared by [`Mailbox::arm`] and [`Mailbox::arm_instr`]: load the
+    /// fatbin, get `symbol`, launch it (one block, one thread, the mailbox stream), wait for
+    /// the alive magic through the mmap. The caller has already reset the window state and
+    /// checked `armed`.
+    fn arm_resident(&mut self, symbol: &str) -> Result<(), MailboxError> {
+        let cuda = self.cuda;
+        let context = self.context;
+        // A re-arm (diagnostic instrumented kernel after a disarm) unloads the previous
+        // module first: the previous kernel has exited (disarm synced the stream), so the
+        // unload is safe, and the module field holds one live module at a time.
+        if let Some(old) = self.module.take() {
+            let _ = cuda.with_context(context, || {
+                // SAFETY: a live module of this context whose kernel exited at the disarm.
+                unsafe { cuda.module_unload(old) }
+            });
+        }
+        let module = cuda.with_context(context, || cuda.module_load_data(RESIDENT_FATBIN))?;
+        let resident = cuda.with_context(context, || {
+            // SAFETY: `module` was just loaded into this context, and the fatbin carries
+            // both resident symbols (the checked-in source is the record).
+            unsafe { cuda.module_get_function(module, &CString::new(symbol).expect("no interior nul")) }
+        })?;
+        cuda.with_context(context, || {
+            // SAFETY: `resident` is a live function of this context; the one parameter
+            // is a u32 pointer value (the window alias), copied at enqueue.
+            unsafe {
+                let mut win: CUdeviceptr = self.self_ptr;
+                let mut params: [*mut core::ffi::c_void; 1] = [std::ptr::addr_of_mut!(win).cast()];
+                cuda.launch_kernel(resident, [1, 1, 1], [1, 1, 1], 0, self.stream, params.as_mut_ptr())
+            }
+        })?;
+        // the alive handshake through the mmap (spin only, the X15 bound)
+        let mut seen = false;
+        for _ in 0..layout::ALIVE_SPIN_BOUND {
+            // SAFETY: fixed offset within the mapping.
+            if unsafe { self.read_u64(layout::ALIVE) } == layout::ALIVE_MAGIC {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            // disarm what launched (the kernel exits on its own only at STOP; the
+            // context keeps the orphan polling — drop it cleanly)
+            let _ = cuda.with_context(context, || {
+                // SAFETY: live module of this context, freshly loaded and unusable.
+                unsafe { cuda.module_unload(module) }
+            });
+            self.module = None;
+            return Err(MailboxError::Timeout {
+                waiting_for: 0,
+                waited: Duration::from_secs(1),
+            });
+        }
+        self.module = Some(module);
+        self.resident = Some(resident);
         Ok(())
     }
 
@@ -530,9 +599,19 @@ impl Mailbox {
     }
 
     /// Receives the message in the slot: waits (spin only, the X15 discipline) until the ack
-    /// through the receiver's own view reaches the last sent sequence, then copies the payload
-    /// slot out and answers `(sequence, bytes)` (the slot's `payload_bytes`, zero-padded when
-    /// the sender wrote less). Refuses with [`MailboxError::Idle`] when nothing is pending.
+    /// through the receiver's own view reaches the last sent sequence, then takes the payload
+    /// and answers `(sequence, bytes)` (the slot's `payload_bytes`, zero-padded when the sender
+    /// wrote less). Refuses with [`MailboxError::Idle`] when nothing is pending.
+    ///
+    /// The payload take is the driver's own DtoH carry through the receiver's context
+    /// (`cuMemcpyDtoH_v2` from the window's self alias, one call): the WC lane of the dma-buf
+    /// mmap prices every read as its own PCIe transaction (~0.72 us each on this machine, X17),
+    /// so the per-byte volatile read-out of a 256 B slot cost 184.5 us — the whole of the old
+    /// in-harness "180 us round trip", which the timeline diagnostic attributed to exactly this
+    /// (the kernel-side ring never showed a poll gap past 1.024 us, and the ack was visible to
+    /// the first host probe of every round). The carry measured 6.8 us for the same 256 B. If
+    /// the carry cannot run (a refused driver call), the take falls back to the widest volatile
+    /// reads the lane gives (u64 words, byte tail): 23 us per 256 B — slower, never wrong.
     pub fn poll_recv(&mut self, timeout: Duration) -> Result<(u32, Vec<u8>), MailboxError> {
         if !self.armed {
             return Err(MailboxError::NotArmed);
@@ -561,11 +640,28 @@ impl Mailbox {
             }
         }
         let mut payload = vec![0u8; self.payload_bytes];
-        // SAFETY: fixed offsets within the mapping, the payload area `payload_bytes` long.
-        unsafe {
-            let base = self.map.add(layout::PAYLOAD);
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte = base.add(i).read_volatile();
+        let cuda = self.cuda;
+        let context = self.context;
+        let self_ptr = self.self_ptr;
+        let bytes = self.payload_bytes;
+        let carried = cuda.with_context(context, || {
+            // SAFETY: the host buffer is `payload_bytes` long; the source is the window's self
+            // alias plus the payload offset, `payload_bytes` bytes, within the mapped window.
+            unsafe { cuda.memcpy_dto_h(payload.as_mut_ptr().cast(), self_ptr + layout::PAYLOAD as u64, bytes) }
+        });
+        if carried.is_err() {
+            // SAFETY: fixed offsets within the mapping, the payload area `payload_bytes`
+            // long; the u64 words are 8-aligned (PAYLOAD is 64) and the tail is byte-wide.
+            unsafe {
+                let base = self.map.add(layout::PAYLOAD);
+                let words = base.cast::<u64>();
+                let whole = payload.len() / 8;
+                for i in 0..whole {
+                    payload[i * 8..i * 8 + 8].copy_from_slice(words.add(i).read_volatile().to_le_bytes().as_slice());
+                }
+                for (i, byte) in payload.iter_mut().enumerate().skip(whole * 8) {
+                    *byte = base.add(i).read_volatile();
+                }
             }
         }
         self.polled = self.seq;
