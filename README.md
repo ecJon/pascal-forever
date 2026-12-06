@@ -136,7 +136,7 @@ never through system memory.
 | Form | Measured (100 MiB, dated 2026-12-06) |
 |---|---|
 | `cudaMemcpyPeerAsync` / cross-device copies through `vf` | **10.00–10.08 GB/s** (byte-exact; the runtime's own host staging: 5.95–5.98 GB/s → **1.68×**) |
-| raw crossing (16 MiB, probe) | 10.27–10.41 GB/s both directions |
+| raw crossing (16 MiB, probe) | 10.27–10.41 GB/s both directions (recorded: docs §9, post-swap 2026-12-06) |
 | read-through (BAR1 read path) | ~2.6 GB/s (documented; reads are the slow BAR1 direction) |
 | window envelope | 128 MiB (BAR1 is 256 MiB on both cards) |
 | same-device copies | untouched — the hook adds ~0.1–0.3 µs/call (measured) |
