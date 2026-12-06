@@ -1,25 +1,62 @@
 # pascal-forever
 
-**Pascal is not dead.**\
-CUDA 13 dropped Pascal.\
-pascal-forever brings it back — the goal is all of Pascal, and the runs so
-far are on a GTX 1070.
+<p align="center">
+  <b>Pascal is not dead.</b><br>
+  CUDA 13 dropped Pascal. pascal-forever brings it back —<br>
+  and now lets a Pascal card share memory with a modern NVIDIA card beside it.
+</p>
+
+<p align="center">
+  <a href="#news">News</a> ·
+  <a href="#running-a-program">Quick start</a> ·
+  <a href="#cross-gpu-two-gpus-one-copy">Cross-GPU</a> ·
+  <a href="#what-is-verified">Verified</a> ·
+  <a href="#documents">Docs</a> ·
+  <a href="#licence">License</a>
+</p>
+
+<p align="center">
+  <img alt="platform" src="https://img.shields.io/badge/platform-Linux_x86--64-blue">
+  <img alt="cuda" src="https://img.shields.io/badge/CUDA_13-%E2%86%92_Pascal_sm__61-76b900">
+  <img alt="license" src="https://img.shields.io/badge/license-Apache--2.0-informational">
+  <img alt="status" src="https://img.shields.io/badge/status-experimental-orange">
+</p>
+
+> English | [简体中文](README.zh-CN.md)
 
 Run CUDA 13 programs on a GTX 1070 (Pascal, sm_61) with a two-letter command
-prefix: `vf`. Torch 2.14.1+cu130 imports, sees the GPU, and runs real workloads
-through it today — including **Qwen-Image-2.1** end-to-end via
-`sglang-diffusion` (512×512, 40 steps: **3.38 s/step** steady out of the box
-with plain `vf`, and **2.97 s/step** avg with the full optimized stack, verified
-against a native RTX 3060 reference at **37.97 dB PSNR**).
+prefix: `vf` — and since 2026-12-06, move data between that Pascal card and a
+modern NVIDIA card beside it (tested: RTX 3060) at **10 GB/s** through the
+same prefix, with **microsecond-class signaling** down to **0.85 µs** one-way.
 
-> **A young project, on a young route.** The route below is new: the results
-> quoted here are from this tree's own runs on one GTX 1070 (driver
-> 580.196.11). While Qwen-Image-2.1 now runs end-to-end with verified output,
-> general op coverage is still partial —
-> [the known limits](#status-what-holds-the-rest) name what still refuses or
-> hangs. Nothing of NVIDIA's is in the repository; the layer translates
-> supported `sm_75` kernels directly to `sm_61` machine code and lifts the rest
-> to PTX for the driver to compile.
+Torch 2.14.1+cu130 imports, sees the GPU, and runs real workloads through it —
+including **Qwen-Image-2.1** end-to-end via `sglang-diffusion` (512×512, 40
+steps: **2.97 s/step** with the full optimized stack, verified against a native
+RTX 3060 reference at **37.97 dB PSNR**).
+
+> **A young project, on a young route.** Every number quoted here is from this
+> tree's own runs (GTX 1070 + RTX 3060, driver 580.196.11, dated). General op
+> coverage is still partial — [the known limits](#status-what-holds-the-rest)
+> name what still refuses or hangs. Nothing of NVIDIA's is in the repository.
+
+## News
+
+- **2026-12-06 — cross-GPU copies land.** A CUDA 13 program can move data
+  between the Pascal target and a later NVIDIA card beside it through the
+  layer: stream, capture and graph forms all take a BAR1-window pipeline —
+  100 MiB `cudaMemcpyPeerAsync` through `vf` at **10.0 GB/s** (**1.68×** the
+  runtime's own host staging on the same machine), byte-exact everywhere.
+  Plus a **dual-mode mailbox** for microsecond-class signaling (one-way
+  **0.845 µs** with a resident poller; **3.74 µs** RTT in the SM-free
+  wait-value mode), a **persistent-load unit** that puts the kernel side in
+  place before the desktop, and a one-process-two-GPU kernel-lookup fix. See
+  [Cross-GPU](#cross-gpu-two-gpus-one-copy).
+- **2026-12-05 — the mechanism proven end to end.** The dma-buf window route
+  (probe, evidence matrix, the sync matrix that fixed the crossing order) and
+  the machine runbook — [docs/pascal-peer-dma-probe.md](docs/pascal-peer-dma-probe.md).
+- Earlier: BF16→FP32 GEMM forwarding (**1.77×** on `torch.mm`), Qwen-Image-2.1
+  end-to-end (**1.73×** with the optimized stack), the per-kernel SASS-first
+  hybrid route.
 
 ## Which Pascal cards
 
@@ -34,25 +71,22 @@ series, Tesla P40. Everything needs the R580 driver branch (the last with
 Pascal support) and Linux x86-64.
 
 **Tested: this project's GTX 1070** (GP104, 8 GB, driver 580.196.11) — every
-number quoted here is that board's run. No other card has run the gates yet,
-and until one does this project claims nothing for it: the cards share the
-sm_61 architecture, so the results should carry, but "should" is not this
-project's word for a result ([AGENTS.md](AGENTS.md): refuse rather than
-guess). Bringing a card up is one command:
+number quoted here is that board's run, with an RTX 3060 beside it for the
+cross-GPU work. No other card has run the gates yet, and until one does this
+project claims nothing for it: the cards share the sm_61 architecture, so the
+results should carry, but "should" is not this project's word for a result
+([AGENTS.md](AGENTS.md): refuse rather than guess). Bringing a card up is one
+command:
 
 ```sh
 tests/gpu/pascal_g1.sh          # the gate: native vs hybrid / sass / lift, bit for bit
 ```
 
-Post the summary it prints — with the card's name and driver, and the
-`[volta-forever]` lines of any failure — as an issue.
-
-**Not covered: Tesla P100 (sm_60).** The one Pascal card at compute
-capability 6.0: the launcher refuses it today, and both translation and lift
-target sm_61, which a 6.0 device's JIT does not compile. Supporting it is
-future work — likely small, untested, and not claimed until it runs. Smaller
-cards (1050 Ti, 1060 3 GB) run out of VRAM sooner; that is capacity, not the
-route.
+**Not covered: Tesla P100 (sm_60).** The one Pascal card at compute capability
+6.0: the launcher refuses it today, and both translation and lift target
+sm_61, which a 6.0 device's JIT does not compile. Supporting it is future
+work — likely small, untested, and not claimed until it runs. Smaller cards
+(1050 Ti, 1060 3 GB) run out of VRAM sooner; that is capacity, not the route.
 
 ## The route: per-kernel SASS-first hybrid (`vf-sass` + `vf-lift` fallback)
 
@@ -86,14 +120,59 @@ keeps real CUDA 13 workloads running end-to-end as `vf-sass` coverage grows.
 Both paths anchor every semantic to native `sm_61` builds or measured GPU
 behavior; any class, field, or semantic neither route knows makes that function
 refused at lookup (error 218 naming both reasons) — never silently wrong.
+
 `VF_TRANSLATE=lift` (also selected automatically by `VF_SAFE=1` on `sm_61`)
 forces pure PTX lifting for reference comparison; `VF_TRANSLATE=sass` forces
 pure word-level translation with no lift fallback.
 
+## Cross-GPU: two GPUs, one copy
+
+**2026-12-06.** A later NVIDIA card beside the Pascal target stops being a
+reference device and becomes a participant: the layer wires cross-GPU copies
+(stream, capture and graph forms) through **BAR1 dma-buf windows** — the
+source writes into a window that lives in the destination's VRAM, over PCIe,
+never through system memory.
+
+| Form | Measured (100 MiB, dated 2026-12-06) |
+|---|---|
+| `cudaMemcpyPeerAsync` / cross-device copies through `vf` | **10.00–10.08 GB/s** (byte-exact; the runtime's own host staging: 5.95–5.98 GB/s → **1.68×**) |
+| raw crossing (16 MiB, probe) | 10.27–10.41 GB/s both directions |
+| read-through (BAR1 read path) | ~2.6 GB/s (documented; reads are the slow BAR1 direction) |
+| window envelope | 128 MiB (BAR1 is 256 MiB on both cards) |
+| same-device copies | untouched — the hook adds ~0.1–0.3 µs/call (measured) |
+
+**Microsecond signaling** — a dual-mode mailbox over the same windows:
+
+| Mode | One-way | Cost |
+|---|---|---|
+| `ResidentPoll` | **0.845 µs** [0.834–0.860] | holds 1 SM on the receiver while armed |
+| `StreamWaitValue` | RTT 3.74 µs [3.02–3.76] | no SM held |
+
+Payloads ≤ 1 KiB; larger messages ride the copy pipeline. The write-combining
+drain discipline is built into the API (a naive fire-and-forget store delivers
+nothing — measured 0/1000).
+
+**Requirements and honest limits:**
+
+- The kernel side is a **VRAMShare-patched `nvidia_drm` module**
+  (`peer_vidmem_dmabuf=1`, insmod-only, reboot returns to stock) — the full
+  runbook with every pitfall recorded is
+  [docs/pascal-peer-dma-probe.md](docs/pascal-peer-dma-probe.md); a systemd
+  unit shape is documented there too.
+- A later NVIDIA card beside the Pascal one (tested: RTX 3060, both links
+  Gen3 x16). `cudaDeviceCanAccessPeer` stays 0 — this is not CUDA P2P; the
+  layer intercepts the copies, the program just works.
+- Fallbacks: missing prerequisites or `VF_SAFE=1` forward every cross copy to
+  the driver's own host staging (correct, ~6 GB/s post-swap); `VF_XGPU_DISABLE=1`
+  opts out entirely.
+- Boundaries (documented in the runbook): captured/graph copies larger than
+  one 64 MiB window are left to the driver; the mailbox is host-writer →
+  GPU-receiver; the capture windows pin to the first direction pair.
+
 ## What is verified
 
-On one GTX 1070 (GP104, sm_61), driver 580.196.11, CUDA 12.9.2 and 13.0/13.5
-toolchains for the builds:
+On one GTX 1070 (GP104, sm_61) + RTX 3060, driver 580.196.11, CUDA 12.9.2 and
+13.0/13.5 toolchains for the builds:
 
 | Gate | Result |
 |---|---|
@@ -106,6 +185,8 @@ toolchains for the builds:
 | Pascal BF16→FP32 SGEMM forwarding (`VF_BF16_FP32_GEMM`, default on `sm_61`, disabled by `=0` or `VF_SAFE=1`; `tests/gpu/pascal_bf16_gemm.sh`) | Plain `vf` `torch.mm(4096, 4096)` BF16: **5.23 TFLOPS** vs 2.95 TFLOPS baseline (**1.77×**), 4.72–5.38 TFLOPS across shapes; `max_diff_vs_fp32=0`; all host, launcher, and GPU checks pass |
 | **Qwen-Image-2.1** end-to-end via `sglang-diffusion` (GGUF Q4_K_M DiT + ConvRot INT8 Qwen3-VL-8B text encoder + VAE, 512×512, 40 steps, seed 42) | **verified vs native RTX 3060**: plain `vf` **3.38 s/step** steady / **3.46 s/step** avg (PSNR 36.41 dB, 6556 MB); full optimized stack **2.97 s/step** avg / **2.98 s/step** steady (PSNR **37.97 dB**, RGB corr **0.9986**, 147.0 s E2E, 6664 MB); all 5 fused fast paths pass bit-exact self-checks |
 | Default per-kernel hybrid route (`pascal` @ `fef566f`: `vf-sass` first + `vf-lift` fallback) | `pascal_g1.sh` passes all 3 columns (hybrid / `sass` / `lift`), `pascal_hybrid.sh` 26/26, `pascal_verify_sass.sh` 8/8; PyTorch 2.14.1+cu130 16 ops **16/16 bit-identical** to `VF_TRANSLATE=lift` (pure `sass`: 9 PASS / 7 REFUSED / 0 wrong); Qwen-Image-2.1 4-step (512×512, seed 42): 47 SASS kernels (5,272 launches, 55.8%) + 59 lifted kernels (4,174 launches), warm 98.83 s vs lift 98.53 s, **byte-identical PNG** (`0bf83b54...`) |
+| **Cross-GPU copies** (`tests/gpu/vf_xgpu.sh`, 2026-12-06): 8 copy forms byte-exact both directions; stream, captured (GLOBAL + THREAD_LOCAL) and graph-encoded forms through the BAR1 window pipeline; fallback and `VF_SAFE` paths byte-exact | **PASS**, 100 MiB `cudaMemcpyPeerAsync` **10.00/10.08 GB/s** through the layer; gated crate tests 5/5 (mailbox both modes 200 strict handshakes each, byte-exact) |
+| **Mailbox signaling** (X15/X16, 2026-12-06): persistent-poll mode vs wait-value mode, host writer → GPU receiver, payloads ≤ 1 KiB, 200 strict handshakes per mode | one-way **0.845 µs** [0.834–0.860] (resident); RTT 3.739 µs [3.02–3.76] (wait-value, no SM held — occupancy proven by a 2.00× busy-kernel experiment) |
 
 The GPU regression (the corpus, the ladder) is re-run after every change and
 has never regressed: bit-identical means bit-identical, every time.
@@ -127,7 +208,7 @@ table"`, 512×512, 40 steps, seed 42, full optimized stack at 2.97 s/step):
 | Configuration | Steady-state | 40-step avg | Speedup vs baseline | 40-step denoise | E2E total | Peak VRAM | PSNR vs RTX 3060 | RGB corr |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | Verified baseline (BF16 cuBLAS 12.9, unoptimized) | 5.13 s/step | 5.13 s/step | 1.00× | 210.3 s | 238.3 s | 6556 MB | 36.72 dB | 0.9988 |
-| **Plain `vf` (pure `pascal-forever`)** — default-on `VF_BF16_FP32_GEMM` + `.maxnreg` spill fix + `LEA scale=0`, zero sglang flags | **3.38 s/step** | **3.46 s/step** | **1.52×** | **141.0 s** | **174.5 s** | **6556 MB** | **36.41 dB** | 0.9977 |
+| **Plain `vf` (pure `pascal-forever`)** — default-on `VF_BF16_FP32_GEMM` + `.maxnreg` spill fix + `LEA scale=0`, zero sglang flags | **3.38 s/step** | **3.46 s/step** | **1.52×** | **141.0 s** | **174.5 s** | **6556 MB** | **36.41 dB** | **0.9977** |
 | **Full optimized stack** (`vf` + `SGLANG_GGUF_FP32_GEMM=1` + `SGLANG_FAST_GGUF_DEQUANT=1` + `SGLANG_PASCAL_FAST_SDPA=1`) | **2.98 s/step** | **2.97 s/step** | **1.73×** | **121.7 s** | **147.0 s** | 6664 MB | **37.97 dB** | **0.9986** |
 | GP104 theoretical FP32 cuBLAS roofline (14.90 TFLOP / 5.46 TFLOPS) | 2.73 s/step | — | — | — | — | — | — | — |
 
@@ -185,6 +266,12 @@ Torch finds NVIDIA's libraries by paths recorded in its own package; the
 audit library substitutes them by name (cuBLAS 13 → the CUDA 12.9.2 build the
 forwarding libraries serve, which runs on Pascal natively).
 
+With a later NVIDIA card beside the Pascal one and the cross-GPU kernel side
+in place ([docs/pascal-peer-dma-probe.md](docs/pascal-peer-dma-probe.md)),
+cross-GPU copies in that program take the BAR1 window pipeline automatically —
+no flags, no API changes. `VF_SAFE=1` turns the pipeline off for reference;
+`VF_LOG_LEVEL=1` says once whether it engaged.
+
 ## What the tree is
 
 The base project is [volta-forever](https://github.com/nbald/volta-forever):
@@ -194,18 +281,20 @@ machine-code translation (sm_75 → sm_70), which is what its
 [architecture](docs/architecture.md), [translator](docs/translator.md) and
 [installation](INSTALL.md) documents describe.
 
-This tree adds the Pascal (`sm_61`) target, the per-kernel hybrid route, and
-the PTX lift:
+This tree adds the Pascal (`sm_61`) target, the per-kernel hybrid route, the
+PTX lift, and the cross-GPU capability:
 
 | Piece | What it does |
 |---|---|
 | `crates/vf-sass` (`sm_61` path) | Word-level translator (`sm_75 -> sm_61` SASS, control words, scoreboards), tried first on `sm_61` |
 | `crates/vf-lift` | The lift: an `sm_75`/`sm_80` cubin's machine code to PTX, function by function, serving per-kernel fallbacks and `VF_TRANSLATE=lift` |
 | `crates/vf-adapt` | Decides per image: `sm_75` machine code without PTX on `sm_61` uses `Outcome::Hybrid` by default (`Outcome::Lifted` for `sm_80` or `VF_TRANSLATE=lift`) |
-| `crates/vf-proxy` | The `libcuda.so.1` that intercepts module loads and launches, including per-kernel dual-module routing (`hybrid.rs`) and `VF_VERIFY_SASS` (`verify.rs`) |
+| `crates/vf-proxy` | The `libcuda.so.1` that intercepts module loads, launches, and cross-GPU copies (stream/capture/graph → `src/xgpu.rs`), including per-kernel dual-module routing (`hybrid.rs`) and `VF_VERIFY_SASS` (`verify.rs`) |
 | `crates/vf-audit` | The `LD_AUDIT` library that substitutes libraries by name (shared) |
 | `crates/vf-fwdgen` | The forwarding libraries: CUDA 13 names served by CUDA 12.9.2 builds (shared) |
+| `crates/vf-xgpu` | The cross-GPU mechanism library: BAR1 dma-buf windows, the chunked copy pipelines, the dual-mode mailbox, the exporter attribute rule |
 | `docs/pascal-plan.md` | The Pascal plan: the route's record, every gate result, every known problem with its coordinates |
+| `docs/pascal-peer-dma-probe.md` | The cross-GPU runbook: the patched `nvidia_drm` setup, every pitfall recorded, the evidence record |
 
 `VF_TRANSLATE=lift` (also selected automatically by `VF_SAFE=1` on `sm_61`)
 bypasses `vf-sass` and runs pure PTX lifting for reference comparison;
@@ -230,18 +319,19 @@ vf-lift IN.cubin -o OUT.ptx --report
 ```
 
 The GPU suites refuse any GPU that is not the named target, so nothing runs
-on a card by mistake.
+on a card by mistake. The cross-GPU suite wants exactly the Pascal target
+plus one later card: `tests/gpu/vf_xgpu.sh` (exits 2 on a wrong pair).
 
 ## Documents
 
-The base project's documents ([INSTALL.md](INSTALL.md),
-[LIMITS.md](LIMITS.md), [docs/architecture.md](docs/architecture.md),
-[docs/translator.md](docs/translator.md)) describe the V100 (sm_70) route and
-are accurate for it. The Pascal route's plan, record and known problems are
-in [docs/pascal-plan.md](docs/pascal-plan.md).
-[AGENTS.md](AGENTS.md) is the agent guide for both routes: refuse rather than
-guess; every fix with a test that can fail; nothing of NVIDIA's in the
-repository.
+| Document | What it covers |
+|---|---|
+| [AGENTS.md](AGENTS.md) | The agent guide for both routes: refuse rather than guess; every fix with a test that can fail; nothing of NVIDIA's in the repository |
+| [INSTALL.md](INSTALL.md) / [LIMITS.md](LIMITS.md) | The base project's install and limits (V100 sm_70 route) |
+| [docs/architecture.md](docs/architecture.md) / [docs/translator.md](docs/translator.md) | The base route's architecture and translator |
+| [docs/pascal-plan.md](docs/pascal-plan.md) | The Pascal route's plan, record and known problems |
+| [docs/pascal-peer-dma-probe.md](docs/pascal-peer-dma-probe.md) | The cross-GPU runbook: patched `nvidia_drm` setup, every pitfall recorded, the evidence record (E-matrix, X-series experiments) |
+| [tests/README.md](tests/README.md) | Every test suite and its variables |
 
 ## Joining
 
@@ -251,7 +341,8 @@ repository.
 results](#what-is-verified) then says so, and anything that does not carry
 becomes a bug with a second GPU to name it. One command, one issue with the
 summary — that is the whole job, and it is the most useful help there is
-right now.
+right now. Cross-GPU testers with a Pascal card + one later card (Ampere or
+newer) are equally wanted for `tests/gpu/vf_xgpu.sh`.
 
 **Sponsors welcome.** The work so far runs on one card and one person's
 time. Cards this project has not seen (a P40, a P100 for the sm_60 question),
