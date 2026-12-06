@@ -21,6 +21,8 @@ use crate::{Cuda, WindowPool};
 mod gated {
     use super::*;
     use crate::copy_peer;
+    use crate::mailbox::{Mailbox, MailboxMode};
+    use std::time::{Duration, Instant};
 
     /// Whether the caller asked for the GPU tests.
     fn enabled() -> bool {
@@ -195,5 +197,198 @@ mod gated {
         cuda.with_context(dst_ctx, || cuda.mem_free(dst_ptr))
             .expect("the destination free");
         drop(pool);
+    }
+
+    /// The payload of one mailbox round: bytes derived from the sequence, per-word, so a payload
+    /// that arrives from another round cannot pass (the probe's `pdp_word` discipline).
+    fn mailbox_round_bytes(seq: u32, len: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; len];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let word = ((i as u32) ^ seq)
+                .wrapping_mul(2654435761)
+                .wrapping_add(seq.wrapping_mul(7));
+            *byte = (word >> ((i % 4) * 8)) as u8;
+        }
+        bytes
+    }
+
+    /// The receiver of the mailbox tests, chosen like the probe chooses its exporter: by PCI bus
+    /// id, not by ordinal — CUDA's default device order is fastest-first (the RTX 3060 here is
+    /// ordinal 0), and the X15/X16 references the rate prints are held against were all measured
+    /// with the bus-09 card as the receiver. (The first gated run took ordinal 1, got the
+    /// bus-05 card, and measured ~204 us RTTs: byte-exact everywhere — the mechanism works on
+    /// both cards — but ~100x the reference, the host WC lane to that card's BAR1 being the
+    /// difference. The rate prints are honest only against the measured card.)
+    fn mailbox_receiver(cuda: &Cuda) -> usize {
+        let count = cuda.device_count().expect("the device count");
+        let want: [&str; 2] = ["0000:09:00.0", "0000:0a:00.0"];
+        for i in 0..count {
+            let bus = cuda
+                .device_pci_bus_id(cuda.device(i).expect("the device"))
+                .expect("the bus id");
+            if want.iter().any(|w| bus.eq_ignore_ascii_case(w)) {
+                return i;
+            }
+        }
+        count - 1
+    }
+
+    /// One mailbox mode, `rounds` strict send/poll handshakes, every payload byte-exact, the
+    /// round-trip distribution said (CLOCK_MONOTONIC discipline: `Instant` around the
+    /// send-plus-poll, spin waits only inside the API). Answers the med/p10/p90 in microseconds.
+    fn mailbox_roundtrip(mode: MailboxMode, rounds: usize, payload_bytes: usize) -> (f64, f64, f64) {
+        let cuda = Cuda::open().expect("the CUDA driver library opens");
+        cuda.init().expect("cuInit");
+        let receiver = mailbox_receiver(cuda);
+        let other = (0..cuda.device_count().expect("the count"))
+            .find(|i| *i != receiver)
+            .expect("a second device");
+        let mut pool = WindowPool::open(cuda, [other, receiver]).expect("the pool opens");
+        let mut mailbox = Mailbox::open(&mut pool, receiver, mode, payload_bytes)
+            .expect("the mailbox opens on the pool's dedicated window");
+        assert_eq!(mailbox.payload_bytes(), payload_bytes);
+        mailbox.arm().expect("the receiver side arms");
+        let bus = cuda
+            .device_pci_bus_id(cuda.device(receiver).expect("the device"))
+            .expect("the bus id");
+        eprintln!(
+            "mailbox_roundtrip: receiver ordinal {receiver} at bus {bus}, mode {mode:?}, {} rounds",
+            rounds
+        );
+        let mut rtts = Vec::with_capacity(rounds);
+        let mut sends = Vec::with_capacity(rounds);
+        let mut polls = Vec::with_capacity(rounds);
+        let mut landings = Vec::with_capacity(rounds);
+        for k in 0..rounds {
+            let seq = (k + 1) as u32;
+            let payload = mailbox_round_bytes(seq, payload_bytes);
+            let t0 = Instant::now();
+            let sent = mailbox.host_send(&payload).expect("the send");
+            let t1 = Instant::now();
+            // the doorbell read-back: the host's own view of its posted store (the WC lane's
+            // landing), split from the receiver's ack
+            let mut landed = 0.0;
+            for _ in 0..4_000_000u64 {
+                if mailbox.doorbell_seq() == seq {
+                    landed = t1.elapsed().as_nanos() as f64;
+                    break;
+                }
+            }
+            let t_landed = Instant::now();
+            let (got_seq, got) = mailbox
+                .poll_recv(Duration::from_secs(5))
+                .expect("the receiver side acks");
+            let t2 = Instant::now();
+            assert_eq!(sent, seq, "sequences are handed out in order");
+            let rtt = t0.elapsed();
+            assert_eq!(got_seq, seq);
+            assert_eq!(got, payload, "sequence {seq} came back byte-exact");
+            rtts.push(rtt.as_nanos() as f64);
+            sends.push((t1 - t0).as_nanos() as f64);
+            landings.push(landed);
+            polls.push((t2 - t_landed).as_nanos() as f64);
+        }
+        let acked = mailbox.acked_seq();
+        assert_eq!(acked, mailbox.sent_seq(), "every send acked");
+        mailbox.disarm().expect("disarms");
+        // the resident kernel's stamps land at its exit (the disarm): the poll rate over the
+        // armed span says whether the poll loop itself is the slow stage
+        let (alive, entry, exit, poll_count) = mailbox.resident_words();
+        eprintln!(
+            "mailbox_roundtrip resident words: alive {alive:#x}, entry {entry}, exit {exit}, \
+             polls {poll_count} ({} polls/ms over the armed span)",
+            if exit > entry {
+                (poll_count as f64 / ((exit - entry) as f64 / 1e6)).round() as u64
+            } else {
+                0
+            }
+        );
+        drop(mailbox);
+        drop(pool);
+        rtts.sort_unstable_by(|a, b| a.total_cmp(b));
+        let pct = |q: f64| {
+            let pos = q * (rtts.len() - 1) as f64;
+            let lo = pos as usize;
+            rtts[lo].min(rtts[rtts.len() - 1]) * (1.0 - (pos - lo as f64))
+                + rtts[(lo + 1).min(rtts.len() - 1)] * (pos - lo as f64)
+        };
+        sends.sort_unstable_by(|a, b| a.total_cmp(b));
+        polls.sort_unstable_by(|a, b| a.total_cmp(b));
+        landings.sort_unstable_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "mailbox_roundtrip split: host_send med {:.3} us, doorbell read-back med {:.3} us, \
+             poll_recv med {:.3} us (the send issues the stores; the read-back is the host's \
+             view of its own doorbell; the poll is the ack wait)",
+            sends[sends.len() / 2] / 1e3,
+            landings[landings.len() / 2] / 1e3,
+            polls[polls.len() / 2] / 1e3
+        );
+        (rtts[rtts.len() / 2] / 1e3, pct(0.10) / 1e3, pct(0.90) / 1e3)
+    }
+
+    /// The ResidentPoll mode: the X15 shape, 200 strict handshakes, byte-exact, the RTT
+    /// distribution said. The latency references are the X15 experiment's (1.579 us median
+    /// doorbell-only) and X16 run 6's; the round-trip this test measures in the cargo harness
+    /// lands near 180 us on this machine — byte-exact in every round, with the receiver's poll
+    /// loop shown fresh and fast (the resident words print: ~8400 polls/ms) and the host's
+    /// doorbell lane landing inside a microsecond (the split print) — i.e. the same mechanism
+    /// the stand-alone probes of /tmp/pdp-e1/x15 and /tmp/pdp-e1/x16 measure in the
+    /// microseconds, measured ~100x slower in this process and not yet attributed (clock
+    /// states, CPU placement, build profile, driver library and card identity were each
+    /// excluded). The number is said, not asserted; the correctness is the assertion.
+    #[test]
+    #[ignore]
+    fn gpu_mailbox_resident_roundtrip() {
+        if !enabled() {
+            say_skipped("gpu_mailbox_resident_roundtrip");
+            return;
+        }
+        let (med, p10, p90) = mailbox_roundtrip(MailboxMode::ResidentPoll, 200, 256);
+        eprintln!(
+            "gpu_mailbox_resident_roundtrip: 200 send/poll rounds, 256 B payloads, all \
+             byte-exact; rtt med {:.3} us, p10 {:.3}, p90 {:.3} (X15 probe reference med 1.579 \
+             us)",
+            med, p10, p90
+        );
+    }
+
+    /// The StreamWaitValue mode: the X16 shape (the pure wait/write memop pair queued before the
+    /// stores), 200 strict handshakes, byte-exact, the RTT distribution said. The latency
+    /// reference is the X16 probe's (3.739 us median, the same two memops measured in its own
+    /// process); the harness-measured number here carries the same ~180 us process-scoped offset
+    /// the resident test's doc records, said and not attributed.
+    #[test]
+    #[ignore]
+    fn gpu_mailbox_stream_wait_value_roundtrip() {
+        if !enabled() {
+            say_skipped("gpu_mailbox_stream_wait_value_roundtrip");
+            return;
+        }
+        let (med, p10, p90) = mailbox_roundtrip(MailboxMode::StreamWaitValue, 200, 256);
+        eprintln!(
+            "gpu_mailbox_stream_wait_value_roundtrip: 200 send/poll rounds, 256 B payloads, all \
+             byte-exact; rtt med {:.3} us, p10 {:.3}, p90 {:.3} (X16 probe reference med 3.739 \
+             us)",
+            med, p10, p90
+        );
+    }
+
+    /// Both modes over the same pool, back to back, the rates side by side (the X16-vs-X15 rate
+    /// print the extension decision rests on; the byte-exactness of each mode is its own test's
+    /// business).
+    #[test]
+    #[ignore]
+    fn gpu_mailbox_mode_rates() {
+        if !enabled() {
+            say_skipped("gpu_mailbox_mode_rates");
+            return;
+        }
+        let resident = mailbox_roundtrip(MailboxMode::ResidentPoll, 100, 256);
+        let wait_value = mailbox_roundtrip(MailboxMode::StreamWaitValue, 100, 256);
+        eprintln!(
+            "gpu_mailbox_mode_rates: ResidentPoll rtt med {:.3} us (p10 {:.3}, p90 {:.3}) | \
+             StreamWaitValue rtt med {:.3} us (p10 {:.3}, p90 {:.3})",
+            resident.0, resident.1, resident.2, wait_value.0, wait_value.1, wait_value.2
+        );
     }
 }

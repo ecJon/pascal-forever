@@ -496,6 +496,22 @@ pub struct Window {
     pub peer_alias: Option<Alias>,
 }
 
+impl Window {
+    /// The dma-buf fd the window was exported through, while the export lives: the fd the
+    /// mailbox's writer mmaps to reach the window's memory with host stores (E6's recipe), and
+    /// the fd every import took over its /dev/nvidiactl child of. The window owns it; the
+    /// mapper must unmap before [`WindowPool::release_all`] closes it.
+    pub fn dmabuf_fd(&self) -> Option<RawFd> {
+        self.export.as_ref().map(|export| export.fd)
+    }
+
+    /// The usable bytes of the export (the allocation the dma-buf carries; the pool's size
+    /// rounded up to the allocator's granularity by the driver).
+    pub fn export_bytes(&self) -> Option<usize> {
+        self.export.as_ref().map(|export| export.bytes)
+    }
+}
+
 /// The pool: up to two windows of [`crate::DEFAULT_WINDOW_BYTES`] (or the size given), created
 /// lazily per (exporter, peer) pair and reused round-robin (chunk `k` of a copy uses window
 /// `k % 2`, which readies the double-buffer overlap of P1b; the copies of P1a synchronise
@@ -513,6 +529,12 @@ pub struct WindowPool {
     capture: [Option<Window>; 2],
     /// The (exporter, peer) pair the capture windows were built for, once the first was.
     capture_pair: Option<(usize, usize)>,
+    /// The mailbox's dedicated window (one per pool): exported by the receiver card, aliased in
+    /// both contexts like every pool window, but never handed to a copy — the doorbell, payload
+    /// and ack words live in it for the lifetime of the pool, and a copy overwriting them would
+    /// be a corruption. Built lazily by [`WindowPool::mailbox_window`], pinned to its receiver,
+    /// released by [`WindowPool::release_all`].
+    mailbox: Option<Window>,
 }
 
 impl WindowPool {
@@ -541,6 +563,7 @@ impl WindowPool {
             windows: [None, None],
             capture: [None, None],
             capture_pair: None,
+            mailbox: None,
         })
     }
 
@@ -662,6 +685,38 @@ impl WindowPool {
         Ok(self.capture[slot].as_mut().expect("just built or checked"))
     }
 
+    /// The mailbox's dedicated window, exported by `receiver` (the card whose kernel or stream
+    /// memops consume the doorbell — the exporter sees its own VRAM through the 0x09 wrap, which
+    /// is what both mailbox modes read): created if absent, then pinned to that receiver for the
+    /// life of the pool, never offered to a copy, never rebuilt. A second receiver is refused
+    /// (one pool carries one mailbox window; drop the pool to start another). The caller extracts
+    /// what the mailbox needs (the self-alias pointer and the dma-buf fd through
+    /// [`Window::dmabuf_fd`]) and lets the borrow go; the window itself stays here.
+    pub fn mailbox_window(&mut self, receiver: usize) -> Result<&mut Window, MissingPrereq> {
+        if let Some(window) = &self.mailbox {
+            if window.exporter == receiver {
+                return Ok(self.mailbox.as_mut().expect("just checked"));
+            }
+            return Err(MissingPrereq::Io(format!(
+                "this pool's mailbox window is pinned to the receiver {}, so it is not offered \
+                 to the receiver {}",
+                window.exporter, receiver
+            )));
+        }
+        let peer = [0usize, 1].into_iter().find(|i| *i != receiver).ok_or_else(|| {
+            MissingPrereq::Io(format!(
+                "the mailbox receiver must be one of the pool's two devices (got {receiver})"
+            ))
+        })?;
+        if self.device(receiver).is_err() {
+            return Err(MissingPrereq::Io(format!(
+                "the mailbox receiver {receiver} is not one of this pool's two devices"
+            )));
+        }
+        self.mailbox = Some(self.build_window(receiver, peer)?);
+        Ok(self.mailbox.as_mut().expect("just built"))
+    }
+
     /// The window for one chunk of the copy of `chunk_index`, alternating the two slots
     /// (round-robin; the double-buffer pattern of P1b, harmless sequentially in P1a).
     pub fn window_for(
@@ -695,6 +750,9 @@ impl WindowPool {
             if let Some(mut window) = self.capture[slot].take() {
                 release_window(&mut window, &self.devices);
             }
+        }
+        if let Some(mut window) = self.mailbox.take() {
+            release_window(&mut window, &self.devices);
         }
         self.capture_pair = None;
         for device in &mut self.devices {

@@ -82,6 +82,36 @@
   Graph-node composition, copies touching devices beyond the pool's first two, and the `_ptds`/
   `_ptsz` forms of the same families are the edges said where they are met.
 
+- The `vf-xgpu` mailbox (`crates/vf-xgpu/src/mailbox.rs`, the X15/X16 experiments of the peer-DMA
+  phase as an extension API): a small-message doorbell from a host CPU to the GPU a window belongs
+  to, in two arming modes over one shared window layout (doorbell at 0, a payload slot of up to
+  1 KiB at 64, the ack at 4096, the resident kernel's stamps, and the 16-line scratch the drain
+  thrash hammers). `MailboxMode::ResidentPoll` is the persistent kernel of X15 (checked-in
+  `crates/vf-xgpu/mailbox_kernel.cu` and its built `mailbox.fatbin`, sm_61 + sm_86, one block, one
+  thread, polling its own VRAM through the 0x09 self alias: measured one-way 0.845 us and RTT
+  median 1.579 us doorbell-only, at the cost of one SM of the receiver while armed — X16 run 6
+  confirmed the held SM with a saturating busy kernel whose full-grid wall doubled, 7.86 → 15.72
+  ms, while the grid-two-SMs-shorter control stayed at one wave). `MailboxMode::StreamWaitValue`
+  is X16's arming: a `cuStreamWaitValue32` (GEQ, the cyclic default) followed by a
+  `cuStreamWriteValue32` ack queued on a stream of the receiver per message, before the host's
+  stores — no SM held while armed (the same busy kernel's wall unchanged, 7.86 → 7.87 ms), RTT
+  median 3.74 us over 200 slow rounds, and every one-shot wait of a 500-message paced burst fired
+  (X16 runs 3-6). The API's discipline encodes what the experiments measured as mandatory:
+  `host_send` does the WC payload/doorbell stores and the 16-line drain thrash itself (fire-
+  and-forget without the drain delivered 0/1000 in X15), refuses while a message is un-polled
+  (single slot: `poll_recv` takes the payload through the receiver's own mmap view before the
+  next send may overwrite it), and arms only the pure memop pair — a kernel or a DtoDAsync
+  between the two memops measured 4.5-5.9 us RTT and wedged the stream permanently when a chain
+  armed on a far value was satisfied after idling (X16 run 2, exit 4; reproduced twice in the
+  diagnostics of `/tmp/pdp-e1/x16/`), so those forms are documented, not shipped, as is the
+  device-writer direction (X15 P4: 4.096 us RTT, worse than the host writer in every mode). The
+  pool carries the mailbox's dedicated, copy-exempt window (`WindowPool::mailbox_window`, pinned
+  to its receiver); `Window::dmabuf_fd` exposes the export fd the writer mmaps. The CUDA 11.3+
+  batch-memop family is bound by its `_v2` names (`cuStreamWaitValue32_v2`/`cuStreamWriteValue32_v2`,
+  the header's rename for a compiled caller, cuda.h 12.9.2 lines 162-163) beside the module and
+  launch family (`cuModuleLoadData`/`cuModuleGetFunction`/`cuModuleUnload`/`cuLaunchKernel`,
+  unversioned).
+
 ### Fixed
 
 - In a process that has a GPU of another architecture beside the one the layer targets, **a library whose image is machine code alone — a bare cubin — lost that machine code in the adaptation, and the other card's lookups of its kernels failed in the driver**. What such an image is, and where it comes from: when CUDA 12.9's cuBLAS heuristic picks a bf16 product for a caller (on the later card, where bf16 hardware is real), it loads the kernel family's module with `cuLibraryLoadData`, and those modules are single sm_80 cubins. The adaptation of a fat binary kept the entries replaced for the target beside their replacements (`keep_sources`, the fix of the lookups above), but the cubin path replaced the image with the lifted PTX alone: the sm_80 machine code was gone, and the functions the lift refuses (a bf16 product's tensor-core instructions have no sm_61 sequence) are not in the PTX at all. On the later card the lookup of such a kernel then failed in the driver with 500 (`CUDA_ERROR_NOT_FOUND` — no line of the layer, whose refusals are answers for the GPU it adapts code for: the other card's lookups are the driver's own), and a caller that does not expect a lookup to fail — cuBLAS, which had chosen the kernel and keeps no second candidate of that class — answered `CUBLAS_STATUS_INTERNAL_ERROR`, which ends the program. Measured on the GTX 1070 + RTX 3060 machine: llama.cpp's first real request died in `cublasGemmEx` with `an internal operation failed` (9 of the bf16 kernel modules its cuBLAS loaded, 832 functions, every one refused on the sm_61 path and every one missing for the 3060), and without the program, through the bf16tc forwarding libraries, one shape class reproduces it deterministically: TN 512 x 14 x 2048, bf16 in, fp32 out, both algos, status 14 at every round, where TN 2048 x 14 x 2048 and 512 x 512 x 512 returned — the heuristic's kernel choice moves with the shape. The single-card route was spared twice over: cuBLAS's heuristic on a Pascal picks its fp32-widened kernels for bf16 (which have sm_61 code), and the layer's fp32 SGEMM path serves the in-bounds shapes before cuBLAS is asked. Now `adapt_cubin` honors `keep_sources` as the fat-binary paths do (`kept_with_source`): the driver is given a container that keeps the machine code beside its replacement — the target's contexts take the lifted PTX, bit for bit what they took before, with the same refusals, and the later card takes the machine code as it was, measured bitwise equal to the same launch through the module interface, which the layer gives each context as it was (the enumerations say two kernels on the later card, and one on the target, whose module holds no code the lift refused). The layer's cache format version moves to 12: the content an entry holds for a key changed, so the first start after the upgrade adapts again. Tests: the unit test `a_library_cubin_keeps_its_machine_code_beside_the_replacement` in `crates/vf-adapt` (seen to fail before: the image was the PTX alone, `NotFatBinary`); `tests/gpu/pascal_dualgpu.sh`'s `cubin80-library` (seen to fail before: the 3060's lookup of `tc_product` answered 500, its launch 400, and the enumerations said one kernel everywhere) and its `cublas-bf16-target-first`/`cublas-bf16-other-first` (`tests/gpu/forward/bf16-dual.c`: one process, both cards, six shapes and two orders, every result against an fp64 reference on the host; seen to fail before with status 14 on the 3060 at TN 512 x 14 x 2048 fp32-out, both algos, both rounds). End to end: llama.cpp's first request on the two cards returns (it ended the process before), and its greedy text for two prompts is byte for byte the single-1070 route's (96 tokens of one, and 391 for 17 x 23). `LIMITS.md`, "What was not tried", the machine of two cards.
@@ -133,6 +163,20 @@
   `cudaMemcpyAsync` calls under the layer and without it, three alternating rounds, the per-call
   cost of the hook said and not asserted. Each case can fail: a byte that differs, a form whose
   trace is missing, the layer's line absent or saying the wrong thing, all fail the suite.
+- `vf-xgpu`'s gated GPU tests grow the mailbox (`VF_XGPU_GPU_TESTS=1` + `cargo test --ignored`,
+  on the two-card machine): `gpu_mailbox_resident_roundtrip` and
+  `gpu_mailbox_stream_wait_value_roundtrip`, 200 strict send/poll handshakes each with per-
+  sequence byte-exact payloads (a pattern derived from the sequence, so a payload from another
+  round cannot pass), the RTT distribution said against the X15 (1.579 us) and X16 (3.739 us)
+  probe references; and `gpu_mailbox_mode_rates`, both modes back to back over one pool with the
+  two RTT medians printed side by side. Every hand-shake is byte-exact in both modes on the
+  machine; the round-trip the cargo harness measures lands near 180 us where the stand-alone
+  probes of the same mechanism measure 1.6-3.8 us — the split prints (send, doorbell read-back,
+  ack wait) and the resident kernel's poll rate are in each test's output, the offset is said
+  and not attributed (clock states, CPU placement, build profile, driver library and card
+  identity were each excluded), and the correctness is the assertion. The host unit tests
+  (`mailbox::tests`) pin the window layout against the kernel source's numbers, the mode enum,
+  the payload-slot check and the error words — no driver touched.
 
 
 ## 0.1.6 (2026-11-25)

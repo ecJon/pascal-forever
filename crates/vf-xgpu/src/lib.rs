@@ -13,7 +13,9 @@
 //! - [`cuda`]: NVIDIA's driver library, dlopen'd, the `_v2` lesson applied;
 //! - [`vulkan`]: the loader, dlopen'd, the NVIDIA ICD provisioned, the export, the staging copies;
 //! - [`windows`]: the window pool and the prerequisite refusal type [`MissingPrereq`];
-//! - [`copy`]: the chunked writethru and readthru pipelines.
+//! - [`copy`]: the chunked writethru and readthru pipelines;
+//! - [`mailbox`]: the host-to-GPU doorbell in two arming modes (the X15/X16 experiments of
+//!   `/tmp/pdp-e1/`, as a library).
 //!
 //! The crate builds and is unit-tested on a machine with no GPU, no driver and no Vulkan: every
 //! GPU path is behind `#[ignore]` tests (see `gpu_tests`, run with `VF_XGPU_GPU_TESTS=1` on the
@@ -23,12 +25,14 @@
 pub mod copy;
 pub mod cuda;
 pub mod gpu_tests;
+pub mod mailbox;
 pub mod nvdecls;
 pub mod vulkan;
 pub mod windows;
 
 pub use copy::{CaptureCopy, Stats, compose_capture, copy_peer, copy_readthru};
 pub use cuda::Cuda;
+pub use mailbox::{Mailbox, MailboxError, MailboxMode, checked_payload_bytes, layout as mailbox_layout};
 pub use windows::{
     DeviceSetup, ExporterAttributes, MissingPrereq, WindowPool, capture_pair_allowed, capture_slots, choose_exporter,
     rank_by_attributes,

@@ -119,9 +119,24 @@ pub const CU_EVENT_DEFAULT: u32 = 0x0;
 /// `CUexternalMemoryHandleType`: an fd handle (`cuda.h` value 1).
 pub const CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD: i32 = 1;
 
+/// `CUstreamWaitValue_flags` (`cuda.h` 12.9.2 lines 478-496): `GEQ` is 0x0 and is the header's
+/// DEFAULT behavior — wait until `(int32_t)(*addr - value) >= 0`, a cyclic comparison that
+/// ignores wraparound. It is the flag the mailbox's doorbell waits use: sequence numbers grow
+/// monotonically and the wait is satisfied by every later value.
+pub const CU_STREAM_WAIT_VALUE_GEQ: u32 = 0x0;
+/// `CUstreamWriteValue_flags` (`cuda.h` 12.9.2 lines 501-510): the default, which fences like
+/// `__threadfence_system()` scoped to the stream before the write — what an ack word that a
+/// host spin-poll reads wants. (The alternative, `NO_MEMORY_BARRIER` 0x1, is "not supported in
+/// the v2 API" per the header; these are the `_v2` names, see [`Cuda::stream_write_value32`].)
+pub const CU_STREAM_WRITE_VALUE_DEFAULT: u32 = 0x0;
+
 pub type CUdevice = c_int;
 pub type CUdeviceptr = u64;
 pub type CUcontext = *mut c_void;
+/// A loaded module (`cuda.h`: an opaque handle).
+pub type CUmodule = *mut c_void;
+/// A loaded kernel function of a module (`cuda.h`: an opaque handle).
+pub type CUfunction = *mut c_void;
 
 /// A context the driver gave out: the safe carrier of a raw `CUcontext` through this crate's API.
 /// It is made only by a successful [`Cuda::primary_ctx_retain`] (or read back by
@@ -212,6 +227,8 @@ type FnCuCtxGetCurrent = unsafe extern "C" fn(*mut CUcontext) -> c_int;
 type FnCuStreamCreate = unsafe extern "C" fn(*mut CUstream, c_uint) -> c_int;
 type FnCuStreamDestroy = unsafe extern "C" fn(CUstream) -> c_int;
 type FnCuStreamSynchronize = unsafe extern "C" fn(CUstream) -> c_int;
+type FnCuStreamWaitValue32 = unsafe extern "C" fn(CUstream, CUdeviceptr, c_uint, c_uint) -> c_int;
+type FnCuStreamWriteValue32 = unsafe extern "C" fn(CUstream, CUdeviceptr, c_uint, c_uint) -> c_int;
 type FnCuStreamWaitEvent = unsafe extern "C" fn(CUstream, CUevent, c_uint) -> c_int;
 type FnCuThreadExchangeStreamCaptureMode = unsafe extern "C" fn(*mut c_uint) -> c_int;
 type FnCuEventCreate = unsafe extern "C" fn(*mut CUevent, c_uint) -> c_int;
@@ -230,6 +247,22 @@ type FnCuImportExternalMemory = unsafe extern "C" fn(*mut CUexternalMemory, *con
 type FnCuExternalMemoryGetMappedBuffer =
     unsafe extern "C" fn(*mut c_void, CUexternalMemory, *const ExternalMemoryBufferDesc) -> c_int;
 type FnCuDestroyExternalMemory = unsafe extern "C" fn(CUexternalMemory) -> c_int;
+type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> c_int;
+type FnCuModuleGetFunction = unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> c_int;
+type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> c_int;
+type FnCuLaunchKernel = unsafe extern "C" fn(
+    CUfunction,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    CUstream,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> c_int;
 
 #[derive(Clone, Copy)]
 struct Table {
@@ -248,6 +281,8 @@ struct Table {
     cu_stream_create: FnCuStreamCreate,
     cu_stream_destroy: FnCuStreamDestroy,
     cu_stream_synchronize: FnCuStreamSynchronize,
+    cu_stream_wait_value32: FnCuStreamWaitValue32,
+    cu_stream_write_value32: FnCuStreamWriteValue32,
     cu_stream_wait_event: FnCuStreamWaitEvent,
     cu_thread_exchange_stream_capture_mode: FnCuThreadExchangeStreamCaptureMode,
     cu_event_create: FnCuEventCreate,
@@ -265,6 +300,10 @@ struct Table {
     cu_import_external_memory: FnCuImportExternalMemory,
     cu_external_memory_get_mapped_buffer: FnCuExternalMemoryGetMappedBuffer,
     cu_destroy_external_memory: FnCuDestroyExternalMemory,
+    cu_module_load_data: FnCuModuleLoadData,
+    cu_module_get_function: FnCuModuleGetFunction,
+    cu_module_unload: FnCuModuleUnload,
+    cu_launch_kernel: FnCuLaunchKernel,
 }
 
 /// The loaded library, one per process: `open` is the only way in, every call takes `&self`.
@@ -707,6 +746,116 @@ impl Cuda {
             (self.table.cu_destroy_external_memory)(ext)
         })
     }
+
+    /// Loads a module image (a fatbin or a cubin, bytes as built by `nvcc -fatbin`) into the
+    /// current context (`cuModuleLoadData`). The mailbox's resident kernel arrives this way, as
+    /// the probe's fatbins do (`pdp_module_load`).
+    pub fn module_load_data(&self, image: &[u8]) -> Result<CUmodule, CudaError> {
+        let mut module: CUmodule = std::ptr::null_mut();
+        self.check("cuModuleLoadData", unsafe {
+            (self.table.cu_module_load_data)(&mut module, image.as_ptr().cast())
+        })?;
+        Ok(module)
+    }
+
+    /// The function of `name` in a loaded module (`cuModuleGetFunction`).
+    ///
+    /// # Safety
+    /// `module` must be a live module of the current context and `name` a kernel it carries.
+    pub unsafe fn module_get_function(&self, module: CUmodule, name: &std::ffi::CStr) -> Result<CUfunction, CudaError> {
+        let mut function: CUfunction = std::ptr::null_mut();
+        self.check("cuModuleGetFunction", unsafe {
+            (self.table.cu_module_get_function)(&mut function, module, name.as_ptr())
+        })?;
+        Ok(function)
+    }
+
+    /// Unloads a module (`cuModuleUnload`).
+    ///
+    /// # Safety
+    /// `module` must be a live module of the current context whose functions are not launched or
+    /// queued anywhere any more.
+    pub unsafe fn module_unload(&self, module: CUmodule) -> Result<(), CudaError> {
+        self.check("cuModuleUnload", unsafe { (self.table.cu_module_unload)(module) })
+    }
+
+    /// Launches `function` on `stream` with the grid and block extents given and the arguments as
+    /// the array of pointers to the argument values, in the kernel's parameter order
+    /// (`cuLaunchKernel`; the driver copies each value at enqueue, as the probe's launches do).
+    ///
+    /// # Safety
+    /// `function` must be a live function of the current context; every `params[i]` must point to
+    /// the value of the kernel's i-th parameter with its exact size and alignment; the values
+    /// need only outlive this call (they are copied at enqueue).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_kernel(
+        &self,
+        function: CUfunction,
+        grid: [c_uint; 3],
+        block: [c_uint; 3],
+        shared_mem_bytes: c_uint,
+        stream: CUstream,
+        params: *mut *mut c_void,
+    ) -> Result<(), CudaError> {
+        self.check("cuLaunchKernel", unsafe {
+            (self.table.cu_launch_kernel)(
+                function,
+                grid[0],
+                grid[1],
+                grid[2],
+                block[0],
+                block[1],
+                block[2],
+                shared_mem_bytes,
+                stream,
+                params,
+                std::ptr::null_mut(),
+            )
+        })
+    }
+
+    /// Queues a wait on `stream`: the stream's later work does not start until the u32 at `addr`
+    /// satisfies the comparison (`cuStreamWaitValue32_v2`, the batch-memop family of CUDA 11.3+).
+    /// The wait is driver/copy-engine managed — no SM is held while it is unsatisfied (measured
+    /// on this machine, X16: the saturating busy kernel's wall time is unchanged while a wait on
+    /// a silent doorbell is armed, `/tmp/pdp-e1/x16/`). Flags [`CU_STREAM_WAIT_VALUE_GEQ`] (0x0)
+    /// is the header's default: a cyclic comparison, so monotonic sequence numbers wait
+    /// correctly across a u32 wraparound.
+    ///
+    /// # Safety
+    /// `stream` must be a live stream of the current context, and `addr` a device address that
+    /// stream's context can access (the mailbox passes its own window's doorbell word).
+    pub unsafe fn stream_wait_value32(
+        &self,
+        stream: CUstream,
+        addr: CUdeviceptr,
+        value: u32,
+        flags: u32,
+    ) -> Result<(), CudaError> {
+        self.check("cuStreamWaitValue32_v2", unsafe {
+            (self.table.cu_stream_wait_value32)(stream, addr, value, flags)
+        })
+    }
+
+    /// Queues a write on `stream`: when the stream reaches this point, the u32 `value` is
+    /// written to `addr` with a stream-scoped system fence (`cuStreamWriteValue32_v2`, flags
+    /// [`CU_STREAM_WRITE_VALUE_DEFAULT`]) — the mailbox's ack, which the writing host spin-reads
+    /// through its own view of the same memory.
+    ///
+    /// # Safety
+    /// `stream` must be a live stream of the current context, and `addr` a device address that
+    /// stream's context can access.
+    pub unsafe fn stream_write_value32(
+        &self,
+        stream: CUstream,
+        addr: CUdeviceptr,
+        value: u32,
+        flags: u32,
+    ) -> Result<(), CudaError> {
+        self.check("cuStreamWriteValue32_v2", unsafe {
+            (self.table.cu_stream_write_value32)(stream, addr, value, flags)
+        })
+    }
 }
 
 /// The result of a load: the dlopen handle and the bound table together.
@@ -782,6 +931,25 @@ fn load() -> Result<Loaded, CudaError> {
             cu_import_external_memory: sym(handle, "cuImportExternalMemory")?,
             cu_external_memory_get_mapped_buffer: sym(handle, "cuExternalMemoryGetMappedBuffer")?,
             cu_destroy_external_memory: sym(handle, "cuDestroyExternalMemory")?,
+            // The module and launch family, unversioned by the same check as cuStreamWaitEvent
+            // above (cuda.h 12.9.2 declares cuModuleLoadData at line 7657, cuModuleGetFunction at
+            // 7824, cuModuleUnload at 7768 and cuLaunchKernel at 17927 under exactly these names,
+            // and the only #define touching cuLaunchKernel, line 205, is the per-thread-default-
+            // stream spelling of the same name). `tests/gpu/peer-dma-probe.c`'s X15/X16
+            // descendants bound and ran these unversioned names on this driver (the X15
+            // mailbox's fatbin module, /tmp/pdp-e1/x15/).
+            cu_module_load_data: sym(handle, "cuModuleLoadData")?,
+            cu_module_get_function: sym(handle, "cuModuleGetFunction")?,
+            cu_module_unload: sym(handle, "cuModuleUnload")?,
+            cu_launch_kernel: sym(handle, "cuLaunchKernel")?,
+            // The batch-memop family the mailbox's StreamWaitValue mode arms: cuda.h 12.9.2
+            // renames both to _v2 for a compiled caller (lines 162-163: `#define
+            // cuStreamWriteValue32 __CUDA_API_PTSZ(cuStreamWriteValue32_v2)` and the WaitValue
+            // twin), so the _v2 names are what a compiled caller reaches — the same discipline as
+            // the memory family above. Both are exported by this driver (checked 2026-12-06 with
+            // `strings` on libcuda.so.1); the mailbox GPU test runs them for real.
+            cu_stream_wait_value32: sym(handle, "cuStreamWaitValue32_v2")?,
+            cu_stream_write_value32: sym(handle, "cuStreamWriteValue32_v2")?,
         }
     };
     Ok(Loaded { handle, table })
